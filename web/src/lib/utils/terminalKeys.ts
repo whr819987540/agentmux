@@ -54,14 +54,16 @@ export function isJumpUrgentShortcut(ev: KeyLikeEvent): boolean {
 }
 
 export interface JumpEventLike extends KeyLikeEvent {
-  defaultPrevented?: boolean;
   preventDefault(): void;
   stopPropagation(): void;
 }
 
+export const handledJumpEvents = new WeakSet<object>();
+
 /**
  * Handles jump-to-urgent inside TerminalPane (capture/custom key handler),
- * preventing default and stopping propagation so window-level listener never fires twice.
+ * marking the event in handledJumpEvents, preventing default, and stopping propagation
+ * so window-level listener never fires twice.
  */
 export function handleTerminalJumpShortcut(
   ev: JumpEventLike,
@@ -69,6 +71,7 @@ export function handleTerminalJumpShortcut(
 ): boolean {
   if (!isJumpUrgentShortcut(ev)) return false;
   if (ev.type === 'keydown') {
+    handledJumpEvents.add(ev);
     ev.preventDefault();
     ev.stopPropagation();
     onJump();
@@ -77,17 +80,20 @@ export function handleTerminalJumpShortcut(
 }
 
 /**
- * Handles jump-to-urgent at window level, guarding against already-handled events.
+ * Handles jump-to-urgent at window level, deduplicating via handledJumpEvents
+ * (rather than ev.defaultPrevented, so outer capture listeners like Tauri's
+ * initialization_script calling preventDefault() do not suppress it).
  */
 export function handleGlobalJumpShortcut(
   ev: Pick<
     KeyboardEvent,
-    'key' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey' | 'defaultPrevented' | 'preventDefault'
+    'key' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey' | 'preventDefault'
   >,
   onJump: () => void,
 ): boolean {
-  if (ev.defaultPrevented) return false;
+  if (handledJumpEvents.has(ev)) return false;
   if (!isJumpUrgentShortcut(ev)) return false;
+  handledJumpEvents.add(ev);
   ev.preventDefault();
   onJump();
   return true;

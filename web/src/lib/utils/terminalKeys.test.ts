@@ -166,45 +166,82 @@ describe('terminalKeys', () => {
     );
   });
 
-  it('invokes jump-to-urgent strictly once when handled inside terminal and bubbling to window', () => {
+  it('invokes jump-to-urgent strictly once when handled inside terminal and preserves outer capture preventDefault outside terminal', () => {
     const onJump = vi.fn();
     const child = document.createElement('textarea');
+    const outside = document.createElement('div');
     document.body.appendChild(child);
+    document.body.appendChild(outside);
 
-    const onWindowKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented) return;
+    // Simulates Tauri initialization_script capture listener calling preventDefault()
+    const onWindowCapture = (ev: KeyboardEvent) => {
+      if (isJumpUrgentShortcut(ev)) {
+        ev.preventDefault();
+      }
+    };
+    const onWindowBubble = (ev: KeyboardEvent) => {
       handleGlobalJumpShortcut(ev, onJump);
     };
-    child.addEventListener('keydown', (ev) => {
+    const onTerminalKeyDown = (ev: KeyboardEvent) => {
       handleTerminalJumpShortcut(ev, onJump);
-    });
-    window.addEventListener('keydown', onWindowKeyDown);
+    };
+
+    window.addEventListener('keydown', onWindowCapture, true);
+    child.addEventListener('keydown', onTerminalKeyDown);
+    window.addEventListener('keydown', onWindowBubble);
 
     try {
-      const ev = new KeyboardEvent('keydown', {
+      // 1. Inside TerminalPane: fires once and stops propagation
+      const evInside = new KeyboardEvent('keydown', {
         key: 'n',
         altKey: true,
         bubbles: true,
         cancelable: true,
       });
-      child.dispatchEvent(ev);
+      child.dispatchEvent(evInside);
       expect(onJump).toHaveBeenCalledTimes(1);
-      expect(ev.defaultPrevented).toBe(true);
+      expect(evInside.defaultPrevented).toBe(true);
 
-      // Even if propagation is not stopped by a caller, defaultPrevented blocks the second call
-      const ev2 = new KeyboardEvent('keydown', {
+      // 2. Even if stopPropagation were NOT called on a terminal-handled event, handledJumpEvents deduplicates
+      const evUnstopped = new KeyboardEvent('keydown', {
         key: 'U',
         ctrlKey: true,
         shiftKey: true,
         bubbles: true,
         cancelable: true,
       });
-      ev2.preventDefault();
-      window.dispatchEvent(ev2);
-      expect(onJump).toHaveBeenCalledTimes(1);
+      evUnstopped.stopPropagation = () => {};
+      handleTerminalJumpShortcut(evUnstopped, onJump);
+      handleGlobalJumpShortcut(evUnstopped, onJump);
+      expect(onJump).toHaveBeenCalledTimes(2);
+
+      // 3. Outside TerminalPane with capture listener calling preventDefault(): App bubble handler STILL fires once!
+      const evOutside = new KeyboardEvent('keydown', {
+        key: 'n',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      outside.dispatchEvent(evOutside);
+      expect(evOutside.defaultPrevented).toBe(true);
+      expect(onJump).toHaveBeenCalledTimes(3);
+
+      const evOutsideCtrlShiftU = new KeyboardEvent('keydown', {
+        key: 'U',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      outside.dispatchEvent(evOutsideCtrlShiftU);
+      expect(evOutsideCtrlShiftU.defaultPrevented).toBe(true);
+      expect(onJump).toHaveBeenCalledTimes(4);
     } finally {
-      window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener('keydown', onWindowCapture, true);
+      child.removeEventListener('keydown', onTerminalKeyDown);
+      window.removeEventListener('keydown', onWindowBubble);
       child.remove();
+      outside.remove();
     }
   });
 });

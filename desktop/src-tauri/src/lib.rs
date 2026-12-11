@@ -1,7 +1,7 @@
 mod sse_client;
 mod win32;
 
-use agentmux_core::DesktopConfig;
+use agentmux_core::{build_init_script, DesktopConfig};
 use std::sync::RwLock;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -11,49 +11,6 @@ use tokio::sync::watch;
 struct AppState {
     config: RwLock<DesktopConfig>,
     config_tx: watch::Sender<DesktopConfig>,
-}
-
-fn build_init_script(token: &str) -> String {
-    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(function() {{
-  try {{
-    var tok = {token_json};
-    if (tok && tok.length > 0) {{
-      localStorage.setItem('agentmux_token', tok);
-    }}
-  }} catch (_) {{}}
-
-  window.__agentmuxFocusNode = function(nodeKey) {{
-    try {{
-      if (typeof nodeKey === 'string' && nodeKey.length > 0) {{
-        window.location.hash = 'focus=' + encodeURIComponent(nodeKey);
-        window.dispatchEvent(new CustomEvent('agentmux://focus-node', {{
-          detail: {{ node_key: nodeKey }}
-        }}));
-      }}
-    }} catch (_) {{}}
-  }};
-
-  window.addEventListener('keydown', function(e) {{
-    if (!e) return;
-    var key = (e.key || '').toLowerCase();
-    var ctrl = e.ctrlKey && !e.metaKey;
-    if (ctrl && !e.altKey && (key === 'w' || key === 't' || key === 'n' || key === 'tab')) {{
-      e.preventDefault();
-      return;
-    }}
-    if (ctrl && e.shiftKey && !e.altKey && key === 'u') {{
-      e.preventDefault();
-      return;
-    }}
-    if (e.altKey && !ctrl && !e.metaKey && key === 'n') {{
-      e.preventDefault();
-      return;
-    }}
-  }}, {{ capture: true }});
-}})();"#
-    )
 }
 
 pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {

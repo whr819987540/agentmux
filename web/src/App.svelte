@@ -19,7 +19,6 @@
   let killing = $state(false);
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
-    if (ev.defaultPrevented) return;
     handleGlobalJumpShortcut(ev, () => void appStore.jumpToNextUrgent());
   }
 

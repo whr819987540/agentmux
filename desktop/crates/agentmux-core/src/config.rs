@@ -184,6 +184,47 @@ pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
     }
 }
 
+/// Builds the Tauri WebView initialization script injected into the remote cockpit page.
+///
+/// - Seeds `localStorage['agentmux_token']` when `token` is non-empty.
+/// - Defines `window.__agentmuxFocusNode` dispatching `#focus=...` and `agentmux://focus-node`.
+/// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, and `Ctrl+Tab`
+///   without interfering with `Alt+N` or `Ctrl+Shift+U` handled by the web app.
+pub fn build_init_script(token: &str) -> String {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function() {{
+  try {{
+    var tok = {token_json};
+    if (tok && tok.length > 0) {{
+      localStorage.setItem('agentmux_token', tok);
+    }}
+  }} catch (_) {{}}
+
+  window.__agentmuxFocusNode = function(nodeKey) {{
+    try {{
+      if (typeof nodeKey === 'string' && nodeKey.length > 0) {{
+        window.location.hash = 'focus=' + encodeURIComponent(nodeKey);
+        window.dispatchEvent(new CustomEvent('agentmux://focus-node', {{
+          detail: {{ node_key: nodeKey }}
+        }}));
+      }}
+    }} catch (_) {{}}
+  }};
+
+  window.addEventListener('keydown', function(e) {{
+    if (!e) return;
+    var key = (e.key || '').toLowerCase();
+    var ctrl = e.ctrlKey && !e.metaKey;
+    if (ctrl && !e.altKey && (key === 'w' || key === 't' || key === 'n' || key === 'tab')) {{
+      e.preventDefault();
+      return;
+    }}
+  }}, {{ capture: true }});
+}})();"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +321,17 @@ mod tests {
         assert_eq!(loaded.ca_cert_path.as_deref(), Some("/etc/ssl/lan.crt"));
         assert!(!loaded.notify_on_done);
         assert!(!loaded.close_to_tray);
+    }
+
+    #[test]
+    fn init_script_intercepts_browser_shortcuts_without_blocking_jump_shortcuts() {
+        let script = build_init_script("tok-\"abc\"");
+        assert!(script.contains("localStorage.setItem('agentmux_token', tok)"));
+        assert!(script.contains("tok-\\\"abc\\\""));
+        assert!(script.contains("new CustomEvent('agentmux://focus-node'"));
+        assert!(script.contains("key === 'w' || key === 't' || key === 'n' || key === 'tab'"));
+        assert!(script.contains("e.preventDefault()"));
+        assert!(!script.contains("key === 'u'"));
+        assert!(!script.contains("e.altKey && !ctrl"));
     }
 }
