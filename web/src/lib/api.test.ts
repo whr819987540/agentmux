@@ -1,0 +1,76 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ApiError,
+  buildEventsUrl,
+  buildWsUrl,
+  fetchTree,
+  setStoredToken,
+  setUnauthorizedHandler,
+  uploadClipboardImage,
+} from './api';
+
+describe('api URL builders and auth handling', () => {
+  beforeEach(() => {
+    setStoredToken('secret-tok');
+  });
+
+  afterEach(() => {
+    setUnauthorizedHandler(null);
+    vi.restoreAllMocks();
+  });
+
+  it('builds relative WebSocket URL under Caddy /term/ subpath and direct localhost', () => {
+    expect(
+      buildWsUrl('$117', 'abc', 120, 40, 'https://av.whrpc/term/'),
+    ).toBe('wss://av.whrpc/term/ws/pty/%24117?token=abc&cols=120&rows=40');
+
+    expect(
+      buildWsUrl('$117', 'abc', 80, 24, 'http://127.0.0.1:22180/'),
+    ).toBe('ws://127.0.0.1:22180/ws/pty/%24117?token=abc&cols=80&rows=24');
+  });
+
+  it('builds relative SSE events URL under subpath and root', () => {
+    expect(buildEventsUrl('tok1', 'https://av.whrpc/term/')).toBe(
+      'https://av.whrpc/term/api/events?token=tok1',
+    );
+    expect(buildEventsUrl('tok1', 'http://127.0.0.1:22180/')).toBe(
+      'http://127.0.0.1:22180/api/events?token=tok1',
+    );
+  });
+
+  it('sends Bearer token on fetchTree and invokes unauthorized handler on 401', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ roots: [], collapsed: [], unread_count: 0, projects: [], synced_at: '' }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchTree(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('./api/tree?refresh=1');
+    expect((init.headers as Headers).get('Authorization')).toBe('Bearer secret-tok');
+
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    fetchMock.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
+
+    await expect(fetchTree()).rejects.toBeInstanceOf(ApiError);
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+  });
+
+  it('uploads clipboard image via multipart FormData', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ path: '/home/u/.local/share/agentmux/uploads/clip-1.png' }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const blob = new Blob(['fake-png'], { type: 'image/png' });
+    const uploaded = await uploadClipboardImage(blob, 'shot.png');
+    expect(uploaded).toBe('/home/u/.local/share/agentmux/uploads/clip-1.png');
+    expect(fetchMock.mock.calls[0][0]).toBe('./api/uploads/image');
+  });
+});
