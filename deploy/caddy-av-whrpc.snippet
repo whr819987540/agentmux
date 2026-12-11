@@ -1,0 +1,21 @@
+https://av.whrpc {
+	tls {
+		issuer acme {
+			dir https://ca.openwrt:9443/acme/acme/directory
+			trusted_roots /home/whr-pc-ubuntu/.agentsview/tls/openwrt-lan-root-ca.crt
+			disable_http_challenge
+		}
+	}
+	bind 0.0.0.0
+	@blocked not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+	respond @blocked "Forbidden" 403
+	@termWithQuery expression `{path} == "/term" && {query} != ""`
+	redir @termWithQuery /term/?{query} permanent
+	redir /term /term/ permanent
+	handle_path /term/* {
+		reverse_proxy 127.0.0.1:22180
+	}
+	handle {
+		reverse_proxy 127.0.0.1:22000
+	}
+}
