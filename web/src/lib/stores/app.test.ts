@@ -312,4 +312,41 @@ describe('AppStore integration with mocked fetch', () => {
     expect(store.selectedTmuxSessionID).toBe('$117');
     expect(store.selectedNodeKey).toBe('av:antigravity-cli:cid-117');
   });
+
+  it('surfaces ApiError via actionError and toastMessage on failed node actions', async () => {
+    const store = new AppStore();
+    const liveNode = makeNode({
+      node_key: 'av:antigravity-cli:c1',
+      av_session_id: 'antigravity-cli:c1',
+      tmux_session_id: '$9',
+    });
+    const ghostNode = makeNode({
+      node_key: 'av:antigravity-cli:g1',
+      kind: 'ghost',
+      av_session_id: 'antigravity-cli:g1',
+      raw_cid: 'g1',
+      tmux_session_id: undefined,
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ error: 'backend failed' }), { status: 500 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await store.collapseNode(liveNode)).toBe(false);
+    expect(store.actionError).toContain('backend failed');
+    expect(store.toastMessage).toContain('backend failed');
+
+    expect(await store.restoreNode(liveNode)).toBe(false);
+    expect(store.actionError).toContain('恢复终端失败');
+
+    expect(await store.unparentNode(liveNode)).toBe(false);
+    expect(store.actionError).toContain('解除父子关系失败');
+
+    expect(await store.killNode(liveNode)).toBe(false);
+    expect(store.actionError).toContain('销毁终端失败');
+
+    expect(await store.reviveGhostNode(ghostNode)).toBeNull();
+    expect(store.actionError).toContain('复活终端失败');
+  });
 });

@@ -53,6 +53,46 @@ export function isJumpUrgentShortcut(ev: KeyLikeEvent): boolean {
   return false;
 }
 
+export interface JumpEventLike extends KeyLikeEvent {
+  defaultPrevented?: boolean;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+/**
+ * Handles jump-to-urgent inside TerminalPane (capture/custom key handler),
+ * preventing default and stopping propagation so window-level listener never fires twice.
+ */
+export function handleTerminalJumpShortcut(
+  ev: JumpEventLike,
+  onJump: () => void,
+): boolean {
+  if (!isJumpUrgentShortcut(ev)) return false;
+  if (ev.type === 'keydown') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    onJump();
+  }
+  return true;
+}
+
+/**
+ * Handles jump-to-urgent at window level, guarding against already-handled events.
+ */
+export function handleGlobalJumpShortcut(
+  ev: Pick<
+    KeyboardEvent,
+    'key' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey' | 'defaultPrevented' | 'preventDefault'
+  >,
+  onJump: () => void,
+): boolean {
+  if (ev.defaultPrevented) return false;
+  if (!isJumpUrgentShortcut(ev)) return false;
+  ev.preventDefault();
+  onJump();
+  return true;
+}
+
 export type CtrlCDecision =
   | { action: 'copy'; text: string }
   | { action: 'sigint'; sequence: string }

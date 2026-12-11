@@ -250,3 +250,97 @@ func TestLayer2AndLayer3PollerDetection(t *testing.T) {
 		t.Fatalf("expected claude -> done after 5s quiet, got %+v", got)
 	}
 }
+
+func TestDuplicateAVSessionPreservesIndependentStates(t *testing.T) {
+	m := NewMachine(nil)
+	ctx := context.Background()
+
+	// Primary live session $1 owns av:antigravity-cli:dup; $2 is a duplicate tmux session resuming the same av_session_id.
+	live := []LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:dup",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:dup",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$2:200",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:dup",
+			AgentType:     "agy",
+		},
+	}
+
+	// First sync with only $1, transition $1 to working via hook.
+	m.SyncLiveSessions(live[:1])
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:dup",
+		EventName:   "pre_invocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.GetNodeState("av:antigravity-cli:dup", "$1", "antigravity-cli:dup", "agy"); got.State != StateWorking {
+		t.Fatalf("expected $1 working before duplicate appears, got %+v", got)
+	}
+
+	// Second sync introduces duplicate $2 sharing the same AVSessionID.
+	// $1 must NOT have its state wiped to idle or its tmuxSessionID overwritten by $2.
+	m.SyncLiveSessions(live)
+	got1 := m.GetNodeState("av:antigravity-cli:dup", "$1", "antigravity-cli:dup", "agy")
+	if got1.State != StateWorking || got1.TmuxSessionID != "$1" {
+		t.Fatalf("duplicate session corrupted primary $1 state: %+v", got1)
+	}
+	got2 := m.GetNodeState("tmux:$2:200", "$2", "antigravity-cli:dup", "agy")
+	if got2.TmuxSessionID != "$2" || got2.NodeKey != "tmux:$2:200" {
+		t.Fatalf("duplicate $2 record mismatch: %+v", got2)
+	}
+
+	// Subsequent sync tick must keep $1 working (must not oscillate/reset on TmuxCreatedAt mismatch).
+	m.SyncLiveSessions(live)
+	got1After := m.GetNodeState("av:antigravity-cli:dup", "$1", "antigravity-cli:dup", "agy")
+	if got1After.State != StateWorking {
+		t.Fatalf("primary $1 state reset on subsequent sync: %+v", got1After)
+	}
+}
+
+func TestNonTmuxHookDoesNotPolluteUnreadOrJumpNext(t *testing.T) {
+	m := NewMachine(nil)
+	ctx := context.Background()
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$1:100",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AgentType:     "agy",
+		},
+	})
+
+	// External agy invocation outside tmux (e.g. `agy -p "ping"`) fires Stop hook.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:external-non-tmux",
+		EventName:   "stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$1:100",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AgentType:     "agy",
+		},
+	})
+
+	if got := m.UnreadCount(); got != 0 {
+		t.Fatalf("non-tmux hook inflated UnreadCount() = %d, want 0", got)
+	}
+	if jump := m.JumpNext(); jump != nil {
+		t.Fatalf("non-tmux hook polluted JumpNext() = %+v, want nil", jump)
+	}
+}

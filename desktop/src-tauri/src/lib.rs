@@ -28,7 +28,7 @@ fn build_init_script(token: &str) -> String {
     try {{
       if (typeof nodeKey === 'string' && nodeKey.length > 0) {{
         window.location.hash = 'focus=' + encodeURIComponent(nodeKey);
-        window.dispatchEvent(new CustomEvent('agentmux:focus-node', {{
+        window.dispatchEvent(new CustomEvent('agentmux://focus-node', {{
           detail: {{ node_key: nodeKey }}
         }}));
       }}

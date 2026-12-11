@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
 	"strings"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
@@ -90,8 +91,9 @@ func (s *Server) handleAuthCheck(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" ||
-		strings.HasPrefix(r.URL.Path, "/ws/") || r.URL.Path == "/ws" {
+	p := path.Clean("/" + r.URL.Path)
+	if strings.HasPrefix(p, "/api/") || p == "/api" ||
+		strings.HasPrefix(p, "/ws/") || p == "/ws" {
 		writeJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -104,14 +106,14 @@ func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
+		p := path.Clean("/" + r.URL.Path)
 
 		if p == "/api/health" {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		if strings.HasPrefix(p, "/api/hooks/") {
+		if strings.HasPrefix(p, "/api/hooks/") || p == "/api/hooks" {
 			if !isLoopbackRequest(r) {
 				writeJSONError(w, http.StatusForbidden, "forbidden: hooks accept loopback requests only")
 				return
@@ -151,7 +153,7 @@ func allowsQueryToken(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	p := r.URL.Path
+	p := path.Clean("/" + r.URL.Path)
 	return p == "/api/events" || strings.HasPrefix(p, "/ws/pty/") || p == "/api/auth/check"
 }
 

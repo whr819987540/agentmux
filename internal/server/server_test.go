@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -775,4 +776,131 @@ func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
 		t.Fatalf("ws read = mt=%v msg=%q err=%v", mt, string(msg), err)
 	}
 	_ = wsConn.Close(websocket.StatusNormalClosure, "done")
+}
+
+func TestUploadImageRejectsSpoofedMIME(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Spoofed Content-Type: image/png with non-image body must be rejected (400)
+	reqSpoof := httptest.NewRequest(http.MethodPost, "/api/uploads/image", strings.NewReader("#!/bin/sh\necho not-an-image\n"))
+	reqSpoof.Header.Set("Authorization", "Bearer "+env.token)
+	reqSpoof.Header.Set("Content-Type", "image/png")
+	recSpoof := httptest.NewRecorder()
+	env.handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusBadRequest {
+		t.Fatalf("spoofed image/png with shell script = %d (%s), want 400", recSpoof.Code, recSpoof.Body.String())
+	}
+
+	// 2. Multipart spoofed image/png part with non-image body must also be rejected (400)
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	h := make(map[string][]string)
+	h["Content-Disposition"] = []string{`form-data; name="file"; filename="evil.png"`}
+	h["Content-Type"] = []string{"image/png"}
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("plain text not png"))
+	_ = mw.Close()
+
+	reqMultiSpoof := httptest.NewRequest(http.MethodPost, "/api/uploads/image", &mbuf)
+	reqMultiSpoof.Header.Set("Authorization", "Bearer "+env.token)
+	reqMultiSpoof.Header.Set("Content-Type", mw.FormDataContentType())
+	recMultiSpoof := httptest.NewRecorder()
+	env.handler.ServeHTTP(recMultiSpoof, reqMultiSpoof)
+	if recMultiSpoof.Code != http.StatusBadRequest {
+		t.Fatalf("multipart spoofed image/png = %d (%s), want 400", recMultiSpoof.Code, recMultiSpoof.Body.String())
+	}
+}
+
+func TestSecurity_UploadLimits_TmuxInjection_ConcurrentHooksBurst(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Oversized upload (> 15 MiB) rejected with 413
+	oversized := make([]byte, maxImageUploadBytes+1)
+	copy(oversized, []byte("\x89PNG\r\n\x1a\n"))
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/uploads/image", bytes.NewReader(oversized))
+	reqBig.Header.Set("Authorization", "Bearer "+env.token)
+	reqBig.Header.Set("Content-Type", "image/png")
+	recBig := httptest.NewRecorder()
+	env.handler.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized upload = %d, want 413", recBig.Code)
+	}
+
+	// 4. Invalid tmuxID injection & path traversal rejected with 400
+	for _, badID := range []string{"$1;rm", "%1", "abc", "$1a"} {
+		esc := url.PathEscape(badID)
+		for _, route := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodDelete, "/api/sessions/" + esc},
+			{http.MethodPost, "/api/sessions/" + esc + "/collapse"},
+			{http.MethodPost, "/api/sessions/" + esc + "/restore"},
+			{http.MethodPatch, "/api/sessions/" + esc + "/rename"},
+			{http.MethodGet, "/ws/pty/" + esc},
+		} {
+			recBad := doAuthReq(t, env.handler, route.method, route.path, env.token, map[string]string{"name": "ok"})
+			if recBad.Code != http.StatusBadRequest {
+				t.Fatalf("%s %s = %d, want 400", route.method, route.path, recBad.Code)
+			}
+		}
+	}
+
+	// 5. Query ?token= must NOT authenticate REST endpoints like /api/tree or POST /api/sessions/derive
+	recTreeQuery := doAuthReq(t, env.handler, http.MethodGet, "/api/tree?token="+env.token, "", nil)
+	if recTreeQuery.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/tree?token= = %d, want 401", recTreeQuery.Code)
+	}
+
+	// 5b. Path traversal through /api/hooks/../tree must NOT bypass authMiddleware
+	reqTrav := httptest.NewRequest(http.MethodGet, "/api/hooks/../tree", nil)
+	reqTrav.RemoteAddr = "127.0.0.1:40000"
+	recTrav := httptest.NewRecorder()
+	env.handler.ServeHTTP(recTrav, reqTrav)
+	if recTrav.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/hooks/../tree without token = %d, want 401", recTrav.Code)
+	}
+
+	// 5c. Empty tree returns "roots":[] (never null)
+	env.tmux.mu.Lock()
+	env.tmux.sessions = nil
+	env.tmux.panes = nil
+	env.tmux.mu.Unlock()
+	recEmptyTree := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+	if recEmptyTree.Code != http.StatusOK {
+		t.Fatalf("GET /api/tree empty = %d %s", recEmptyTree.Code, recEmptyTree.Body.String())
+	}
+	if !strings.Contains(recEmptyTree.Body.String(), `"roots":[]`) {
+		t.Fatalf("expected \"roots\":[] in empty tree JSON, got: %s", recEmptyTree.Body.String())
+	}
+
+	// 6. Concurrent hook burst stays < 50ms per request
+	var wg sync.WaitGroup
+	errs := make(chan string, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"hookEventName":"PreInvocation","conversationId":"burst-%d"}`, idx)
+			req := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(body))
+			req.RemoteAddr = "127.0.0.1:40000"
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			env.handler.ServeHTTP(rec, req)
+			dur := time.Since(start)
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Sprintf("hook %d status=%d", idx, rec.Code)
+			} else if dur > 50*time.Millisecond {
+				errs <- fmt.Sprintf("hook %d latency=%v > 50ms", idx, dur)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
 }

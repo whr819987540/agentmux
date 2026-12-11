@@ -11,7 +11,7 @@
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
-  import { isJumpUrgentShortcut } from './lib/utils/terminalKeys';
+  import { handleGlobalJumpShortcut } from './lib/utils/terminalKeys';
 
   let sidebarWidth = $state(310);
   let sidebarCollapsed = $state(false);
@@ -19,20 +19,18 @@
   let killing = $state(false);
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
-    if (isJumpUrgentShortcut(ev)) {
-      ev.preventDefault();
-      void appStore.jumpToNextUrgent();
-    }
+    if (ev.defaultPrevented) return;
+    handleGlobalJumpShortcut(ev, () => void appStore.jumpToNextUrgent());
   }
 
   async function confirmKill(): Promise<void> {
     if (!killConfirmNode) return;
     killing = true;
     try {
-      await appStore.killNode(killConfirmNode);
-      killConfirmNode = null;
-    } catch (err) {
-      appStore.showToast(err instanceof Error ? err.message : '销毁终端失败');
+      const ok = await appStore.killNode(killConfirmNode);
+      if (ok) {
+        killConfirmNode = null;
+      }
     } finally {
       killing = false;
     }

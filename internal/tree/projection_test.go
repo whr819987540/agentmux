@@ -2,9 +2,11 @@ package tree
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
@@ -328,5 +330,170 @@ func TestMultiPaneBellAggregationAndAgentPaneSelection(t *testing.T) {
 	}
 	if len(res.LiveSessions) != 1 || !res.LiveSessions[0].BellFlag {
 		t.Errorf("expected BellFlag=true aggregated across windows, got %+v", res.LiveSessions)
+	}
+}
+
+func TestCycleInGhostAncestorsSharedByTwoLiveBranches(t *testing.T) {
+	ctx := context.Background()
+	reg := makeTestAGYRegistry(t, map[int]string{
+		101: "l1",
+		102: "l2",
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$1", Name: "live-1", CreatedAt: 100},
+			{ID: "$2", Name: "live-2", CreatedAt: 200},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101},
+			{SessionID: "$2", WindowID: "@2", WindowActive: true, PaneID: "%2", PaneActive: true, Command: "agy", PID: 102},
+		},
+	}
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			"antigravity-cli:g1": {ID: "antigravity-cli:g1", Agent: "antigravity-cli", DisplayName: "Ghost 1", ParentSessionID: "antigravity-cli:g2", StartedAt: "2026-12-01T00:00:00Z"},
+			"antigravity-cli:g2": {ID: "antigravity-cli:g2", Agent: "antigravity-cli", DisplayName: "Ghost 2", ParentSessionID: "antigravity-cli:g1", StartedAt: "2026-12-02T00:00:00Z"},
+			"antigravity-cli:l1": {ID: "antigravity-cli:l1", Agent: "antigravity-cli", DisplayName: "Live 1", ParentSessionID: "antigravity-cli:g1"},
+			"antigravity-cli:l2": {ID: "antigravity-cli:l2", Agent: "antigravity-cli", DisplayName: "Live 2", ParentSessionID: "antigravity-cli:g2"},
+		},
+	}
+
+	b := NewBuilder(tm, av, nil, reg, &config.ProjectRegistry{}, nil)
+	res, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	// Pruning invariant: no ghost root may exist without at least one live descendant,
+	// and live nodes must retain their reachable skeleton ancestors despite the G1<->G2 cycle.
+	var hasLiveDescendant func(n *TreeNode) bool
+	hasLiveDescendant = func(n *TreeNode) bool {
+		if n.Kind == "live" {
+			return true
+		}
+		for _, ch := range n.Children {
+			if hasLiveDescendant(ch) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, r := range res.Tree.Roots {
+		if !hasLiveDescendant(r) {
+			t.Fatalf("root %s (kind=%s) has no live descendants (violates pruning invariant); roots=%+v", r.NodeKey, r.Kind, res.Tree.Roots)
+		}
+	}
+
+	// Neither l1 nor l2 should be detached to a top-level root when its parent g1/g2 exists.
+	for _, r := range res.Tree.Roots {
+		if r.NodeKey == "av:antigravity-cli:l1" || r.NodeKey == "av:antigravity-cli:l2" {
+			t.Fatalf("live node %s was detached from its ghost ancestor due to ancestor cycle", r.NodeKey)
+		}
+	}
+}
+
+func TestCollapsedIntermediateAncestorWithPendingContinuation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := makeTestAGYRegistry(t, map[int]string{
+		201: "collapsed-parent",
+		211: "active-child",
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$20", Name: "collapsed-p", CreatedAt: 1001},
+			{ID: "$21", Name: "active-c", CreatedAt: 1002},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$20", WindowID: "@1", WindowActive: true, PaneID: "%20", PaneActive: true, Command: "agy", PID: 201},
+			{SessionID: "$21", WindowID: "@2", WindowActive: true, PaneID: "%21", PaneActive: true, Command: "agy", PID: 211},
+		},
+	}
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			"antigravity-cli:grandparent":      {ID: "antigravity-cli:grandparent", Agent: "antigravity-cli", DisplayName: "Grandparent"},
+			"antigravity-cli:collapsed-parent": {ID: "antigravity-cli:collapsed-parent", Agent: "antigravity-cli", DisplayName: "Collapsed Parent"},
+			"antigravity-cli:active-child":     {ID: "antigravity-cli:active-child", Agent: "antigravity-cli", DisplayName: "Active Child"},
+		},
+		continuations: []agentsview.Continuation{
+			{SessionID: "antigravity-cli:active-child", PreviousSessionID: "antigravity-cli:collapsed-parent"},
+		},
+	}
+
+	// Collapse $20, while $20 itself has a pending_continuation to grandparent.
+	if err := st.HideSession(ctx, store.HiddenSession{TmuxSessionID: "$20", TmuxCreatedAt: 1001, TmuxSessionName: "collapsed-p"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$20",
+		TmuxSessionName:   "collapsed-p",
+		TmuxCreatedAt:     1001,
+		AgentType:         "agy",
+		ChildCID:          "collapsed-parent",
+		ChildAVSessionID:  "antigravity-cli:collapsed-parent",
+		ParentAVSessionID: "antigravity-cli:grandparent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewBuilder(tm, av, st, reg, &config.ProjectRegistry{}, state.NewMachine(st))
+	res, err := b.Build(ctx, true)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+
+	if len(res.Tree.Roots) != 1 || res.Tree.Roots[0].AVSessionID != "antigravity-cli:grandparent" {
+		t.Fatalf("expected grandparent ghost root preserving full chain above collapsed intermediate ancestor, got %+v", res.Tree.Roots)
+	}
+	gp := res.Tree.Roots[0]
+	if len(gp.Children) != 1 || gp.Children[0].AVSessionID != "antigravity-cli:collapsed-parent" || !gp.Children[0].Collapsed {
+		t.Fatalf("expected collapsed-parent ghost under grandparent, got %+v", gp.Children)
+	}
+}
+
+func TestEmptyAndAllCollapsedTreeJSONRootsNotNull(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Empty tmux
+	b := NewBuilder(&mockTmux{}, nil, st, makeTestAGYRegistry(t, nil), &config.ProjectRegistry{}, nil)
+	res, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(res.Tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"roots":[]`) {
+		t.Fatalf("expected JSON to encode empty roots as [] (not null), got %s", string(raw))
+	}
+
+	// All sessions collapsed
+	_ = st.HideSession(ctx, store.HiddenSession{TmuxSessionID: "$1", TmuxCreatedAt: 100, TmuxSessionName: "s1"})
+	b2 := NewBuilder(&mockTmux{
+		sessions: []tmux.Session{{ID: "$1", Name: "s1", CreatedAt: 100}},
+		panes:    []tmux.Pane{{SessionID: "$1", PaneID: "%1", Command: "zsh", PID: 100}},
+	}, nil, st, makeTestAGYRegistry(t, nil), &config.ProjectRegistry{}, nil)
+	res2, err := b2.Build(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := json.Marshal(res2.Tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw2), `"roots":[]`) {
+		t.Fatalf("expected all-collapsed JSON to encode roots as [] (not null), got %s", string(raw2))
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/store"
 	"github.com/whr-pc/agentmux/internal/tmux"
+	"github.com/whr-pc/agentmux/internal/tree"
 )
 
 var tmuxInvalidNameCharsRe = regexp.MustCompile(`[.:\s]+`)
@@ -31,6 +32,9 @@ func (s *Server) handleGetTree(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if res.Tree != nil && res.Tree.Roots == nil {
+		res.Tree.Roots = []*tree.TreeNode{}
 	}
 	writeJSON(w, http.StatusOK, res.Tree)
 }

@@ -102,6 +102,7 @@
 
   onMount(async () => {
     setUnauthorizedHandler(() => {
+      appStore.disconnectSSE();
       authenticated = false;
       errorText = '会话鉴权已失效 (401)，请重新输入 Token';
     });

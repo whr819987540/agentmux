@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -58,8 +59,6 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 	mediaType, params, _ := mime.ParseMediaType(contentType)
 
 	var imgData []byte
-	var origFilename string
-	var partContentType string
 
 	if strings.HasPrefix(mediaType, "multipart/form-data") {
 		boundary := params["boundary"]
@@ -80,8 +79,6 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 			}
 			if part.FormName() == "file" {
 				found = true
-				origFilename = part.FileName()
-				partContentType = part.Header.Get("Content-Type")
 				data, err := readBounded(part, maxImageUploadBytes)
 				_ = part.Close()
 				if err != nil {
@@ -104,7 +101,6 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		imgData = data
-		partContentType = mediaType
 	}
 
 	if len(imgData) == 0 {
@@ -112,7 +108,7 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ext, ok := resolveImageExt(partContentType, origFilename, imgData)
+	ext, ok := resolveImageExt(imgData)
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "unsupported or non-image content type")
 		return
@@ -148,33 +144,27 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func resolveImageExt(contentType, filename string, data []byte) (string, bool) {
-	detected := http.DetectContentType(data)
-	for _, ct := range []string{detected, contentType} {
-		mt, _, _ := mime.ParseMediaType(ct)
-		switch strings.ToLower(mt) {
-		case "image/png":
-			return ".png", true
-		case "image/jpeg":
-			return ".jpg", true
-		case "image/gif":
-			return ".gif", true
-		case "image/webp":
-			return ".webp", true
-		case "image/bmp":
-			return ".bmp", true
-		case "image/svg+xml":
-			return ".svg", true
-		}
+func resolveImageExt(data []byte) (string, bool) {
+	detected := strings.ToLower(http.DetectContentType(data))
+	mt, _, _ := mime.ParseMediaType(detected)
+	switch mt {
+	case "image/png":
+		return ".png", true
+	case "image/jpeg":
+		return ".jpg", true
+	case "image/gif":
+		return ".gif", true
+	case "image/webp":
+		return ".webp", true
+	case "image/bmp":
+		return ".bmp", true
 	}
-	if strings.HasPrefix(strings.ToLower(contentType), "image/") {
-		ext := strings.ToLower(filepath.Ext(filename))
-		switch ext {
-		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
-			return ext, true
-		default:
-			return ".png", true
-		}
+	if len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return ".webp", true
+	}
+	if len(data) >= 12 && bytes.Equal(data[4:8], []byte("ftyp")) &&
+		(bytes.Equal(data[8:12], []byte("avif")) || bytes.Equal(data[8:12], []byte("avis"))) {
+		return ".avif", true
 	}
 	return "", false
 }

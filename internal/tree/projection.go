@@ -209,6 +209,17 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
+		// Map collapsed live sessions by AV ID so if one is reached as an intermediate
+		// ancestor, any pending_continuation attached to it also seeds its parent chain.
+		collapsedPendingParent := make(map[string]string)
+		for _, it := range collapsedLive {
+			if it.detected != nil && it.detected.AVSessionID != "" {
+				if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
+					collapsedPendingParent[it.detected.AVSessionID] = pending.ParentAVSessionID
+				}
+			}
+		}
+
 		fetchedIDs := make(map[string]struct{})
 		const maxDepth = 64
 		for depth := 0; depth < maxDepth && len(frontier) > 0; depth++ {
@@ -217,6 +228,11 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				if _, done := fetchedIDs[id]; !done {
 					fetchedIDs[id] = struct{}{}
 					toFetch = append(toFetch, id)
+				}
+				if pAV := collapsedPendingParent[id]; pAV != "" {
+					if _, done := fetchedIDs[pAV]; !done {
+						enqueue(pAV)
+					}
 				}
 			}
 			frontier = nil
@@ -237,6 +253,9 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				parentID := s.ParentSessionID
 				if parentID == "" {
 					parentID = logicalParent[s.ID]
+				}
+				if parentID == "" {
+					parentID = collapsedPendingParent[s.ID]
 				}
 				if parentID != "" {
 					if _, done := fetchedIDs[parentID]; !done {
@@ -469,9 +488,10 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	}
 
 	// Ensure all active live nodes and their reachable skeleton ancestors exist
-	var ensureAncestorChain func(avID string, depth int, visited map[string]bool) string
-	ensureAncestorChain = func(avID string, depth int, visited map[string]bool) string {
-		if avID == "" || depth >= 64 || visited[avID] {
+	resolvedChain := make(map[string]bool)
+	var ensureAncestorChain func(avID string, depth int, pathVisited map[string]bool) string
+	ensureAncestorChain = func(avID string, depth int, pathVisited map[string]bool) string {
+		if avID == "" || depth >= 64 || pathVisited[avID] {
 			return ""
 		}
 		// Must exist in either live, hidden, or fetched AV metadata
@@ -482,8 +502,12 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			return ""
 		}
 
-		visited[avID] = true
 		key := "av:" + avID
+		if resolvedChain[avID] {
+			return key
+		}
+
+		pathVisited[avID] = true
 		if _, exists := nodeByKey[key]; !exists {
 			if liveIt, ok := primaryByAV[avID]; ok {
 				nodeByKey[key] = buildLiveNode(liveIt)
@@ -492,7 +516,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
-		// Determine parent AV ID
+		// Determine parent AV ID (checking both active and collapsed pending_continuations)
 		var pAV string
 		if liveIt, ok := primaryByAV[avID]; ok {
 			if pending, ok := pendingByTmux[liveIt.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
@@ -500,19 +524,29 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 		if pAV == "" {
+			if hiddenIt, ok := hiddenByAV[avID]; ok {
+				if pending, ok := pendingByTmux[hiddenIt.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
+					pAV = pending.ParentAVSessionID
+				}
+			}
+		}
+		if pAV == "" {
 			pAV = resolveAVParentID(avID)
 		}
 		if pAV != "" && pAV != avID {
-			if parentKey := ensureAncestorChain(pAV, depth+1, visited); parentKey != "" {
+			if parentKey := ensureAncestorChain(pAV, depth+1, pathVisited); parentKey != "" && !wouldCreateCycle(key, parentKey, parentEdge) {
 				parentEdge[key] = parentKey
 			}
 		}
+		delete(pathVisited, avID)
+		resolvedChain[avID] = true
 		return key
 	}
 
 	for _, it := range activeLive {
-		node := buildLiveNode(it)
-		nodeByKey[it.nodeKey] = node
+		if _, exists := nodeByKey[it.nodeKey]; !exists {
+			nodeByKey[it.nodeKey] = buildLiveNode(it)
+		}
 
 		var parentAV string
 		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
@@ -521,42 +555,41 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			parentAV = resolveAVParentID(it.detected.AVSessionID)
 		}
 
-		if it.nodeKey == "av:"+func() string {
-			if it.detected != nil {
-				return it.detected.AVSessionID
-			}
-			return ""
-		}() {
+		if it.detected != nil && it.detected.AVSessionID != "" && it.nodeKey == "av:"+it.detected.AVSessionID {
 			// Primary live node with AV ID: walk full chain
 			ensureAncestorChain(it.detected.AVSessionID, 0, make(map[string]bool))
 		} else if parentAV != "" {
 			// Duplicate AV session or pending continuation without cid yet: attach under parentAV
-			if parentKey := ensureAncestorChain(parentAV, 0, make(map[string]bool)); parentKey != "" && parentKey != it.nodeKey {
+			if parentKey := ensureAncestorChain(parentAV, 0, make(map[string]bool)); parentKey != "" && parentKey != it.nodeKey && !wouldCreateCycle(it.nodeKey, parentKey, parentEdge) {
 				parentEdge[it.nodeKey] = parentKey
 			}
 		}
 	}
 
-	// Attach children to parents (with cycle safety)
-	var roots []*TreeNode
-	attached := make(map[string]bool, len(nodeByKey))
-	for key, node := range nodeByKey {
+	// Attach children to parents (deterministic iteration order)
+	orderedKeys := make([]string, 0, len(nodeByKey))
+	for key := range nodeByKey {
+		orderedKeys = append(orderedKeys, key)
+	}
+	sort.Strings(orderedKeys)
+
+	roots := make([]*TreeNode, 0)
+	for _, key := range orderedKeys {
+		node := nodeByKey[key]
 		pKey := parentEdge[key]
 		if pKey == "" || pKey == key {
 			roots = append(roots, node)
-			attached[key] = true
 			continue
 		}
 		parentNode, ok := nodeByKey[pKey]
 		if !ok || wouldCreateCycle(key, pKey, parentEdge) {
 			roots = append(roots, node)
-			attached[key] = true
 			continue
 		}
 		node.ParentNodeKey = pKey
 		parentNode.Children = append(parentNode.Children, node)
-		attached[key] = true
 	}
+	roots = pruneDeadGhosts(roots)
 
 	// Build collapsed list
 	collapsedNodes := make([]*TreeNode, 0, len(collapsedLive))
@@ -820,6 +853,21 @@ func defaultFallbackState(agentType string) string {
 	default:
 		return state.StateOther
 	}
+}
+
+func pruneDeadGhosts(nodes []*TreeNode) []*TreeNode {
+	if nodes == nil {
+		return make([]*TreeNode, 0)
+	}
+	kept := make([]*TreeNode, 0, len(nodes))
+	for _, n := range nodes {
+		n.Children = pruneDeadGhosts(n.Children)
+		if n.Kind == "ghost" && len(n.Children) == 0 {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	return kept
 }
 
 func wouldCreateCycle(childKey, parentKey string, parentEdge map[string]string) bool {

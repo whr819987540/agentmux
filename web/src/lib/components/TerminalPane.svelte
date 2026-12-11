@@ -15,8 +15,8 @@
     decideCtrlC,
     extractPastePayload,
     formatUploadedPathForTerminal,
+    handleTerminalJumpShortcut,
     isCtrlV,
-    isJumpUrgentShortcut,
     isShiftEnter,
     isTerminalPassthroughShortcut,
   } from '../utils/terminalKeys';
@@ -306,11 +306,7 @@
     }
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
-      if (isJumpUrgentShortcut(ev)) {
-        if (ev.type === 'keydown') {
-          ev.preventDefault();
-          void appStore.jumpToNextUrgent();
-        }
+      if (handleTerminalJumpShortcut(ev, () => void appStore.jumpToNextUrgent())) {
         return false;
       }
 

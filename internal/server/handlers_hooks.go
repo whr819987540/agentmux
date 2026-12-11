@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/whr-pc/agentmux/internal/tree"
 )
 
 func (s *Server) handlePostFocus(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +105,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Builder != nil {
 		if res, err := s.deps.Builder.Build(r.Context(), false); err == nil && res != nil && res.Tree != nil {
+			if res.Tree.Roots == nil {
+				res.Tree.Roots = []*tree.TreeNode{}
+			}
 			snapshot["tree"] = res.Tree
 			snapshot["states"] = s.deps.StateMachine.SnapshotStates()
 			snapshot["unread_count"] = res.Tree.UnreadCount

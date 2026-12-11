@@ -154,6 +154,8 @@ type Machine struct {
 	subMu       sync.RWMutex
 	nextSubID   uint64
 	subscribers map[uint64]chan SSEEvent
+
+	wg sync.WaitGroup
 }
 
 func NewMachine(st *store.Store) *Machine {
@@ -227,8 +229,20 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 
 // Start runs background persistence & SSE heartbeat loops until ctx is cancelled.
 func (m *Machine) Start(ctx context.Context) {
-	go m.persistLoop(ctx)
-	go m.heartbeatLoop(ctx)
+	m.wg.Add(2)
+	go func() {
+		defer m.wg.Done()
+		m.persistLoop(ctx)
+	}()
+	go func() {
+		defer m.wg.Done()
+		m.heartbeatLoop(ctx)
+	}()
+}
+
+// Wait blocks until Start's background goroutines have drained and exited.
+func (m *Machine) Wait() {
+	m.wg.Wait()
 }
 
 func (m *Machine) persistLoop(ctx context.Context) {
@@ -307,10 +321,23 @@ func (m *Machine) SyncLiveSessions(sessions []LiveSessionInfo) {
 		if info.TmuxSessionID != "" {
 			liveTmux[info.TmuxSessionID] = struct{}{}
 		}
-		m.upsertLiveRecordLocked(info)
 	}
 
-	// Prune records whose tmux session disappeared
+	// Process primary AV-keyed sessions before duplicate tmux-keyed sessions so
+	// primary sessions deterministically retain byAV / avToTmux ownership.
+	for _, info := range sessions {
+		if info.AVSessionID != "" && !strings.HasPrefix(info.NodeKey, "tmux:") {
+			m.upsertLiveRecordLocked(info, liveTmux)
+		}
+	}
+	for _, info := range sessions {
+		if info.AVSessionID == "" || strings.HasPrefix(info.NodeKey, "tmux:") {
+			m.upsertLiveRecordLocked(info, liveTmux)
+		}
+	}
+
+	// Prune records whose tmux session disappeared, plus stale unmatched external hooks
+	now := m.now()
 	kept := m.records[:0]
 	for _, rec := range m.records {
 		if rec.tmuxSessionID != "" {
@@ -325,6 +352,11 @@ func (m *Machine) SyncLiveSessions(sessions []LiveSessionInfo) {
 				}
 				continue
 			}
+		} else if now.Sub(rec.updatedAt) > 30*time.Second {
+			if rec.avSessionID != "" && m.byAV[rec.avSessionID] == rec {
+				delete(m.byAV, rec.avSessionID)
+			}
+			continue
 		}
 		kept = append(kept, rec)
 	}
@@ -342,7 +374,7 @@ func defaultStateForAgent(agentType string) string {
 	}
 }
 
-func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo) *sessionRecord {
+func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[string]struct{}) *sessionRecord {
 	var recTmux, recAV *sessionRecord
 	if info.TmuxSessionID != "" {
 		recTmux = m.byTmux[info.TmuxSessionID]
@@ -351,22 +383,36 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo) *sessionRecord {
 		recAV = m.byAV[info.AVSessionID]
 	}
 
+	avOwnedByOtherLiveTmux := false
+	if recAV != nil && recAV.tmuxSessionID != "" && recAV.tmuxSessionID != info.TmuxSessionID {
+		if _, stillLive := liveTmux[recAV.tmuxSessionID]; stillLive {
+			avOwnedByOtherLiveTmux = true
+		}
+	}
+	isExplicitDuplicate := info.AVSessionID != "" && strings.HasPrefix(info.NodeKey, "tmux:") && avOwnedByOtherLiveTmux
+
 	var rec *sessionRecord
 	switch {
 	case recTmux != nil && recAV != nil && recTmux != recAV:
-		// Merge hook-created AV record with tmux-created record
-		if recAV.updatedAt.After(recTmux.updatedAt) || StatePriority(recAV.state) > StatePriority(recTmux.state) {
-			recTmux.state = recAV.state
-			recTmux.detail = recAV.detail
-			recTmux.unreadDone = recAV.unreadDone
-			recTmux.updatedAt = recAV.updatedAt
+		if !avOwnedByOtherLiveTmux && !isExplicitDuplicate {
+			// Merge hook-created (or stale) AV record with tmux-created record
+			if recAV.updatedAt.After(recTmux.updatedAt) || StatePriority(recAV.state) > StatePriority(recTmux.state) {
+				recTmux.state = recAV.state
+				recTmux.detail = recAV.detail
+				recTmux.unreadDone = recAV.unreadDone
+				recTmux.updatedAt = recAV.updatedAt
+			}
+			recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
+			m.removeRecordLocked(recAV)
 		}
-		recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
-		m.removeRecordLocked(recAV)
 		rec = recTmux
 	case recTmux != nil:
 		rec = recTmux
-	case recAV != nil:
+	case recAV != nil && !avOwnedByOtherLiveTmux && !isExplicitDuplicate:
+		if recAV.tmuxSessionID != "" && recAV.tmuxSessionID != info.TmuxSessionID {
+			delete(m.byTmux, recAV.tmuxSessionID)
+			delete(m.tmuxToAV, recAV.tmuxSessionID)
+		}
 		rec = recAV
 	default:
 		now := m.now()
@@ -410,11 +456,13 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo) *sessionRecord {
 	}
 	if info.AVSessionID != "" {
 		rec.avSessionID = info.AVSessionID
-		m.byAV[info.AVSessionID] = rec
-	}
-	if rec.tmuxSessionID != "" && rec.avSessionID != "" {
-		m.avToTmux[rec.avSessionID] = rec.tmuxSessionID
-		m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
+		if !avOwnedByOtherLiveTmux && !isExplicitDuplicate {
+			m.byAV[info.AVSessionID] = rec
+			if rec.tmuxSessionID != "" {
+				m.avToTmux[rec.avSessionID] = rec.tmuxSessionID
+				m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
+			}
+		}
 	}
 	if info.AgentType != "" {
 		rec.agentType = info.AgentType
@@ -535,7 +583,7 @@ func (m *Machine) SnapshotStates() map[string]SessionState {
 
 	out := make(map[string]SessionState, len(m.records))
 	for _, rec := range m.records {
-		if rec.hidden {
+		if rec.hidden || rec.tmuxSessionID == "" {
 			continue
 		}
 		key := rec.nodeKey
@@ -560,7 +608,7 @@ func (m *Machine) UnreadCount() int {
 func (m *Machine) unreadCountLocked() int {
 	count := 0
 	for _, rec := range m.records {
-		if rec.hidden {
+		if rec.hidden || rec.tmuxSessionID == "" {
 			continue
 		}
 		if rec.state == StateWaitingInput || rec.unreadDone {
@@ -827,7 +875,7 @@ func (m *Machine) JumpNext() *JumpTarget {
 	var best *sessionRecord
 	bestPri := 0
 	for _, rec := range m.records {
-		if rec.hidden {
+		if rec.hidden || rec.tmuxSessionID == "" {
 			continue
 		}
 		pri := 0
@@ -953,7 +1001,7 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 
 		// Layer 3: non-hooked claude/other activity fallback
 		if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") {
-			if activityChanged && captureChanged && (rec.state == StateIdle || rec.state == StateOther) {
+			if activityChanged && captureChanged && (rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
 				if evt := m.applyTransitionLocked(rec, StateWorking, "", false); evt != nil {
 					events = append(events, *evt)
 				}

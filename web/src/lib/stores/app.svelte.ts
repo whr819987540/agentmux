@@ -716,53 +716,88 @@ export class AppStore {
     return res;
   }
 
+  private reportActionError(prefix: string, err: unknown): string {
+    const detail = err instanceof Error ? err.message : String(err || '');
+    const msg = detail ? `${prefix}: ${detail}` : prefix;
+    this.actionError = msg;
+    this.showToast(msg);
+    return msg;
+  }
+
   async reviveGhostNode(node: TreeNode): Promise<ReviveResponse | null> {
     if (!node.av_session_id || !node.raw_cid) {
       this.showToast('缺少会话 CID，无法复活');
       return null;
     }
-    const res = await reviveSession({
-      av_session_id: node.av_session_id,
-      raw_cid: node.raw_cid,
-      profile_id: node.profile_id || this.preferences.default_profile || 'agy',
-      cwd: node.cwd,
-      project: node.project,
-    });
-    this.selectedTmuxSessionID = res.tmux_session_id;
-    this.selectedNodeKey = res.node_key;
-    await this.refreshTree(true);
-    this.showToast(`已复活终端 ${res.tmux_session_name}`);
-    return res;
-  }
-
-  async collapseNode(node: TreeNode): Promise<void> {
-    if (!node.tmux_session_id) return;
-    await collapseSession(node.tmux_session_id);
-    if (this.selectedTmuxSessionID === node.tmux_session_id) {
-      this.selectedTmuxSessionID = '';
-      this.selectedNodeKey = '';
+    try {
+      const res = await reviveSession({
+        av_session_id: node.av_session_id,
+        raw_cid: node.raw_cid,
+        profile_id: node.profile_id || this.preferences.default_profile || 'agy',
+        cwd: node.cwd,
+        project: node.project,
+      });
+      this.actionError = '';
+      this.selectedTmuxSessionID = res.tmux_session_id;
+      this.selectedNodeKey = res.node_key;
+      await this.refreshTree(true);
+      this.showToast(`已复活终端 ${res.tmux_session_name}`);
+      return res;
+    } catch (err) {
+      this.reportActionError('复活终端失败', err);
+      return null;
     }
-    await this.refreshTree(true);
-    this.showToast(`已收起 ${node.title || node.tmux_session_name}`);
   }
 
-  async restoreNode(node: TreeNode): Promise<void> {
-    if (!node.tmux_session_id) return;
-    await restoreSession(node.tmux_session_id);
-    await this.refreshTree(true);
-    await this.focusNodeByKey(node.tmux_session_id);
-    this.showToast(`已恢复 ${node.title || node.tmux_session_name}`);
-  }
-
-  async killNode(node: TreeNode): Promise<void> {
-    if (!node.tmux_session_id) return;
-    await killSession(node.tmux_session_id);
-    if (this.selectedTmuxSessionID === node.tmux_session_id) {
-      this.selectedTmuxSessionID = '';
-      this.selectedNodeKey = '';
+  async collapseNode(node: TreeNode): Promise<boolean> {
+    if (!node.tmux_session_id) return false;
+    try {
+      await collapseSession(node.tmux_session_id);
+      this.actionError = '';
+      if (this.selectedTmuxSessionID === node.tmux_session_id) {
+        this.selectedTmuxSessionID = '';
+        this.selectedNodeKey = '';
+      }
+      await this.refreshTree(true);
+      this.showToast(`已收起 ${node.title || node.tmux_session_name}`);
+      return true;
+    } catch (err) {
+      this.reportActionError('收起终端失败', err);
+      return false;
     }
-    await this.refreshTree(true);
-    this.showToast(`已销毁终端 ${node.tmux_session_name || node.title}`);
+  }
+
+  async restoreNode(node: TreeNode): Promise<boolean> {
+    if (!node.tmux_session_id) return false;
+    try {
+      await restoreSession(node.tmux_session_id);
+      this.actionError = '';
+      await this.refreshTree(true);
+      await this.focusNodeByKey(node.tmux_session_id);
+      this.showToast(`已恢复 ${node.title || node.tmux_session_name}`);
+      return true;
+    } catch (err) {
+      this.reportActionError('恢复终端失败', err);
+      return false;
+    }
+  }
+
+  async killNode(node: TreeNode): Promise<boolean> {
+    if (!node.tmux_session_id) return false;
+    try {
+      await killSession(node.tmux_session_id);
+      this.actionError = '';
+      if (this.selectedTmuxSessionID === node.tmux_session_id) {
+        this.selectedTmuxSessionID = '';
+        this.selectedNodeKey = '';
+      }
+      await this.refreshTree(true);
+      this.showToast(`已销毁终端 ${node.tmux_session_name || node.title}`);
+      return true;
+    } catch (err) {
+      this.reportActionError('销毁终端失败', err);
+      return false;
+    }
   }
 
   async renameNode(node: TreeNode, newName: string, full = false): Promise<void> {
@@ -781,11 +816,18 @@ export class AppStore {
     this.showToast('已更新父子关系');
   }
 
-  async unparentNode(node: TreeNode): Promise<void> {
+  async unparentNode(node: TreeNode): Promise<boolean> {
     const key = node.av_session_id || node.node_key;
-    await deleteContinuation(key);
-    await this.refreshTree(true);
-    this.showToast('已解除父子关系');
+    try {
+      await deleteContinuation(key);
+      this.actionError = '';
+      await this.refreshTree(true);
+      this.showToast('已解除父子关系');
+      return true;
+    } catch (err) {
+      this.reportActionError('解除父子关系失败', err);
+      return false;
+    }
   }
 
   async savePreferences(partial: Partial<Preferences>): Promise<void> {

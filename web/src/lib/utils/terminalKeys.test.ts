@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CSI_U_SHIFT_ENTER,
   CTRL_C_SEQ,
   decideCtrlC,
   extractPastePayload,
   formatUploadedPathForTerminal,
+  handleGlobalJumpShortcut,
+  handleTerminalJumpShortcut,
   isCtrlV,
   isJumpUrgentShortcut,
   isShiftEnter,
@@ -162,5 +164,47 @@ describe('terminalKeys', () => {
     expect(formatUploadedPathForTerminal('/tmp/my clip (1).png')).toBe(
       "'/tmp/my clip (1).png' ",
     );
+  });
+
+  it('invokes jump-to-urgent strictly once when handled inside terminal and bubbling to window', () => {
+    const onJump = vi.fn();
+    const child = document.createElement('textarea');
+    document.body.appendChild(child);
+
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented) return;
+      handleGlobalJumpShortcut(ev, onJump);
+    };
+    child.addEventListener('keydown', (ev) => {
+      handleTerminalJumpShortcut(ev, onJump);
+    });
+    window.addEventListener('keydown', onWindowKeyDown);
+
+    try {
+      const ev = new KeyboardEvent('keydown', {
+        key: 'n',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      child.dispatchEvent(ev);
+      expect(onJump).toHaveBeenCalledTimes(1);
+      expect(ev.defaultPrevented).toBe(true);
+
+      // Even if propagation is not stopped by a caller, defaultPrevented blocks the second call
+      const ev2 = new KeyboardEvent('keydown', {
+        key: 'U',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      ev2.preventDefault();
+      window.dispatchEvent(ev2);
+      expect(onJump).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', onWindowKeyDown);
+      child.remove();
+    }
   });
 });

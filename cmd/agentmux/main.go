@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -118,6 +119,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(_ net.Listener) context.Context { return ctx },
 	}
 
 	errCh := make(chan error, 1)
@@ -137,8 +139,13 @@ func main() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http shutdown error: %v", err)
 		}
+		stop()
+		sm.Wait()
 	case err := <-errCh:
+		stop()
+		sm.Wait()
 		if err != nil {
+			_ = st.Close()
 			log.Fatalf("http server error: %v", err)
 		}
 	}

@@ -208,6 +208,10 @@ mod tests {
             "https://av.whrpc/term/"
         );
         assert_eq!(
+            normalize_remote_url("https://av.whrpc/term/subpath?foo=1&bar=2#sec").unwrap(),
+            "https://av.whrpc/term/subpath/"
+        );
+        assert_eq!(
             normalize_remote_url("").unwrap(),
             "https://av.whrpc/term/"
         );

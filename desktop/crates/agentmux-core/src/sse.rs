@@ -334,4 +334,18 @@ mod tests {
         assert_eq!(backoff.attempts(), 0);
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
     }
+
+    #[test]
+    fn handles_one_byte_utf8_and_split_crlf_and_bom() {
+        let mut parser = SseParser::new();
+        let payload = "\u{FEFF}event: state_changed\r\ndata: {\"node_key\":\"tmux:$1:1\",\"state\":\"done\",\"title\":\"测试🚀\",\"should_notify\":true}\r\n\r\n";
+        let mut collected = Vec::new();
+        for b in payload.as_bytes() {
+            collected.extend(parser.push_bytes(&[*b]));
+        }
+        assert_eq!(collected.len(), 1);
+        let ev = parse_state_changed(&collected[0]).unwrap().unwrap();
+        assert_eq!(ev.title, "测试🚀");
+        assert_eq!(ev.state, "done");
+    }
 }
