@@ -1,0 +1,778 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/config"
+	"github.com/whr-pc/agentmux/internal/provider"
+	"github.com/whr-pc/agentmux/internal/pty"
+	"github.com/whr-pc/agentmux/internal/state"
+	"github.com/whr-pc/agentmux/internal/store"
+	"github.com/whr-pc/agentmux/internal/tmux"
+	"github.com/whr-pc/agentmux/internal/tree"
+	"github.com/whr-pc/agentmux/internal/webui"
+)
+
+type mockTmux struct {
+	mu       sync.Mutex
+	nextID   int
+	sessions []tmux.Session
+	panes    []tmux.Pane
+	captures map[string]string
+
+	newCalls      []tmux.NewSessionOpts
+	renameCalls   [][2]string
+	killCalls     []string
+	sendLiteral   [][2]string
+}
+
+func newMockTmux() *mockTmux {
+	return &mockTmux{
+		nextID:   200,
+		captures: make(map[string]string),
+	}
+}
+
+func (m *mockTmux) Bin() string    { return "tmux" }
+func (m *mockTmux) Socket() string { return "" }
+
+func (m *mockTmux) ListSessions(_ context.Context) ([]tmux.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tmux.Session(nil), m.sessions...), nil
+}
+
+func (m *mockTmux) ListPanes(_ context.Context) ([]tmux.Pane, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]tmux.Pane(nil), m.panes...), nil
+}
+
+func (m *mockTmux) NewSession(_ context.Context, opts tmux.NewSessionOpts) (tmux.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextID++
+	id := fmt.Sprintf("$%d", m.nextID)
+	paneID := fmt.Sprintf("%%%d", m.nextID+100)
+	s := tmux.Session{
+		ID:         id,
+		Name:       opts.Name,
+		CreatedAt:  1700000000 + int64(m.nextID),
+		ActivityAt: 1700000000 + int64(m.nextID),
+		CCProject:  opts.CCProject,
+	}
+	m.sessions = append(m.sessions, s)
+	m.panes = append(m.panes, tmux.Pane{
+		SessionID:    id,
+		WindowID:     "@1",
+		WindowActive: true,
+		PaneID:       paneID,
+		PaneActive:   true,
+		Command:      "zsh",
+		PID:          0,
+		CWD:          opts.CWD,
+	})
+	m.captures[paneID] = "❯ "
+	m.newCalls = append(m.newCalls, opts)
+	return s, nil
+}
+
+func (m *mockTmux) RenameSession(_ context.Context, tmuxID, newName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.renameCalls = append(m.renameCalls, [2]string{tmuxID, newName})
+	for i := range m.sessions {
+		if m.sessions[i].ID == tmuxID {
+			m.sessions[i].Name = newName
+		}
+	}
+	return nil
+}
+
+func (m *mockTmux) KillSession(_ context.Context, tmuxID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.killCalls = append(m.killCalls, tmuxID)
+	kept := m.sessions[:0]
+	for _, s := range m.sessions {
+		if s.ID != tmuxID {
+			kept = append(kept, s)
+		}
+	}
+	m.sessions = kept
+	return nil
+}
+
+func (m *mockTmux) SendKeysLiteral(_ context.Context, target, text string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sendLiteral = append(m.sendLiteral, [2]string{target, text})
+	return nil
+}
+
+func (m *mockTmux) SendKeys(_ context.Context, _ string, _ ...string) error { return nil }
+
+func (m *mockTmux) CapturePane(_ context.Context, paneID string, _ int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.captures[paneID], nil
+}
+
+func (m *mockTmux) SetOption(_ context.Context, _, _, _ string) error { return nil }
+
+type mockAV struct {
+	mu            sync.Mutex
+	sessions      map[string]agentsview.Session
+	continuations []agentsview.Continuation
+	putErr        error
+	putCalls      [][2]string
+	delCalls      []string
+}
+
+func newMockAV() *mockAV {
+	return &mockAV{
+		sessions: make(map[string]agentsview.Session),
+	}
+}
+
+func (m *mockAV) InvalidateCache() {}
+
+func (m *mockAV) GetSessionsByIDs(_ context.Context, ids []string) ([]agentsview.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []agentsview.Session
+	for _, id := range ids {
+		if s, ok := m.sessions[id]; ok {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func (m *mockAV) GetSession(_ context.Context, id string) (*agentsview.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.sessions[id]; ok {
+		cp := s
+		return &cp, nil
+	}
+	return nil, &agentsview.APIError{StatusCode: 404, Message: "not found"}
+}
+
+func (m *mockAV) GetContinuations(_ context.Context) ([]agentsview.Continuation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]agentsview.Continuation(nil), m.continuations...), nil
+}
+
+func (m *mockAV) PutContinuation(_ context.Context, sessionID, previousSessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putCalls = append(m.putCalls, [2]string{sessionID, previousSessionID})
+	if m.putErr != nil {
+		return m.putErr
+	}
+	return nil
+}
+
+func (m *mockAV) DeleteContinuation(_ context.Context, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.delCalls = append(m.delCalls, sessionID)
+	return nil
+}
+
+type stubPTYSession struct {
+	readCh  chan []byte
+	closeCh chan struct{}
+	once    sync.Once
+}
+
+func newStubPTYSession() *stubPTYSession {
+	return &stubPTYSession{
+		readCh:  make(chan []byte, 4),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (s *stubPTYSession) Read(p []byte) (int, error) {
+	select {
+	case b, ok := <-s.readCh:
+		if !ok {
+			return 0, io.EOF
+		}
+		return copy(p, b), nil
+	case <-s.closeCh:
+		return 0, io.EOF
+	}
+}
+func (s *stubPTYSession) Write(p []byte) (int, error) { return len(p), nil }
+func (s *stubPTYSession) Resize(_, _ uint16) error    { return nil }
+func (s *stubPTYSession) Close() error {
+	s.once.Do(func() { close(s.closeCh) })
+	return nil
+}
+func (s *stubPTYSession) Wait() error      { return nil }
+func (s *stubPTYSession) Terminate() error { return s.Close() }
+
+type testEnv struct {
+	srv      *Server
+	handler  http.Handler
+	st       *store.Store
+	tmux     *mockTmux
+	av       *mockAV
+	sm       *state.Machine
+	dataDir  string
+	token    string
+	ptyStub  *stubPTYSession
+}
+
+func setupTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	tmpDir := t.TempDir()
+	st, err := store.Open(filepath.Join(tmpDir, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mt := newMockTmux()
+	mt.sessions = []tmux.Session{
+		{ID: "$10", Name: "agentmux-1", CreatedAt: 1700000010, ActivityAt: 1700000010, CCProject: "agentmux"},
+	}
+	mt.panes = []tmux.Pane{
+		{SessionID: "$10", WindowID: "@1", WindowActive: true, PaneID: "%10", PaneActive: true, Command: "zsh", CWD: "/tmp/proj"},
+	}
+
+	av := newMockAV()
+	reg := provider.NewRegistry(
+		provider.NewAGYProvider(provider.AGYOptions{MainDir: tmpDir, ProfilesDir: tmpDir, BinDir: tmpDir, ProcRoot: tmpDir}),
+		provider.NewClaudeProvider(tmpDir),
+	)
+	proj := &config.ProjectRegistry{
+		Projects: []config.ProjectInfo{
+			{Name: "agentmux", Path: "/tmp/proj", ExpandedPath: "/tmp/proj", Color: "#1565C0"},
+		},
+		ByName: map[string]config.ProjectInfo{
+			"agentmux": {Name: "agentmux", Path: "/tmp/proj", ExpandedPath: "/tmp/proj", Color: "#1565C0"},
+		},
+	}
+
+	sm := state.NewMachine(st)
+	builder := tree.NewBuilder(mt, av, st, reg, proj, sm)
+	syncer := tree.NewContinuationSyncer(st, av, mt, reg, func(reason string) {
+		sm.BroadcastTreeUpdated(reason)
+	})
+	stubPTY := newStubPTYSession()
+	ptyMgr := pty.NewManagerWithStarter(func(_ context.Context, _ string, _, _ uint16) (pty.Session, error) {
+		return stubPTY, nil
+	})
+
+	const tok = "secret-test-token-123"
+	srv := New(Deps{
+		AuthToken:           tok,
+		DataDir:             tmpDir,
+		AgentsViewPublicURL: "https://av.whrpc",
+		Store:               st,
+		Tmux:                mt,
+		AV:                  av,
+		Registry:            reg,
+		Projects:            proj,
+		Builder:             builder,
+		Syncer:              syncer,
+		StateMachine:        sm,
+		PTYManager:          ptyMgr,
+		WebUI:               webui.Handler(),
+	})
+
+	return &testEnv{
+		srv:     srv,
+		handler: srv.Handler(),
+		st:      st,
+		tmux:    mt,
+		av:      av,
+		sm:      sm,
+		dataDir: tmpDir,
+		token:   tok,
+		ptyStub: stubPTY,
+	}
+}
+
+func doAuthReq(t *testing.T, h http.Handler, method, target, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, target, rdr)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAuthMiddleware_And_LoopbackHooks(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// /api/health requires NO auth
+	rec := doAuthReq(t, env.handler, http.MethodGet, "/api/health", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", rec.Code)
+	}
+
+	// Protected routes return 401 without token or with bad token
+	for _, path := range []string{"/api/auth/check", "/api/tree", "/api/preferences", "/api/events"} {
+		r1 := doAuthReq(t, env.handler, http.MethodGet, path, "", nil)
+		if r1.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s without token = %d, want 401", path, r1.Code)
+		}
+		r2 := doAuthReq(t, env.handler, http.MethodGet, path, "wrong-token", nil)
+		if r2.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s with wrong token = %d, want 401", path, r2.Code)
+		}
+	}
+
+	// Valid Bearer token works
+	recAuth := doAuthReq(t, env.handler, http.MethodGet, "/api/auth/check", env.token, nil)
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("auth/check with valid token = %d, want 200", recAuth.Code)
+	}
+
+	// Unknown /api/ route returns JSON 404 (not SPA HTML) when authenticated
+	rec404 := doAuthReq(t, env.handler, http.MethodGet, "/api/does-not-exist", env.token, nil)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("unknown api route = %d, want 404", rec404.Code)
+	}
+
+	// Hooks loopback guard: non-loopback -> 403
+	hookBody := `{"hookEventName":"PreInvocation","conversationId":"cid-1"}`
+	reqRemote := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+	reqRemote.RemoteAddr = "100.64.0.5:54321"
+	recRemote := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback hook = %d, want 403", recRemote.Code)
+	}
+
+	// Hooks loopback guard: X-Forwarded-For / X-Real-IP / Forwarded -> 403 even from 127.0.0.1
+	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+		reqFwd := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+		reqFwd.RemoteAddr = "127.0.0.1:54321"
+		reqFwd.Header.Set(hdr, "100.64.0.5")
+		recFwd := httptest.NewRecorder()
+		env.handler.ServeHTTP(recFwd, reqFwd)
+		if recFwd.Code != http.StatusForbidden {
+			t.Fatalf("hook with %s = %d, want 403", hdr, recFwd.Code)
+		}
+	}
+
+	// Hooks from 127.0.0.1 or ::1 without forwarding headers -> 200 in <50ms
+	for _, raddr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		reqOK := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+		reqOK.RemoteAddr = raddr
+		recOK := httptest.NewRecorder()
+		start := time.Now()
+		env.handler.ServeHTTP(recOK, reqOK)
+		elapsed := time.Since(start)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("loopback hook (%s) = %d, want 200 (%s)", raddr, recOK.Code, recOK.Body.String())
+		}
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("hook latency = %v, exceeded 50ms budget", elapsed)
+		}
+	}
+}
+
+func TestHooksToSSEStream(t *testing.T) {
+	env := setupTestEnv(t)
+
+	httpSrv := httptest.NewServer(env.handler)
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Connect SSE via ?token= query param
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpSrv.URL+"/api/events?token="+env.token, nil)
+	if err != nil {
+		t.Fatalf("new sse request: %v", err)
+	}
+	resp, err := httpSrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("connect sse: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sse status = %d, want 200", resp.StatusCode)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	readEvent := func() (string, string) {
+		var evName, evData string
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read sse line: %v", err)
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				if evName != "" || evData != "" {
+					return evName, evData
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "event: ") {
+				evName = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				evData = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}
+
+	ev1, data1 := readEvent()
+	if ev1 != "snapshot" || !strings.Contains(data1, `"tree"`) {
+		t.Fatalf("first SSE event = (%q, %s), want snapshot", ev1, data1)
+	}
+
+	// Send hook via localhost directly on handler (or httpSrv which is 127.0.0.1)
+	hookReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/agy", strings.NewReader(`{
+		"hookEventName": "PreToolUse",
+		"conversationId": "cid-sse-1",
+		"toolCall": {"name": "ask_question", "args": {"question": "Deploy now?"}}
+	}`))
+	hookResp, err := httpSrv.Client().Do(hookReq)
+	if err != nil {
+		t.Fatalf("post hook: %v", err)
+	}
+	_ = hookResp.Body.Close()
+	if hookResp.StatusCode != http.StatusOK {
+		t.Fatalf("hook status = %d, want 200", hookResp.StatusCode)
+	}
+
+	ev2, data2 := readEvent()
+	if ev2 != "state_changed" {
+		t.Fatalf("second SSE event = %q, want state_changed (%s)", ev2, data2)
+	}
+	var payload state.StateChangedPayload
+	if err := json.Unmarshal([]byte(data2), &payload); err != nil {
+		t.Fatalf("unmarshal state_changed: %v", err)
+	}
+	if payload.State != state.StateWaitingInput || payload.Detail != "Deploy now?" || !payload.ShouldNotify {
+		t.Fatalf("unexpected state_changed payload: %+v", payload)
+	}
+}
+
+func TestSessionLifecycle_Derive_Revive_Rename_Collapse_Kill(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Derive AGY child with parent_av_session_id and inject_context (empty initial_task -> background prefill)
+	rec := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/derive", env.token, map[string]any{
+		"parent_av_session_id": "antigravity-cli:parent-1",
+		"project":              "agentmux",
+		"cwd":                  "/tmp/proj",
+		"agent_type":           "agy",
+		"profile_id":           "agy2",
+		"launch_mode":          "shell",
+		"inject_context":       true,
+		"context_prompt":       "前序会话 ID: parent-1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("derive status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var dResp deriveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dResp); err != nil {
+		t.Fatalf("decode derive: %v", err)
+	}
+	if dResp.PendingContinuationID == 0 {
+		t.Fatalf("expected non-zero pending_continuation_id for AGY child with parent")
+	}
+
+	// Verify prefill text sent in shell mode
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.tmux.mu.Lock()
+		n := len(env.tmux.sendLiteral)
+		env.tmux.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	env.tmux.mu.Lock()
+	if len(env.tmux.sendLiteral) == 0 || !strings.Contains(env.tmux.sendLiteral[0][1], "前序会话 ID: parent-1") {
+		t.Fatalf("expected prefill SendKeysLiteral, got %v", env.tmux.sendLiteral)
+	}
+	env.tmux.mu.Unlock()
+
+	// Derive standalone shell without parent_av_session_id -> skips pending_continuations
+	recShell := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/derive", env.token, map[string]any{
+		"project":    "agentmux",
+		"cwd":        "/tmp/proj",
+		"agent_type": "shell",
+	})
+	if recShell.Code != http.StatusOK {
+		t.Fatalf("derive shell status = %d, body=%s", recShell.Code, recShell.Body.String())
+	}
+	var shellResp deriveResponse
+	_ = json.Unmarshal(recShell.Body.Bytes(), &shellResp)
+	if shellResp.PendingContinuationID != 0 {
+		t.Fatalf("expected 0 pending_continuation_id for standalone shell, got %d", shellResp.PendingContinuationID)
+	}
+
+	// Rename with project prefix convention (full=false) and full=true
+	recRename := doAuthReq(t, env.handler, http.MethodPatch, "/api/sessions/$10/rename", env.token, map[string]any{
+		"name": "auth-fix",
+		"full": false,
+	})
+	if recRename.Code != http.StatusNoContent {
+		t.Fatalf("rename status = %d, body=%s", recRename.Code, recRename.Body.String())
+	}
+	env.tmux.mu.Lock()
+	lastRename := env.tmux.renameCalls[len(env.tmux.renameCalls)-1]
+	env.tmux.mu.Unlock()
+	if lastRename[1] != "agentmux-auth-fix" {
+		t.Fatalf("renamed to %q, want %q", lastRename[1], "agentmux-auth-fix")
+	}
+
+	// Collapse -> check tree -> Restore -> check tree
+	recCol := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$10/collapse", env.token, nil)
+	if recCol.Code != http.StatusNoContent {
+		t.Fatalf("collapse status = %d", recCol.Code)
+	}
+	recTree := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+	var tr tree.TreeResponse
+	_ = json.Unmarshal(recTree.Body.Bytes(), &tr)
+	if len(tr.Collapsed) != 1 || tr.Collapsed[0].TmuxSessionID != "$10" {
+		t.Fatalf("expected $10 in collapsed, got %+v", tr.Collapsed)
+	}
+
+	recRest := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$10/restore", env.token, nil)
+	if recRest.Code != http.StatusNoContent {
+		t.Fatalf("restore status = %d", recRest.Code)
+	}
+
+	// Revive
+	recRev := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:dead-cid-9",
+		"raw_cid":       "dead-cid-9",
+		"profile_id":    "agy",
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("revive status = %d, body=%s", recRev.Code, recRev.Body.String())
+	}
+	env.tmux.mu.Lock()
+	lastCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(lastCmd, "--resume") || !strings.Contains(lastCmd, "dead-cid-9") {
+		t.Fatalf("revive command missing --resume dead-cid-9: %q", lastCmd)
+	}
+
+	// Kill
+	recKill := doAuthReq(t, env.handler, http.MethodDelete, "/api/sessions/$10", env.token, nil)
+	if recKill.Code != http.StatusNoContent {
+		t.Fatalf("kill status = %d", recKill.Code)
+	}
+}
+
+func TestContinuations_PutAndDelete_202_And_400(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Case 1: Live tmux session without av_session_id yet -> 202 Accepted (pending_continuations)
+	recPending := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$10:1700000010", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-a",
+	})
+	if recPending.Code != http.StatusAccepted {
+		t.Fatalf("PUT live tmux without AV ID status = %d, want 202 (%s)", recPending.Code, recPending.Body.String())
+	}
+
+	// Case 2: Live tmux session with AV ID where AV returns 404 -> 202 Accepted (pending)
+	const liveCID = "deadbeef-1234-5678-9abc-def012345678"
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions, tmux.Session{
+		ID: "$11", Name: "agentmux-2", CreatedAt: 1700000011, CCProject: "agentmux",
+	})
+	env.tmux.panes = append(env.tmux.panes, tmux.Pane{
+		SessionID: "$11", WindowID: "@2", WindowActive: true, PaneID: "%11", PaneActive: true,
+		Command: "agy", Title: "--conversation=" + liveCID, CWD: "/tmp/proj",
+	})
+	env.tmux.mu.Unlock()
+	env.av.putErr = &agentsview.APIError{StatusCode: 404, Message: "session not ingested yet"}
+	rec404Live := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/antigravity-cli:"+liveCID, env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-a",
+	})
+	if rec404Live.Code != http.StatusAccepted {
+		t.Fatalf("PUT live session with AV 404 = %d, want 202 (%s)", rec404Live.Code, rec404Live.Body.String())
+	}
+
+	// Case 3: Ghost session (not in tmux) where AV returns 404 -> 404 Not Found
+	rec404Ghost := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/antigravity-cli:ghost-missing", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-a",
+	})
+	if rec404Ghost.Code != http.StatusNotFound {
+		t.Fatalf("PUT ghost with AV 404 = %d, want 404 (%s)", rec404Ghost.Code, rec404Ghost.Body.String())
+	}
+
+	// Case 4: AV returns 400 (cycle / native parent) -> surface 400 clearly
+	env.av.putErr = &agentsview.APIError{StatusCode: 400, Message: "cycle detected"}
+	rec400 := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/antigravity-cli:child-1", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-1",
+	})
+	if rec400.Code != http.StatusBadRequest || !strings.Contains(rec400.Body.String(), "cycle detected") {
+		t.Fatalf("expected 400 with cycle detected, got %d %s", rec400.Code, rec400.Body.String())
+	}
+
+	// Case 3: AV returns 200 -> synced
+	env.av.putErr = nil
+	rec200 := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/antigravity-cli:child-1", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-1",
+	})
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("expected 200 synced, got %d %s", rec200.Code, rec200.Body.String())
+	}
+
+	// Delete continuation
+	recDel := doAuthReq(t, env.handler, http.MethodDelete, "/api/continuations/antigravity-cli:child-1", env.token, nil)
+	if recDel.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 delete, got %d", recDel.Code)
+	}
+}
+
+func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// GET preferences returns preferences, profiles, projects
+	recPref := doAuthReq(t, env.handler, http.MethodGet, "/api/preferences", env.token, nil)
+	if recPref.Code != http.StatusOK {
+		t.Fatalf("GET preferences = %d", recPref.Code)
+	}
+	var prefResp map[string]any
+	_ = json.Unmarshal(recPref.Body.Bytes(), &prefResp)
+	if prefResp["preferences"] == nil || prefResp["profiles"] == nil || prefResp["projects"] == nil {
+		t.Fatalf("preferences response missing fields: %s", recPref.Body.String())
+	}
+
+	// PUT preferences
+	recPut := doAuthReq(t, env.handler, http.MethodPut, "/api/preferences", env.token, map[string]any{
+		"theme":     "light",
+		"font_size": 16,
+	})
+	if recPut.Code != http.StatusOK || !strings.Contains(recPut.Body.String(), `"light"`) {
+		t.Fatalf("PUT preferences = %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// Sync live session into state machine, trigger done via hook, verify jump-next and focus clearing done
+	env.sm.SyncLiveSessions([]state.LiveSessionInfo{
+		{NodeKey: "av:antigravity-cli:c1", TmuxSessionID: "$10", TmuxCreatedAt: 1700000010, AgentType: "agy", AVSessionID: "antigravity-cli:c1"},
+	})
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+
+	recJump := doAuthReq(t, env.handler, http.MethodGet, "/api/jump-next", env.token, nil)
+	if recJump.Code != http.StatusOK || !strings.Contains(recJump.Body.String(), `"done"`) {
+		t.Fatalf("jump-next = %d %s", recJump.Code, recJump.Body.String())
+	}
+
+	recFocus := doAuthReq(t, env.handler, http.MethodPost, "/api/focus", env.token, map[string]any{
+		"client_id":       "web-1",
+		"tmux_session_id": "$10",
+	})
+	if recFocus.Code != http.StatusOK || !strings.Contains(recFocus.Body.String(), `"idle"`) {
+		t.Fatalf("focus = %d %s", recFocus.Code, recFocus.Body.String())
+	}
+
+	// Multipart image upload (PNG magic bytes)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("file", "clip.png")
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	_, _ = fw.Write(pngBytes)
+	_ = mw.Close()
+
+	reqUp := httptest.NewRequest(http.MethodPost, "/api/uploads/image", &body)
+	reqUp.Header.Set("Authorization", "Bearer "+env.token)
+	reqUp.Header.Set("Content-Type", mw.FormDataContentType())
+	recUp := httptest.NewRecorder()
+	env.handler.ServeHTTP(recUp, reqUp)
+	if recUp.Code != http.StatusOK {
+		t.Fatalf("upload image = %d %s", recUp.Code, recUp.Body.String())
+	}
+	var upResp struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(recUp.Body.Bytes(), &upResp)
+	if !strings.HasPrefix(upResp.Path, filepath.Join(env.dataDir, "uploads")) || !strings.HasSuffix(upResp.Path, ".png") {
+		t.Fatalf("unexpected upload path: %q", upResp.Path)
+	}
+	stInfo, err := os.Stat(upResp.Path)
+	if err != nil || stInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("uploaded file mode err=%v mode=%v, want 0600", err, stInfo.Mode().Perm())
+	}
+
+	// Raw image/png upload (non-multipart)
+	reqRawUp := httptest.NewRequest(http.MethodPost, "/api/uploads/image", bytes.NewReader(pngBytes))
+	reqRawUp.Header.Set("Authorization", "Bearer "+env.token)
+	reqRawUp.Header.Set("Content-Type", "image/png")
+	recRawUp := httptest.NewRecorder()
+	env.handler.ServeHTTP(recRawUp, reqRawUp)
+	if recRawUp.Code != http.StatusOK || !strings.Contains(recRawUp.Body.String(), ".png") {
+		t.Fatalf("raw png upload = %d %s", recRawUp.Code, recRawUp.Body.String())
+	}
+
+	// Non-image upload rejected with 400
+	reqBadUp := httptest.NewRequest(http.MethodPost, "/api/uploads/image", strings.NewReader("hello plain text"))
+	reqBadUp.Header.Set("Authorization", "Bearer "+env.token)
+	reqBadUp.Header.Set("Content-Type", "text/plain")
+	recBadUp := httptest.NewRecorder()
+	env.handler.ServeHTTP(recBadUp, reqBadUp)
+	if recBadUp.Code != http.StatusBadRequest {
+		t.Fatalf("non-image upload = %d, want 400", recBadUp.Code)
+	}
+
+	// WebSocket PTY endpoint with ?token= query param
+	httpSrv := httptest.NewServer(env.handler)
+	defer httpSrv.Close()
+	wsURL := "ws" + httpSrv.URL[len("http"):] + "/ws/pty/$10?token=" + env.token + "&cols=80&rows=24"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws with ?token=: %v", err)
+	}
+	env.ptyStub.readCh <- []byte("hello pty")
+	mt, msg, err := wsConn.Read(ctx)
+	if err != nil || mt != websocket.MessageBinary || string(msg) != "hello pty" {
+		t.Fatalf("ws read = mt=%v msg=%q err=%v", mt, string(msg), err)
+	}
+	_ = wsConn.Close(websocket.StatusNormalClosure, "done")
+}
