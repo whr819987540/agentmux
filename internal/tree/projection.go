@@ -1,0 +1,967 @@
+package tree
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/config"
+	"github.com/whr-pc/agentmux/internal/provider"
+	"github.com/whr-pc/agentmux/internal/state"
+	"github.com/whr-pc/agentmux/internal/store"
+	"github.com/whr-pc/agentmux/internal/tmux"
+)
+
+type TreeNode struct {
+	NodeKey         string      `json:"node_key"`                    // "av:<av_id>" if av_id known, else "tmux:<sid>:<created>"
+	Kind            string      `json:"kind"`                        // "live" | "ghost"
+	AgentType       string      `json:"agent_type"`                  // "agy" | "claude" | "shell" | "other"
+	ProfileID       string      `json:"profile_id"`                  // "agy" | "agy2" | ...
+	ProfileColor    string      `json:"profile_color"`               // hex color
+	Title           string      `json:"title"`
+	Project         string      `json:"project"`
+	ProjectColor    string      `json:"project_color"`
+	CWD             string      `json:"cwd"`
+	AVSessionID     string      `json:"av_session_id,omitempty"`
+	RawCID          string      `json:"raw_cid,omitempty"`
+	TmuxSessionID   string      `json:"tmux_session_id,omitempty"`   // "$117"
+	TmuxSessionName string      `json:"tmux_session_name,omitempty"` // "autodl-tmp-10"
+	AgentPaneID     string      `json:"agent_pane_id,omitempty"`     // "%175"
+	TmuxCreatedAt   int64       `json:"tmux_created_at,omitempty"`
+	TmuxAttached    bool        `json:"tmux_attached,omitempty"`
+	Collapsed       bool        `json:"collapsed,omitempty"`
+	ParentNodeKey   string      `json:"parent_node_key,omitempty"`
+	PendingSync     bool        `json:"pending_sync,omitempty"`
+	PendingStatus   string      `json:"pending_status,omitempty"` // "pending" | "failed"
+	State           string      `json:"state"`                    // "working"|"waiting_input"|"done"|"idle"|"shell"|"other"|"ghost"
+	StateDetail     string      `json:"state_detail,omitempty"`
+	UnreadDone      bool        `json:"unread_done"`
+	StartedAt       string      `json:"started_at,omitempty"`
+	EndedAt         string      `json:"ended_at,omitempty"`
+	MessageCount    int         `json:"message_count,omitempty"`
+	Children        []*TreeNode `json:"children"`
+}
+
+type TreeResponse struct {
+	Roots       []*TreeNode `json:"roots"`
+	Collapsed   []*TreeNode `json:"collapsed"`
+	UnreadCount int         `json:"unread_count"`
+	Projects    []string    `json:"projects"`
+	SyncedAt    string      `json:"synced_at"`
+}
+
+type BuildResult struct {
+	Tree         *TreeResponse
+	LiveSessions []state.LiveSessionInfo
+}
+
+type Builder struct {
+	tmux         tmux.Client
+	av           agentsview.Client
+	store        *store.Store
+	registry     *provider.Registry
+	projects     *config.ProjectRegistry
+	stateMachine *state.Machine
+	onPendingCID func()
+}
+
+func NewBuilder(
+	tmuxClient tmux.Client,
+	avClient agentsview.Client,
+	st *store.Store,
+	reg *provider.Registry,
+	proj *config.ProjectRegistry,
+	sm *state.Machine,
+) *Builder {
+	return &Builder{
+		tmux:         tmuxClient,
+		av:           avClient,
+		store:        st,
+		registry:     reg,
+		projects:     proj,
+		stateMachine: sm,
+	}
+}
+
+func (b *Builder) SetOnPendingCIDCallback(fn func()) {
+	b.onPendingCID = fn
+}
+
+type inspectedLive struct {
+	tmuxSess     tmux.Session
+	selectedPane tmux.Pane
+	bellFlag     bool
+	detected     *provider.DetectedSession
+	project      string
+	projectColor string
+	hidden       bool
+	nodeKey      string
+}
+
+// ScanLiveSessions inspects live tmux sessions & panes without calling AgentsView.
+func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
+	sessions, panes, err := b.fetchTmuxState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hiddenSet, err := b.loadAndGCHidden(ctx, sessions)
+	if err != nil {
+		return nil, err
+	}
+	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+	return toStateLiveSessions(inspected), nil
+}
+
+// Build constructs the active projection tree and updates state.Machine's live session registry.
+func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error) {
+	if refresh && b.av != nil {
+		b.av.InvalidateCache()
+	}
+
+	sessions, panes, err := b.fetchTmuxState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hiddenSet, err := b.loadAndGCHidden(ctx, sessions)
+	if err != nil {
+		return nil, err
+	}
+
+	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+
+	// Separate active (non-collapsed) vs collapsed sessions
+	var activeLive []*inspectedLive
+	var collapsedLive []*inspectedLive
+	for i := range inspected {
+		item := &inspected[i]
+		if item.hidden {
+			collapsedLive = append(collapsedLive, item)
+		} else {
+			activeLive = append(activeLive, item)
+		}
+	}
+
+	// Load pending continuations for live sessions
+	pendingByTmux := make(map[string]store.PendingContinuation)
+	if b.store != nil {
+		rows, err := b.store.ListPendingContinuations(ctx, "pending", "failed")
+		if err == nil {
+			liveLookup := make(map[store.TmuxIdentity]*inspectedLive, len(inspected))
+			for i := range inspected {
+				it := &inspected[i]
+				liveLookup[store.TmuxIdentity{TmuxSessionID: it.tmuxSess.ID, TmuxCreatedAt: it.tmuxSess.CreatedAt}] = it
+			}
+			for _, row := range rows {
+				id := store.TmuxIdentity{TmuxSessionID: row.TmuxSessionID, TmuxCreatedAt: row.TmuxCreatedAt}
+				liveMatch, ok := liveLookup[id]
+				if !ok {
+					continue
+				}
+				if liveMatch.detected != nil && liveMatch.detected.RawCID != "" && row.ChildAVSessionID == "" {
+					_ = b.store.UpdatePendingContinuationChild(ctx, row.ID, liveMatch.detected.RawCID, liveMatch.detected.AVSessionID)
+					row.ChildCID = liveMatch.detected.RawCID
+					row.ChildAVSessionID = liveMatch.detected.AVSessionID
+					if b.onPendingCID != nil {
+						b.onPendingCID()
+					}
+				}
+				pendingByTmux[row.TmuxSessionID] = row
+			}
+		}
+	}
+
+	// Fetch AgentsView continuations and ancestor chains (graceful degradation if AV is unavailable)
+	logicalParent := make(map[string]string)
+	avSessions := make(map[string]agentsview.Session)
+	if b.av != nil {
+		if conts, err := b.av.GetContinuations(ctx); err == nil {
+			for _, c := range conts {
+				if c.SessionID != "" && c.PreviousSessionID != "" {
+					logicalParent[c.SessionID] = c.PreviousSessionID
+				}
+			}
+		}
+
+		frontier := make([]string, 0, len(activeLive)+len(pendingByTmux))
+		frontierSet := make(map[string]struct{})
+		enqueue := func(id string) {
+			if id == "" {
+				return
+			}
+			if _, ok := frontierSet[id]; ok {
+				return
+			}
+			frontierSet[id] = struct{}{}
+			frontier = append(frontier, id)
+		}
+
+		for _, it := range activeLive {
+			if it.detected != nil && it.detected.AVSessionID != "" {
+				enqueue(it.detected.AVSessionID)
+			}
+			if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok {
+				enqueue(pending.ParentAVSessionID)
+			}
+		}
+
+		fetchedIDs := make(map[string]struct{})
+		const maxDepth = 64
+		for depth := 0; depth < maxDepth && len(frontier) > 0; depth++ {
+			var toFetch []string
+			for _, id := range frontier {
+				if _, done := fetchedIDs[id]; !done {
+					fetchedIDs[id] = struct{}{}
+					toFetch = append(toFetch, id)
+				}
+			}
+			frontier = nil
+			frontierSet = make(map[string]struct{})
+			if len(toFetch) == 0 {
+				break
+			}
+
+			fetched, err := b.av.GetSessionsByIDs(ctx, toFetch)
+			if err != nil {
+				break
+			}
+			for _, s := range fetched {
+				if s.ID == "" || s.DeletedAt != "" {
+					continue
+				}
+				avSessions[s.ID] = s
+				parentID := s.ParentSessionID
+				if parentID == "" {
+					parentID = logicalParent[s.ID]
+				}
+				if parentID != "" {
+					if _, done := fetchedIDs[parentID]; !done {
+						enqueue(parentID)
+					}
+				}
+			}
+		}
+	}
+
+	// Determine primary vs duplicate live node keys when multiple tmux sessions share an av_session_id
+	sort.SliceStable(activeLive, func(i, j int) bool {
+		if activeLive[i].tmuxSess.CreatedAt != activeLive[j].tmuxSess.CreatedAt {
+			return activeLive[i].tmuxSess.CreatedAt < activeLive[j].tmuxSess.CreatedAt
+		}
+		return NaturalLess(activeLive[i].tmuxSess.ID, activeLive[j].tmuxSess.ID)
+	})
+
+	primaryByAV := make(map[string]*inspectedLive)
+	hiddenByAV := make(map[string]*inspectedLive)
+	for _, it := range collapsedLive {
+		if it.detected != nil && it.detected.AVSessionID != "" {
+			if _, exists := hiddenByAV[it.detected.AVSessionID]; !exists {
+				hiddenByAV[it.detected.AVSessionID] = it
+			}
+		}
+	}
+
+	for _, it := range activeLive {
+		avID := ""
+		if it.detected != nil {
+			avID = it.detected.AVSessionID
+		}
+		if avID != "" {
+			if _, taken := primaryByAV[avID]; !taken {
+				primaryByAV[avID] = it
+				it.nodeKey = "av:" + avID
+				continue
+			}
+		}
+		it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
+	}
+	for _, it := range collapsedLive {
+		avID := ""
+		if it.detected != nil {
+			avID = it.detected.AVSessionID
+		}
+		if avID != "" {
+			it.nodeKey = "av:" + avID
+		} else {
+			it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
+		}
+	}
+
+	// Sync live sessions into state.Machine before reading node states
+	liveStateInfos := toStateLiveSessions(inspected)
+	if b.stateMachine != nil {
+		b.stateMachine.SyncLiveSessions(liveStateInfos)
+	}
+
+	// Build nodes map and parent links
+	nodeByKey := make(map[string]*TreeNode)
+	parentEdge := make(map[string]string) // childNodeKey -> parentNodeKey
+
+	resolveAVParentID := func(avID string) string {
+		if s, ok := avSessions[avID]; ok {
+			if s.ParentSessionID != "" {
+				return s.ParentSessionID
+			}
+		}
+		return logicalParent[avID]
+	}
+
+	buildLiveNode := func(it *inspectedLive) *TreeNode {
+		var avSess *agentsview.Session
+		avID := ""
+		rawCID := ""
+		agentType := "other"
+		profileID := ""
+		profileColor := ""
+		pbTitle := ""
+		if it.detected != nil {
+			agentType = it.detected.AgentType
+			rawCID = it.detected.RawCID
+			avID = it.detected.AVSessionID
+			pbTitle = it.detected.Title
+			if it.detected.Profile != nil {
+				profileID = it.detected.Profile.ID
+				profileColor = it.detected.Profile.Color
+			}
+		}
+		if avID != "" {
+			if s, ok := avSessions[avID]; ok {
+				avSess = &s
+			}
+		}
+
+		title := resolveLiveTitle(pbTitle, avSess, it.tmuxSess.Name)
+		project := it.project
+		projectColor := it.projectColor
+		cwd := it.selectedPane.CWD
+		var startedAt, endedAt string
+		var msgCount int
+		if avSess != nil {
+			startedAt = avSess.StartedAt
+			endedAt = avSess.EndedAt
+			msgCount = avSess.MessageCount
+			if cwd == "" {
+				cwd = avSess.CWD
+			}
+			if project == "" && avSess.Project != "" {
+				project = avSess.Project
+				projectColor = b.projects.ColorFor(project)
+			}
+		}
+
+		nodeState := defaultFallbackState(agentType)
+		stateDetail := ""
+		unreadDone := false
+		if b.stateMachine != nil {
+			st := b.stateMachine.GetNodeState(it.nodeKey, it.tmuxSess.ID, avID, agentType)
+			nodeState = st.State
+			stateDetail = st.Detail
+			unreadDone = st.UnreadDone
+		}
+
+		node := &TreeNode{
+			NodeKey:         it.nodeKey,
+			Kind:            "live",
+			AgentType:       agentType,
+			ProfileID:       profileID,
+			ProfileColor:    profileColor,
+			Title:           title,
+			Project:         project,
+			ProjectColor:    projectColor,
+			CWD:             cwd,
+			AVSessionID:     avID,
+			RawCID:          rawCID,
+			TmuxSessionID:   it.tmuxSess.ID,
+			TmuxSessionName: it.tmuxSess.Name,
+			AgentPaneID:     it.selectedPane.PaneID,
+			TmuxCreatedAt:   it.tmuxSess.CreatedAt,
+			TmuxAttached:    it.tmuxSess.Attached,
+			Collapsed:       it.hidden,
+			State:           nodeState,
+			StateDetail:     stateDetail,
+			UnreadDone:      unreadDone,
+			StartedAt:       startedAt,
+			EndedAt:         endedAt,
+			MessageCount:    msgCount,
+			Children:        []*TreeNode{},
+		}
+		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok {
+			node.PendingSync = true
+			node.PendingStatus = pending.Status
+		}
+		return node
+	}
+
+	buildGhostNode := func(avID string) *TreeNode {
+		s, hasAV := avSessions[avID]
+		collapsedItem, isCollapsedAncestor := hiddenByAV[avID]
+
+		agentType := "agy"
+		if hasAV {
+			agentType = mapAVAgentToType(s.Agent)
+		} else if isCollapsedAncestor && collapsedItem.detected != nil {
+			agentType = collapsedItem.detected.AgentType
+		}
+
+		rawCID := extractRawCIDFromAV(avID)
+		profileID := ""
+		profileColor := ""
+		if agentType == "agy" {
+			profileID = "agy"
+			profileColor = provider.AGYColors[0]
+		}
+		if isCollapsedAncestor && collapsedItem.detected != nil && collapsedItem.detected.Profile != nil {
+			profileID = collapsedItem.detected.Profile.ID
+			profileColor = collapsedItem.detected.Profile.Color
+		}
+
+		title := avID
+		if hasAV {
+			title = resolveGhostTitle(s, avID)
+		} else if isCollapsedAncestor {
+			title = resolveLiveTitle(collapsedItem.detected.Title, nil, collapsedItem.tmuxSess.Name)
+		}
+
+		proj := ""
+		cwd := ""
+		var startedAt, endedAt string
+		var msgCount int
+		if hasAV {
+			proj = s.Project
+			cwd = s.CWD
+			startedAt = s.StartedAt
+			endedAt = s.EndedAt
+			msgCount = s.MessageCount
+		}
+		if proj == "" && isCollapsedAncestor {
+			proj = collapsedItem.project
+		}
+		if cwd == "" && isCollapsedAncestor {
+			cwd = collapsedItem.selectedPane.CWD
+		}
+		if proj == "" && cwd != "" && b.projects != nil {
+			proj, _ = b.projects.InferProject("", cwd, "")
+		}
+
+		return &TreeNode{
+			NodeKey:      "av:" + avID,
+			Kind:         "ghost",
+			AgentType:    agentType,
+			ProfileID:    profileID,
+			ProfileColor: profileColor,
+			Title:        title,
+			Project:      proj,
+			ProjectColor: b.projects.ColorFor(proj),
+			CWD:          cwd,
+			AVSessionID:  avID,
+			RawCID:       rawCID,
+			Collapsed:    isCollapsedAncestor,
+			State:        state.StateGhost,
+			StartedAt:    startedAt,
+			EndedAt:      endedAt,
+			MessageCount: msgCount,
+			Children:     []*TreeNode{},
+		}
+	}
+
+	// Ensure all active live nodes and their reachable skeleton ancestors exist
+	var ensureAncestorChain func(avID string, depth int, visited map[string]bool) string
+	ensureAncestorChain = func(avID string, depth int, visited map[string]bool) string {
+		if avID == "" || depth >= 64 || visited[avID] {
+			return ""
+		}
+		// Must exist in either live, hidden, or fetched AV metadata
+		_, isLive := primaryByAV[avID]
+		_, isCollapsed := hiddenByAV[avID]
+		_, isFetched := avSessions[avID]
+		if !isLive && !isCollapsed && !isFetched {
+			return ""
+		}
+
+		visited[avID] = true
+		key := "av:" + avID
+		if _, exists := nodeByKey[key]; !exists {
+			if liveIt, ok := primaryByAV[avID]; ok {
+				nodeByKey[key] = buildLiveNode(liveIt)
+			} else {
+				nodeByKey[key] = buildGhostNode(avID)
+			}
+		}
+
+		// Determine parent AV ID
+		var pAV string
+		if liveIt, ok := primaryByAV[avID]; ok {
+			if pending, ok := pendingByTmux[liveIt.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
+				pAV = pending.ParentAVSessionID
+			}
+		}
+		if pAV == "" {
+			pAV = resolveAVParentID(avID)
+		}
+		if pAV != "" && pAV != avID {
+			if parentKey := ensureAncestorChain(pAV, depth+1, visited); parentKey != "" {
+				parentEdge[key] = parentKey
+			}
+		}
+		return key
+	}
+
+	for _, it := range activeLive {
+		node := buildLiveNode(it)
+		nodeByKey[it.nodeKey] = node
+
+		var parentAV string
+		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
+			parentAV = pending.ParentAVSessionID
+		} else if it.detected != nil && it.detected.AVSessionID != "" {
+			parentAV = resolveAVParentID(it.detected.AVSessionID)
+		}
+
+		if it.nodeKey == "av:"+func() string {
+			if it.detected != nil {
+				return it.detected.AVSessionID
+			}
+			return ""
+		}() {
+			// Primary live node with AV ID: walk full chain
+			ensureAncestorChain(it.detected.AVSessionID, 0, make(map[string]bool))
+		} else if parentAV != "" {
+			// Duplicate AV session or pending continuation without cid yet: attach under parentAV
+			if parentKey := ensureAncestorChain(parentAV, 0, make(map[string]bool)); parentKey != "" && parentKey != it.nodeKey {
+				parentEdge[it.nodeKey] = parentKey
+			}
+		}
+	}
+
+	// Attach children to parents (with cycle safety)
+	var roots []*TreeNode
+	attached := make(map[string]bool, len(nodeByKey))
+	for key, node := range nodeByKey {
+		pKey := parentEdge[key]
+		if pKey == "" || pKey == key {
+			roots = append(roots, node)
+			attached[key] = true
+			continue
+		}
+		parentNode, ok := nodeByKey[pKey]
+		if !ok || wouldCreateCycle(key, pKey, parentEdge) {
+			roots = append(roots, node)
+			attached[key] = true
+			continue
+		}
+		node.ParentNodeKey = pKey
+		parentNode.Children = append(parentNode.Children, node)
+		attached[key] = true
+	}
+
+	// Build collapsed list
+	collapsedNodes := make([]*TreeNode, 0, len(collapsedLive))
+	for _, it := range collapsedLive {
+		collapsedNodes = append(collapsedNodes, buildLiveNode(it))
+	}
+
+	sortTreeRecursive(roots)
+	sortCollapsed(collapsedNodes)
+
+	// Unread count & project list
+	unreadCount := countUnreadRecursive(roots)
+	projects := collectProjects(b.projects, roots, collapsedNodes)
+
+	return &BuildResult{
+		Tree: &TreeResponse{
+			Roots:       roots,
+			Collapsed:   collapsedNodes,
+			UnreadCount: unreadCount,
+			Projects:    projects,
+			SyncedAt:    time.Now().UTC().Format(time.RFC3339),
+		},
+		LiveSessions: liveStateInfos,
+	}, nil
+}
+
+func (b *Builder) fetchTmuxState(ctx context.Context) ([]tmux.Session, []tmux.Pane, error) {
+	sessions, err := b.tmux.ListSessions(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	panes, err := b.tmux.ListPanes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sessions, panes, nil
+}
+
+func (b *Builder) loadAndGCHidden(ctx context.Context, sessions []tmux.Session) (map[store.TmuxIdentity]bool, error) {
+	hiddenSet := make(map[store.TmuxIdentity]bool)
+	if b.store == nil {
+		return hiddenSet, nil
+	}
+	liveIDs := make([]store.TmuxIdentity, 0, len(sessions))
+	for _, s := range sessions {
+		liveIDs = append(liveIDs, store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt})
+	}
+	_, _ = b.store.GCStaleHiddenSessions(ctx, liveIDs)
+
+	rows, err := b.store.ListHiddenSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		hiddenSet[store.TmuxIdentity{TmuxSessionID: r.TmuxSessionID, TmuxCreatedAt: r.TmuxCreatedAt}] = true
+	}
+	return hiddenSet, nil
+}
+
+func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane, hiddenSet map[store.TmuxIdentity]bool) []inspectedLive {
+	panesBySess := make(map[string][]tmux.Pane)
+	for _, p := range panes {
+		panesBySess[p.SessionID] = append(panesBySess[p.SessionID], p)
+	}
+
+	out := make([]inspectedLive, 0, len(sessions))
+	for _, s := range sessions {
+		sessPanes := panesBySess[s.ID]
+		bellFlag := false
+		for _, p := range sessPanes {
+			if p.WindowBellFlag {
+				bellFlag = true
+				break
+			}
+		}
+
+		selectedPane, detected := b.selectBestPane(sessPanes)
+		projName, projColor := b.projects.InferProject(s.CCProject, selectedPane.CWD, s.Name)
+
+		nodeKey := fmt.Sprintf("tmux:%s:%d", s.ID, s.CreatedAt)
+		if detected != nil && detected.AVSessionID != "" {
+			nodeKey = "av:" + detected.AVSessionID
+		}
+
+		out = append(out, inspectedLive{
+			tmuxSess:     s,
+			selectedPane: selectedPane,
+			bellFlag:     bellFlag,
+			detected:     detected,
+			project:      projName,
+			projectColor: projColor,
+			hidden:       hiddenSet[store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}],
+			nodeKey:      nodeKey,
+		})
+	}
+	return out
+}
+
+func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.DetectedSession) {
+	if len(sessPanes) == 0 {
+		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}
+	}
+
+	type candidate struct {
+		pane     tmux.Pane
+		detected *provider.DetectedSession
+		tier     int
+		pri      int
+	}
+
+	cands := make([]candidate, 0, len(sessPanes))
+	for _, p := range sessPanes {
+		var det *provider.DetectedSession
+		if b.registry != nil {
+			det, _ = b.registry.InspectPane(p.Command, p.PID, p.Title)
+		}
+		if det == nil {
+			det = &provider.DetectedSession{AgentType: "other"}
+		}
+
+		isAgent := det.AgentType == "agy" || det.AgentType == "claude"
+		isActive := p.WindowActive && p.PaneActive
+
+		tier := 1
+		switch {
+		case isActive && isAgent:
+			tier = 4 // (a) active pane in active window running an agent
+		case isAgent:
+			tier = 3 // (b) highest-priority agent pane
+		case isActive:
+			tier = 2 // (c) active pane in active window
+		}
+
+		cands = append(cands, candidate{
+			pane:     p,
+			detected: det,
+			tier:     tier,
+			pri:      provider.AgentPriority(det.AgentType),
+		})
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].tier != cands[j].tier {
+			return cands[i].tier > cands[j].tier
+		}
+		if cands[i].pri != cands[j].pri {
+			return cands[i].pri > cands[j].pri
+		}
+		if cands[i].pane.WindowActive != cands[j].pane.WindowActive {
+			return cands[i].pane.WindowActive
+		}
+		if cands[i].pane.PaneActive != cands[j].pane.PaneActive {
+			return cands[i].pane.PaneActive
+		}
+		return NaturalLess(cands[i].pane.PaneID, cands[j].pane.PaneID)
+	})
+
+	return cands[0].pane, cands[0].detected
+}
+
+func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
+	out := make([]state.LiveSessionInfo, 0, len(inspected))
+	for _, it := range inspected {
+		agentType := "other"
+		profileID := ""
+		avID := ""
+		rawCID := ""
+		title := it.tmuxSess.Name
+		if it.detected != nil {
+			agentType = it.detected.AgentType
+			avID = it.detected.AVSessionID
+			rawCID = it.detected.RawCID
+			if it.detected.Profile != nil {
+				profileID = it.detected.Profile.ID
+			}
+			if it.detected.Title != "" {
+				title = it.detected.Title
+			}
+		}
+		out = append(out, state.LiveSessionInfo{
+			NodeKey:         it.nodeKey,
+			TmuxSessionID:   it.tmuxSess.ID,
+			TmuxCreatedAt:   it.tmuxSess.CreatedAt,
+			TmuxSessionName: it.tmuxSess.Name,
+			AgentPaneID:     it.selectedPane.PaneID,
+			BellFlag:        it.bellFlag,
+			ActivityAt:      it.tmuxSess.ActivityAt,
+			AgentType:       agentType,
+			ProfileID:       profileID,
+			AVSessionID:     avID,
+			RawCID:          rawCID,
+			Title:           title,
+			Project:         it.project,
+			Hidden:          it.hidden,
+		})
+	}
+	return out
+}
+
+func resolveLiveTitle(pbTitle string, avSess *agentsview.Session, tmuxName string) string {
+	if strings.TrimSpace(pbTitle) != "" {
+		return strings.TrimSpace(pbTitle)
+	}
+	if avSess != nil {
+		if strings.TrimSpace(avSess.DisplayName) != "" {
+			return strings.TrimSpace(avSess.DisplayName)
+		}
+		if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
+			return truncateRunes(fm, 60)
+		}
+	}
+	return tmuxName
+}
+
+func resolveGhostTitle(s agentsview.Session, fallback string) string {
+	if strings.TrimSpace(s.DisplayName) != "" {
+		return strings.TrimSpace(s.DisplayName)
+	}
+	if fm := strings.TrimSpace(s.FirstMessage); fm != "" {
+		return truncateRunes(fm, 60)
+	}
+	return fallback
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "..."
+}
+
+func mapAVAgentToType(avAgent string) string {
+	switch avAgent {
+	case "antigravity-cli", "agy":
+		return "agy"
+	case "claude-code", "claude":
+		return "claude"
+	default:
+		if avAgent != "" {
+			return avAgent
+		}
+		return "other"
+	}
+}
+
+func extractRawCIDFromAV(avID string) string {
+	if idx := strings.Index(avID, ":"); idx >= 0 && idx+1 < len(avID) {
+		return avID[idx+1:]
+	}
+	return avID
+}
+
+func defaultFallbackState(agentType string) string {
+	switch agentType {
+	case "agy", "claude":
+		return state.StateIdle
+	case "shell":
+		return state.StateShell
+	default:
+		return state.StateOther
+	}
+}
+
+func wouldCreateCycle(childKey, parentKey string, parentEdge map[string]string) bool {
+	cur := parentKey
+	visited := map[string]bool{childKey: true}
+	for steps := 0; steps < 128 && cur != ""; steps++ {
+		if visited[cur] {
+			return true
+		}
+		visited[cur] = true
+		cur = parentEdge[cur]
+	}
+	return false
+}
+
+func countUnreadRecursive(nodes []*TreeNode) int {
+	total := 0
+	for _, n := range nodes {
+		if n.Kind == "live" && !n.Collapsed && (n.State == state.StateWaitingInput || n.UnreadDone) {
+			total++
+		}
+		total += countUnreadRecursive(n.Children)
+	}
+	return total
+}
+
+func collectProjects(reg *config.ProjectRegistry, roots, collapsed []*TreeNode) []string {
+	seen := make(map[string]struct{})
+	if reg != nil {
+		for _, p := range reg.Projects {
+			if p.Name != "" {
+				seen[p.Name] = struct{}{}
+			}
+		}
+	}
+	var walk func([]*TreeNode)
+	walk = func(nodes []*TreeNode) {
+		for _, n := range nodes {
+			if n.Project != "" {
+				seen[n.Project] = struct{}{}
+			}
+			walk(n.Children)
+		}
+	}
+	walk(roots)
+	walk(collapsed)
+
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Slice(out, func(i, j int) bool { return NaturalLess(out[i], out[j]) })
+	return out
+}
+
+func sortTreeRecursive(nodes []*TreeNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	sort.SliceStable(nodes, func(i, j int) bool {
+		a, b := nodes[i], nodes[j]
+		// Ghosts sorted by StartedAt ascending, then NodeKey
+		if a.Kind == "ghost" && b.Kind == "ghost" {
+			if a.StartedAt != b.StartedAt {
+				if a.StartedAt == "" {
+					return false
+				}
+				if b.StartedAt == "" {
+					return true
+				}
+				return a.StartedAt < b.StartedAt
+			}
+			return NaturalLess(a.NodeKey, b.NodeKey)
+		}
+		// Live nodes sort by Title / TmuxSessionName using natural ordering
+		aLabel := a.Title
+		if aLabel == "" {
+			aLabel = a.TmuxSessionName
+		}
+		bLabel := b.Title
+		if bLabel == "" {
+			bLabel = b.TmuxSessionName
+		}
+		if aLabel != bLabel {
+			return NaturalLess(aLabel, bLabel)
+		}
+		return NaturalLess(a.NodeKey, b.NodeKey)
+	})
+	for _, n := range nodes {
+		sortTreeRecursive(n.Children)
+	}
+}
+
+func sortCollapsed(nodes []*TreeNode) {
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].TmuxSessionName != nodes[j].TmuxSessionName {
+			return NaturalLess(nodes[i].TmuxSessionName, nodes[j].TmuxSessionName)
+		}
+		return NaturalLess(nodes[i].TmuxSessionID, nodes[j].TmuxSessionID)
+	})
+}
+
+// NaturalLess compares strings with embedded numbers ordered numerically (e.g. "proj-2" < "proj-10").
+func NaturalLess(a, b string) bool {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		ra, rb := rune(a[ia]), rune(b[ib])
+		da, db := unicode.IsDigit(ra), unicode.IsDigit(rb)
+		if da && db {
+			na, nextA := readNumber(a, ia)
+			nb, nextB := readNumber(b, ib)
+			if na != nb {
+				return na < nb
+			}
+			if (nextA - ia) != (nextB - ib) {
+				return (nextA - ia) < (nextB - ib)
+			}
+			ia, ib = nextA, nextB
+			continue
+		}
+		la := unicode.ToLower(ra)
+		lb := unicode.ToLower(rb)
+		if la != lb {
+			return la < lb
+		}
+		ia++
+		ib++
+	}
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a < b
+}
+
+func readNumber(s string, start int) (uint64, int) {
+	end := start
+	for end < len(s) && unicode.IsDigit(rune(s[end])) {
+		end++
+	}
+	val, err := strconv.ParseUint(s[start:end], 10, 64)
+	if err != nil {
+		return 0, end
+	}
+	return val, end
+}

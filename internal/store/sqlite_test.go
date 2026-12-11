@@ -1,0 +1,218 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+)
+
+func TestStoreMigrationsAndPragmas(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	var jm string
+	if err := st.DB().QueryRow(`PRAGMA journal_mode`).Scan(&jm); err != nil {
+		t.Fatalf("PRAGMA journal_mode error = %v", err)
+	}
+	if jm != "wal" {
+		t.Errorf("journal_mode = %q, want wal", jm)
+	}
+
+	var bt int
+	if err := st.DB().QueryRow(`PRAGMA busy_timeout`).Scan(&bt); err != nil {
+		t.Fatalf("PRAGMA busy_timeout error = %v", err)
+	}
+	if bt != 5000 {
+		t.Errorf("busy_timeout = %d, want 5000", bt)
+	}
+}
+
+func TestPendingContinuationsCRUD(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	id, err := st.UpsertPendingContinuation(ctx, PendingContinuation{
+		TmuxSessionID:     "$117",
+		TmuxSessionName:   "autodl-tmp-11",
+		TmuxCreatedAt:     1796960006,
+		AgentType:         "agy",
+		ProfileID:         "agy2",
+		ParentAVSessionID: "antigravity-cli:parent-uuid",
+	})
+	if err != nil {
+		t.Fatalf("UpsertPendingContinuation error = %v", err)
+	}
+	if id <= 0 {
+		t.Fatalf("expected positive id, got %d", id)
+	}
+
+	rows, err := st.ListPendingContinuations(ctx, "pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ProfileID != "agy2" || rows[0].Status != "pending" {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+
+	if err := st.UpdatePendingContinuationChild(ctx, id, "child-uuid", "antigravity-cli:child-uuid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPendingContinuationSynced(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+
+	pendingOnly, err := st.ListPendingContinuations(ctx, "pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pendingOnly) != 0 {
+		t.Fatalf("expected 0 pending after sync, got %d", len(pendingOnly))
+	}
+
+	synced, err := st.ListPendingContinuations(ctx, "synced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 1 || synced[0].ChildAVSessionID != "antigravity-cli:child-uuid" || synced[0].SyncedAt == "" {
+		t.Fatalf("unexpected synced row: %+v", synced)
+	}
+
+	// Mark failed test
+	id2, err := st.UpsertPendingContinuation(ctx, PendingContinuation{
+		TmuxSessionID:     "$118",
+		TmuxSessionName:   "autodl-tmp-12",
+		TmuxCreatedAt:     1796960100,
+		AgentType:         "agy",
+		ProfileID:         "agy",
+		ParentAVSessionID: "antigravity-cli:p2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPendingContinuationFailed(ctx, id2, "400 cycle detected"); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := st.ListPendingContinuations(ctx, "failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failed) != 1 || failed[0].ErrorMessage != "400 cycle detected" {
+		t.Fatalf("unexpected failed rows: %+v", failed)
+	}
+}
+
+func TestHiddenSessionsKeyedAndGC(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.HideSession(ctx, HiddenSession{
+		TmuxSessionID:   "$10",
+		TmuxCreatedAt:   1000,
+		TmuxSessionName: "proj-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.HideSession(ctx, HiddenSession{
+		TmuxSessionID:   "$11",
+		TmuxCreatedAt:   2000,
+		TmuxSessionName: "proj-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only $11 at created_at=2000 is still alive; $10 was recycled or closed
+	deleted, err := st.GCStaleHiddenSessions(ctx, []TmuxIdentity{
+		{TmuxSessionID: "$10", TmuxCreatedAt: 9999}, // different created_at -> stale!
+		{TmuxSessionID: "$11", TmuxCreatedAt: 2000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Errorf("deleted = %d, want 1", deleted)
+	}
+
+	hidden, err := st.ListHiddenSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hidden) != 1 || hidden[0].TmuxSessionID != "$11" {
+		t.Fatalf("unexpected hidden sessions after GC: %+v", hidden)
+	}
+
+	if err := st.UnhideSession(ctx, "$11"); err != nil {
+		t.Fatal(err)
+	}
+	hidden, _ = st.ListHiddenSessions(ctx)
+	if len(hidden) != 0 {
+		t.Fatalf("expected empty hidden sessions after unhide, got %+v", hidden)
+	}
+}
+
+func TestRuntimeStatesAndPreferences(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	err = st.UpsertRuntimeState(ctx, RuntimeState{
+		SessionKey:    "av:antigravity-cli:abc",
+		AVSessionID:   "antigravity-cli:abc",
+		TmuxSessionID: "$5",
+		AgentType:     "agy",
+		ProfileID:     "agy3",
+		State:         "waiting_input",
+		Detail:        "Allow bash?",
+		UnreadDone:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	states, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 1 || states[0].State != "waiting_input" || states[0].Detail != "Allow bash?" {
+		t.Fatalf("unexpected states: %+v", states)
+	}
+
+	// Preferences defaults & partial update clamping
+	prefs, err := st.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext {
+		t.Fatalf("unexpected default prefs: %+v", prefs)
+	}
+
+	updated, err := st.UpdatePreferences(ctx, map[string]any{
+		"launch_mode": "shell",
+		"font_size":   99,
+		"theme":       "light",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" {
+		t.Fatalf("unexpected updated prefs: %+v", updated)
+	}
+
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"launch_mode": "invalid"}); err == nil {
+		t.Errorf("expected error for invalid launch_mode")
+	}
+}

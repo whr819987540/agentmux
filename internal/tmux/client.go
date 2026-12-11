@@ -1,0 +1,358 @@
+package tmux
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var (
+	tmuxSessionIDRe = regexp.MustCompile(`^\$\d+$`)
+	tmuxPaneIDRe    = regexp.MustCompile(`^%\d+$`)
+)
+
+func ValidateTmuxID(id string) error {
+	if !tmuxSessionIDRe.MatchString(id) {
+		return fmt.Errorf("invalid tmux session id %q", id)
+	}
+	return nil
+}
+
+func ValidatePaneID(id string) error {
+	if !tmuxPaneIDRe.MatchString(id) {
+		return fmt.Errorf("invalid tmux pane id %q", id)
+	}
+	return nil
+}
+
+func ValidateTarget(target string) error {
+	if tmuxSessionIDRe.MatchString(target) || tmuxPaneIDRe.MatchString(target) {
+		return nil
+	}
+	return fmt.Errorf("invalid tmux target %q", target)
+}
+
+func formatTarget(target string) string {
+	if strings.HasPrefix(target, "$") {
+		return "=" + target
+	}
+	return target
+}
+
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+type Session struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	CreatedAt  int64  `json:"created_at"`
+	ActivityAt int64  `json:"activity_at"`
+	Attached   bool   `json:"attached"`
+	CCProject  string `json:"cc_project"`
+}
+
+type Pane struct {
+	SessionID      string `json:"session_id"`
+	WindowID       string `json:"window_id"`
+	WindowActive   bool   `json:"window_active"`
+	WindowBellFlag bool   `json:"window_bell_flag"`
+	PaneID         string `json:"pane_id"`
+	PaneActive     bool   `json:"pane_active"`
+	Command        string `json:"command"`
+	PID            int    `json:"pid"`
+	Title          string `json:"title"`
+	CWD            string `json:"cwd"`
+}
+
+type NewSessionOpts struct {
+	Name      string
+	CWD       string
+	CCProject string
+	Command   string
+}
+
+type Runner interface {
+	Run(ctx context.Context, args ...string) (string, error)
+}
+
+type Client interface {
+	ListSessions(ctx context.Context) ([]Session, error)
+	ListPanes(ctx context.Context) ([]Pane, error)
+	NewSession(ctx context.Context, opts NewSessionOpts) (Session, error)
+	RenameSession(ctx context.Context, tmuxID, newName string) error
+	KillSession(ctx context.Context, tmuxID string) error
+	SendKeysLiteral(ctx context.Context, target, text string) error
+	SendKeys(ctx context.Context, target string, keys ...string) error
+	CapturePane(ctx context.Context, paneID string, lines int) (string, error)
+	SetOption(ctx context.Context, tmuxID, key, value string) error
+	Bin() string
+	Socket() string
+}
+
+type ExecRunner struct {
+	TmuxBin string
+	Socket  string
+}
+
+func ResolveTmuxBinary() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidate := filepath.Join(home, ".local", "bin", "tmux")
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate
+		}
+	}
+	if p, err := exec.LookPath("tmux"); err == nil {
+		return p
+	}
+	return "tmux"
+}
+
+func (r *ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
+	bin := r.TmuxBin
+	if bin == "" {
+		bin = ResolveTmuxBinary()
+	}
+	fullArgs := make([]string, 0, len(args)+2)
+	if r.Socket != "" {
+		fullArgs = append(fullArgs, "-L", r.Socket)
+	}
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(ctx, bin, fullArgs...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText == "" {
+			errText = err.Error()
+		}
+		return stdout.String(), fmt.Errorf("tmux %s: %w (%s)", strings.Join(args, " "), err, errText)
+	}
+	return stdout.String(), nil
+}
+
+type ExecClient struct {
+	runner Runner
+	bin    string
+	socket string
+}
+
+func NewClient(socket string) *ExecClient {
+	bin := ResolveTmuxBinary()
+	return &ExecClient{
+		runner: &ExecRunner{TmuxBin: bin, Socket: socket},
+		bin:    bin,
+		socket: socket,
+	}
+}
+
+func NewClientWithRunner(runner Runner, bin, socket string) *ExecClient {
+	if bin == "" {
+		bin = "tmux"
+	}
+	return &ExecClient{
+		runner: runner,
+		bin:    bin,
+		socket: socket,
+	}
+}
+
+func (c *ExecClient) Bin() string    { return c.bin }
+func (c *ExecClient) Socket() string { return c.socket }
+
+func isNoServerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no server running") ||
+		strings.Contains(msg, "no current client") ||
+		strings.Contains(msg, "error connecting to") ||
+		strings.Contains(msg, "no sessions")
+}
+
+func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
+	const format = "#{session_id}\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{@cc_project}"
+	out, err := c.runner.Run(ctx, "list-sessions", "-F", format)
+	if err != nil {
+		if isNoServerError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var sessions []Session
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 6)
+		if len(parts) < 5 {
+			continue
+		}
+		created, _ := strconv.ParseInt(parts[2], 10, 64)
+		activity, _ := strconv.ParseInt(parts[3], 10, 64)
+		attached := parts[4] != "" && parts[4] != "0"
+		ccProj := ""
+		if len(parts) >= 6 {
+			ccProj = strings.TrimSpace(parts[5])
+		}
+		sessions = append(sessions, Session{
+			ID:         parts[0],
+			Name:       parts[1],
+			CreatedAt:  created,
+			ActivityAt: activity,
+			Attached:   attached,
+			CCProject:  ccProj,
+		})
+	}
+	return sessions, nil
+}
+
+func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
+	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{pane_current_path}"
+	out, err := c.runner.Run(ctx, "list-panes", "-a", "-F", format)
+	if err != nil {
+		if isNoServerError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var panes []Pane
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 10)
+		if len(parts) < 10 {
+			continue
+		}
+		pid, _ := strconv.Atoi(parts[7])
+		panes = append(panes, Pane{
+			SessionID:      parts[0],
+			WindowID:       parts[1],
+			WindowActive:   parts[2] == "1",
+			WindowBellFlag: parts[3] == "1",
+			PaneID:         parts[4],
+			PaneActive:     parts[5] == "1",
+			Command:        parts[6],
+			PID:            pid,
+			Title:          parts[8],
+			CWD:            parts[9],
+		})
+	}
+	return panes, nil
+}
+
+func (c *ExecClient) NewSession(ctx context.Context, opts NewSessionOpts) (Session, error) {
+	const format = "#{session_id}\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}"
+	args := []string{"new-session", "-d", "-P", "-F", format}
+	if opts.Name != "" {
+		args = append(args, "-s", opts.Name)
+	}
+	if opts.CWD != "" {
+		args = append(args, "-c", opts.CWD)
+	}
+	if opts.Command != "" {
+		args = append(args, opts.Command)
+	}
+
+	out, err := c.runner.Run(ctx, args...)
+	if err != nil {
+		return Session{}, err
+	}
+	line := strings.TrimSpace(out)
+	parts := strings.SplitN(line, "\t", 5)
+	if len(parts) < 5 {
+		return Session{}, fmt.Errorf("unexpected new-session output: %q", out)
+	}
+	created, _ := strconv.ParseInt(parts[2], 10, 64)
+	activity, _ := strconv.ParseInt(parts[3], 10, 64)
+	sess := Session{
+		ID:         parts[0],
+		Name:       parts[1],
+		CreatedAt:  created,
+		ActivityAt: activity,
+		Attached:   parts[4] != "" && parts[4] != "0",
+		CCProject:  opts.CCProject,
+	}
+
+	if opts.CCProject != "" && ValidateTmuxID(sess.ID) == nil {
+		if err := c.SetOption(ctx, sess.ID, "@cc_project", opts.CCProject); err != nil {
+			return sess, err
+		}
+	}
+	return sess, nil
+}
+
+func (c *ExecClient) RenameSession(ctx context.Context, tmuxID, newName string) error {
+	if err := ValidateTmuxID(tmuxID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(newName) == "" {
+		return errors.New("new session name cannot be empty")
+	}
+	_, err := c.runner.Run(ctx, "rename-session", "-t", formatTarget(tmuxID), newName)
+	return err
+}
+
+func (c *ExecClient) KillSession(ctx context.Context, tmuxID string) error {
+	if err := ValidateTmuxID(tmuxID); err != nil {
+		return err
+	}
+	_, err := c.runner.Run(ctx, "kill-session", "-t", formatTarget(tmuxID))
+	return err
+}
+
+func (c *ExecClient) SendKeysLiteral(ctx context.Context, target, text string) error {
+	if err := ValidateTarget(target); err != nil {
+		return err
+	}
+	_, err := c.runner.Run(ctx, "send-keys", "-l", "-t", formatTarget(target), "--", text)
+	return err
+}
+
+func (c *ExecClient) SendKeys(ctx context.Context, target string, keys ...string) error {
+	if err := ValidateTarget(target); err != nil {
+		return err
+	}
+	args := make([]string, 0, 3+len(keys))
+	args = append(args, "send-keys", "-t", formatTarget(target))
+	args = append(args, keys...)
+	_, err := c.runner.Run(ctx, args...)
+	return err
+}
+
+func (c *ExecClient) CapturePane(ctx context.Context, paneID string, lines int) (string, error) {
+	if err := ValidatePaneID(paneID); err != nil {
+		return "", err
+	}
+	if lines <= 0 {
+		lines = 10
+	}
+	return c.runner.Run(ctx, "capture-pane", "-p", "-t", paneID, "-S", fmt.Sprintf("-%d", lines))
+}
+
+func (c *ExecClient) SetOption(ctx context.Context, tmuxID, key, value string) error {
+	if err := ValidateTmuxID(tmuxID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(key) == "" {
+		return errors.New("option key cannot be empty")
+	}
+	_, err := c.runner.Run(ctx, "set-option", "-t", formatTarget(tmuxID), key, value)
+	return err
+}

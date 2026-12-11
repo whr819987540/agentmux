@@ -1,0 +1,672 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+type PendingContinuation struct {
+	ID                 int64  `json:"id"`
+	TmuxSessionID      string `json:"tmux_session_id"`
+	TmuxSessionName    string `json:"tmux_session_name"`
+	TmuxCreatedAt      int64  `json:"tmux_created_at"`
+	AgentType          string `json:"agent_type"`
+	ProfileID          string `json:"profile_id"`
+	ChildCID           string `json:"child_cid"`
+	ChildAVSessionID   string `json:"child_av_session_id"`
+	ParentAVSessionID  string `json:"parent_av_session_id"`
+	Status             string `json:"status"` // "pending" | "synced" | "failed"
+	ErrorMessage       string `json:"error_message"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
+	SyncedAt           string `json:"synced_at,omitempty"`
+}
+
+type HiddenSession struct {
+	TmuxSessionID   string `json:"tmux_session_id"`
+	TmuxCreatedAt   int64  `json:"tmux_created_at"`
+	TmuxSessionName string `json:"tmux_session_name"`
+	HiddenAt        string `json:"hidden_at"`
+}
+
+type TmuxIdentity struct {
+	TmuxSessionID string
+	TmuxCreatedAt int64
+}
+
+type RuntimeState struct {
+	SessionKey    string `json:"session_key"`
+	AVSessionID   string `json:"av_session_id"`
+	TmuxSessionID string `json:"tmux_session_id"`
+	AgentType     string `json:"agent_type"`
+	ProfileID     string `json:"profile_id"`
+	State         string `json:"state"`
+	Detail        string `json:"detail"`
+	UnreadDone    bool   `json:"unread_done"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+type Preferences struct {
+	LaunchMode            string `json:"launch_mode"`
+	ProfileStrategy       string `json:"profile_strategy"`
+	DefaultProfile        string `json:"default_profile"`
+	InjectParentContext   bool   `json:"inject_parent_context"`
+	ContextPromptTemplate string `json:"context_prompt_template"`
+	Theme                 string `json:"theme"`
+	FontSize              int    `json:"font_size"`
+	NotifyOnWaiting       bool   `json:"notify_on_waiting"`
+	NotifyOnDone          bool   `json:"notify_on_done"`
+}
+
+func DefaultPreferences() Preferences {
+	return Preferences{
+		LaunchMode:            "direct",
+		ProfileStrategy:       "inherit",
+		DefaultProfile:        "agy",
+		InjectParentContext:   true,
+		ContextPromptTemplate: "前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：",
+		Theme:                 "dark",
+		FontSize:              14,
+		NotifyOnWaiting:       true,
+		NotifyOnDone:          true,
+	}
+}
+
+func Open(dbPath string) (*Store, error) {
+	if dbPath == "" {
+		return nil, errors.New("empty db path")
+	}
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create db dir %s: %w", dir, err)
+	}
+
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		absPath = dbPath
+	}
+
+	u := url.URL{
+		Scheme: "file",
+		Path:   absPath,
+	}
+	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %s: %w", dbPath, err)
+	}
+
+	s := &Store{db: db, path: absPath}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS pending_continuations (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmux_session_id       TEXT NOT NULL UNIQUE,
+    tmux_session_name     TEXT NOT NULL,
+    tmux_created_at       INTEGER NOT NULL,
+    agent_type            TEXT NOT NULL,
+    profile_id            TEXT NOT NULL DEFAULT '',
+    child_cid             TEXT NOT NULL DEFAULT '',
+    child_av_session_id   TEXT NOT NULL DEFAULT '',
+    parent_av_session_id  TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','synced','failed')),
+    error_message         TEXT NOT NULL DEFAULT '',
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    synced_at             TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_continuations(status);
+
+CREATE TABLE IF NOT EXISTS hidden_sessions (
+    tmux_session_id   TEXT NOT NULL,
+    tmux_created_at   INTEGER NOT NULL,
+    tmux_session_name TEXT NOT NULL DEFAULT '',
+    hidden_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (tmux_session_id, tmux_created_at)
+);
+
+CREATE TABLE IF NOT EXISTS runtime_states (
+    session_key     TEXT PRIMARY KEY,
+    av_session_id   TEXT NOT NULL DEFAULT '',
+    tmux_session_id TEXT NOT NULL DEFAULT '',
+    agent_type      TEXT NOT NULL,
+    profile_id      TEXT NOT NULL DEFAULT '',
+    state           TEXT NOT NULL CHECK (state IN ('working','waiting_input','done','idle','shell','other')),
+    detail          TEXT NOT NULL DEFAULT '',
+    unread_done     INTEGER NOT NULL DEFAULT 0,
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS preferences (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+`
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	return nil
+}
+
+// --- pending_continuations CRUD ---
+
+func (s *Store) UpsertPendingContinuation(ctx context.Context, p PendingContinuation) (int64, error) {
+	if p.Status == "" {
+		p.Status = "pending"
+	}
+	const q = `
+INSERT INTO pending_continuations (
+    tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
+    child_cid, child_av_session_id, parent_av_session_id, status, error_message,
+    created_at, updated_at, synced_at
+) VALUES (
+    ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?,
+    strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL
+)
+ON CONFLICT(tmux_session_id) DO UPDATE SET
+    tmux_session_name = excluded.tmux_session_name,
+    tmux_created_at = excluded.tmux_created_at,
+    agent_type = excluded.agent_type,
+    profile_id = excluded.profile_id,
+    child_cid = excluded.child_cid,
+    child_av_session_id = excluded.child_av_session_id,
+    parent_av_session_id = excluded.parent_av_session_id,
+    status = excluded.status,
+    error_message = excluded.error_message,
+    created_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    synced_at = NULL
+RETURNING id;`
+	var id int64
+	if err := s.db.QueryRowContext(ctx, q,
+		p.TmuxSessionID, p.TmuxSessionName, p.TmuxCreatedAt, p.AgentType, p.ProfileID,
+		p.ChildCID, p.ChildAVSessionID, p.ParentAVSessionID, p.Status, p.ErrorMessage,
+	).Scan(&id); err != nil {
+		return 0, fmt.Errorf("upsert pending_continuation: %w", err)
+	}
+	return id, nil
+}
+
+func (s *Store) ListPendingContinuations(ctx context.Context, statuses ...string) ([]PendingContinuation, error) {
+	var args []any
+	var sb strings.Builder
+	sb.WriteString(`SELECT id, tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
+       child_cid, child_av_session_id, parent_av_session_id, status, error_message,
+       created_at, updated_at, COALESCE(synced_at, '')
+FROM pending_continuations`)
+	if len(statuses) > 0 {
+		sb.WriteString(" WHERE status IN (")
+		for i, st := range statuses {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("?")
+			args = append(args, st)
+		}
+		sb.WriteString(")")
+	}
+	sb.WriteString(" ORDER BY id ASC")
+
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pending_continuations: %w", err)
+	}
+	defer rows.Close()
+
+	var out []PendingContinuation
+	for rows.Next() {
+		var item PendingContinuation
+		if err := rows.Scan(
+			&item.ID, &item.TmuxSessionID, &item.TmuxSessionName, &item.TmuxCreatedAt,
+			&item.AgentType, &item.ProfileID, &item.ChildCID, &item.ChildAVSessionID,
+			&item.ParentAVSessionID, &item.Status, &item.ErrorMessage,
+			&item.CreatedAt, &item.UpdatedAt, &item.SyncedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan pending_continuation: %w", err)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdatePendingContinuationChild(ctx context.Context, id int64, childCID, childAVSessionID string) error {
+	const q = `
+UPDATE pending_continuations
+SET child_cid = ?, child_av_session_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?;`
+	_, err := s.db.ExecContext(ctx, q, childCID, childAVSessionID, id)
+	if err != nil {
+		return fmt.Errorf("update pending_continuation child: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) MarkPendingContinuationSynced(ctx context.Context, id int64) error {
+	const q = `
+UPDATE pending_continuations
+SET status = 'synced',
+    error_message = '',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?;`
+	_, err := s.db.ExecContext(ctx, q, id)
+	if err != nil {
+		return fmt.Errorf("mark pending_continuation synced: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) MarkPendingContinuationFailed(ctx context.Context, id int64, errMsg string) error {
+	const q = `
+UPDATE pending_continuations
+SET status = 'failed',
+    error_message = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?;`
+	_, err := s.db.ExecContext(ctx, q, errMsg, id)
+	if err != nil {
+		return fmt.Errorf("mark pending_continuation failed: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DeletePendingContinuationByID(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) DeletePendingContinuationByTmux(ctx context.Context, tmuxSessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ?`, tmuxSessionID)
+	return err
+}
+
+func (s *Store) DeletePendingContinuationByAVID(ctx context.Context, avSessionID string) error {
+	if avSessionID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE child_av_session_id = ?`, avSessionID)
+	return err
+}
+
+// --- hidden_sessions CRUD ---
+
+func (s *Store) HideSession(ctx context.Context, h HiddenSession) error {
+	const q = `
+INSERT INTO hidden_sessions (tmux_session_id, tmux_created_at, tmux_session_name, hidden_at)
+VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
+    tmux_session_name = excluded.tmux_session_name,
+    hidden_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
+	_, err := s.db.ExecContext(ctx, q, h.TmuxSessionID, h.TmuxCreatedAt, h.TmuxSessionName)
+	if err != nil {
+		return fmt.Errorf("hide session: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) UnhideSession(ctx context.Context, tmuxSessionID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM hidden_sessions WHERE tmux_session_id = ?`, tmuxSessionID)
+	if err != nil {
+		return fmt.Errorf("unhide session %s: %w", tmuxSessionID, err)
+	}
+	return nil
+}
+
+func (s *Store) ListHiddenSessions(ctx context.Context) ([]HiddenSession, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT tmux_session_id, tmux_created_at, tmux_session_name, hidden_at FROM hidden_sessions ORDER BY hidden_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list hidden_sessions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []HiddenSession
+	for rows.Next() {
+		var item HiddenSession
+		if err := rows.Scan(&item.TmuxSessionID, &item.TmuxCreatedAt, &item.TmuxSessionName, &item.HiddenAt); err != nil {
+			return nil, fmt.Errorf("scan hidden_session: %w", err)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GCStaleHiddenSessions removes hidden_sessions rows whose (tmux_session_id, tmux_created_at)
+// are no longer in live.
+func (s *Store) GCStaleHiddenSessions(ctx context.Context, live []TmuxIdentity) (int64, error) {
+	existing, err := s.ListHiddenSessions(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(existing) == 0 {
+		return 0, nil
+	}
+
+	liveSet := make(map[TmuxIdentity]struct{}, len(live))
+	for _, l := range live {
+		liveSet[l] = struct{}{}
+	}
+
+	var deleted int64
+	for _, row := range existing {
+		key := TmuxIdentity{TmuxSessionID: row.TmuxSessionID, TmuxCreatedAt: row.TmuxCreatedAt}
+		if _, ok := liveSet[key]; !ok {
+			res, err := s.db.ExecContext(ctx, `DELETE FROM hidden_sessions WHERE tmux_session_id = ? AND tmux_created_at = ?`, row.TmuxSessionID, row.TmuxCreatedAt)
+			if err != nil {
+				return deleted, fmt.Errorf("gc hidden_session (%s,%d): %w", row.TmuxSessionID, row.TmuxCreatedAt, err)
+			}
+			n, _ := res.RowsAffected()
+			deleted += n
+		}
+	}
+	return deleted, nil
+}
+
+// --- runtime_states CRUD ---
+
+func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
+	unreadInt := 0
+	if st.UnreadDone {
+		unreadInt = 1
+	}
+	const q = `
+INSERT INTO runtime_states (
+    session_key, av_session_id, tmux_session_id, agent_type, profile_id,
+    state, detail, unread_done, updated_at
+) VALUES (
+    ?, ?, ?, ?, ?,
+    ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+)
+ON CONFLICT(session_key) DO UPDATE SET
+    av_session_id = excluded.av_session_id,
+    tmux_session_id = excluded.tmux_session_id,
+    agent_type = excluded.agent_type,
+    profile_id = excluded.profile_id,
+    state = excluded.state,
+    detail = excluded.detail,
+    unread_done = excluded.unread_done,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
+	_, err := s.db.ExecContext(ctx, q,
+		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.AgentType, st.ProfileID,
+		st.State, st.Detail, unreadInt,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert runtime_state: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, agent_type, profile_id, state, detail, unread_done, updated_at FROM runtime_states`)
+	if err != nil {
+		return nil, fmt.Errorf("list runtime_states: %w", err)
+	}
+	defer rows.Close()
+
+	var out []RuntimeState
+	for rows.Next() {
+		var item RuntimeState
+		var unreadInt int
+		if err := rows.Scan(
+			&item.SessionKey, &item.AVSessionID, &item.TmuxSessionID,
+			&item.AgentType, &item.ProfileID, &item.State, &item.Detail,
+			&unreadInt, &item.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan runtime_state: %w", err)
+		}
+		item.UnreadDone = unreadInt != 0
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteRuntimeState(ctx context.Context, sessionKey string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM runtime_states WHERE session_key = ?`, sessionKey)
+	return err
+}
+
+// --- preferences CRUD ---
+
+func (s *Store) GetPreferences(ctx context.Context) (Preferences, error) {
+	prefs := DefaultPreferences()
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value_json FROM preferences`)
+	if err != nil {
+		return prefs, fmt.Errorf("query preferences: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var key, rawVal string
+		if err := rows.Scan(&key, &rawVal); err != nil {
+			return prefs, fmt.Errorf("scan preference: %w", err)
+		}
+		applyPreferenceKV(&prefs, key, []byte(rawVal))
+	}
+	return prefs, rows.Err()
+}
+
+func (s *Store) UpdatePreferences(ctx context.Context, patch map[string]any) (Preferences, error) {
+	if len(patch) == 0 {
+		return s.GetPreferences(ctx)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Preferences{}, fmt.Errorf("begin preferences tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	current, err := s.getPreferencesWithQuerier(ctx, tx)
+	if err != nil {
+		return Preferences{}, err
+	}
+
+	for key, val := range patch {
+		if !isAllowedPreferenceKey(key) {
+			return Preferences{}, fmt.Errorf("unknown preference key %q", key)
+		}
+		b, err := json.Marshal(val)
+		if err != nil {
+			return Preferences{}, fmt.Errorf("marshal preference %q: %w", key, err)
+		}
+		if err := applyPreferenceKV(&current, key, b); err != nil {
+			return Preferences{}, err
+		}
+		normBytes, err := marshalNormalizedPreference(&current, key)
+		if err != nil {
+			return Preferences{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO preferences (key, value_json, updated_at)
+VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ON CONFLICT(key) DO UPDATE SET
+    value_json = excluded.value_json,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`, key, string(normBytes)); err != nil {
+			return Preferences{}, fmt.Errorf("save preference %q: %w", key, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Preferences{}, fmt.Errorf("commit preferences: %w", err)
+	}
+	return current, nil
+}
+
+type rowQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *Store) getPreferencesWithQuerier(ctx context.Context, q rowQuerier) (Preferences, error) {
+	prefs := DefaultPreferences()
+	rows, err := q.QueryContext(ctx, `SELECT key, value_json FROM preferences`)
+	if err != nil {
+		return prefs, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var key, rawVal string
+		if err := rows.Scan(&key, &rawVal); err != nil {
+			return prefs, err
+		}
+		_ = applyPreferenceKV(&prefs, key, []byte(rawVal))
+	}
+	return prefs, rows.Err()
+}
+
+func isAllowedPreferenceKey(k string) bool {
+	switch k {
+	case "launch_mode", "profile_strategy", "default_profile",
+		"inject_parent_context", "context_prompt_template",
+		"theme", "font_size", "notify_on_waiting", "notify_on_done":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
+	switch key {
+	case "launch_mode":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid launch_mode: %w", err)
+		}
+		if v != "direct" && v != "shell" {
+			return fmt.Errorf("invalid launch_mode %q", v)
+		}
+		p.LaunchMode = v
+	case "profile_strategy":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid profile_strategy: %w", err)
+		}
+		if v != "inherit" && v != "fixed" {
+			return fmt.Errorf("invalid profile_strategy %q", v)
+		}
+		p.ProfileStrategy = v
+	case "default_profile":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid default_profile: %w", err)
+		}
+		if v == "" {
+			return errors.New("default_profile cannot be empty")
+		}
+		p.DefaultProfile = v
+	case "inject_parent_context":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid inject_parent_context: %w", err)
+		}
+		p.InjectParentContext = v
+	case "context_prompt_template":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid context_prompt_template: %w", err)
+		}
+		p.ContextPromptTemplate = v
+	case "theme":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid theme: %w", err)
+		}
+		if v != "light" && v != "dark" {
+			return fmt.Errorf("invalid theme %q", v)
+		}
+		p.Theme = v
+	case "font_size":
+		var v int
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid font_size: %w", err)
+		}
+		if v < 10 {
+			v = 10
+		} else if v > 24 {
+			v = 24
+		}
+		p.FontSize = v
+	case "notify_on_waiting":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid notify_on_waiting: %w", err)
+		}
+		p.NotifyOnWaiting = v
+	case "notify_on_done":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid notify_on_done: %w", err)
+		}
+		p.NotifyOnDone = v
+	}
+	return nil
+}
+
+func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
+	switch key {
+	case "launch_mode":
+		return json.Marshal(p.LaunchMode)
+	case "profile_strategy":
+		return json.Marshal(p.ProfileStrategy)
+	case "default_profile":
+		return json.Marshal(p.DefaultProfile)
+	case "inject_parent_context":
+		return json.Marshal(p.InjectParentContext)
+	case "context_prompt_template":
+		return json.Marshal(p.ContextPromptTemplate)
+	case "theme":
+		return json.Marshal(p.Theme)
+	case "font_size":
+		return json.Marshal(p.FontSize)
+	case "notify_on_waiting":
+		return json.Marshal(p.NotifyOnWaiting)
+	case "notify_on_done":
+		return json.Marshal(p.NotifyOnDone)
+	default:
+		return nil, fmt.Errorf("unknown preference key %q", key)
+	}
+}

@@ -1,0 +1,16 @@
+# Build artifacts & binaries
+/agentmux
+*.exe
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend dependencies & desktop build outputs
+web/node_modules/
+desktop/target/
+desktop/src-tauri/target/
+
+# OS / editor / scratch files
+.DS_Store
+*.swp
+tmp/
