@@ -1,0 +1,58 @@
+name: Windows Tauri Client
+
+on:
+  push:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/windows-tauri.yml"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/windows-tauri.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build & Test Tauri v2 Client (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build web assets (sanity check)
+        if: hashFiles('web/package.json') != ''
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+
+      - name: Run workspace unit tests
+        working-directory: desktop
+        run: cargo test --workspace
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Build Windows Tauri executable
+        working-directory: desktop/src-tauri
+        run: cargo tauri build --no-bundle
+
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentmux-desktop-windows-x64
+          path: desktop/target/release/agentmux-desktop.exe
+          if-no-files-found: error

@@ -1,0 +1,36 @@
+[package]
+name = "agentmux-desktop"
+version = "0.1.0"
+description = "Windows Tauri v2 thin client for AgentMux active session terminal cockpit"
+authors = ["whr-pc"]
+edition = "2021"
+
+[lib]
+name = "agentmux_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agentmux-core = { path = "../crates/agentmux-core" }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "charset", "http2", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
