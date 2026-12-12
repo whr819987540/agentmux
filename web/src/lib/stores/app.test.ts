@@ -3,12 +3,16 @@ import { setStoredToken } from '../api';
 import type { TreeNode, TreeResponse, UpdateStatus, Workspace } from '../types';
 import {
   AppStore,
+  DEFAULT_FONT_SIZE,
   DEFAULT_PREFERENCES,
   DEFAULT_PROFILES,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
   applyStateChangedToTree,
   buildDerivePayload,
   buildWorkspaceMemberForTree,
   chooseDefaultProfile,
+  clampFontSize,
   clearDoneOnNodeInTree,
   collectTreeRemovalPayload,
   countWorkspaceUnread,
@@ -421,6 +425,56 @@ describe('AppStore integration with mocked fetch', () => {
     expect(store.loadingTree).toBe(false);
     // Stale response must NOT bring $3 back!
     expect(store.tree.roots.map((n) => n.tmux_session_id)).toEqual(['$1']);
+  });
+
+  it('clamps font size and debounces rapid adjustFontSize persistence requests', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(clampFontSize(5)).toBe(MIN_FONT_SIZE);
+      expect(clampFontSize(40)).toBe(MAX_FONT_SIZE);
+      expect(clampFontSize(Number.NaN)).toBe(DEFAULT_FONT_SIZE);
+
+      const store = new AppStore();
+      const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        return new Response(
+          JSON.stringify({ ...DEFAULT_PREFERENCES, ...body }),
+          { status: 200 },
+        );
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      expect(store.adjustFontSize(1, true)).toBe(15);
+      expect(store.adjustFontSize(1, true)).toBe(16);
+      expect(store.adjustFontSize(1, true)).toBe(17);
+      expect(store.preferences.font_size).toBe(17);
+      expect(store.toastMessage).toBe('终端字号: 17px');
+      // Not persisted yet while rapid zooming continues
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({ font_size: 17 });
+
+      // Reaching max bound shows limit feedback without extra PUT
+      store.preferences = { ...store.preferences, font_size: MAX_FONT_SIZE };
+      expect(store.adjustFontSize(1, true)).toBe(MAX_FONT_SIZE);
+      expect(store.toastMessage).toBe(`终端字号已达最大 (${MAX_FONT_SIZE}px)`);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Manual savePreferences cancels any pending debounced font-size PUT
+      store.adjustFontSize(-1, false);
+      expect(store.preferences.font_size).toBe(MAX_FONT_SIZE - 1);
+      await store.savePreferences({ ...store.preferences, font_size: 18 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(store.preferences.font_size).toBe(18);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

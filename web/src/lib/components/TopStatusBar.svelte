@@ -117,12 +117,13 @@
 
     <div class="divider"></div>
 
-    <div class="font-controls" title="调整终端字号">
+    <div class="font-controls" title="调整终端字号 (Ctrl+ / Ctrl-)">
       <button
         type="button"
         class="seg-tool"
-        onclick={() => void appStore.adjustFontSize(-1)}
+        onclick={() => appStore.adjustFontSize(-1)}
         aria-label="减小字号"
+        title="减小字号 (Ctrl+-)"
       >
         A-
       </button>
@@ -130,8 +131,9 @@
       <button
         type="button"
         class="seg-tool"
-        onclick={() => void appStore.adjustFontSize(1)}
+        onclick={() => appStore.adjustFontSize(1)}
         aria-label="增大字号"
+        title="增大字号 (Ctrl++)"
       >
         A+
       </button>

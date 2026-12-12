@@ -5,7 +5,16 @@
   import type { Preferences } from '../types';
 
   let form = $state<Preferences>({ ...appStore.preferences });
+  let syncedFontSize = appStore.preferences.font_size;
   let localToken = $state(getStoredToken());
+
+  $effect(() => {
+    const latest = appStore.preferences.font_size;
+    if (latest !== syncedFontSize) {
+      syncedFontSize = latest;
+      form.font_size = latest;
+    }
+  });
   let notifPermission = $state<NotificationPermission>(
     typeof Notification !== 'undefined' ? Notification.permission : 'default',
   );
@@ -129,7 +138,7 @@
         </div>
 
         <div class="field">
-          <label for="pref-font-size">终端字号 ({form.font_size}px)</label>
+          <label for="pref-font-size">终端字号 ({form.font_size}px · Ctrl+ / Ctrl-)</label>
           <input
             id="pref-font-size"
             type="range"
@@ -172,7 +181,7 @@
         <div class="version-info">
           <span>
             服务端版本:
-            <strong>{appStore.updateStatus?.current_version || 'v0.1.2'}</strong>
+            <strong>{appStore.updateStatus?.current_version || 'v0.1.3'}</strong>
           </span>
           {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
             <span class="version-badge available">可更新至 {appStore.updateStatus.latest_version}</span>
