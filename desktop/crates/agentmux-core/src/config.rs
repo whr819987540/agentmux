@@ -196,8 +196,8 @@ pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
 ///
 /// - Seeds `localStorage['agentmux_token']` when `token` is non-empty.
 /// - Defines `window.__agentmuxFocusNode` dispatching `#focus=...` and `agentmux://focus-node`.
-/// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, and `Ctrl+Tab`
-///   without interfering with `Alt+N` or `Ctrl+Shift+U` handled by the web app.
+/// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, `Ctrl+Tab`, and `Ctrl+P`
+///   without interfering with `Alt+N`, `Ctrl+Shift+U`, or web app shortcut listeners.
 pub fn build_init_script(token: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -225,6 +225,10 @@ pub fn build_init_script(token: &str) -> String {
     var key = (e.key || '').toLowerCase();
     var ctrl = e.ctrlKey && !e.metaKey;
     if (ctrl && !e.altKey && (key === 'w' || key === 't' || key === 'n' || key === 'tab')) {{
+      e.preventDefault();
+      return;
+    }}
+    if (ctrl && !e.altKey && !e.shiftKey && key === 'p') {{
       e.preventDefault();
       return;
     }}
@@ -364,6 +368,7 @@ close_to_tray = true
         assert!(script.contains("tok-\\\"abc\\\""));
         assert!(script.contains("new CustomEvent('agentmux://focus-node'"));
         assert!(script.contains("key === 'w' || key === 't' || key === 'n' || key === 'tab'"));
+        assert!(script.contains("ctrl && !e.altKey && !e.shiftKey && key === 'p'"));
         assert!(script.contains("e.preventDefault()"));
         assert!(!script.contains("key === 'u'"));
         assert!(!script.contains("e.altKey && !ctrl"));

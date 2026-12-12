@@ -51,6 +51,22 @@
     () => flattenTree(appStore.filteredRoots).filter((n) => n.kind === 'live').length,
   );
 
+  const showProjectTags = $derived(appStore.preferences.show_project_tags);
+
+  const projectTagShortcut = $derived(
+    appStore.shortcuts.toggle_project_tags
+      ? appStore.getShortcutLabel('toggle_project_tags')
+      : '',
+  );
+
+  const projectTagToggleLabel = $derived(
+    showProjectTags ? '隐藏终端末尾项目名，扩大标题空间' : '显示终端末尾项目名',
+  );
+
+  const projectTagToggleTitle = $derived(
+    `${projectTagToggleLabel}${projectTagShortcut ? ` (${projectTagShortcut})` : ''}`,
+  );
+
   function handleWindowClick(): void {
     if (openMenuKey) openMenuKey = '';
   }
@@ -226,19 +242,33 @@
         </div>
       {/if}
 
-      <div class="segmented-filter" role="tablist" aria-label="Agent 类型筛选">
-        {#each filterChips as chip (chip.id)}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={appStore.typeFilter === chip.id}
-            class="seg-btn"
-            class:active={appStore.typeFilter === chip.id}
-            onclick={() => (appStore.typeFilter = chip.id)}
-          >
-            {chip.label}
-          </button>
-        {/each}
+      <div class="filter-toolbar-row">
+        <div class="segmented-filter" role="tablist" aria-label="Agent 类型筛选">
+          {#each filterChips as chip (chip.id)}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={appStore.typeFilter === chip.id}
+              class="seg-btn"
+              class:active={appStore.typeFilter === chip.id}
+              onclick={() => (appStore.typeFilter = chip.id)}
+            >
+              {chip.label}
+            </button>
+          {/each}
+        </div>
+
+        <button
+          type="button"
+          class="project-tag-toggle"
+          class:active={showProjectTags}
+          aria-pressed={showProjectTags}
+          aria-label={projectTagToggleLabel}
+          title={projectTagToggleTitle}
+          onclick={() => void appStore.toggleProjectTags(true)}
+        >
+          <Icon name={showProjectTags ? 'tag' : 'tag-off'} size={15} strokeWidth={2} />
+        </button>
       </div>
     </div>
 
@@ -565,9 +595,16 @@
     color: var(--ink-primary);
   }
 
+  .filter-toolbar-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
   .segmented-filter {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    flex: 1;
+    min-width: 0;
+    display: flex;
     gap: 2px;
     padding: 2px;
     border-radius: 7px;
@@ -576,6 +613,9 @@
   }
 
   .seg-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: nowrap;
     border: none;
     background: transparent;
     color: var(--ink-muted);
@@ -598,6 +638,51 @@
     color: var(--ink-primary);
     font-weight: 600;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+
+  .project-tag-toggle {
+    width: 36px;
+    min-height: 29px;
+    padding: 0;
+    flex-shrink: 0;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-elevated);
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    transition:
+      background-color 0.14s ease,
+      border-color 0.14s ease,
+      color 0.14s ease,
+      box-shadow 0.14s ease,
+      transform 0.1s ease;
+  }
+
+  .project-tag-toggle:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .project-tag-toggle:active {
+    transform: scale(0.96);
+  }
+
+  .project-tag-toggle.active {
+    background: color-mix(in srgb, var(--accent) 16%, var(--surface-elevated));
+    border-color: var(--accent);
+    color: var(--accent);
+    box-shadow: 0 1px 4px color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .project-tag-toggle.active:hover {
+    background: color-mix(in srgb, var(--accent) 24%, var(--surface-elevated));
+    border-color: var(--accent-hover);
+    color: var(--accent-hover);
   }
 
   .spinning {

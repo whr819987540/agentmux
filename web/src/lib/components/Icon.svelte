@@ -38,7 +38,9 @@
     | 'sliders'
     | 'download'
     | 'keyboard'
-    | 'alert-triangle';
+    | 'alert-triangle'
+    | 'tag'
+    | 'tag-off';
 
   let {
     name,
@@ -215,5 +217,13 @@
     <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
     <line x1="12" y1="9" x2="12" y2="13" />
     <line x1="12" y1="17" x2="12.01" y2="17" />
+  {:else if name === 'tag'}
+    <path d="M11.414 2.586A2 2 0 0 1 12.828 2H20a2 2 0 0 1 2 2v7.172a2 2 0 0 1-.586 1.414l-8.704 8.704a2.426 2.426 0 0 1-3.42 0l-6.58-6.58a2.426 2.426 0 0 1 0-3.42z" />
+    <circle cx="16.5" cy="7.5" r="1.35" fill="currentColor" stroke="none" />
+  {:else if name === 'tag-off'}
+    <path d="M8.5 5.5l2.914-2.914A2 2 0 0 1 12.828 2H20a2 2 0 0 1 2 2v7.172a2 2 0 0 1-.586 1.414L18.5 15.5" />
+    <path d="M15.5 18.5l-2.79 2.79a2.426 2.426 0 0 1-3.42 0l-6.58-6.58a2.426 2.426 0 0 1 0-3.42L5.5 8.5" />
+    <circle cx="16.5" cy="7.5" r="1.35" fill="currentColor" stroke="none" />
+    <path d="M2 2l20 20" />
   {/if}
 </svg>

@@ -196,20 +196,21 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" {
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" || !prefs.ShowProjectTags {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
 	updated, err := st.UpdatePreferences(ctx, map[string]any{
-		"launch_mode":    "shell",
-		"font_size":      99,
-		"theme":          "light",
-		"terminal_theme": "follow",
+		"launch_mode":       "shell",
+		"font_size":         99,
+		"theme":             "light",
+		"terminal_theme":    "follow",
+		"show_project_tags": false,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" {
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" || updated.ShowProjectTags {
 		t.Fatalf("unexpected updated prefs: %+v", updated)
 	}
 
@@ -218,6 +219,9 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	}
 	if _, err := st.UpdatePreferences(ctx, map[string]any{"terminal_theme": "neon"}); err == nil {
 		t.Errorf("expected error for invalid terminal_theme")
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"show_project_tags": "yes"}); err == nil {
+		t.Errorf("expected error for invalid show_project_tags")
 	}
 }
 
@@ -244,6 +248,7 @@ func TestPreferencesShortcutsPersistenceAndValidation(t *testing.T) {
 	updated, err := st.UpdatePreferences(ctx, map[string]any{
 		"shortcuts": map[string]string{
 			"toggle_sidebar":       "ctrl+shift+b",
+			"toggle_project_tags":  "ctrl+shift+p",
 			"font_zoom_in":         "ctrl+shift+=",
 			"new_project_terminal": "",
 		},
@@ -253,6 +258,9 @@ func TestPreferencesShortcutsPersistenceAndValidation(t *testing.T) {
 	}
 	if updated.Shortcuts["toggle_sidebar"] != "Ctrl+Shift+B" {
 		t.Errorf("toggle_sidebar = %q, want Ctrl+Shift+B", updated.Shortcuts["toggle_sidebar"])
+	}
+	if updated.Shortcuts["toggle_project_tags"] != "Ctrl+Shift+P" {
+		t.Errorf("toggle_project_tags = %q, want Ctrl+Shift+P", updated.Shortcuts["toggle_project_tags"])
 	}
 	if updated.Shortcuts["font_zoom_in"] != "Ctrl++" {
 		t.Errorf("font_zoom_in = %q, want Ctrl++", updated.Shortcuts["font_zoom_in"])

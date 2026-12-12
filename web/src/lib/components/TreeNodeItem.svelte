@@ -40,6 +40,19 @@
   const guideX = $derived(CHEVRON_CENTER_OFFSET_PX + depth * INDENT_STEP_PX);
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
+  const titleText = $derived(node.title || node.tmux_session_name || node.node_key);
+  const titleTooltip = $derived(
+    node.cwd
+      ? `${titleText} · ${node.cwd}`
+      : node.project
+        ? `${titleText} · ${node.project}`
+        : titleText,
+  );
+  const showProjectBadge = $derived(
+    appStore.preferences.show_project_tags &&
+      Boolean(node.project) &&
+      (!appStore.projectFilter || Boolean(activeWs)),
+  );
 
   function badgeColor(n: TreeNode): string {
     if (n.profile_color) return n.profile_color;
@@ -150,13 +163,8 @@
       {badgeLabel(node)}
     </span>
 
-    <span
-      class="node-title"
-      title={node.cwd
-        ? `${node.title || node.tmux_session_name || node.node_key} · ${node.cwd}`
-        : node.title || node.tmux_session_name || node.node_key}
-    >
-      {node.title || node.tmux_session_name || node.node_key}
+    <span class="node-title" title={titleTooltip}>
+      {titleText}
     </span>
 
     {#if node.pending_sync}
@@ -175,7 +183,7 @@
       <span class="urgent-tag">待处理</span>
     {/if}
 
-    {#if node.project && (!appStore.projectFilter || activeWs)}
+    {#if showProjectBadge}
       <span class="project-tag" title="项目: {node.project}">
         {#if node.project_color}
           <span class="proj-dot" style="background: {node.project_color}"></span>
