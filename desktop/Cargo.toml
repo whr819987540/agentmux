@@ -5,10 +5,10 @@ members = [
     "src-tauri",
 ]
 
-# Disable ThinLTO-local and embedded LLVM bitcode in release rlibs to cut
-# release codegen time and shrink target/release cache size.
+# Completely disable LTO (including thin-local LTO across CGUs; note Cargo's
+# `lto = false` still runs thin-local LTO, whereas `lto = "off"` emits `-C lto=off`).
 [profile.release]
-lto = false
+lto = "off"
 
 # Thin WebView2 shell crate: keep all external dependencies at full opt-level=3
 # while using lighter LLVM optimization for the local Tauri glue crate.
