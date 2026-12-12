@@ -13,7 +13,13 @@
 
   const progressPercent = $derived.by(() => {
     if (!status) return 0;
-    if (status.state === 'installing' || status.state === 'restarting') return 100;
+    if (
+      appStore.restartingAfterUpdate ||
+      status.state === 'installing' ||
+      status.state === 'restarting'
+    ) {
+      return 100;
+    }
     const total = status.total_bytes || status.asset_size || 0;
     const downloaded = status.download_bytes || 0;
     if (total <= 0) return 0;
@@ -43,6 +49,9 @@
 
   function stateLabel(): string {
     if (!status) return '';
+    if (appStore.restartingAfterUpdate || status.state === 'restarting') {
+      return `更新完成，服务端正在重启至 ${status.latest_version || '新版本'}，稍后自动刷新页面...`;
+    }
     switch (status.state) {
       case 'checking':
         return '正在检查 GitHub Releases 最新版本...';
@@ -56,10 +65,8 @@
       }
       case 'installing':
         return '正在校验 SHA-256 哈希并原子替换服务端程序...';
-      case 'restarting':
-        return `更新完成，服务端正在重启至 ${status.latest_version || '新版本'}，稍后自动刷新页面...`;
       default:
-        return '';
+        return appStore.applyingUpdate ? '正在启动服务端更新...' : '';
     }
   }
 </script>
@@ -173,11 +180,12 @@
           <div class="progress-track">
             <div
               class="progress-bar"
-              class:indeterminate={status.state === 'installing' ||
-                status.state === 'restarting' ||
-                status.state === 'checking' ||
+              class:indeterminate={appStore.restartingAfterUpdate ||
+                status.state !== 'downloading' ||
                 progressPercent === 0}
-              style={status.state === 'downloading' && progressPercent > 0
+              style={!appStore.restartingAfterUpdate &&
+              status.state === 'downloading' &&
+              progressPercent > 0
                 ? `width: ${progressPercent}%`
                 : ''}
             ></div>

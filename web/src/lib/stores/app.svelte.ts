@@ -74,6 +74,10 @@ export const MAX_FONT_SIZE = 24;
 export const DEFAULT_FONT_SIZE = 14;
 const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
 const FOCUS_HEARTBEAT_INTERVAL_MS = 30_000;
+const RESTART_HEALTH_POLL_INTERVAL_MS = 1200;
+const RESTART_HEALTH_INITIAL_DELAY_MS = 800;
+const RESTART_HEALTH_FORCE_RELOAD_MS = 12_000;
+const RESTART_HEALTH_TIMEOUT_MS = 60_000;
 
 type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -934,6 +938,8 @@ export class AppStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
+  private restartFromVersion = '';
+  private restartTargetVersion = '';
   private fontSizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private windowFocusedOverride: boolean | null = null;
@@ -1280,31 +1286,87 @@ export class AppStore {
   }
 
   closeUpdateModal(): void {
-    if (this.restartingAfterUpdate) return;
+    if (
+      this.restartingAfterUpdate &&
+      this.restartPollTimer !== null &&
+      this.updateStatus?.update_available
+    ) {
+      return;
+    }
     this.updateModalOpen = false;
+  }
+
+  private clearRestartWaitState(): void {
+    this.restartingAfterUpdate = false;
+    this.restartFromVersion = '';
+    this.restartTargetVersion = '';
+    this.stopRestartHealthPolling();
+  }
+
+  private reloadWindowAfterUpdate(): void {
+    this.applyingUpdate = false;
+    this.clearRestartWaitState();
+    if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+      window.location.reload();
+    }
+  }
+
+  private beginRestartWait(oldVersion: string, targetVersion: string): void {
+    this.applyingUpdate = true;
+    this.restartingAfterUpdate = true;
+    this.restartFromVersion = oldVersion.trim();
+    this.restartTargetVersion = targetVersion.trim();
+    this.stopUpdateProgressPolling();
+    this.startRestartHealthPolling(this.restartFromVersion, this.restartTargetVersion);
   }
 
   handleUpdateStatusEvent(status: UpdateStatus): void {
     const prevLatest = this.updateStatus?.latest_version;
+    const normalizedCur = (status.current_version || '').trim();
+    const versionUpdatedSinceRestart =
+      this.restartingAfterUpdate &&
+      Boolean(normalizedCur) &&
+      ((Boolean(this.restartTargetVersion) && normalizedCur === this.restartTargetVersion) ||
+        (Boolean(this.restartFromVersion) && normalizedCur !== this.restartFromVersion));
+
+    if (
+      this.restartingAfterUpdate &&
+      !versionUpdatedSinceRestart &&
+      (status.state === 'downloading' || status.state === 'installing')
+    ) {
+      return;
+    }
+
     this.updateStatus = status;
     if (status.latest_version && status.latest_version !== prevLatest) {
       this.updateBannerDismissed = false;
     }
     if (status.state === 'downloading' || status.state === 'installing') {
+      if (versionUpdatedSinceRestart) {
+        this.clearRestartWaitState();
+      }
       this.applyingUpdate = true;
       this.startUpdateProgressPolling();
     } else if (status.state === 'restarting') {
-      this.applyingUpdate = true;
-      this.restartingAfterUpdate = true;
       this.updateModalOpen = true;
-      this.stopUpdateProgressPolling();
-      this.startRestartHealthPolling(status.current_version, status.latest_version || '');
-    } else if (status.state === 'error' || status.state === 'available' || status.state === 'up_to_date') {
+      this.beginRestartWait(status.current_version || '', status.latest_version || '');
+    } else if (
+      status.state === 'idle' ||
+      status.state === 'error' ||
+      status.state === 'available' ||
+      status.state === 'up_to_date'
+    ) {
+      const wasRestarting = this.restartingAfterUpdate;
       this.applyingUpdate = false;
       this.stopUpdateProgressPolling();
+      this.clearRestartWaitState();
       if (status.state === 'error' && status.last_error) {
         this.updateActionError = status.last_error;
+      } else if (wasRestarting && versionUpdatedSinceRestart) {
+        this.reloadWindowAfterUpdate();
       }
+    } else if (status.state === 'checking' && versionUpdatedSinceRestart) {
+      this.reloadWindowAfterUpdate();
     }
   }
 
@@ -1316,9 +1378,7 @@ export class AppStore {
         .catch(() => {
           // If server already closed to restart, transition to health polling
           if (this.applyingUpdate && !this.restartingAfterUpdate) {
-            this.restartingAfterUpdate = true;
-            this.stopUpdateProgressPolling();
-            this.startRestartHealthPolling(
+            this.beginRestartWait(
               this.updateStatus?.current_version || '',
               this.updateStatus?.latest_version || '',
             );
@@ -1337,27 +1397,42 @@ export class AppStore {
   private startRestartHealthPolling(oldVersion: string, targetVersion: string): void {
     if (this.restartPollTimer || typeof setInterval === 'undefined') return;
     let sawOffline = false;
+    let inFlight = false;
     const startedAt = Date.now();
     this.restartPollTimer = setInterval(() => {
-      if (Date.now() - startedAt < 1200) return;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < RESTART_HEALTH_INITIAL_DELAY_MS) return;
+      if (elapsed >= RESTART_HEALTH_TIMEOUT_MS) {
+        this.applyingUpdate = false;
+        this.clearRestartWaitState();
+        this.updateActionError = '等待服务端重启超时，请手动刷新页面或检查服务端运行状态';
+        return;
+      }
+      if (inFlight) return;
+      inFlight = true;
       void fetchHealth()
         .then((res) => {
+          if (!this.restartingAfterUpdate) return;
           if (res?.status !== 'ok') return;
           const versionUpdated =
             Boolean(res.version) &&
             ((Boolean(targetVersion) && res.version === targetVersion) ||
               (Boolean(oldVersion) && res.version !== oldVersion));
-          if (versionUpdated || sawOffline || Date.now() - startedAt > 12000) {
-            this.stopRestartHealthPolling();
-            if (typeof window !== 'undefined') {
-              window.location.reload();
-            }
+          if (
+            versionUpdated ||
+            sawOffline ||
+            Date.now() - startedAt > RESTART_HEALTH_FORCE_RELOAD_MS
+          ) {
+            this.reloadWindowAfterUpdate();
           }
         })
         .catch(() => {
           sawOffline = true;
+        })
+        .finally(() => {
+          inFlight = false;
         });
-    }, 1200);
+    }, RESTART_HEALTH_POLL_INTERVAL_MS);
   }
 
   private stopRestartHealthPolling(): void {
@@ -1837,8 +1912,20 @@ export class AppStore {
     }
   }
 
+  private closeSSEStream(): void {
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    this.sseConnected = false;
+  }
+
   connectSSE(): void {
-    this.disconnectSSE();
+    this.closeSSEStream();
     const token = getStoredToken();
     if (!token || typeof EventSource === 'undefined') return;
 
@@ -1921,16 +2008,9 @@ export class AppStore {
     this.focusLifecycleActive = false;
     this.stopFocusHeartbeat();
     this.stopUpdateProgressPolling();
-    this.stopRestartHealthPolling();
-    if (this.sseReconnectTimer) {
-      clearTimeout(this.sseReconnectTimer);
-      this.sseReconnectTimer = null;
-    }
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
-    }
-    this.sseConnected = false;
+    this.applyingUpdate = false;
+    this.clearRestartWaitState();
+    this.closeSSEStream();
   }
 
   private maybeNotifyWeb(evt: SseStateChangedEvent): void {
