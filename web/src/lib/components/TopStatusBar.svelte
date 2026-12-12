@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { appStore } from '../stores/app.svelte';
+  import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
 
   let {
@@ -10,6 +10,7 @@
   } = $props();
 
   const active = $derived(appStore.selectedNode);
+  const activeIsPending = $derived(isNodePending(active) && Boolean(active?.tmux_session_id));
   const crumbs = $derived(appStore.breadcrumbs);
   const activeWs = $derived(appStore.activeWorkspace);
   const backTarget = $derived(appStore.backHistoryTarget);
@@ -209,6 +210,17 @@
     {/if}
 
     {#if active?.kind === 'live' && active.tmux_session_id}
+      {#if activeIsPending}
+        <button
+          type="button"
+          class="tool-btn clear-pending-btn"
+          onclick={() => void appStore.clearPendingNode(active)}
+          title="手动清除当前终端的待处理状态"
+        >
+          <Icon name="check" size={13} strokeWidth={2.1} />
+          <span>清除待处理</span>
+        </button>
+      {/if}
       <button
         type="button"
         class="tool-btn"
@@ -580,6 +592,19 @@
   .tool-btn.danger:hover {
     background: var(--signal-danger-bg);
     color: var(--signal-danger);
+  }
+
+  .tool-btn.clear-pending-btn {
+    border-color: var(--signal-waiting-border);
+    background: var(--signal-waiting-bg);
+    color: var(--signal-waiting);
+    font-weight: 600;
+  }
+
+  .tool-btn.clear-pending-btn:hover {
+    background: color-mix(in srgb, var(--signal-waiting) 20%, transparent);
+    border-color: var(--signal-waiting);
+    color: var(--signal-waiting);
   }
 
   @media (max-width: 960px) {

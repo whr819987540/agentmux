@@ -3,6 +3,7 @@ import {
   applyServerUpdate,
   buildEventsUrl,
   checkForUpdates,
+  clearPendingSession,
   collapseSession,
   createWorkspace,
   deleteContinuation,
@@ -543,10 +544,18 @@ export function collectTreeProjects(roots: TreeNode[]): string[] {
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
+export function isNodePending(node: TreeNode | null | undefined): boolean {
+  return Boolean(
+    node &&
+      node.kind === 'live' &&
+      (node.state === 'waiting_input' || node.state === 'done' || node.unread_done),
+  );
+}
+
 export function countUnreadNodes(nodes: TreeNode[]): number {
   let count = 0;
   for (const node of flattenTree(nodes)) {
-    if (node.kind === 'live' && (node.state === 'waiting_input' || node.unread_done || node.state === 'done')) {
+    if (isNodePending(node)) {
       count += 1;
     }
   }
@@ -563,8 +572,9 @@ export function workspaceHasWaiting(roots: TreeNode[], workspace: Workspace): bo
 }
 
 /**
- * Selects the highest-priority pending live node (`waiting_input` > `done`),
- * cycling past `currentNodeKey` / `currentTmuxSessionID` if multiple share priority.
+ * Selects the next pending live node prioritized by `waiting_input` before `done`,
+ * cycling across all pending nodes so repeated jumps can reach `done` items even when
+ * a `waiting_input` node remains active.
  */
 export function pickNextUrgentNode(
   roots: TreeNode[],
@@ -573,8 +583,10 @@ export function pickNextUrgentNode(
 ): TreeNode | null {
   const flat = flattenTree(roots).filter((n) => n.kind === 'live');
   const waiting = flat.filter((n) => n.state === 'waiting_input');
-  const done = flat.filter((n) => n.state === 'done' || n.unread_done);
-  const candidates = waiting.length > 0 ? waiting : done;
+  const done = flat.filter(
+    (n) => n.state !== 'waiting_input' && (n.state === 'done' || n.unread_done),
+  );
+  const candidates = [...waiting, ...done];
   if (candidates.length === 0) return null;
 
   const currentIdx = candidates.findIndex(
@@ -692,9 +704,10 @@ export function applyStateChangedToTree(
   const patchList = (nodes: TreeNode[]): TreeNode[] =>
     nodes.map((node) => {
       const isMatch =
-        (evt.node_key && node.node_key === evt.node_key) ||
-        (evt.tmux_session_id && node.tmux_session_id === evt.tmux_session_id) ||
-        (evt.av_session_id && node.av_session_id === evt.av_session_id);
+        node.kind === 'live' &&
+        ((evt.node_key && node.node_key === evt.node_key) ||
+          (evt.tmux_session_id && node.tmux_session_id === evt.tmux_session_id) ||
+          (evt.av_session_id && node.av_session_id === evt.av_session_id));
 
       const children = node.children?.length ? patchList(node.children) : [];
       if (isMatch) {
@@ -720,6 +733,45 @@ export function applyStateChangedToTree(
       collapsed,
       unread_count: typeof evt.unread_count === 'number' ? evt.unread_count : countUnreadNodes(roots),
     },
+  };
+}
+
+function defaultClearedStateForNode(node: TreeNode): TreeNode['state'] {
+  if (node.agent_type === 'shell') return 'shell';
+  if (node.agent_type === 'agy' || node.agent_type === 'claude') return 'idle';
+  return 'other';
+}
+
+export function clearPendingOnNodeInTree(
+  tree: TreeResponse,
+  nodeKey: string,
+  tmuxSessionID: string,
+  resolvedState?: TreeNode['state'],
+): TreeResponse {
+  const clearList = (nodes: TreeNode[]): TreeNode[] =>
+    nodes.map((node) => {
+      const isMatch =
+        node.kind === 'live' &&
+        ((tmuxSessionID && node.tmux_session_id === tmuxSessionID) ||
+          (nodeKey && node.node_key === nodeKey));
+      const children = node.children?.length ? clearList(node.children) : [];
+      if (isMatch && isNodePending(node)) {
+        return {
+          ...node,
+          state: resolvedState || defaultClearedStateForNode(node),
+          state_detail: '',
+          unread_done: false,
+          children,
+        };
+      }
+      return children !== node.children ? { ...node, children } : node;
+    });
+
+  const roots = clearList(tree.roots);
+  return {
+    ...tree,
+    roots,
+    unread_count: countUnreadNodes(roots),
   };
 }
 
@@ -1543,6 +1595,12 @@ export class AppStore {
         this.selectAllScope('');
       }
     }
+    if (!this.activeWorkspace && this.projectFilter && node.project !== this.projectFilter) {
+      this.projectFilter = '';
+    }
+    if (this.typeFilter !== 'all' && !matchesNodeFilter(node, this.typeFilter, '')) {
+      this.typeFilter = 'all';
+    }
   }
 
   private isWindowForegroundFocused(): boolean {
@@ -1711,33 +1769,46 @@ export class AppStore {
     }
   }
 
-  async focusNodeByKey(targetKey: string): Promise<void> {
-    if (!targetKey) return;
+  async focusNodeByKey(targetKey: string, fallbackTmuxSessionId = ''): Promise<void> {
+    if (!targetKey && !fallbackTmuxSessionId) return;
     const found = findNodeInTree(
       this.tree.roots,
       (n) =>
-        n.node_key === targetKey ||
-        n.tmux_session_id === targetKey ||
-        n.av_session_id === targetKey,
+        (Boolean(targetKey) &&
+          (n.node_key === targetKey ||
+            n.tmux_session_id === targetKey ||
+            n.av_session_id === targetKey)) ||
+        (Boolean(fallbackTmuxSessionId) &&
+          n.kind === 'live' &&
+          n.tmux_session_id === fallbackTmuxSessionId),
     );
     if (found) {
       this.ensureNodeVisibleInCurrentScope(found);
       await this.selectNode(found);
       return;
     }
-    this.pendingFocusTarget = targetKey;
+    this.pendingFocusTarget = fallbackTmuxSessionId || targetKey;
     await this.refreshTree(true);
   }
 
   async jumpToNextUrgent(): Promise<void> {
-    // Prefer urgent node inside current workspace first, then global
+    const isCurrentSelection = (n: TreeNode): boolean =>
+      Boolean(
+        (this.selectedTmuxSessionID && n.tmux_session_id === this.selectedTmuxSessionID) ||
+          (this.selectedNodeKey && n.node_key === this.selectedNodeKey),
+      );
+
+    // Prefer jumping to another pending node inside the active workspace first;
+    // if the only pending node in the active workspace is already selected, fall through
+    // to global roots so pending sessions in other workspaces remain reachable.
     if (this.activeWorkspace) {
       const inWsTarget = pickNextUrgentNode(
         this.workspaceScopedRoots,
         this.selectedNodeKey,
         this.selectedTmuxSessionID,
       );
-      if (inWsTarget) {
+      if (inWsTarget && !isCurrentSelection(inWsTarget)) {
+        this.ensureNodeVisibleInCurrentScope(inWsTarget);
         await this.selectNode(inWsTarget);
         return;
       }
@@ -1757,7 +1828,7 @@ export class AppStore {
     try {
       const remote = await getJumpNext();
       if (remote?.node_key || remote?.tmux_session_id) {
-        await this.focusNodeByKey(remote.node_key || remote.tmux_session_id || '');
+        await this.focusNodeByKey(remote.node_key || '', remote.tmux_session_id || '');
       } else {
         this.showToast('当前没有待处理的会话');
       }
@@ -1865,7 +1936,7 @@ export class AppStore {
   private maybeNotifyWeb(evt: SseStateChangedEvent): void {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     if ((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) return;
-    if (!evt.should_notify) return;
+    if (!evt.should_notify || !evt.tmux_session_id) return;
     if (this.isWindowForegroundFocused() && this.isEventForSelectedNode(evt)) return;
 
     if (evt.state === 'waiting_input' && !this.preferences.notify_on_waiting) return;
@@ -2057,6 +2128,36 @@ export class AppStore {
       return true;
     } catch (err) {
       this.reportActionError('销毁终端失败', err);
+      return false;
+    }
+  }
+
+  async clearPendingNode(node: TreeNode): Promise<boolean> {
+    if (node.kind !== 'live' || !node.tmux_session_id) return false;
+    try {
+      const res = await clearPendingSession(node.tmux_session_id, node.node_key);
+      this.actionError = '';
+      const validStates = new Set(['working', 'waiting_input', 'done', 'idle', 'shell', 'other', 'ghost']);
+      const resolvedState =
+        typeof res?.state === 'string' && validStates.has(res.state)
+          ? (res.state as TreeNode['state'])
+          : undefined;
+      const nextTree = clearPendingOnNodeInTree(
+        this.tree,
+        node.node_key,
+        node.tmux_session_id,
+        resolvedState,
+      );
+      this.tree = {
+        ...nextTree,
+        unread_count:
+          typeof res?.unread_count === 'number' ? res.unread_count : nextTree.unread_count,
+      };
+      const label = node.title || node.tmux_session_name || node.tmux_session_id;
+      this.showToast(`已清除「${label}」的待处理状态`, 1800);
+      return true;
+    } catch (err) {
+      this.reportActionError('清除待处理状态失败', err);
       return false;
     }
   }

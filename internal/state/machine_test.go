@@ -551,3 +551,332 @@ checked1:
 		t.Fatalf("expired focus lease should emit done, got %+v", st)
 	}
 }
+
+func TestDeduplicatesLegacyRuntimeStatesAndConversationSwitch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed legacy duplicate rows directly via raw SQLite (simulating pre-fix state.db where
+	// the same live tmux session $151 accumulated multiple unread rows across conversations).
+	rawRows := []struct {
+		key, av, tmux, state string
+		unread               int
+		updated              string
+	}{
+		{"av:antigravity-cli:old-done", "antigravity-cli:old-done", "$151", "done", 1, "2026-12-12T06:31:30.262Z"},
+		{"av:antigravity-cli:old-wait", "antigravity-cli:old-wait", "$151", "waiting_input", 0, "2026-12-12T14:40:51.367Z"},
+		{"av:antigravity-cli:cur-wait", "antigravity-cli:cur-wait", "$151", "waiting_input", 0, "2026-12-12T15:02:41.198Z"},
+		{"av:antigravity-cli:dead-tmux", "antigravity-cli:dead-tmux", "$999", "waiting_input", 0, "2026-12-12T15:00:00.000Z"},
+	}
+	for _, r := range rawRows {
+		if _, err := st.DB().ExecContext(ctx,
+			`INSERT INTO runtime_states (session_key, av_session_id, tmux_session_id, agent_type, profile_id, state, detail, unread_done, updated_at)
+			 VALUES (?, ?, ?, 'agy', 'agy4', ?, '', ?, ?)`,
+			r.key, r.av, r.tmux, r.state, r.unread, r.updated,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m := NewMachine(st)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	// Sync only $151 running cur-wait ($999 is dead)
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "av:antigravity-cli:cur-wait",
+		TmuxSessionID: "$151",
+		TmuxCreatedAt: 1000,
+		AVSessionID:   "antigravity-cli:cur-wait",
+		AgentType:     "agy",
+		ProfileID:     "agy4",
+	}})
+
+	if got := m.UnreadCount(); got != 1 {
+		t.Fatalf("UnreadCount() after deduping legacy rows = %d, want 1", got)
+	}
+	jump := m.JumpNext()
+	if jump == nil || jump.NodeKey != "av:antigravity-cli:cur-wait" || jump.TmuxSessionID != "$151" {
+		t.Fatalf("JumpNext() = %+v, want cur-wait on $151", jump)
+	}
+
+	// Switching $151 to a brand-new conversation must reset stale waiting_input and clean old AV alias.
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "av:antigravity-cli:brand-new",
+		TmuxSessionID: "$151",
+		TmuxCreatedAt: 1000,
+		AVSessionID:   "antigravity-cli:brand-new",
+		AgentType:     "agy",
+		ProfileID:     "agy4",
+	}})
+	if got := m.UnreadCount(); got != 0 {
+		t.Fatalf("UnreadCount() after conversation switch = %d, want 0", got)
+	}
+	gotNew := m.GetNodeState("av:antigravity-cli:brand-new", "$151", "antigravity-cli:brand-new", "agy")
+	if gotNew.State != StateIdle || gotNew.UnreadDone {
+		t.Fatalf("new conversation inherited stale state: %+v", gotNew)
+	}
+
+	// A delayed hook from the old conversation must NOT mutate $151's new conversation.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:cur-wait",
+		EventName:   "stop",
+		ErrorText:   "stale error",
+	})
+	if got := m.UnreadCount(); got != 0 {
+		t.Fatalf("stale old-conversation hook inflated UnreadCount = %d, want 0", got)
+	}
+
+	cancel()
+	m.Wait()
+
+	// Verify SQLite runtime_states was cleaned up to only the canonical live row for $151.
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SessionKey != "av:antigravity-cli:brand-new" || rows[0].State != StateIdle {
+		t.Fatalf("expected cleaned SQLite runtime_states with only brand-new idle, got %+v", rows)
+	}
+}
+
+func TestStopBellDoesNotFalselyTriggerWaitingInputAndClearPendingWorks(t *testing.T) {
+	now := time.Unix(1700002000, 0).UTC()
+	m := NewMachine(nil)
+	m.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	_, subCh, cancel := m.Subscribe()
+	defer cancel()
+
+	ft := &fakeTmux{captures: map[string]string{"%1": "Done.\n>"}}
+	live := []LiveSessionInfo{{
+		NodeKey:       "av:antigravity-cli:s1",
+		TmuxSessionID: "$151",
+		TmuxCreatedAt: 1000,
+		AgentPaneID:   "%1",
+		AVSessionID:   "antigravity-cli:s1",
+		AgentType:     "agy",
+		ProfileID:     "agy4",
+	}}
+	m.SyncLiveSessions(live)
+
+	// 1. User focuses $151, agent runs and stops normally -> idle.
+	m.SetFocus(ctx, "web-1", "av:antigravity-cli:s1", "$151")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:s1",
+		EventName:   "pre_invocation",
+	})
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:s1",
+		EventName:   "stop",
+	})
+	if got := m.GetNodeState("av:antigravity-cli:s1", "$151", "antigravity-cli:s1", "agy"); got.State != StateIdle {
+		t.Fatalf("expected idle after focused stop, got %+v", got)
+	}
+
+	// 2. 5ms later (like agy_notify.py ring_bell()), a bare BEL arrives via PTY and tmux bellFlag -> must NOT become waiting_input!
+	now = now.Add(5 * time.Millisecond)
+	m.HandleBellOrOSC("$151", "")
+	liveBell := append([]LiveSessionInfo(nil), live...)
+	liveBell[0].BellFlag = true
+	m.PollTick(ctx, ft, liveBell)
+	if got := m.GetNodeState("av:antigravity-cli:s1", "$151", "antigravity-cli:s1", "agy"); got.State != StateIdle {
+		t.Fatalf("post-stop BEL falsely triggered waiting_input: %+v", got)
+	}
+
+	// 3. Even 10 seconds later, bare BEL on a hooked session must still NOT trigger waiting_input.
+	now = now.Add(10 * time.Second)
+	m.HandleBellOrOSC("$151", "")
+	m.PollTick(ctx, ft, liveBell)
+	if got := m.GetNodeState("av:antigravity-cli:s1", "$151", "antigravity-cli:s1", "agy"); got.State != StateIdle {
+		t.Fatalf("bare BEL on hooked idle session falsely triggered waiting_input: %+v", got)
+	}
+
+	// 4. Unhooked focused idle session: bare BEL (e.g. Backspace on empty prompt) must also NOT trigger waiting_input.
+	liveUnhooked := []LiveSessionInfo{
+		live[0],
+		{
+			NodeKey:       "tmux:$152:1000",
+			TmuxSessionID: "$152",
+			TmuxCreatedAt: 1000,
+			AgentType:     "agy",
+		},
+	}
+	m.SyncLiveSessions(liveUnhooked)
+	m.SetFocus(ctx, "web-2", "tmux:$152:1000", "$152")
+	m.HandleBellOrOSC("$152", "")
+	if got := m.GetNodeState("tmux:$152:1000", "$152", "", "agy"); got.State != StateIdle {
+		t.Fatalf("focused unhooked idle session falsely flipped to waiting_input on bare BEL: %+v", got)
+	}
+
+	// 5. Real waiting_input from ask_question hook CAN be manually dismissed via ClearPending.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:s1",
+		EventName:   "pre_tool",
+		ToolName:    "ask_question",
+		WaitingHint: true,
+		Detail:      "Proceed?",
+	})
+	if m.UnreadCount() != 1 {
+		t.Fatalf("expected UnreadCount = 1 before ClearPending, got %d", m.UnreadCount())
+	}
+
+	// Drain prior SSE events before checking ClearPending broadcast
+	for {
+		select {
+		case <-subCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+	unread, curState, cleared := m.ClearPending(ctx, "av:antigravity-cli:s1", "$151")
+	if !cleared || curState != StateIdle || unread != 0 {
+		t.Fatalf("ClearPending = (unread=%d, state=%q, cleared=%v), want (0, idle, true)", unread, curState, cleared)
+	}
+	select {
+	case evt := <-subCh:
+		p, ok := evt.Data.(StateChangedPayload)
+		if !ok || evt.Event != "state_changed" || p.State != StateIdle || p.UnreadCount != 0 || p.ShouldNotify {
+			t.Fatalf("unexpected ClearPending SSE event: %+v", evt)
+		}
+	default:
+		t.Fatal("expected SSE state_changed broadcast from ClearPending")
+	}
+}
+
+func TestNotificationParity_NotFullyIdle_Hidden_NonTmux_And_Layer3(t *testing.T) {
+	now := time.Unix(1700003000, 0).UTC()
+	m := NewMachine(nil)
+	m.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	_, subCh, cancel := m.Subscribe()
+	defer cancel()
+
+	drainPayloads := func() []StateChangedPayload {
+		var out []StateChangedPayload
+		for {
+			select {
+			case evt := <-subCh:
+				if p, ok := evt.Data.(StateChangedPayload); ok {
+					out = append(out, p)
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	ft := &fakeTmux{captures: map[string]string{"%2": "Thinking..."}}
+	live := []LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:main-1",
+			TmuxSessionID: "$10",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:main-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:hidden-1",
+			TmuxSessionID: "$11",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:hidden-1",
+			AgentType:     "agy",
+			Hidden:        true,
+		},
+		{
+			NodeKey:       "tmux:$20:100",
+			TmuxSessionID: "$20",
+			TmuxCreatedAt: 100,
+			AgentPaneID:   "%2",
+			AgentType:     "claude",
+		},
+	}
+	m.SyncLiveSessions(live)
+
+	// 1. Stop with NotFullyIdle=true (fullyIdle=false) keeps session working with zero notification.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:main-1",
+		EventName:   "pre_invocation",
+	})
+	_ = drainPayloads()
+
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:    "agy",
+		AVSessionID:  "antigravity-cli:main-1",
+		EventName:    "stop",
+		NotFullyIdle: true,
+	})
+	if st := m.GetNodeState("av:antigravity-cli:main-1", "$10", "antigravity-cli:main-1", "agy"); st.State != StateWorking || st.UnreadDone {
+		t.Fatalf("Stop(NotFullyIdle) should stay working without unread_done, got %+v", st)
+	}
+	if m.UnreadCount() != 0 {
+		t.Fatalf("Stop(NotFullyIdle) inflated UnreadCount = %d, want 0", m.UnreadCount())
+	}
+	if evts := drainPayloads(); len(evts) != 0 {
+		t.Fatalf("Stop(NotFullyIdle) emitted unexpected SSE notification: %+v", evts)
+	}
+
+	// Subsequent final Stop (fullyIdle=true) DOES transition to done with ShouldNotify=true.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:main-1",
+		EventName:   "stop",
+	})
+	if st := m.GetNodeState("av:antigravity-cli:main-1", "$10", "antigravity-cli:main-1", "agy"); st.State != StateDone || !st.UnreadDone {
+		t.Fatalf("final Stop should transition to done, got %+v", st)
+	}
+	finalEvts := drainPayloads()
+	if len(finalEvts) != 1 || !finalEvts[0].ShouldNotify || finalEvts[0].State != StateDone {
+		t.Fatalf("expected 1 should_notify=true done SSE event, got %+v", finalEvts)
+	}
+
+	// 2. Hidden/collapsed session Stop must NOT emit ShouldNotify=true.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:hidden-1",
+		EventName:   "stop",
+	})
+	for _, p := range drainPayloads() {
+		if p.ShouldNotify {
+			t.Fatalf("hidden session emitted ShouldNotify=true: %+v", p)
+		}
+	}
+
+	// 3. Non-tmux subagent / external hook Stop must NOT emit ShouldNotify=true.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:subagent-no-tmux",
+		EventName:   "stop",
+	})
+	for _, p := range drainPayloads() {
+		if p.ShouldNotify {
+			t.Fatalf("non-tmux subagent hook emitted ShouldNotify=true: %+v", p)
+		}
+	}
+
+	// 4. Layer 3 5-second output silence on unhooked claude must NOT emit ShouldNotify=true.
+	m.HandlePTYOutput("$20", []byte(strings.Repeat("x", 40)))
+	_ = drainPayloads()
+	now = now.Add(6 * time.Second)
+	m.PollTick(ctx, ft, live)
+	if st := m.GetNodeState("tmux:$20:100", "$20", "", "claude"); st.State != StateDone {
+		t.Fatalf("expected passive Layer 3 done state, got %+v", st)
+	}
+	for _, p := range drainPayloads() {
+		if p.ShouldNotify {
+			t.Fatalf("Layer 3 5s silence heuristic falsely emitted ShouldNotify=true: %+v", p)
+		}
+	}
+}

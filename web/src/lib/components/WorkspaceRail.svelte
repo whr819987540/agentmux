@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import {
     appStore,
+    countUnreadNodes,
     countWorkspaceUnread,
     filterRootsByWorkspace,
     workspaceHasWaiting,
@@ -15,6 +16,14 @@
     sidebarCollapsed?: boolean;
     onExpandSidebar: () => void;
   } = $props();
+
+  const outsideActiveWsUnread = $derived.by(() => {
+    const activeWs = appStore.activeWorkspace;
+    if (!activeWs) return appStore.tree.unread_count;
+    const total = Math.max(appStore.tree.unread_count, countUnreadNodes(appStore.tree.roots));
+    const inActive = countWorkspaceUnread(appStore.tree.roots, activeWs);
+    return Math.max(0, total - inActive);
+  });
 
   function monogram(name: string): string {
     const trimmed = name.trim();
@@ -59,8 +68,13 @@
       <span class="rail-glyph">
         <Icon name="logo" size={19} strokeWidth={1.7} />
       </span>
-      {#if !appStore.activeWorkspaceId && appStore.tree.unread_count > 0}
-        <span class="rail-dot dot-global"></span>
+      {#if outsideActiveWsUnread > 0}
+        <span
+          class="rail-dot dot-global"
+          title={appStore.activeWorkspaceId
+            ? `其他会话中有 ${outsideActiveWsUnread} 个待处理`
+            : `${outsideActiveWsUnread} 个待处理会话`}
+        ></span>
       {/if}
     </button>
 

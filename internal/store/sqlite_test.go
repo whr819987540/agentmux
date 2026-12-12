@@ -191,6 +191,39 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 		t.Fatalf("unexpected states: %+v", states)
 	}
 
+	// Upserting a new session_key for the same tmux_session_id replaces the old row cleanly.
+	err = st.UpsertRuntimeState(ctx, RuntimeState{
+		SessionKey:    "av:antigravity-cli:def",
+		AVSessionID:   "antigravity-cli:def",
+		TmuxSessionID: "$5",
+		AgentType:     "agy",
+		ProfileID:     "agy3",
+		State:         "idle",
+		Detail:        "",
+		UnreadDone:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	states, err = st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 1 || states[0].SessionKey != "av:antigravity-cli:def" || states[0].State != "idle" {
+		t.Fatalf("expected single deduped state for $5, got %+v", states)
+	}
+
+	if err := st.DeleteRuntimeStateByTmux(ctx, "$5"); err != nil {
+		t.Fatal(err)
+	}
+	states, err = st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 0 {
+		t.Fatalf("expected empty states after DeleteRuntimeStateByTmux, got %+v", states)
+	}
+
 	// Preferences defaults & partial update clamping
 	prefs, err := st.GetPreferences(ctx)
 	if err != nil {

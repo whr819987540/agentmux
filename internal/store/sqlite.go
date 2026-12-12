@@ -481,6 +481,21 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	if st.UnreadDone {
 		unreadInt = 1
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin runtime_state tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if strings.TrimSpace(st.TmuxSessionID) != "" {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM runtime_states WHERE tmux_session_id = ? AND session_key != ?`,
+			st.TmuxSessionID, st.SessionKey,
+		); err != nil {
+			return fmt.Errorf("dedupe runtime_state by tmux: %w", err)
+		}
+	}
+
 	const q = `
 INSERT INTO runtime_states (
     session_key, av_session_id, tmux_session_id, agent_type, profile_id,
@@ -498,18 +513,20 @@ ON CONFLICT(session_key) DO UPDATE SET
     detail = excluded.detail,
     unread_done = excluded.unread_done,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
-	_, err := s.db.ExecContext(ctx, q,
+	if _, err := tx.ExecContext(ctx, q,
 		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.AgentType, st.ProfileID,
 		st.State, st.Detail, unreadInt,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("upsert runtime_state: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit runtime_state: %w", err)
 	}
 	return nil
 }
 
 func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, agent_type, profile_id, state, detail, unread_done, updated_at FROM runtime_states`)
+	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, agent_type, profile_id, state, detail, unread_done, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list runtime_states: %w", err)
 	}
@@ -534,6 +551,14 @@ func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
 
 func (s *Store) DeleteRuntimeState(ctx context.Context, sessionKey string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM runtime_states WHERE session_key = ?`, sessionKey)
+	return err
+}
+
+func (s *Store) DeleteRuntimeStateByTmux(ctx context.Context, tmuxSessionID string) error {
+	if strings.TrimSpace(tmuxSessionID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM runtime_states WHERE tmux_session_id = ?`, tmuxSessionID)
 	return err
 }
 

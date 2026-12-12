@@ -1,4 +1,5 @@
 import type {
+  ClearPendingResponse,
   CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
@@ -200,6 +201,13 @@ export function collapseSession(tmuxId: string): Promise<void> {
 export function restoreSession(tmuxId: string): Promise<void> {
   return request<void>(`./api/sessions/${encodeURIComponent(tmuxId)}/restore`, {
     method: 'POST',
+  });
+}
+
+export function clearPendingSession(tmuxId: string, nodeKey = ''): Promise<ClearPendingResponse> {
+  return request<ClearPendingResponse>(`./api/sessions/${encodeURIComponent(tmuxId)}/clear-pending`, {
+    method: 'POST',
+    body: JSON.stringify(nodeKey ? { node_key: nodeKey } : {}),
   });
 }
 

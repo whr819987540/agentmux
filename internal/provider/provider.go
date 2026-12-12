@@ -36,17 +36,18 @@ type LaunchPlan struct {
 }
 
 type HookSignal struct {
-	AgentType   string
-	RawCID      string
-	AVSessionID string
-	ProfileID   string
-	EventName   string // normalized: "session_start"|"pre_invocation"|"pre_tool"|"post_tool"|"post_invocation"|"stop"
-	ToolName    string
-	WaitingHint bool // true for ask_question / AskUserQuestion / ExitPlanMode / Stop error
-	Detail      string
-	CWD         string
-	ErrorText   string
-	Canceled    bool
+	AgentType    string
+	RawCID       string
+	AVSessionID  string
+	ProfileID    string
+	EventName    string // normalized: "session_start"|"pre_invocation"|"pre_tool"|"post_tool"|"post_invocation"|"stop"
+	ToolName     string
+	WaitingHint  bool // true for ask_question / AskUserQuestion / ExitPlanMode / Stop error
+	Detail       string
+	CWD          string
+	ErrorText    string
+	Canceled     bool
+	NotFullyIdle bool // true when Stop fires while background tasks/subagents are still running (e.g. fullyIdle: false)
 }
 
 type AgentProvider interface {

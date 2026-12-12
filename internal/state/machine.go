@@ -105,7 +105,15 @@ type HeartbeatPayload struct {
 	TS string `json:"ts"`
 }
 
-const focusLeaseTTL = 90 * time.Second
+const (
+	focusLeaseTTL              = 90 * time.Second
+	postStopBellSuppressWindow = 5 * time.Second
+)
+
+type persistOp struct {
+	upsert    *store.RuntimeState
+	deleteKey string
+}
 
 type focusTarget struct {
 	nodeKey       string
@@ -132,6 +140,7 @@ type sessionRecord struct {
 	updatedAt      time.Time
 	lastOutputAt   time.Time
 	lastBellAt     time.Time
+	lastStopAt     time.Time
 	burstStart     time.Time
 	burstBytes     int
 	tmuxActivityAt int64
@@ -166,7 +175,7 @@ type Machine struct {
 
 	focusClients map[string]focusTarget
 
-	persistCh chan store.RuntimeState
+	persistCh chan persistOp
 
 	subMu       sync.RWMutex
 	nextSubID   uint64
@@ -184,7 +193,7 @@ func NewMachine(st *store.Store) *Machine {
 		avToTmux:     make(map[string]string),
 		tmuxToAV:     make(map[string]string),
 		focusClients: make(map[string]focusTarget),
-		persistCh:    make(chan store.RuntimeState, 512),
+		persistCh:    make(chan persistOp, 512),
 		subscribers:  make(map[uint64]chan SSEEvent),
 	}
 	if st != nil {
@@ -213,6 +222,15 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		ti, errI := time.Parse(time.RFC3339Nano, rows[i].UpdatedAt)
+		tj, errJ := time.Parse(time.RFC3339Nano, rows[j].UpdatedAt)
+		if errI == nil && errJ == nil && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return rows[i].UpdatedAt < rows[j].UpdatedAt
+	})
+
 	for _, row := range rows {
 		ts, err := time.Parse(time.RFC3339Nano, row.UpdatedAt)
 		if err != nil {
@@ -230,17 +248,84 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 			updatedAt:     ts,
 			lastOutputAt:  ts,
 		}
+		if rec.tmuxSessionID == "" {
+			// Legacy unmatched external hook row without a tmux session: discard and clean up.
+			m.enqueueDeleteLocked(rec.nodeKey)
+			continue
+		}
+		if prev, exists := m.byTmux[rec.tmuxSessionID]; exists && prev != rec {
+			m.cleanupRecordAliasesLocked(prev)
+			m.removeRecordLocked(prev)
+			m.enqueueDeleteLocked(prev.nodeKey)
+		}
+		m.byTmux[rec.tmuxSessionID] = rec
 		m.records = append(m.records, rec)
-		if rec.tmuxSessionID != "" {
-			m.byTmux[rec.tmuxSessionID] = rec
-		}
-		if rec.avSessionID != "" {
+
+		isTmuxKey := strings.HasPrefix(rec.nodeKey, "tmux:")
+		if rec.avSessionID != "" && (!isTmuxKey || m.byAV[rec.avSessionID] == nil) {
 			m.byAV[rec.avSessionID] = rec
+			if rec.tmuxSessionID != "" {
+				m.avToTmux[rec.avSessionID] = rec.tmuxSessionID
+				m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
+			}
 		}
-		if rec.tmuxSessionID != "" && rec.avSessionID != "" {
-			m.avToTmux[rec.avSessionID] = rec.tmuxSessionID
-			m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
+	}
+}
+
+func (m *Machine) cleanupRecordAliasesLocked(rec *sessionRecord) {
+	if rec == nil {
+		return
+	}
+	if rec.tmuxSessionID != "" {
+		if m.byTmux[rec.tmuxSessionID] == rec {
+			delete(m.byTmux, rec.tmuxSessionID)
 		}
+		if rec.avSessionID != "" && m.tmuxToAV[rec.tmuxSessionID] == rec.avSessionID {
+			delete(m.tmuxToAV, rec.tmuxSessionID)
+		}
+	}
+	if rec.avSessionID != "" {
+		if m.byAV[rec.avSessionID] == rec {
+			delete(m.byAV, rec.avSessionID)
+		}
+		if rec.tmuxSessionID != "" && m.avToTmux[rec.avSessionID] == rec.tmuxSessionID {
+			delete(m.avToTmux, rec.avSessionID)
+		}
+	}
+}
+
+func (m *Machine) enqueuePersistLocked(row store.RuntimeState) {
+	if m.store == nil || row.SessionKey == "" {
+		return
+	}
+	cp := row
+	select {
+	case m.persistCh <- persistOp{upsert: &cp}:
+	default:
+		// Drop if channel saturated so hook handler stays <50ms
+	}
+}
+
+func (m *Machine) enqueueDeleteLocked(sessionKey string) {
+	if m.store == nil || strings.TrimSpace(sessionKey) == "" {
+		return
+	}
+	select {
+	case m.persistCh <- persistOp{deleteKey: sessionKey}:
+	default:
+	}
+}
+
+func (m *Machine) execPersistOp(ctx context.Context, op persistOp) {
+	if m.store == nil {
+		return
+	}
+	saveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if op.upsert != nil {
+		_ = m.store.UpsertRuntimeState(saveCtx, *op.upsert)
+	} else if op.deleteKey != "" {
+		_ = m.store.DeleteRuntimeState(saveCtx, op.deleteKey)
 	}
 }
 
@@ -269,22 +354,14 @@ func (m *Machine) persistLoop(ctx context.Context) {
 			// Drain remaining queued states before exit
 			for {
 				select {
-				case item := <-m.persistCh:
-					if m.store != nil {
-						saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-						_ = m.store.UpsertRuntimeState(saveCtx, item)
-						cancel()
-					}
+				case op := <-m.persistCh:
+					m.execPersistOp(context.Background(), op)
 				default:
 					return
 				}
 			}
-		case item := <-m.persistCh:
-			if m.store != nil {
-				saveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				_ = m.store.UpsertRuntimeState(saveCtx, item)
-				cancel()
-			}
+		case op := <-m.persistCh:
+			m.execPersistOp(ctx, op)
 		}
 	}
 }
@@ -357,26 +434,22 @@ func (m *Machine) syncLiveSessions(sessions []LiveSessionInfo) bool {
 		}
 	}
 
-	// Prune records whose tmux session disappeared, plus stale unmatched external hooks
+	// Prune records whose tmux session disappeared, orphaned non-canonical duplicates
+	// sharing a live tmuxSessionID, plus stale unmatched external hooks.
 	now := m.now()
 	kept := m.records[:0]
 	for _, rec := range m.records {
 		if rec.tmuxSessionID != "" {
-			if _, alive := liveTmux[rec.tmuxSessionID]; !alive {
-				delete(m.byTmux, rec.tmuxSessionID)
-				delete(m.tmuxToAV, rec.tmuxSessionID)
-				if rec.avSessionID != "" && m.avToTmux[rec.avSessionID] == rec.tmuxSessionID {
-					delete(m.avToTmux, rec.avSessionID)
-				}
-				if rec.avSessionID != "" && m.byAV[rec.avSessionID] == rec {
-					delete(m.byAV, rec.avSessionID)
-				}
+			_, alive := liveTmux[rec.tmuxSessionID]
+			isCanonical := m.byTmux[rec.tmuxSessionID] == rec
+			if !alive || !isCanonical {
+				m.cleanupRecordAliasesLocked(rec)
+				m.enqueueDeleteLocked(rec.nodeKey)
 				continue
 			}
 		} else if now.Sub(rec.updatedAt) > 30*time.Second {
-			if rec.avSessionID != "" && m.byAV[rec.avSessionID] == rec {
-				delete(m.byAV, rec.avSessionID)
-			}
+			m.cleanupRecordAliasesLocked(rec)
+			m.enqueueDeleteLocked(rec.nodeKey)
 			continue
 		}
 		kept = append(kept, rec)
@@ -455,17 +528,33 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[stri
 	isExplicitDuplicate := info.AVSessionID != "" && strings.HasPrefix(info.NodeKey, "tmux:") && avOwnedByOtherLiveTmux
 
 	var rec *sessionRecord
+	shouldPersist := false
 	switch {
 	case recTmux != nil && recAV != nil && recTmux != recAV:
 		if !avOwnedByOtherLiveTmux && !isExplicitDuplicate {
-			// Merge hook-created (or stale) AV record with tmux-created record
-			if recAV.updatedAt.After(recTmux.updatedAt) || StatePriority(recAV.state) > StatePriority(recTmux.state) {
+			if recTmux.avSessionID != "" && recTmux.avSessionID != info.AVSessionID {
+				// Existing tmux session switched from a previous conversation to info.AVSessionID;
+				// adopt recAV's state rather than carrying over the old conversation's state.
 				recTmux.state = recAV.state
 				recTmux.detail = recAV.detail
 				recTmux.unreadDone = recAV.unreadDone
 				recTmux.updatedAt = recAV.updatedAt
+				recTmux.hasHooks = recAV.hasHooks
+				recTmux.lastStopAt = recAV.lastStopAt
+			} else {
+				// Merge hook-created (or stale) AV record with tmux-created record for the same session.
+				if recAV.updatedAt.After(recTmux.updatedAt) || StatePriority(recAV.state) > StatePriority(recTmux.state) {
+					recTmux.state = recAV.state
+					recTmux.detail = recAV.detail
+					recTmux.unreadDone = recAV.unreadDone
+					recTmux.updatedAt = recAV.updatedAt
+				}
+				recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
+				if recAV.lastStopAt.After(recTmux.lastStopAt) {
+					recTmux.lastStopAt = recAV.lastStopAt
+				}
 			}
-			recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
+			shouldPersist = true
 			m.removeRecordLocked(recAV)
 		}
 		rec = recTmux
@@ -473,8 +562,12 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[stri
 		rec = recTmux
 	case recAV != nil && !avOwnedByOtherLiveTmux && !isExplicitDuplicate:
 		if recAV.tmuxSessionID != "" && recAV.tmuxSessionID != info.TmuxSessionID {
-			delete(m.byTmux, recAV.tmuxSessionID)
-			delete(m.tmuxToAV, recAV.tmuxSessionID)
+			if m.byTmux[recAV.tmuxSessionID] == recAV {
+				delete(m.byTmux, recAV.tmuxSessionID)
+			}
+			if m.tmuxToAV[recAV.tmuxSessionID] == recAV.avSessionID {
+				delete(m.tmuxToAV, recAV.tmuxSessionID)
+			}
 		}
 		rec = recAV
 	default:
@@ -488,17 +581,55 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[stri
 		m.records = append(m.records, rec)
 	}
 
+	oldAV := rec.avSessionID
+	oldNodeKey := rec.nodeKey
+	oldAgentType := rec.agentType
+
 	// If tmux session was recycled (same $id? rare, or created_at changed), reset stale state
 	if rec.tmuxCreatedAt != 0 && info.TmuxCreatedAt != 0 && rec.tmuxCreatedAt != info.TmuxCreatedAt {
 		rec.state = defaultStateForAgent(info.AgentType)
 		rec.detail = ""
 		rec.unreadDone = false
 		rec.hasHooks = false
+		rec.lastStopAt = time.Time{}
+		shouldPersist = true
+	}
+
+	// If an active tmux session switched to a different conversation (without a fresh hook record)
+	// or closed its agent conversation (e.g. returned to shell / started /new), reset stale state.
+	if recTmux != nil && recAV == nil {
+		if oldAV != "" && oldAV != info.AVSessionID {
+			rec.state = defaultStateForAgent(info.AgentType)
+			rec.detail = ""
+			rec.unreadDone = false
+			rec.hasHooks = false
+			rec.lastStopAt = time.Time{}
+			shouldPersist = true
+		} else if info.AgentType == "shell" && (oldAgentType == "agy" || oldAgentType == "claude") {
+			rec.state = StateShell
+			rec.detail = ""
+			rec.unreadDone = false
+			rec.hasHooks = false
+			rec.lastStopAt = time.Time{}
+			shouldPersist = true
+		}
 	}
 
 	// If agent upgraded from shell/other to agy/claude and state was shell/other, normalize to idle
 	if (info.AgentType == "agy" || info.AgentType == "claude") && (rec.state == StateShell || rec.state == StateOther) {
 		rec.state = StateIdle
+	}
+
+	if oldAV != "" && oldAV != info.AVSessionID {
+		if m.byAV[oldAV] == rec {
+			delete(m.byAV, oldAV)
+		}
+		if m.avToTmux[oldAV] == rec.tmuxSessionID || m.avToTmux[oldAV] == info.TmuxSessionID {
+			delete(m.avToTmux, oldAV)
+		}
+		if rec.tmuxSessionID != "" && m.tmuxToAV[rec.tmuxSessionID] == oldAV {
+			delete(m.tmuxToAV, rec.tmuxSessionID)
+		}
 	}
 
 	if info.NodeKey != "" {
@@ -526,6 +657,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[stri
 				m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
 			}
 		}
+	} else if oldAV != "" {
+		rec.avSessionID = ""
 	}
 	if info.AgentType != "" {
 		rec.agentType = info.AgentType
@@ -545,6 +678,26 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveTmux map[stri
 		rec.agentPaneID = info.AgentPaneID
 	}
 	rec.hidden = info.Hidden
+
+	if oldNodeKey != "" && oldNodeKey != rec.nodeKey {
+		m.enqueueDeleteLocked(oldNodeKey)
+	}
+	if shouldPersist && rec.nodeKey != "" && rec.tmuxSessionID != "" {
+		agentType := rec.agentType
+		if agentType == "" {
+			agentType = "other"
+		}
+		m.enqueuePersistLocked(store.RuntimeState{
+			SessionKey:    rec.nodeKey,
+			AVSessionID:   rec.avSessionID,
+			TmuxSessionID: rec.tmuxSessionID,
+			AgentType:     agentType,
+			ProfileID:     rec.profileID,
+			State:         rec.state,
+			Detail:        rec.detail,
+			UnreadDone:    rec.unreadDone,
+		})
+	}
 	return rec
 }
 
@@ -640,13 +793,27 @@ func (r *sessionRecord) toSessionState() SessionState {
 	}
 }
 
+func (m *Machine) isCanonicalLiveLocked(rec *sessionRecord) bool {
+	if rec == nil || rec.hidden || rec.tmuxSessionID == "" {
+		return false
+	}
+	return m.byTmux[rec.tmuxSessionID] == rec
+}
+
+func isPendingRecord(rec *sessionRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.state == StateWaitingInput || rec.state == StateDone || rec.unreadDone
+}
+
 func (m *Machine) SnapshotStates() map[string]SessionState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	out := make(map[string]SessionState, len(m.records))
 	for _, rec := range m.records {
-		if rec.hidden || rec.tmuxSessionID == "" {
+		if !m.isCanonicalLiveLocked(rec) {
 			continue
 		}
 		key := rec.nodeKey
@@ -671,10 +838,10 @@ func (m *Machine) UnreadCount() int {
 func (m *Machine) unreadCountLocked() int {
 	count := 0
 	for _, rec := range m.records {
-		if rec.hidden || rec.tmuxSessionID == "" {
+		if !m.isCanonicalLiveLocked(rec) {
 			continue
 		}
-		if rec.state == StateWaitingInput || rec.unreadDone {
+		if isPendingRecord(rec) {
 			count++
 		}
 	}
@@ -769,10 +936,12 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	case "stop":
 		switch {
 		case sig.Canceled:
+			rec.lastStopAt = m.now()
 			newState = StateIdle
 			newDetail = ""
 			newUnread = false
 		case sig.ErrorText != "" || sig.WaitingHint:
+			rec.lastStopAt = m.now()
 			newState = StateWaitingInput
 			if sig.ErrorText != "" {
 				newDetail = sig.ErrorText
@@ -780,11 +949,19 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 				newDetail = sig.Detail
 			}
 			newUnread = false
+		case sig.NotFullyIdle:
+			// Turn ended while background tasks/subagents are still active (e.g. fullyIdle=false):
+			// session is NOT finished yet, so keep working and suppress completion notification.
+			newState = StateWorking
+			newDetail = ""
+			newUnread = false
 		case m.isFocusedLocked(rec):
+			rec.lastStopAt = m.now()
 			newState = StateIdle
 			newDetail = ""
 			newUnread = false
 		default:
+			rec.lastStopAt = m.now()
 			newState = StateDone
 			newDetail = ""
 			newUnread = true
@@ -792,7 +969,7 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	}
 
 	if newState != "" {
-		evt = m.applyTransitionLocked(rec, newState, newDetail, newUnread)
+		evt = m.applyTransitionLocked(rec, newState, newDetail, newUnread, true)
 	}
 	m.mu.Unlock()
 
@@ -803,21 +980,36 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 }
 
 // HandleBellOrOSC processes Layer 2 bell/OSC signals from PTY stream or tmux window_bell_flag.
+// Bare BEL (\x07, detail=="") is suppressed when Layer 1 hooks are active on the session,
+// shortly after a Stop hook, or while the user is actively focused on an idle terminal.
 func (m *Machine) HandleBellOrOSC(tmuxID, detail string) {
 	if tmuxID == "" {
 		return
 	}
+	trimmedDetail := strings.TrimSpace(detail)
+	isOSC := trimmedDetail != ""
+
 	var evt *SSEEvent
 	m.mu.Lock()
 	rec := m.resolveRecordLocked("", tmuxID, "")
 	if rec != nil {
 		now := m.now()
-		if now.Sub(rec.lastBellAt) >= 2*time.Second {
-			eligible := rec.state == StateWorking ||
-				(rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude"))
+		if now.Sub(rec.lastBellAt) >= 2*time.Second &&
+			(rec.lastStopAt.IsZero() || now.Sub(rec.lastStopAt) >= postStopBellSuppressWindow) {
+			eligible := false
+			if rec.hasHooks {
+				// Layer 1 hooks already classify ask_question/errors/stop accurately; ignore bare BEL
+				// (such as completion-notifier ring_bell()) and only allow explicit OSC while working.
+				eligible = isOSC && rec.state == StateWorking
+			} else if rec.state == StateWorking {
+				eligible = true
+			} else if rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude") {
+				// Never turn an idle terminal the user is actively focused on into waiting_input.
+				eligible = !m.isFocusedLocked(rec)
+			}
 			if eligible {
 				rec.lastBellAt = now
-				evt = m.applyTransitionLocked(rec, StateWaitingInput, strings.TrimSpace(detail), false)
+				evt = m.applyTransitionLocked(rec, StateWaitingInput, trimmedDetail, false, true)
 			}
 		}
 	}
@@ -850,7 +1042,7 @@ func (m *Machine) HandlePTYOutput(tmuxID string, chunk []byte) {
 			}
 			if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") &&
 				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) && rec.burstBytes > 32 {
-				evt = m.applyTransitionLocked(rec, StateWorking, "", false)
+				evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
 			}
 		}
 	}
@@ -873,9 +1065,9 @@ func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
 		rec.lastOutputAt = m.now()
 		switch rec.state {
 		case StateWaitingInput:
-			evt = m.applyTransitionLocked(rec, StateWorking, "", false)
+			evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
 		case StateDone:
-			evt = m.applyTransitionLocked(rec, StateIdle, "", false)
+			evt = m.applyTransitionLocked(rec, StateIdle, "", false, false)
 		}
 	}
 	m.mu.Unlock()
@@ -926,8 +1118,12 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 	m.focusClients[clientID] = target
 
 	if rec != nil {
-		if rec.state == StateDone {
-			evt = m.applyTransitionLocked(rec, StateIdle, "", false)
+		if rec.state == StateDone || rec.unreadDone {
+			nextState := rec.state
+			if nextState == StateDone {
+				nextState = StateIdle
+			}
+			evt = m.applyTransitionLocked(rec, nextState, "", false, false)
 		}
 		currentState = rec.state
 	}
@@ -938,6 +1134,32 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 		m.Broadcast(*evt)
 	}
 	return unreadCount, currentState
+}
+
+// ClearPending manually dismisses waiting_input / done / unread_done on a session,
+// resetting it back to its default idle/shell/other state and broadcasting the change.
+func (m *Machine) ClearPending(_ context.Context, nodeKey, tmuxID string) (unreadCount int, currentState string, cleared bool) {
+	nodeKey = strings.TrimSpace(nodeKey)
+	tmuxID = strings.TrimSpace(tmuxID)
+
+	var evt *SSEEvent
+	m.mu.Lock()
+	rec := m.resolveRecordLocked(nodeKey, tmuxID, "")
+	if rec != nil {
+		if isPendingRecord(rec) {
+			nextState := defaultStateForAgent(rec.agentType)
+			evt = m.applyTransitionLocked(rec, nextState, "", false, false)
+			cleared = true
+		}
+		currentState = rec.state
+	}
+	unreadCount = m.unreadCountLocked()
+	m.mu.Unlock()
+
+	if evt != nil {
+		m.Broadcast(*evt)
+	}
+	return unreadCount, currentState, cleared
 }
 
 func (m *Machine) ClearFocus(clientID string) {
@@ -957,7 +1179,7 @@ func (m *Machine) JumpNext() *JumpTarget {
 	var best *sessionRecord
 	bestPri := 0
 	for _, rec := range m.records {
-		if rec.hidden || rec.tmuxSessionID == "" {
+		if !m.isCanonicalLiveLocked(rec) {
 			continue
 		}
 		pri := 0
@@ -1061,13 +1283,24 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 			rec.lastOutputAt = now
 		}
 
-		// Layer 2: tmux window_bell_flag
-		if res.req.bellFlag && now.Sub(rec.lastBellAt) >= 2*time.Second {
-			eligible := rec.state == StateWorking ||
-				(rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude"))
+		// Layer 2: tmux window_bell_flag (skipped when Layer 1 hooks are active or right after Stop)
+		if res.req.bellFlag &&
+			!rec.hasHooks &&
+			now.Sub(rec.lastBellAt) >= 2*time.Second &&
+			(rec.lastStopAt.IsZero() || now.Sub(rec.lastStopAt) >= postStopBellSuppressWindow) {
+			eligible := false
+			bellDetail := lastNonEmptyLine(res.captureText)
+			if rec.state == StateWorking {
+				eligible = true
+			} else if rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude") && !m.isFocusedLocked(rec) {
+				if matchLine := matchApprovalPrompt(res.captureText); matchLine != "" {
+					eligible = true
+					bellDetail = matchLine
+				}
+			}
 			if eligible {
 				rec.lastBellAt = now
-				if evt := m.applyTransitionLocked(rec, StateWaitingInput, lastNonEmptyLine(res.captureText), false); evt != nil {
+				if evt := m.applyTransitionLocked(rec, StateWaitingInput, bellDetail, false, true); evt != nil {
 					events = append(events, *evt)
 				}
 				continue
@@ -1077,28 +1310,30 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 		// Layer 2: >=8s output silence + approval prompt regex while working
 		if rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= 8*time.Second {
 			if matchLine := matchApprovalPrompt(res.captureText); matchLine != "" {
-				if evt := m.applyTransitionLocked(rec, StateWaitingInput, matchLine, false); evt != nil {
+				if evt := m.applyTransitionLocked(rec, StateWaitingInput, matchLine, false, true); evt != nil {
 					events = append(events, *evt)
 				}
 				continue
 			}
 		}
 
-		// Layer 3: non-hooked claude/other activity fallback
+		// Layer 3: non-hooked claude/other activity fallback (passive visual state only;
+		// never triggers toast/taskbar-flash notifications because a 5s stdout pause does not
+		// prove a turn has actually completed).
 		if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") {
 			if activityChanged && captureChanged && (rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
-				if evt := m.applyTransitionLocked(rec, StateWorking, "", false); evt != nil {
+				if evt := m.applyTransitionLocked(rec, StateWorking, "", false, false); evt != nil {
 					events = append(events, *evt)
 				}
 				continue
 			}
 			if rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= 5*time.Second {
 				if m.isFocusedLocked(rec) {
-					if evt := m.applyTransitionLocked(rec, StateIdle, "", false); evt != nil {
+					if evt := m.applyTransitionLocked(rec, StateIdle, "", false, false); evt != nil {
 						events = append(events, *evt)
 					}
 				} else {
-					if evt := m.applyTransitionLocked(rec, StateDone, "", true); evt != nil {
+					if evt := m.applyTransitionLocked(rec, StateDone, "", true, false); evt != nil {
 						events = append(events, *evt)
 					}
 				}
@@ -1112,7 +1347,7 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 	}
 }
 
-func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail string, newUnread bool) *SSEEvent {
+func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail string, newUnread, allowNotify bool) *SSEEvent {
 	now := m.now()
 	changed := rec.state != newState || rec.detail != newDetail || rec.unreadDone != newUnread
 	rec.state = newState
@@ -1134,7 +1369,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 		key = "av:" + rec.avSessionID
 	}
 
-	if m.store != nil && key != "" {
+	if m.store != nil && key != "" && rec.tmuxSessionID != "" {
 		row := store.RuntimeState{
 			SessionKey:    key,
 			AVSessionID:   rec.avSessionID,
@@ -1148,14 +1383,10 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 		if row.AgentType == "" {
 			row.AgentType = "other"
 		}
-		select {
-		case m.persistCh <- row:
-		default:
-			// Drop oldest or skip if channel saturated so hook handler stays <50ms
-		}
+		m.enqueuePersistLocked(row)
 	}
 
-	shouldNotify := newState == StateWaitingInput || newState == StateDone
+	shouldNotify := allowNotify && (newState == StateWaitingInput || newState == StateDone) && m.isCanonicalLiveLocked(rec)
 	return &SSEEvent{
 		Event: "state_changed",
 		Data: StateChangedPayload{
