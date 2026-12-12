@@ -27,7 +27,17 @@
       node.node_key === appStore.selectedNodeKey,
   );
 
+  const INDENT_STEP_PX = 14;
+  const LEAF_BASE_PADDING_PX = 6;
+  const BRANCH_BASE_PADDING_PX = 3;
+  const CHEVRON_CENTER_OFFSET_PX = 9;
+
   const hasChildren = $derived((node.children?.length ?? 0) > 0);
+  const rowPaddingLeftPx = $derived(
+    (hasChildren ? BRANCH_BASE_PADDING_PX : LEAF_BASE_PADDING_PX) + depth * INDENT_STEP_PX,
+  );
+  const elbowLeftPx = $derived(CHEVRON_CENTER_OFFSET_PX + (depth - 1) * INDENT_STEP_PX);
+  const guideX = $derived(CHEVRON_CENTER_OFFSET_PX + depth * INDENT_STEP_PX);
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
 
@@ -92,7 +102,7 @@
     class:ghost={node.kind === 'ghost'}
     class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
     class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
-    style="--depth: {depth}; padding-left: {6 + depth * 16}px"
+    style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
     onclick={handleSelect}
     oncontextmenu={handleContextMenu}
     role="treeitem"
@@ -106,22 +116,22 @@
     }}
   >
     {#if depth > 0}
-      <span class="elbow-tick" style="left: {depth * 16 - 5}px" aria-hidden="true"></span>
+      <span class="elbow-tick" style="left: {elbowLeftPx}px" aria-hidden="true"></span>
     {/if}
 
-    <button
-      type="button"
-      class="chevron-btn"
-      class:invisible={!hasChildren}
-      onclick={(e) => {
-        e.stopPropagation();
-        expanded = !expanded;
-      }}
-      aria-label={expanded ? '折叠子节点' : '展开子节点'}
-      tabindex={hasChildren ? 0 : -1}
-    >
-      <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} strokeWidth={2} />
-    </button>
+    {#if hasChildren}
+      <button
+        type="button"
+        class="chevron-btn"
+        onclick={(e) => {
+          e.stopPropagation();
+          expanded = !expanded;
+        }}
+        aria-label={expanded ? '折叠子节点' : '展开子节点'}
+      >
+        <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={11} strokeWidth={2.2} />
+      </button>
+    {/if}
 
     {#if node.kind === 'live'}
       <span
@@ -338,7 +348,7 @@
     <div
       class="tree-children"
       role="group"
-      style="--guide-x: {12 + depth * 16}px"
+      style="--guide-x: {guideX}px"
     >
       {#each node.children as child (child.node_key)}
         <TreeNodeItem
@@ -383,9 +393,9 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-height: 31px;
-    padding: 4px 7px 4px 6px;
+    padding: 4px 6px 4px 6px;
     border-radius: 6px;
     margin: 1px 0;
     cursor: pointer;
@@ -398,7 +408,7 @@
   .elbow-tick {
     position: absolute;
     top: 50%;
-    width: 7px;
+    width: 8px;
     height: 1px;
     background: var(--tree-guide);
     pointer-events: none;
@@ -440,8 +450,9 @@
   }
 
   .chevron-btn {
-    width: 14px;
+    width: 12px;
     height: 16px;
+    margin-right: -2px;
     padding: 0;
     border: none;
     background: transparent;
@@ -456,10 +467,6 @@
 
   .chevron-btn:hover {
     color: var(--ink-primary);
-  }
-
-  .chevron-btn.invisible {
-    visibility: hidden;
   }
 
   .state-dot {
