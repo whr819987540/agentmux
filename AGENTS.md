@@ -95,8 +95,15 @@ Only fast-forward local `main` (`git merge --ff-only origin/main`) when the prim
   - Linux server archives (`agentmux_<version>_linux_amd64.tar.gz`, `agentmux_<version>_linux_arm64.tar.gz`, with freshly built embedded Web UI + `deploy/` configs)
   - Windows Tauri desktop portable executable (`AgentMux_<version>_x64_portable.exe`) + NSIS & MSI installers
   - `SHA256SUMS.txt`
-- Create and push a release tag (only when explicitly requested by the user):
-  ```bash
-  ./scripts/wt.sh tag v0.1.0
-  ```
-  (Verifies `origin/main` CI is green, creates an annotated tag on `origin/main`, and pushes the tag to trigger `Release`.)
+- **Mandatory Auto-Release Rule When User Specifies a Version**:
+  - **Whenever the user provides a version number in their request (e.g. `v0.1.4` or `0.1.4`)**, you MUST:
+    1. Bump the version across all version files (`internal/version/version.go`, `web/package.json`, `web/package-lock.json`, `web/src/lib/components/SettingsModal.svelte`, `desktop/crates/agentmux-core/Cargo.toml`, `desktop/src-tauri/Cargo.toml`, `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/ui/settings.html`, `desktop/src-tauri/ui/update.html`, and `desktop/Cargo.lock`).
+    2. Complete the standard PR + CI + squash-merge workflow into `main`.
+    3. Wait for `origin/main` CI (`ci.yml`) to pass, then create and push the `v<version>` tag immediately to trigger the GitHub `Release` build:
+       ```bash
+       ./scripts/wt.sh tag v0.1.4
+       ```
+  - Only skip pushing a release tag when the user did **not** specify a version number and did not request a release.
+- **SemVer Guard & `Latest` Enforcement**:
+  - `.github/workflows/release.yml` (backed by `scripts/release_version.py`) only runs build/publish jobs when the pushed tag is the **highest SemVer tag** on `origin`; older tags are skipped cleanly.
+  - GitHub's `Latest` release pointer is enforced strictly by **highest stable SemVer** (never by publish timestamp).
