@@ -15,6 +15,7 @@
     decideCtrlC,
     extractPastePayload,
     formatUploadedPathForTerminal,
+    handleTerminalFontZoomShortcut,
     handleTerminalJumpShortcut,
     isCtrlV,
     isShiftEnter,
@@ -311,6 +312,14 @@
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (handleTerminalJumpShortcut(ev, () => void appStore.jumpToNextUrgent())) {
+        return false;
+      }
+
+      if (
+        handleTerminalFontZoomShortcut(ev, (delta) => {
+          appStore.adjustFontSize(delta, true);
+        })
+      ) {
         return false;
       }
 

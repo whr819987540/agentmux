@@ -15,7 +15,10 @@
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
-  import { handleGlobalJumpShortcut } from './lib/utils/terminalKeys';
+  import {
+    handleGlobalFontZoomShortcut,
+    handleGlobalJumpShortcut,
+  } from './lib/utils/terminalKeys';
 
   let sidebarWidth = $state(320);
   let sidebarCollapsed = $state(false);
@@ -24,6 +27,9 @@
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
     handleGlobalJumpShortcut(ev, () => void appStore.jumpToNextUrgent());
+    handleGlobalFontZoomShortcut(ev, (delta) => {
+      appStore.adjustFontSize(delta, true);
+    });
     if (ev.key === 'Escape' && killConfirmNode) {
       killConfirmNode = null;
     }
@@ -185,6 +191,8 @@
             </div>
             <div class="shortcut-row">
               <span>按 <kbd>Alt+N</kbd> 或 <kbd>Ctrl+Shift+U</kbd> 跳转至下一个待处理会话</span>
+              <span class="shortcut-sep">·</span>
+              <span><kbd>Ctrl++</kbd> / <kbd>Ctrl+-</kbd> 缩放字号</span>
             </div>
           </div>
         </div>
@@ -452,6 +460,15 @@
     margin-top: 14px;
     font-size: 12px;
     color: var(--ink-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .shortcut-sep {
+    opacity: 0.55;
   }
 
   .shortcut-row kbd {

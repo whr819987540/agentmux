@@ -6,6 +6,7 @@ export interface KeyLikeEvent {
   shiftKey: boolean;
   altKey: boolean;
   metaKey: boolean;
+  isComposing?: boolean;
 }
 
 export const CSI_U_SHIFT_ENTER = '\x1b[13;2u';
@@ -96,6 +97,88 @@ export function handleGlobalJumpShortcut(
   handledJumpEvents.add(ev);
   ev.preventDefault();
   onJump();
+  return true;
+}
+
+export type FontZoomDelta = -1 | 0 | 1;
+
+/**
+ * Detects Ctrl+ / Ctrl- terminal font zoom shortcuts.
+ *
+ * - Zoom in (+1): Ctrl+=, Ctrl+Shift+= (Ctrl++), Ctrl+NumpadAdd, or unshifted Ctrl++
+ *   (plus IME fallback when key is 'Process'/'Unidentified' on code 'Equal' while not composing).
+ * - Zoom out (-1): Ctrl+- or Ctrl+NumpadSubtract without Shift
+ *   (preserving Ctrl+Shift+- / Ctrl+_ for terminal readline Undo).
+ */
+export function getFontZoomDelta(ev: KeyLikeEvent): FontZoomDelta {
+  if (!ev.ctrlKey || ev.altKey || ev.metaKey) return 0;
+  if (ev.isComposing) return 0;
+
+  const key = ev.key;
+  const code = ev.code ?? '';
+
+  if (
+    key === '+' ||
+    key === '=' ||
+    code === 'NumpadAdd' ||
+    ((key === 'Process' || key === 'Unidentified') && code === 'Equal')
+  ) {
+    return 1;
+  }
+
+  if (
+    !ev.shiftKey &&
+    (key === '-' ||
+      code === 'NumpadSubtract' ||
+      ((key === 'Process' || key === 'Unidentified') && code === 'Minus'))
+  ) {
+    return -1;
+  }
+
+  return 0;
+}
+
+export const handledFontZoomEvents = new WeakSet<object>();
+
+/**
+ * Handles Ctrl+ / Ctrl- inside TerminalPane's custom key event handler:
+ * prevents browser zoom, stops propagation, deduplicates via WeakSet,
+ * and returns true on keydown/keypress/keyup so xterm suppresses the key.
+ */
+export function handleTerminalFontZoomShortcut(
+  ev: JumpEventLike,
+  onZoom: (delta: -1 | 1) => void,
+): boolean {
+  const delta = getFontZoomDelta(ev);
+  if (delta === 0) return false;
+  if (ev.type === 'keydown') {
+    if (!handledFontZoomEvents.has(ev)) {
+      handledFontZoomEvents.add(ev);
+      onZoom(delta);
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  return true;
+}
+
+/**
+ * Handles Ctrl+ / Ctrl- at window level, deduplicating via handledFontZoomEvents
+ * while always preventing default browser page zoom.
+ */
+export function handleGlobalFontZoomShortcut(
+  ev: Pick<
+    KeyboardEvent,
+    'key' | 'code' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey' | 'isComposing' | 'preventDefault'
+  >,
+  onZoom: (delta: -1 | 1) => void,
+): boolean {
+  const delta = getFontZoomDelta(ev);
+  if (delta === 0) return false;
+  ev.preventDefault();
+  if (handledFontZoomEvents.has(ev)) return false;
+  handledFontZoomEvents.add(ev);
+  onZoom(delta);
   return true;
 }
 

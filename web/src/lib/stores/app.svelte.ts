@@ -59,6 +59,16 @@ export const WORKSPACE_COLORS = [
   '#38bdf8',
 ];
 
+export const MIN_FONT_SIZE = 10;
+export const MAX_FONT_SIZE = 24;
+export const DEFAULT_FONT_SIZE = 14;
+const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
+
+export function clampFontSize(size: number): number {
+  if (!Number.isFinite(size)) return DEFAULT_FONT_SIZE;
+  return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(size)));
+}
+
 export const DEFAULT_PREFERENCES: Preferences = {
   launch_mode: 'direct',
   profile_strategy: 'inherit',
@@ -67,7 +77,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   context_prompt_template: '前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：',
   theme: 'dark',
   terminal_theme: 'almond',
-  font_size: 14,
+  font_size: DEFAULT_FONT_SIZE,
   notify_on_waiting: true,
   notify_on_done: true,
   detach_other_clients: false,
@@ -627,6 +637,7 @@ export class AppStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
+  private fontSizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
   private activeTreeRefreshes = 0;
@@ -1473,6 +1484,10 @@ export class AppStore {
   }
 
   async savePreferences(partial: Partial<Preferences>): Promise<void> {
+    if (this.fontSizeSaveTimer) {
+      clearTimeout(this.fontSizeSaveTimer);
+      this.fontSizeSaveTimer = null;
+    }
     const updated = await updatePreferences(partial);
     this.preferences = { ...this.preferences, ...updated };
     this.applyThemeToDocument();
@@ -1489,15 +1504,34 @@ export class AppStore {
     }
   }
 
-  async adjustFontSize(delta: number): Promise<void> {
-    const next = Math.min(24, Math.max(10, (this.preferences.font_size || 14) + delta));
-    if (next === this.preferences.font_size) return;
-    this.preferences = { ...this.preferences, font_size: next };
-    try {
-      await updatePreferences({ font_size: next });
-    } catch {
-      // keep optimistic font size
+  adjustFontSize(delta: number, showFeedback = false): number {
+    const current = clampFontSize(this.preferences.font_size || DEFAULT_FONT_SIZE);
+    const next = clampFontSize(current + delta);
+    if (next === current) {
+      if (showFeedback) {
+        const limitLabel = delta > 0 ? '最大' : '最小';
+        this.showToast(`终端字号已达${limitLabel} (${next}px)`, 1200);
+      }
+      return next;
     }
+
+    this.preferences = { ...this.preferences, font_size: next };
+    if (showFeedback) {
+      this.showToast(`终端字号: ${next}px`, 1200);
+    }
+
+    if (this.fontSizeSaveTimer) {
+      clearTimeout(this.fontSizeSaveTimer);
+    }
+    this.fontSizeSaveTimer = setTimeout(() => {
+      this.fontSizeSaveTimer = null;
+      const persistedSize = clampFontSize(this.preferences.font_size || DEFAULT_FONT_SIZE);
+      void updatePreferences({ font_size: persistedSize }).catch(() => {
+        // keep optimistic font size
+      });
+    }, FONT_SIZE_SAVE_DEBOUNCE_MS);
+
+    return next;
   }
 
   openInAgentsView(node: TreeNode | null): void {
