@@ -100,7 +100,27 @@
     }
   }
 
+  function handleWindowFocus(): void {
+    if (document.hidden) return;
+    void appStore.handleWindowFocusChange(true);
+  }
+
+  function handleWindowBlur(): void {
+    void appStore.handleWindowFocusChange(false);
+  }
+
+  function handleVisibilityChange(): void {
+    const visibleAndFocused =
+      !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+    void appStore.handleWindowFocusChange(visibleAndFocused);
+  }
+
+  function handlePageHide(): void {
+    void appStore.handleWindowFocusChange(false, { keepalive: true });
+  }
+
   let tauriUnlisten: (() => void) | null = null;
+  let tauriFocusUnlisten: (() => void) | null = null;
 
   onMount(async () => {
     setUnauthorizedHandler(() => {
@@ -114,16 +134,29 @@
         void appStore.focusNodeByKey(nodeKey);
       }
     };
+    (window as unknown as Record<string, unknown>).__agentmuxWindowFocusChanged = (
+      focused: boolean,
+    ) => {
+      void appStore.handleWindowFocusChange(Boolean(focused));
+    };
 
     window.addEventListener('hashchange', handleHashChange);
     window.addEventListener('agentmux://focus-node', handleCustomFocusEvent);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+      void appStore.handleWindowFocusChange(false);
+    }
 
     const w = window as unknown as {
       __TAURI__?: {
         event?: {
           listen?: (
             event: string,
-            cb: (ev: { payload?: string | { node_key?: string } }) => void,
+            cb: (ev: { payload?: unknown }) => void,
           ) => Promise<() => void>;
         };
       };
@@ -131,10 +164,16 @@
     if (w.__TAURI__?.event?.listen) {
       try {
         tauriUnlisten = await w.__TAURI__.event.listen('agentmux://focus-node', (ev) => {
-          const payload = ev?.payload;
+          const payload = ev?.payload as string | { node_key?: string } | undefined;
           const key = typeof payload === 'string' ? payload : payload?.node_key;
           if (key) {
             void appStore.focusNodeByKey(key);
+          }
+        });
+        tauriFocusUnlisten = await w.__TAURI__.event.listen('agentmux://window-focus', (ev) => {
+          const payload = ev?.payload;
+          if (typeof payload === 'boolean') {
+            void appStore.handleWindowFocusChange(payload);
           }
         });
       } catch {
@@ -170,8 +209,15 @@
     setUnauthorizedHandler(null);
     window.removeEventListener('hashchange', handleHashChange);
     window.removeEventListener('agentmux://focus-node', handleCustomFocusEvent);
+    window.removeEventListener('focus', handleWindowFocus);
+    window.removeEventListener('blur', handleWindowBlur);
+    window.removeEventListener('pagehide', handlePageHide);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
     if (tauriUnlisten) {
       tauriUnlisten();
+    }
+    if (tauriFocusUnlisten) {
+      tauriFocusUnlisten();
     }
   });
 </script>

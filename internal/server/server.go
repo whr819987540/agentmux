@@ -88,6 +88,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/workspaces/{id}/members/remove", s.handleRemoveWorkspaceMembers)
 
 	s.mux.HandleFunc("POST /api/focus", s.handlePostFocus)
+	s.mux.HandleFunc("DELETE /api/focus", s.handleDeleteFocus)
 	s.mux.HandleFunc("GET /api/jump-next", s.handleJumpNext)
 	s.mux.HandleFunc("POST /api/hooks/{agent}", s.handlePostHook)
 	s.mux.HandleFunc("GET /api/events", s.handleEventsSSE)

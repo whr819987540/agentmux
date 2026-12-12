@@ -1,8 +1,77 @@
 use crate::config::DesktopConfig;
 use crate::sse::StateChangedEvent;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
 const MAX_DEDUP_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSession {
+    #[serde(default)]
+    pub node_key: String,
+    #[serde(default)]
+    pub tmux_session_id: String,
+    #[serde(default)]
+    pub av_session_id: String,
+}
+
+impl ActiveSession {
+    pub fn is_empty(&self) -> bool {
+        self.node_key.trim().is_empty()
+            && self.tmux_session_id.trim().is_empty()
+            && self.av_session_id.trim().is_empty()
+    }
+
+    pub fn matches_event(&self, event: &StateChangedEvent) -> bool {
+        let tmux_a = self.tmux_session_id.trim();
+        let tmux_b = event.tmux_session_id.trim();
+        if !tmux_a.is_empty() && !tmux_b.is_empty() && tmux_a == tmux_b {
+            return true;
+        }
+        let av_a = self.av_session_id.trim();
+        let av_b = event.av_session_id.trim();
+        if !av_a.is_empty() && !av_b.is_empty() && av_a == av_b {
+            return true;
+        }
+        let key_a = self.node_key.trim();
+        let key_b = event.node_key.trim();
+        if !key_a.is_empty() && !key_b.is_empty() && key_a == key_b {
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationStatusSnapshot {
+    pub sse_state: String,
+    pub sse_url: String,
+    pub sse_error: Option<String>,
+    pub events_received: u64,
+    pub toasts_sent: u64,
+    pub last_event_summary: Option<String>,
+    pub last_toast_summary: Option<String>,
+    pub last_toast_error: Option<String>,
+    pub windows_setting: String,
+    pub aumid: String,
+}
+
+impl Default for NotificationStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            sse_state: "idle".to_string(),
+            sse_url: String::new(),
+            sse_error: None,
+            events_received: 0,
+            toasts_sent: 0,
+            last_event_summary: None,
+            last_toast_summary: None,
+            last_toast_error: None,
+            windows_setting: "unknown".to_string(),
+            aumid: String::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationAction {
@@ -30,6 +99,7 @@ impl NotificationRouter {
         event: &StateChangedEvent,
         config: &DesktopConfig,
         window_focused_and_active: bool,
+        active_session: Option<&ActiveSession>,
     ) -> Option<NotificationAction> {
         if !event.should_notify {
             return None;
@@ -44,7 +114,13 @@ impl NotificationRouter {
             return None;
         }
 
-        if window_focused_and_active {
+        // Suppress only when the desktop window is focused in the foreground AND the user
+        // is already viewing this exact session. When the window is in the background,
+        // minimized, or hidden to tray — or when another session completes while the
+        // window is focused — deliver the Windows Toast notification.
+        let viewing_this_session = window_focused_and_active
+            && active_session.is_some_and(|active| active.matches_event(event));
+        if viewing_this_session {
             return None;
         }
 
@@ -94,7 +170,7 @@ impl NotificationRouter {
             title,
             body,
             state: event.state.clone(),
-            flash_taskbar: config.flash_taskbar,
+            flash_taskbar: config.flash_taskbar && !window_focused_and_active,
             show_toast: true,
         })
     }
@@ -132,19 +208,83 @@ mod tests {
         }
     }
 
+    fn active_same() -> ActiveSession {
+        ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:abc".to_string(),
+        }
+    }
+
+    fn active_other() -> ActiveSession {
+        ActiveSession {
+            node_key: "av:antigravity-cli:other".to_string(),
+            tmux_session_id: "$99".to_string(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+    }
+
     #[test]
-    fn suppresses_when_window_is_focused_and_active() {
+    fn suppresses_only_when_window_is_focused_on_same_session() {
         let mut router = NotificationRouter::new();
         let cfg = DesktopConfig::default();
         let ev = sample_event("waiting_input", "2026-12-11T10:00:00Z");
+        let same = active_same();
 
-        assert!(router.evaluate(&ev, &cfg, true).is_none());
-        // Still fires once window becomes unfocused because focused evaluation didn't mark it notified.
-        let action = router.evaluate(&ev, &cfg, false).unwrap();
+        // Focused on the exact same session -> suppressed.
+        assert!(router.evaluate(&ev, &cfg, true, Some(&same)).is_none());
+
+        // Window loses focus (background / minimized / tray) -> fires even for same session!
+        let action = router.evaluate(&ev, &cfg, false, Some(&same)).unwrap();
         assert!(action.show_toast);
         assert!(action.flash_taskbar);
         assert_eq!(action.title, "等待确认 · Refactor SSE parser");
         assert_eq!(action.body, "[agentmux] Allow running cargo test?");
+    }
+
+    #[test]
+    fn notifies_when_window_is_focused_but_viewing_different_session() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let done_ev = sample_event("done", "2026-12-11T10:00:10Z");
+        let other = active_other();
+
+        let action = router.evaluate(&done_ev, &cfg, true, Some(&other)).unwrap();
+        assert!(action.show_toast);
+        assert!(!action.flash_taskbar);
+        assert_eq!(action.title, "任务完成 · Refactor SSE parser");
+    }
+
+    #[test]
+    fn notifies_when_window_is_focused_with_no_active_session() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let done_ev = sample_event("done", "2026-12-11T10:00:20Z");
+
+        let action = router.evaluate(&done_ev, &cfg, true, None).unwrap();
+        assert!(action.show_toast);
+        assert!(!action.flash_taskbar);
+    }
+
+    #[test]
+    fn active_session_matches_by_tmux_av_or_node_key() {
+        let ev = sample_event("done", "2026-12-11T10:00:00Z");
+        assert!(ActiveSession {
+            tmux_session_id: "$12".to_string(),
+            ..Default::default()
+        }
+        .matches_event(&ev));
+        assert!(ActiveSession {
+            av_session_id: "antigravity-cli:abc".to_string(),
+            ..Default::default()
+        }
+        .matches_event(&ev));
+        assert!(ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            ..Default::default()
+        }
+        .matches_event(&ev));
+        assert!(!active_other().matches_event(&ev));
     }
 
     #[test]
@@ -153,11 +293,11 @@ mod tests {
         let cfg = DesktopConfig::default();
         let ev = sample_event("waiting_input", "2026-12-11T10:00:00Z");
 
-        assert!(router.evaluate(&ev, &cfg, false).is_some());
-        assert!(router.evaluate(&ev, &cfg, false).is_none());
+        assert!(router.evaluate(&ev, &cfg, false, None).is_some());
+        assert!(router.evaluate(&ev, &cfg, false, None).is_none());
 
         let later = sample_event("waiting_input", "2026-12-11T10:00:05Z");
-        assert!(router.evaluate(&later, &cfg, false).is_some());
+        assert!(router.evaluate(&later, &cfg, false, None).is_some());
     }
 
     #[test]
@@ -169,10 +309,10 @@ mod tests {
             ..Default::default()
         };
         let done_ev = sample_event("done", "2026-12-11T10:01:00Z");
-        assert!(router.evaluate(&done_ev, &cfg, false).is_none());
+        assert!(router.evaluate(&done_ev, &cfg, false, None).is_none());
 
         cfg.notify_on_done = true;
-        let action = router.evaluate(&done_ev, &cfg, false).unwrap();
+        let action = router.evaluate(&done_ev, &cfg, false, None).unwrap();
         assert_eq!(action.title, "任务完成 · Refactor SSE parser");
         assert!(!action.flash_taskbar);
         assert!(action.show_toast);
@@ -184,11 +324,11 @@ mod tests {
         let cfg = DesktopConfig::default();
 
         let working = sample_event("working", "2026-12-11T10:02:00Z");
-        assert!(router.evaluate(&working, &cfg, false).is_none());
+        assert!(router.evaluate(&working, &cfg, false, None).is_none());
 
         let mut suppressed = sample_event("waiting_input", "2026-12-11T10:03:00Z");
         suppressed.should_notify = false;
-        assert!(router.evaluate(&suppressed, &cfg, false).is_none());
+        assert!(router.evaluate(&suppressed, &cfg, false, None).is_none());
     }
 
     #[test]
@@ -197,7 +337,7 @@ mod tests {
         let cfg = DesktopConfig::default();
         for i in 0..(MAX_DEDUP_ENTRIES + 50) {
             let ev = sample_event("waiting_input", &format!("2026-12-11T10:00:{i:04}"));
-            assert!(router.evaluate(&ev, &cfg, false).is_some());
+            assert!(router.evaluate(&ev, &cfg, false, None).is_some());
         }
         assert_eq!(router.seen_order.len(), MAX_DEDUP_ENTRIES);
         assert_eq!(router.seen_set.len(), MAX_DEDUP_ENTRIES);
