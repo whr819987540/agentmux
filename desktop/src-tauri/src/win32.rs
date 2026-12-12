@@ -21,7 +21,7 @@ mod imp {
         NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
     };
     use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
         REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -35,14 +35,42 @@ mod imp {
     const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
     static AUMID_INIT: Once = Once::new();
-    static TOAST_WORKER: OnceLock<mpsc::Sender<ToastCommand>> = OnceLock::new();
+    static TOAST_WORKER: OnceLock<mpsc::Sender<ToastWorkerRequest>> = OnceLock::new();
 
-    struct ToastCommand {
-        app: AppHandle,
-        title: String,
-        body: String,
-        node_key: String,
-        reply: mpsc::Sender<Result<ToastDispatchReport, String>>,
+    struct ComMtaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComMtaGuard {
+        fn init() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    enum ToastWorkerRequest {
+        ShowToast {
+            app: AppHandle,
+            title: String,
+            body: String,
+            node_key: String,
+            reply: mpsc::Sender<Result<ToastDispatchReport, String>>,
+        },
+        QuerySetting {
+            reply: mpsc::Sender<String>,
+        },
     }
 
     fn wide_null(s: &str) -> Vec<u16> {
@@ -144,17 +172,31 @@ mod imp {
         }
     }
 
-    pub fn query_notification_setting() -> String {
+    fn query_notification_setting_on_worker() -> String {
         init_process_aumid();
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
         match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)) {
             Ok(notifier) => match notifier.Setting() {
                 Ok(setting) => format_notification_setting(setting).0.to_string(),
                 Err(e) => format!("error: {e}"),
             },
             Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// Queries the Windows toast notification setting via the dedicated MTA worker thread.
+    ///
+    /// Never initializes COM on the calling thread so Tauri's main UI thread remains free
+    /// to initialize STA via `OleInitialize` when creating WebView windows.
+    pub fn query_notification_setting() -> String {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if let Err(e) = toast_worker_sender().send(ToastWorkerRequest::QuerySetting {
+            reply: reply_tx,
+        }) {
+            return format!("error: 发送通知状态查询到 WinRT 线程失败: {e}");
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(setting) => setting,
+            Err(_) => "error: 查询 Windows 通知状态超时".to_string(),
         }
     }
 
@@ -202,21 +244,24 @@ mod imp {
     }
 
     fn dispatch_toast_on_worker(
-        cmd: &ToastCommand,
+        app: &AppHandle,
+        title: &str,
+        body: &str,
+        node_key: &str,
         active_toasts: &mut VecDeque<ToastNotification>,
     ) -> Result<ToastDispatchReport, String> {
         init_process_aumid();
 
-        let launch_arg = if cmd.node_key.is_empty() {
+        let launch_arg = if node_key.is_empty() {
             "agentmux:test"
         } else {
-            cmd.node_key.as_str()
+            node_key
         };
         let xml = format!(
             "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
             xml_escape(launch_arg),
-            xml_escape(&cmd.title),
-            xml_escape(&cmd.body)
+            xml_escape(title),
+            xml_escape(body)
         );
 
         let doc = XmlDocument::new().map_err(|e| format!("创建 Toast XML 文档失败: {e}"))?;
@@ -225,8 +270,8 @@ mod imp {
         let toast = ToastNotification::CreateToastNotification(&doc)
             .map_err(|e| format!("创建 ToastNotification 对象失败: {e}"))?;
 
-        let app_for_click = cmd.app.clone();
-        let node_for_click = cmd.node_key.clone();
+        let app_for_click = app.clone();
+        let node_for_click = node_key.to_string();
         let activated_handler = TypedEventHandler::new(move |_sender, _args| {
             if node_for_click.is_empty() {
                 crate::focus_main_window(&app_for_click);
@@ -237,7 +282,7 @@ mod imp {
         });
         let _ = toast.Activated(&activated_handler);
 
-        let app_for_fail = cmd.app.clone();
+        let app_for_fail = app.clone();
         let failed_handler = TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
             move |_sender, args| {
                 let detail = args
@@ -287,20 +332,38 @@ mod imp {
         })
     }
 
-    fn toast_worker_sender() -> &'static mpsc::Sender<ToastCommand> {
+    fn toast_worker_sender() -> &'static mpsc::Sender<ToastWorkerRequest> {
         TOAST_WORKER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<ToastCommand>();
+            let (tx, rx) = mpsc::channel::<ToastWorkerRequest>();
             std::thread::Builder::new()
                 .name("agentmux-win-toast".to_string())
                 .spawn(move || {
-                    unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    }
+                    let _com = ComMtaGuard::init();
                     init_process_aumid();
                     let mut active_toasts: VecDeque<ToastNotification> = VecDeque::new();
-                    while let Ok(cmd) = rx.recv() {
-                        let res = dispatch_toast_on_worker(&cmd, &mut active_toasts);
-                        let _ = cmd.reply.send(res);
+                    while let Ok(req) = rx.recv() {
+                        match req {
+                            ToastWorkerRequest::ShowToast {
+                                app,
+                                title,
+                                body,
+                                node_key,
+                                reply,
+                            } => {
+                                let res = dispatch_toast_on_worker(
+                                    &app,
+                                    &title,
+                                    &body,
+                                    &node_key,
+                                    &mut active_toasts,
+                                );
+                                let _ = reply.send(res);
+                            }
+                            ToastWorkerRequest::QuerySetting { reply } => {
+                                let setting = query_notification_setting_on_worker();
+                                let _ = reply.send(setting);
+                            }
+                        }
                     }
                 })
                 .expect("failed to spawn windows toast worker thread");
@@ -315,7 +378,7 @@ mod imp {
         node_key: String,
     ) -> Result<ToastDispatchReport, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        let cmd = ToastCommand {
+        let req = ToastWorkerRequest::ShowToast {
             app,
             title,
             body,
@@ -323,7 +386,7 @@ mod imp {
             reply: reply_tx,
         };
         toast_worker_sender()
-            .send(cmd)
+            .send(req)
             .map_err(|e| format!("发送通知到 WinRT 通知线程失败: {e}"))?;
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -362,3 +425,46 @@ pub use imp::{
     configure_webview2, flash_window, init_process_aumid, query_notification_setting,
     show_toast_with_click,
 };
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_OK};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+
+    #[test]
+    fn query_notification_setting_preserves_caller_thread_sta_compatibility() {
+        // Run on a brand-new OS thread so its COM apartment starts uninitialized,
+        // matching Tauri's main UI thread before tao creates a window and calls OleInitialize.
+        let handle = std::thread::Builder::new()
+            .name("test-win-com-sta".to_string())
+            .spawn(|| {
+                init_process_aumid();
+                let first = query_notification_setting();
+                assert!(!first.is_empty());
+
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                assert_ne!(
+                    hr, RPC_E_CHANGED_MODE,
+                    "caller thread COM apartment was polluted as MTA; OleInitialize would panic"
+                );
+                assert_eq!(
+                    hr, S_OK,
+                    "expected caller thread COM apartment to remain uninitialized prior to STA init, got {hr:?}"
+                );
+
+                // Subsequent queries from an STA UI thread must also succeed without changing mode.
+                let second = query_notification_setting();
+                assert!(!second.is_empty());
+
+                unsafe {
+                    CoUninitialize();
+                }
+            })
+            .expect("failed to spawn STA regression test thread");
+
+        handle.join().expect("STA regression test thread panicked");
+    }
+}
