@@ -20,6 +20,15 @@
     isShiftEnter,
     isTerminalPassthroughShortcut,
   } from '../utils/terminalKeys';
+  import {
+    attachTerminalImeGuard,
+    type TerminalImeGuard,
+    type XtermGuardTarget,
+  } from '../utils/terminalImeGuard';
+  import {
+    createTerminalSyncCoalescer,
+    type TerminalSyncCoalescer,
+  } from '../utils/terminalSyncCoalescer';
   import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
 
   let { tmuxSessionId }: { tmuxSessionId: string } = $props();
@@ -29,6 +38,8 @@
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
   let webglAddon: WebglAddon | null = null;
+  let syncCoalescer: TerminalSyncCoalescer | null = null;
+  let imeGuard: TerminalImeGuard | null = null;
   let ws: WebSocket | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -36,6 +47,7 @@
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let destroyed = false;
   let sessionEnded = false;
+  let pendingResizeAfterComposition = false;
   let reconnectAttempt = 0;
 
   const textEncoder = new TextEncoder();
@@ -56,9 +68,14 @@
 
   function fitAndResize(): void {
     if (!term || !fitAddon) return;
+    if (imeGuard?.isComposing()) {
+      pendingResizeAfterComposition = true;
+      return;
+    }
     try {
       fitAddon.fit();
       sendResize(term.cols, term.rows);
+      imeGuard?.invalidatePosition();
     } catch {
       // ignore fit errors during teardown
     }
@@ -155,6 +172,7 @@
         return;
       }
       reconnectAttempt = 0;
+      syncCoalescer?.reset();
       appStore.wsStatus = 'connected';
       fitAndResize();
       term?.focus();
@@ -170,7 +188,12 @@
     socket.onmessage = (ev: MessageEvent) => {
       if (ws !== socket || destroyed || !term) return;
       if (ev.data instanceof ArrayBuffer) {
-        term.write(new Uint8Array(ev.data));
+        const chunk = new Uint8Array(ev.data);
+        if (syncCoalescer) {
+          syncCoalescer.push(chunk);
+        } else {
+          term.write(chunk);
+        }
         return;
       }
       if (typeof ev.data === 'string') {
@@ -178,6 +201,7 @@
           const msg = JSON.parse(ev.data) as { type?: string; reason?: string };
           if (msg.type === 'closed') {
             sessionEnded = true;
+            syncCoalescer?.flush();
             appStore.wsStatus = 'disconnected';
             term.write(`\r\n\x1b[90m[agentmux] terminal closed (${msg.reason || 'ended'})\x1b[0m\r\n`);
             void appStore.refreshTree(false);
@@ -193,6 +217,7 @@
     };
 
     socket.onclose = () => {
+      syncCoalescer?.flush();
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
@@ -262,6 +287,27 @@
       // Graceful fallback to default canvas/DOM renderer
       webglAddon = null;
     }
+
+    syncCoalescer = createTerminalSyncCoalescer({
+      onFlush: (chunk) => {
+        if (!destroyed && term) {
+          term.write(chunk);
+        }
+      },
+    });
+
+    imeGuard = attachTerminalImeGuard(
+      terminal as unknown as XtermGuardTarget,
+      containerEl,
+      {
+        onCompositionEnd: () => {
+          if (pendingResizeAfterComposition) {
+            pendingResizeAfterComposition = false;
+            scheduleResize();
+          }
+        },
+      },
+    );
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (handleTerminalJumpShortcut(ev, () => void appStore.jumpToNextUrgent())) {
@@ -347,6 +393,7 @@
       }
       term.options.theme = nextTheme;
       if (changed) {
+        imeGuard?.invalidatePosition();
         scheduleResize();
       }
     }
@@ -367,6 +414,10 @@
       }
       ws = null;
     }
+    syncCoalescer?.dispose();
+    syncCoalescer = null;
+    imeGuard?.dispose();
+    imeGuard = null;
     try {
       webglAddon?.dispose();
     } catch {
@@ -415,6 +466,12 @@
   .terminal-container :global(.xterm-viewport) {
     height: 100%;
     background-color: var(--term-bg, #faf9de) !important;
+  }
+
+  .terminal-container:global(.ime-anchor-locked) :global(.xterm-helper-textarea),
+  .terminal-container:global(.ime-anchor-locked) :global(.composition-view) {
+    left: var(--ime-lock-left) !important;
+    top: var(--ime-lock-top) !important;
   }
 
   .upload-banner {
