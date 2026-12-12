@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from './Icon.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
-  import { appStore } from '../stores/app.svelte';
+  import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
 
   let {
-    width = 310,
+    width = 304,
     collapsed = false,
     onToggleCollapse,
     onResizeWidth,
@@ -26,8 +27,29 @@
     { id: 'all', label: '全部' },
     { id: 'agy', label: 'AGY' },
     { id: 'claude', label: 'Claude' },
-    { id: 'other', label: 'Shell及其他' },
+    { id: 'other', label: 'Shell' },
   ];
+
+  const activeWs = $derived(appStore.activeWorkspace);
+
+  const wsProjects = $derived.by(() => {
+    if (!activeWs) return [] as string[];
+    return collectTreeProjects(appStore.workspaceScopedRoots);
+  });
+
+  const liveCountsByProject = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const n of flattenTree(appStore.tree.roots)) {
+      if (n.kind === 'live' && n.project) {
+        counts.set(n.project, (counts.get(n.project) ?? 0) + 1);
+      }
+    }
+    return counts;
+  });
+
+  const totalLiveCount = $derived.by(
+    () => flattenTree(appStore.filteredRoots).filter((n) => n.kind === 'live').length,
+  );
 
   function handleWindowClick(): void {
     if (openMenuKey) openMenuKey = '';
@@ -41,7 +63,8 @@
     e.preventDefault();
     resizing = true;
     const onMove = (moveEv: MouseEvent) => {
-      const clamped = Math.min(540, Math.max(220, moveEv.clientX));
+      // Subtract 52px WorkspaceRail width
+      const clamped = Math.min(520, Math.max(230, moveEv.clientX - 52));
       onResizeWidth(clamped);
     };
     const onUp = () => {
@@ -62,59 +85,154 @@
   });
 </script>
 
-{#if collapsed}
-  <aside class="sidebar-collapsed">
-    <button
-      type="button"
-      class="expand-btn"
-      title="展开会话树"
-      onclick={onToggleCollapse}
-    >
-      ▸
-    </button>
-    <span class="vertical-label">会话树</span>
-  </aside>
-{:else}
+{#if !collapsed}
   <aside class="sidebar" style="width: {width}px">
     <div class="sidebar-header">
-      <div class="brand-row">
-        <span class="brand">AgentMux</span>
-        <div class="header-btns">
+      {#if activeWs}
+        <div class="scope-head">
+          <div class="scope-title-wrap">
+            <span class="ws-swatch" style="background: {activeWs.color || '#6e8efb'}"></span>
+            <div class="scope-title-col">
+              <span class="scope-title" title={activeWs.name}>{activeWs.name}</span>
+              <span class="scope-meta">
+                {appStore.workspaceScopedRoots.length} 棵树 · {totalLiveCount} 活跃
+                {#if wsProjects.length > 0}
+                  · {wsProjects.length} 项目
+                {/if}
+              </span>
+            </div>
+          </div>
+
+          <div class="header-actions">
+            <button
+              type="button"
+              class="icon-btn"
+              title="管理工作区会话树与设置"
+              onclick={() => appStore.openEditWorkspaceModal(activeWs.id)}
+            >
+              <Icon name="sliders" size={14} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn primary"
+              title="在当前工作区新建根会话"
+              onclick={() => appStore.openDeriveModal(null)}
+            >
+              <Icon name="plus" size={14} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="折叠侧边栏"
+              onclick={onToggleCollapse}
+            >
+              <Icon name="panel-close" size={14} />
+            </button>
+          </div>
+        </div>
+
+        {#if activeWs.description}
+          <p class="ws-desc" title={activeWs.description}>{activeWs.description}</p>
+        {/if}
+
+        <div class="ws-action-strip">
           <button
             type="button"
-            class="icon-btn primary"
-            title="新建 / 派生根会话"
-            onclick={() => appStore.openDeriveModal(null)}
+            class="strip-btn"
+            onclick={() => appStore.openEditWorkspaceModal(activeWs.id)}
           >
-            + 新建
+            <Icon name="folder-plus" size={13} />
+            <span>拉入 / 移出会话树</span>
           </button>
           <button
             type="button"
-            class="icon-btn"
+            class="strip-icon"
             title="刷新会话树"
             disabled={appStore.loadingTree}
             onclick={() => void appStore.refreshTree(true)}
           >
-            {appStore.loadingTree ? '…' : '↻'}
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            title="折叠侧边栏"
-            onclick={onToggleCollapse}
-          >
-            ◂
+            <span class:spinning={appStore.loadingTree}>
+              <Icon name="refresh" size={13} />
+            </span>
           </button>
         </div>
-      </div>
+      {:else}
+        <div class="scope-head">
+          <div class="scope-title-wrap">
+            <div class="scope-title-col">
+              <span class="scope-title">
+                {appStore.projectFilter ? appStore.projectFilter : '全部会话'}
+              </span>
+              <span class="scope-meta">
+                {appStore.filteredRoots.length} 棵树 · {totalLiveCount} 活跃终端
+              </span>
+            </div>
+          </div>
 
-      <div class="filter-chips" role="tablist" aria-label="Agent 类型筛选">
+          <div class="header-actions">
+            <button
+              type="button"
+              class="icon-btn primary"
+              title="新建根会话"
+              onclick={() => appStore.openDeriveModal(null)}
+            >
+              <Icon name="plus" size={14} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="刷新会话树"
+              disabled={appStore.loadingTree}
+              onclick={() => void appStore.refreshTree(true)}
+            >
+              <span class:spinning={appStore.loadingTree}>
+                <Icon name="refresh" size={14} />
+              </span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="折叠侧边栏"
+              onclick={onToggleCollapse}
+            >
+              <Icon name="panel-close" size={14} />
+            </button>
+          </div>
+        </div>
+
+        <div class="project-filter-row">
+          <span class="select-icon"><Icon name="folder" size={13} /></span>
+          <select
+            class="project-select"
+            aria-label="按项目筛选"
+            bind:value={appStore.projectFilter}
+          >
+            <option value="">全部项目</option>
+            {#each appStore.allProjects as proj (proj)}
+              {@const cnt = liveCountsByProject.get(proj) ?? 0}
+              <option value={proj}>{proj}{cnt > 0 ? ` (${cnt})` : ''}</option>
+            {/each}
+          </select>
+          {#if appStore.projectFilter}
+            <button
+              type="button"
+              class="clear-proj-btn"
+              title="清除项目筛选"
+              onclick={() => (appStore.projectFilter = '')}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      <div class="segmented-filter" role="tablist" aria-label="Agent 类型筛选">
         {#each filterChips as chip (chip.id)}
           <button
             type="button"
             role="tab"
             aria-selected={appStore.typeFilter === chip.id}
-            class="chip"
+            class="seg-btn"
             class:active={appStore.typeFilter === chip.id}
             onclick={() => (appStore.typeFilter = chip.id)}
           >
@@ -122,32 +240,44 @@
           </button>
         {/each}
       </div>
-
-      <div class="project-row">
-        <select
-          class="project-select"
-          aria-label="按项目筛选"
-          bind:value={appStore.projectFilter}
-        >
-          <option value="">全部项目</option>
-          {#each appStore.allProjects as proj (proj)}
-            <option value={proj}>{proj}</option>
-          {/each}
-        </select>
-      </div>
     </div>
 
     <div class="tree-scroll" role="tree" aria-label="活跃投影树">
       {#if appStore.filteredRoots.length === 0}
         <div class="empty-tree">
-          <p>暂无匹配的活跃会话</p>
-          <button
-            type="button"
-            class="empty-create"
-            onclick={() => appStore.openDeriveModal(null)}
-          >
-            + 新建会话
-          </button>
+          {#if activeWs && appStore.workspaceScopedRoots.length === 0}
+            <p class="empty-title">工作区还没有会话树</p>
+            <p class="empty-desc">从不同项目勾选任意节点即可将整棵会话树拉入此工作区。</p>
+            <div class="empty-actions">
+              <button
+                type="button"
+                class="empty-btn primary"
+                onclick={() => appStore.openEditWorkspaceModal(activeWs.id)}
+              >
+                <Icon name="folder-plus" size={13} />
+                <span>拉入会话树</span>
+              </button>
+              <button
+                type="button"
+                class="empty-btn"
+                onclick={() => appStore.openDeriveModal(null)}
+              >
+                <Icon name="plus" size={13} />
+                <span>新建会话</span>
+              </button>
+            </div>
+          {:else}
+            <p class="empty-title">没有匹配的活跃会话</p>
+            <p class="empty-desc">切换筛选条件，或启动一个新的终端会话。</p>
+            <button
+              type="button"
+              class="empty-btn"
+              onclick={() => appStore.openDeriveModal(null)}
+            >
+              <Icon name="plus" size={13} />
+              <span>新建会话</span>
+            </button>
+          {/if}
         </div>
       {:else}
         {#each appStore.filteredRoots as root (root.node_key)}
@@ -168,7 +298,9 @@
         class="drawer-toggle"
         onclick={() => (collapsedDrawerOpen = !collapsedDrawerOpen)}
       >
-        <span>{collapsedDrawerOpen ? '▾' : '▸'} 已收起 ({appStore.filteredCollapsed.length})</span>
+        <Icon name={collapsedDrawerOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+        <span>已收起</span>
+        <span class="drawer-count">{appStore.filteredCollapsed.length}</span>
       </button>
 
       {#if collapsedDrawerOpen}
@@ -218,169 +350,370 @@
     flex-direction: column;
     height: 100%;
     flex-shrink: 0;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-color);
-  }
-
-  .sidebar-collapsed {
-    width: 36px;
-    height: 100%;
-    flex-shrink: 0;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-color);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding-top: 10px;
-    gap: 12px;
-  }
-
-  .expand-btn {
-    border: none;
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 5px;
-    width: 24px;
-    height: 24px;
-    cursor: pointer;
-  }
-
-  .vertical-label {
-    writing-mode: vertical-rl;
-    font-size: 12px;
-    color: var(--text-muted);
-    letter-spacing: 0.1em;
+    background: var(--surface-sidebar);
+    border-right: 1px solid var(--border-hairline);
   }
 
   .sidebar-header {
-    padding: 10px 10px 8px;
-    border-bottom: 1px solid var(--border-color);
+    padding: 12px 12px 10px;
+    border-bottom: 1px solid var(--border-hairline);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
-  .brand-row {
+  .scope-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
   }
 
-  .brand {
-    font-weight: 700;
-    font-size: 14px;
-    color: var(--text-primary);
-    letter-spacing: 0.02em;
-  }
-
-  .header-btns {
+  .scope-title-wrap {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ws-swatch {
+    width: 9px;
+    height: 9px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+
+  .scope-title-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+
+  .scope-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .scope-meta {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ws-desc {
+    margin: -4px 0 0;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
   }
 
   .icon-btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 6px;
-    padding: 3px 8px;
-    font-size: 12px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .icon-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .icon-btn.primary {
     background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
+    color: var(--accent-ink);
   }
 
-  .icon-btn:hover:not(:disabled) {
-    filter: brightness(1.08);
+  .icon-btn.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    color: var(--accent-ink);
   }
 
-  .filter-chips {
+  .icon-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .ws-action-strip {
     display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
   }
 
-  .chip {
-    border: 1px solid var(--border-color);
-    background: transparent;
-    color: var(--text-secondary);
-    border-radius: 999px;
-    padding: 2px 9px;
-    font-size: 11.5px;
+  .strip-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 29px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
   }
 
-  .chip.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
+  .strip-btn:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .strip-icon {
+    width: 29px;
+    height: 29px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .strip-icon:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .project-filter-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .select-icon {
+    position: absolute;
+    left: 9px;
+    color: var(--ink-muted);
+    pointer-events: none;
+    display: inline-flex;
   }
 
   .project-select {
     width: 100%;
-    padding: 5px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-input);
-    color: var(--text-primary);
+    height: 30px;
+    padding: 0 26px 0 28px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
     font-size: 12px;
+    cursor: pointer;
+  }
+
+  .project-select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .clear-proj-btn {
+    position: absolute;
+    right: 22px;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .clear-proj-btn:hover {
+    color: var(--ink-primary);
+  }
+
+  .segmented-filter {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    border-radius: 5px;
+    padding: 4px 2px;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .seg-btn:hover {
+    color: var(--ink-primary);
+  }
+
+  .seg-btn.active {
+    background: var(--surface-elevated);
+    color: var(--ink-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+
+  .spinning {
+    display: inline-flex;
+    animation: spin 1s linear infinite;
+  }
+
+  @keyframes spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .tree-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 6px 0;
+    padding: 8px 6px;
   }
 
   .empty-tree {
-    padding: 28px 16px;
+    padding: 32px 18px;
     text-align: center;
-    color: var(--text-muted);
-    font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
   }
 
-  .empty-create {
+  .empty-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+
+  .empty-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.5;
+  }
+
+  .empty-actions {
+    display: flex;
+    gap: 6px;
     margin-top: 8px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    padding: 6px 12px;
-    border-radius: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .empty-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    padding: 6px 11px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
   }
 
+  .empty-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .empty-actions .empty-btn {
+    margin-top: 0;
+  }
+
   .collapsed-drawer {
-    border-top: 1px solid var(--border-color);
-    background: var(--bg-panel);
+    border-top: 1px solid var(--border-hairline);
+    background: var(--surface-rail);
   }
 
   .drawer-toggle {
     width: 100%;
-    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 6px;
     border: none;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--ink-secondary);
     font-size: 12px;
-    font-weight: 600;
-    padding: 8px 12px;
+    font-weight: 500;
+    padding: 9px 12px;
     cursor: pointer;
   }
 
   .drawer-toggle:hover {
-    background: var(--bg-hover);
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .drawer-count {
+    margin-left: auto;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-muted);
+    background: var(--surface-chip);
+    padding: 1px 6px;
+    border-radius: 999px;
   }
 
   .collapsed-list {
-    max-height: 180px;
+    max-height: 175px;
     overflow-y: auto;
-    padding: 0 8px 8px;
+    padding: 0 10px 10px;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -388,7 +721,7 @@
 
   .collapsed-empty {
     font-size: 11.5px;
-    color: var(--text-muted);
+    color: var(--ink-muted);
     padding: 4px 6px;
   }
 
@@ -397,10 +730,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 5px 8px;
-    border-radius: 6px;
-    background: var(--bg-sidebar);
-    border: 1px solid var(--border-color);
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-sidebar);
+    border: 1px solid var(--border-hairline);
   }
 
   .collapsed-info {
@@ -411,7 +744,7 @@
 
   .collapsed-title {
     font-size: 12px;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -419,18 +752,24 @@
 
   .collapsed-proj {
     font-size: 10.5px;
-    color: var(--text-muted);
+    color: var(--ink-muted);
   }
 
   .restore-btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
     border-radius: 5px;
     padding: 2px 8px;
-    font-size: 11.5px;
+    font-size: 11px;
+    font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
+  }
+
+  .restore-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   .resize-handle {
@@ -446,6 +785,6 @@
   .resize-handle:hover,
   .resize-handle.active {
     background: var(--accent);
-    opacity: 0.55;
+    opacity: 0.45;
   }
 </style>

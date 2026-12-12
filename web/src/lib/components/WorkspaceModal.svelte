@@ -1,0 +1,884 @@
+<script lang="ts">
+  import Icon from './Icon.svelte';
+  import {
+    WORKSPACE_COLORS,
+    appStore,
+    buildWorkspaceMemberForTree,
+    collectTreeProjects,
+    findContainingRoot,
+    flattenTree,
+    treeContainsMember,
+  } from '../stores/app.svelte';
+  import type { TreeNode, WorkspaceMember } from '../types';
+
+  const editingWorkspace = $derived(
+    appStore.editingWorkspaceId
+      ? (appStore.workspaces.find((w) => w.id === appStore.editingWorkspaceId) ?? null)
+      : null,
+  );
+
+  let name = $state('');
+  let color = $state(WORKSPACE_COLORS[0]);
+  let description = $state('');
+  let selectedRootKeys = $state<Set<string>>(new Set());
+  let searchQuery = $state('');
+  let pickerProject = $state('');
+  let saving = $state(false);
+  let deleting = $state(false);
+  let confirmDelete = $state(false);
+  let errorText = $state('');
+
+  $effect(() => {
+    const ws = editingWorkspace;
+    const preselect = appStore.workspacePreselectNode;
+    if (ws) {
+      name = ws.name;
+      color = ws.color || WORKSPACE_COLORS[0];
+      description = ws.description || '';
+      const next = new Set<string>();
+      for (const root of appStore.tree.roots) {
+        if (treeContainsMember(root, ws.members)) {
+          next.add(root.node_key);
+        }
+      }
+      selectedRootKeys = next;
+    } else {
+      name = '';
+      color = WORKSPACE_COLORS[appStore.workspaces.length % WORKSPACE_COLORS.length];
+      description = '';
+      const next = new Set<string>();
+      if (preselect) {
+        const root = findContainingRoot(appStore.tree.roots, preselect) ?? preselect;
+        next.add(root.node_key);
+      }
+      selectedRootKeys = next;
+    }
+    searchQuery = '';
+    pickerProject = '';
+    confirmDelete = false;
+    errorText = '';
+  });
+
+  interface TreeEntry {
+    root: TreeNode;
+    nodes: TreeNode[];
+    liveCount: number;
+    projects: string[];
+  }
+
+  const allEntries = $derived.by<TreeEntry[]>(() =>
+    appStore.tree.roots.map((root) => {
+      const nodes = flattenTree([root]);
+      const liveCount = nodes.filter((n) => n.kind === 'live').length;
+      const projects = collectTreeProjects([root]);
+      return { root, nodes, liveCount, projects };
+    }),
+  );
+
+  const filteredEntries = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allEntries.filter((entry) => {
+      if (pickerProject && !entry.projects.includes(pickerProject)) {
+        return false;
+      }
+      if (!q) return true;
+      return entry.nodes.some((n) => {
+        const hay = `${n.title || ''} ${n.tmux_session_name || ''} ${n.project || ''} ${n.profile_id || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+    });
+  });
+
+  const selectedSummary = $derived.by(() => {
+    let treeCount = 0;
+    let nodeCount = 0;
+    const projSet = new Set<string>();
+    for (const entry of allEntries) {
+      if (selectedRootKeys.has(entry.root.node_key)) {
+        treeCount += 1;
+        nodeCount += entry.nodes.length;
+        for (const p of entry.projects) projSet.add(p);
+      }
+    }
+    return { treeCount, nodeCount, projectCount: projSet.size };
+  });
+
+  function toggleTree(rootKey: string): void {
+    const next = new Set(selectedRootKeys);
+    if (next.has(rootKey)) {
+      next.delete(rootKey);
+    } else {
+      next.add(rootKey);
+    }
+    selectedRootKeys = next;
+  }
+
+  function buildMembersFromSelection(): WorkspaceMember[] {
+    const members: WorkspaceMember[] = [];
+    const seen = new Set<string>();
+
+    // Preserve members for offline/historical trees that were previously in this workspace
+    // and aren't currently present in live roots so user doesn't silently lose them.
+    if (editingWorkspace) {
+      const currentRoots = appStore.tree.roots;
+      for (const m of editingWorkspace.members) {
+        const matchesLiveRoot = currentRoots.some((r) => treeContainsMember(r, [m]));
+        if (!matchesLiveRoot && !seen.has(m.member_key)) {
+          seen.add(m.member_key);
+          members.push(m);
+        }
+      }
+    }
+
+    for (const root of appStore.tree.roots) {
+      if (!selectedRootKeys.has(root.node_key)) continue;
+      const member = buildWorkspaceMemberForTree(appStore.tree.roots, root);
+      if (!seen.has(member.member_key)) {
+        seen.add(member.member_key);
+        members.push(member);
+      }
+    }
+    return members;
+  }
+
+  async function handleSubmit(e: Event): Promise<void> {
+    e.preventDefault();
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      errorText = '请输入工作区名称';
+      return;
+    }
+    saving = true;
+    errorText = '';
+    try {
+      const members = buildMembersFromSelection();
+      if (editingWorkspace) {
+        await appStore.saveUpdatedWorkspace(editingWorkspace.id, {
+          name: trimmedName,
+          color,
+          description: description.trim(),
+          members,
+        });
+      } else {
+        await appStore.saveNewWorkspace({
+          name: trimmedName,
+          color,
+          description: description.trim(),
+          members,
+        });
+      }
+    } catch (err) {
+      errorText = err instanceof Error ? err.message : '保存工作区失败';
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function handleDelete(): Promise<void> {
+    if (!editingWorkspace) return;
+    deleting = true;
+    try {
+      await appStore.removeWorkspace(editingWorkspace.id);
+    } finally {
+      deleting = false;
+    }
+  }
+
+  function renderDepthLines(node: TreeNode, depth = 0): Array<{ node: TreeNode; depth: number }> {
+    const list: Array<{ node: TreeNode; depth: number }> = [{ node, depth }];
+    for (const c of node.children ?? []) {
+      list.push(...renderDepthLines(c, depth + 1));
+    }
+    return list;
+  }
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') appStore.closeWorkspaceModal();
+  }}
+/>
+
+<div class="modal-backdrop" onclick={() => appStore.closeWorkspaceModal()} role="presentation">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="modal-card"
+    onclick={(e) => e.stopPropagation()}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="workspace-modal-title"
+    tabindex="-1"
+  >
+    <form class="modal-form" onsubmit={handleSubmit}>
+      <div class="modal-header">
+        <div>
+          <h3 id="workspace-modal-title">
+            {editingWorkspace ? '管理工作区与会话树' : '新建工作区'}
+          </h3>
+          <p class="header-sub">
+            跨项目自由组合会话；勾选任意节点即拉入整棵会话树，原有父子层级保持不变。
+          </p>
+        </div>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="关闭"
+          onclick={() => appStore.closeWorkspaceModal()}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      <div class="meta-row">
+        <div class="field name-field">
+          <label for="ws-name">工作区名称</label>
+          <input
+            id="ws-name"
+            bind:value={name}
+            placeholder="例如：认证重构联调、前端+后端排障"
+            maxlength="48"
+          />
+        </div>
+
+        <div class="field color-field">
+          <span class="field-label">标识色</span>
+          <div class="swatch-row">
+            {#each WORKSPACE_COLORS as swatch (swatch)}
+              <button
+                type="button"
+                class="swatch"
+                class:selected={color === swatch}
+                style="--swatch: {swatch}"
+                aria-label="选择标识色 {swatch}"
+                onclick={() => (color = swatch)}
+              ></button>
+            {/each}
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="ws-desc">备注说明（可选）</label>
+        <input
+          id="ws-desc"
+          bind:value={description}
+          placeholder="记录这个工作区的目标或涉及模块"
+          maxlength="120"
+        />
+      </div>
+
+      <div class="picker-section">
+        <div class="picker-toolbar">
+          <div class="search-wrap">
+            <span class="search-icon"><Icon name="search" size={14} /></span>
+            <input
+              type="text"
+              class="search-input"
+              placeholder="搜索任意会话标题、tmux 名称或项目..."
+              bind:value={searchQuery}
+            />
+          </div>
+
+          <select
+            class="picker-project-select"
+            aria-label="按项目筛选可选会话"
+            bind:value={pickerProject}
+          >
+            <option value="">全部项目 ({allEntries.length} 棵树)</option>
+            {#each appStore.allProjects as proj (proj)}
+              <option value={proj}>{proj}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="tree-picker-list" role="listbox" aria-multiselectable="true">
+          {#if filteredEntries.length === 0}
+            <div class="picker-empty">
+              没有找到匹配的会话树。你可以先创建空工作区，稍后再从左侧或新建会话加入。
+            </div>
+          {:else}
+            {#each filteredEntries as entry (entry.root.node_key)}
+              {@const checked = selectedRootKeys.has(entry.root.node_key)}
+              {@const flatRows = renderDepthLines(entry.root)}
+              <div
+                class="picker-tree-card"
+                class:checked
+                role="option"
+                aria-selected={checked}
+                tabindex="0"
+                onclick={() => toggleTree(entry.root.node_key)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggleTree(entry.root.node_key);
+                  }
+                }}
+              >
+                <div class="picker-tree-top">
+                  <span class="check-box" class:checked>
+                    {#if checked}
+                      <Icon name="check" size={12} strokeWidth={2.4} />
+                    {/if}
+                  </span>
+
+                  <div class="picker-tree-meta">
+                    <span class="picker-root-title">
+                      {entry.root.title || entry.root.tmux_session_name || entry.root.node_key}
+                    </span>
+                    <div class="picker-badges">
+                      {#each entry.projects as proj (proj)}
+                        <span class="proj-pill">{proj}</span>
+                      {/each}
+                      <span class="count-pill">
+                        {entry.nodes.length > 1
+                          ? `整树 ${entry.nodes.length} 节点 (${entry.liveCount} 活跃)`
+                          : entry.root.kind === 'live'
+                            ? '单会话'
+                            : '骨架'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {#if flatRows.length > 1}
+                  <div class="picker-subnodes">
+                    {#each flatRows.slice(1) as sub (sub.node.node_key)}
+                      <div class="subnode-line" style="padding-left: {(sub.depth - 1) * 14}px">
+                        <span class="subnode-elbow">└</span>
+                        <span class="subnode-dot kind-{sub.node.kind}"></span>
+                        <span class="subnode-name">
+                          {sub.node.title || sub.node.tmux_session_name || sub.node.node_key}
+                        </span>
+                        {#if sub.node.profile_id}
+                          <span class="subnode-prof">{sub.node.profile_id}</span>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+      {#if errorText}
+        <div class="error-box" role="alert">{errorText}</div>
+      {/if}
+
+      <div class="modal-footer">
+        <div class="footer-left">
+          {#if editingWorkspace}
+            {#if confirmDelete}
+              <button
+                type="button"
+                class="btn danger"
+                disabled={deleting}
+                onclick={handleDelete}
+              >
+                {deleting ? '删除中...' : '确认删除工作区'}
+              </button>
+              <button
+                type="button"
+                class="btn ghost"
+                onclick={() => (confirmDelete = false)}
+              >
+                取消删除
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn ghost danger-text"
+                onclick={() => (confirmDelete = true)}
+              >
+                <Icon name="trash" size={13} />
+                <span>删除工作区</span>
+              </button>
+            {/if}
+          {:else}
+            <span class="selection-summary">
+              已选 {selectedSummary.treeCount} 棵树 · {selectedSummary.nodeCount} 个节点
+              {#if selectedSummary.projectCount > 0}
+                · 跨 {selectedSummary.projectCount} 个项目
+              {/if}
+            </span>
+          {/if}
+        </div>
+
+        <div class="footer-right">
+          {#if editingWorkspace}
+            <span class="selection-summary compact">
+              已选 {selectedSummary.treeCount} 棵树 / {selectedSummary.projectCount} 项目
+            </span>
+          {/if}
+          <button type="button" class="btn" onclick={() => appStore.closeWorkspaceModal()}>
+            取消
+          </button>
+          <button type="submit" class="btn primary" disabled={saving}>
+            {saving ? '保存中...' : editingWorkspace ? '保存更改' : '创建工作区'}
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+
+<style>
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 220;
+    background: var(--backdrop);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+
+  .modal-card {
+    width: 100%;
+    max-width: 660px;
+    max-height: 88vh;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 20px 22px;
+    min-height: 0;
+    max-height: 88vh;
+  }
+
+  .modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .modal-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .header-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    line-height: 1.45;
+  }
+
+  .close-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .meta-row {
+    display: flex;
+    gap: 14px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+  }
+
+  .name-field {
+    flex: 1;
+    min-width: 220px;
+  }
+
+  .color-field {
+    flex-shrink: 0;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .field label,
+  .field-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+
+  .field input {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 13px;
+    transition: border-color 0.14s ease;
+  }
+
+  .field input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .swatch-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 35px;
+  }
+
+  .swatch {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    background: var(--swatch);
+    cursor: pointer;
+    padding: 0;
+    transition: transform 0.12s ease;
+  }
+
+  .swatch:hover {
+    transform: scale(1.1);
+  }
+
+  .swatch.selected {
+    border-color: var(--ink-primary);
+    box-shadow: 0 0 0 2px var(--surface-panel) inset;
+  }
+
+  .picker-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    flex: 1;
+    border-top: 1px solid var(--border-hairline);
+    padding-top: 14px;
+  }
+
+  .picker-toolbar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .search-wrap {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    color: var(--ink-muted);
+    pointer-events: none;
+    display: inline-flex;
+  }
+
+  .search-input {
+    width: 100%;
+    padding: 7px 10px 7px 31px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 12.5px;
+  }
+
+  .search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .picker-project-select {
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 12.5px;
+    max-width: 190px;
+  }
+
+  .tree-picker-list {
+    flex: 1;
+    min-height: 160px;
+    max-height: 310px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 2px;
+  }
+
+  .picker-empty {
+    padding: 28px 16px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    background: var(--surface-inset);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+  }
+
+  .picker-tree-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-inset);
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
+  }
+
+  .picker-tree-card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+  }
+
+  .picker-tree-card.checked {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .picker-tree-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .check-box {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1.5px solid var(--border-strong);
+    background: var(--surface-panel);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--accent-ink);
+  }
+
+  .check-box.checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .picker-tree-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .picker-root-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .picker-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .proj-pill {
+    font-size: 11px;
+    color: var(--ink-secondary);
+    background: var(--surface-chip);
+    border-radius: 4px;
+    padding: 1px 6px;
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .count-pill {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .picker-subnodes {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-left: 28px;
+    padding-top: 2px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .subnode-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+
+  .subnode-elbow {
+    color: var(--ink-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .subnode-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .subnode-dot.kind-live {
+    background: var(--signal-done);
+  }
+
+  .subnode-dot.kind-ghost {
+    border: 1px dashed var(--ink-muted);
+  }
+
+  .subnode-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .subnode-prof {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    flex-shrink: 0;
+  }
+
+  .error-box {
+    font-size: 12px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-hairline);
+    flex-wrap: wrap;
+  }
+
+  .footer-left,
+  .footer-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .selection-summary {
+    font-size: 12px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .selection-summary.compact {
+    margin-right: 4px;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--surface-elevated);
+  }
+
+  .btn.ghost {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .btn.ghost:hover {
+    background: var(--surface-hover);
+  }
+
+  .btn.danger-text {
+    color: var(--signal-danger);
+  }
+
+  .btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .btn.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn.danger {
+    background: var(--signal-danger);
+    border-color: var(--signal-danger);
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+</style>

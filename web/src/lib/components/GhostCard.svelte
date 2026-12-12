@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
 
@@ -34,10 +35,10 @@
 </script>
 
 <div class="ghost-wrap">
-  <div class="ghost-card">
-    <div class="ghost-header">
-      <span class="ghost-pill">历史骨架节点 (Ghost)</span>
-      <span class="profile-pill" style="--badge-color: {node.profile_color || '#64748B'}">
+  <div class="ghost-sheet">
+    <div class="ghost-top">
+      <span class="ghost-tag">历史骨架节点</span>
+      <span class="profile-pill" style="--badge-color: {node.profile_color || '#748094'}">
         {node.profile_id || node.agent_type}
       </span>
       {#if node.project}
@@ -47,38 +48,31 @@
 
     <h2 class="ghost-title">{node.title || node.av_session_id || node.node_key}</h2>
 
-    <div class="meta-grid">
-      <div class="meta-item">
+    <div class="meta-table">
+      <div class="meta-row">
         <span class="meta-label">AgentsView 会话 ID</span>
         <code class="meta-value">{node.av_session_id || '—'}</code>
       </div>
-      <div class="meta-item">
+      <div class="meta-row">
         <span class="meta-label">工作目录</span>
         <code class="meta-value">{node.cwd || '—'}</code>
       </div>
-      <div class="meta-item">
-        <span class="meta-label">开始时间</span>
-        <span class="meta-value">{formatTime(node.started_at)}</span>
+      <div class="meta-row">
+        <span class="meta-label">时间范围</span>
+        <span class="meta-value">{formatTime(node.started_at)} — {formatTime(node.ended_at)}</span>
       </div>
-      <div class="meta-item">
-        <span class="meta-label">结束时间</span>
-        <span class="meta-value">{formatTime(node.ended_at)}</span>
-      </div>
-      <div class="meta-item">
-        <span class="meta-label">消息数量</span>
-        <span class="meta-value">{node.message_count ?? 0} 条</span>
-      </div>
-      <div class="meta-item">
-        <span class="meta-label">树关系概览</span>
+      <div class="meta-row">
+        <span class="meta-label">记录规模</span>
         <span class="meta-value">
-          前驱: {parentNode ? parentNode.title || parentNode.node_key : '无 (根节点)'} · 后继子节点: {node.children?.length ?? 0} 个
+          {node.message_count ?? 0} 条消息，前驱为
+          {parentNode ? parentNode.title || parentNode.node_key : '无（根节点）'}
         </span>
       </div>
     </div>
 
     {#if node.children?.length}
-      <div class="children-summary">
-        <span class="meta-label">活跃子分支</span>
+      <div class="children-section">
+        <span class="section-label">下属子分支 ({node.children.length})</span>
         <div class="child-chips">
           {#each node.children as child (child.node_key)}
             <button
@@ -86,7 +80,8 @@
               class="child-chip"
               onclick={() => void appStore.selectNode(child)}
             >
-              {child.kind === 'live' ? '●' : '○'} {child.title || child.tmux_session_name || child.node_key}
+              <span class="chip-dot kind-{child.kind}"></span>
+              <span>{child.title || child.tmux_session_name || child.node_key}</span>
             </button>
           {/each}
         </div>
@@ -99,7 +94,8 @@
         class="btn primary"
         onclick={() => appStore.openDeriveModal(node)}
       >
-        + 从此节点分叉新子会话
+        <Icon name="git-branch" size={14} />
+        <span>从此分叉子会话</span>
       </button>
 
       <button
@@ -108,7 +104,8 @@
         disabled={reviving || !node.raw_cid}
         onclick={handleRevive}
       >
-        {reviving ? '正在复活...' : '一键复活终端'}
+        <Icon name="zap" size={14} />
+        <span>{reviving ? '正在复活...' : '一键复活终端'}</span>
       </button>
 
       <button
@@ -117,7 +114,8 @@
         disabled={!node.av_session_id}
         onclick={() => appStore.openInAgentsView(node)}
       >
-        在 AgentsView 中打开完整记录 ↗
+        <Icon name="external-link" size={14} />
+        <span>在 AgentsView 中查看</span>
       </button>
     </div>
   </div>
@@ -129,44 +127,44 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 28px;
-    background: var(--bg-app);
+    padding: 32px 24px;
+    background: var(--surface-canvas);
     overflow-y: auto;
   }
 
-  .ghost-card {
+  .ghost-sheet {
     width: 100%;
-    max-width: 680px;
-    background: var(--bg-panel);
-    border: 1px dashed var(--border-color);
-    border-radius: 14px;
-    padding: 28px;
+    max-width: 640px;
+    background: var(--surface-panel);
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--ink-muted);
+    border-radius: var(--radius-lg);
+    padding: 26px 28px;
     display: flex;
     flex-direction: column;
     gap: 18px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
   }
 
-  .ghost-header {
+  .ghost-top {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
   }
 
-  .ghost-pill {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-    background: var(--bg-chip);
-    border: 1px dashed var(--border-color);
-    border-radius: 999px;
-    padding: 2px 10px;
+  .ghost-tag {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--surface-inset);
+    border: 1px dashed var(--border-strong);
+    border-radius: 5px;
+    padding: 2px 8px;
   }
 
   .profile-pill {
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     padding: 2px 8px;
     border-radius: 5px;
     color: var(--badge-color);
@@ -175,52 +173,64 @@
 
   .project-pill {
     font-size: 11px;
-    color: var(--text-secondary);
-    background: var(--bg-chip);
+    color: var(--ink-secondary);
+    background: var(--surface-chip);
     padding: 2px 8px;
     border-radius: 5px;
   }
 
   .ghost-title {
     margin: 0;
-    font-size: 20px;
+    font-size: 19px;
     font-weight: 600;
-    color: var(--text-primary);
+    letter-spacing: -0.02em;
+    color: var(--ink-primary);
     line-height: 1.35;
   }
 
-  .meta-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 12px;
-    background: var(--bg-sidebar);
-    border: 1px solid var(--border-color);
-    border-radius: 10px;
-    padding: 14px;
-  }
-
-  .meta-item {
+  .meta-table {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-inset);
+    overflow: hidden;
+  }
+
+  .meta-row {
+    display: grid;
+    grid-template-columns: 140px 1fr;
+    gap: 12px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border-hairline);
+    align-items: baseline;
+  }
+
+  .meta-row:last-child {
+    border-bottom: none;
   }
 
   .meta-label {
-    font-size: 11px;
-    color: var(--text-muted);
-    font-weight: 600;
+    font-size: 12px;
+    color: var(--ink-muted);
   }
 
   .meta-value {
     font-size: 12.5px;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     word-break: break-all;
   }
 
-  .children-summary {
+  .children-section {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
+  }
+
+  .section-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
   }
 
   .child-chips {
@@ -230,51 +240,82 @@
   }
 
   .child-chip {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 6px;
-    padding: 4px 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
+    padding: 5px 10px;
     font-size: 12px;
     cursor: pointer;
+    transition: border-color 0.12s ease;
   }
 
   .child-chip:hover {
     border-color: var(--accent);
   }
 
+  .chip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .chip-dot.kind-live {
+    background: var(--signal-done);
+  }
+
+  .chip-dot.kind-ghost {
+    border: 1px dashed var(--ink-muted);
+  }
+
   .ghost-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
-    padding-top: 6px;
+    gap: 8px;
+    padding-top: 4px;
   }
 
   .btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 8px;
-    padding: 9px 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-md);
+    padding: 8px 14px;
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
   }
 
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
+    font-weight: 600;
   }
 
   .btn.revive {
-    background: #0f766e;
-    border-color: #0f766e;
-    color: #fff;
+    background: var(--signal-done-bg);
+    border-color: var(--signal-done-border);
+    color: var(--signal-done);
+    font-weight: 600;
   }
 
   .btn:disabled {
-    opacity: 0.5;
+    opacity: 0.48;
     cursor: default;
+  }
+
+  @media (max-width: 600px) {
+    .meta-row {
+      grid-template-columns: 1fr;
+      gap: 3px;
+    }
   }
 </style>

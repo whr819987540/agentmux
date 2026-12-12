@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setStoredToken } from '../api';
-import type { TreeNode, TreeResponse } from '../types';
+import type { TreeNode, TreeResponse, Workspace } from '../types';
 import {
   AppStore,
   DEFAULT_PREFERENCES,
   DEFAULT_PROFILES,
   applyStateChangedToTree,
   buildDerivePayload,
+  buildWorkspaceMemberForTree,
   chooseDefaultProfile,
   clearDoneOnNodeInTree,
+  collectTreeRemovalPayload,
+  countWorkspaceUnread,
+  filterRootsByWorkspace,
   filterTreeNodes,
   interpolateContextPrompt,
   pickNextUrgentNode,
@@ -348,5 +352,126 @@ describe('AppStore integration with mocked fetch', () => {
 
     expect(await store.reviveGhostNode(ghostNode)).toBeNull();
     expect(store.actionError).toContain('复活终端失败');
+  });
+});
+
+describe('cross-project workspaces with whole-tree inclusion and hierarchy preservation', () => {
+  const leafC = makeNode({
+    node_key: 'av:antigravity-cli:leaf-c',
+    av_session_id: 'antigravity-cli:leaf-c',
+    tmux_session_id: '$31',
+    project: 'web-ui',
+    title: 'frontend-fix',
+    state: 'waiting_input',
+  });
+  const childB = makeNode({
+    node_key: 'av:antigravity-cli:child-b',
+    av_session_id: 'antigravity-cli:child-b',
+    tmux_session_id: '$30',
+    project: 'api-server',
+    title: 'api-contract',
+    children: [leafC],
+  });
+  const siblingD = makeNode({
+    node_key: 'av:antigravity-cli:sibling-d',
+    av_session_id: 'antigravity-cli:sibling-d',
+    tmux_session_id: '$32',
+    project: 'api-server',
+    title: 'api-tests',
+  });
+  const rootTree1 = makeNode({
+    node_key: 'av:antigravity-cli:root-a',
+    kind: 'ghost',
+    state: 'ghost',
+    av_session_id: 'antigravity-cli:root-a',
+    project: 'api-server',
+    title: 'auth-epic',
+    children: [childB, siblingD],
+  });
+
+  const rootTree2 = makeNode({
+    node_key: 'tmux:$40:1700000040',
+    tmux_session_id: '$40',
+    tmux_created_at: 1700000040,
+    project: 'infra-ops',
+    title: 'deploy-shell',
+    agent_type: 'shell',
+    state: 'idle',
+  });
+
+  const rootTree3 = makeNode({
+    node_key: 'av:antigravity-cli:unrelated',
+    av_session_id: 'antigravity-cli:unrelated',
+    tmux_session_id: '$50',
+    project: 'other-proj',
+    title: 'unrelated-task',
+  });
+
+  const roots = [rootTree1, rootTree2, rootTree3];
+
+  it('pulls in the entire session tree with full hierarchy when any interior or leaf node is in the workspace', () => {
+    const ws: Workspace = {
+      id: 'ws_1',
+      name: 'Release Sprint',
+      color: '#6e8efb',
+      description: '',
+      sort_order: 0,
+      created_at: '',
+      updated_at: '',
+      members: [
+        // Only leafC from tree1 and rootTree2 from infra-ops are listed
+        { member_key: 'av:antigravity-cli:leaf-c', av_session_id: 'antigravity-cli:leaf-c' },
+        { member_key: 'tmux:$40:1700000040', tmux_session_id: '$40', tmux_created_at: 1700000040 },
+      ],
+    };
+
+    const included = filterRootsByWorkspace(roots, ws);
+    expect(included.map((n) => n.node_key)).toEqual([
+      'av:antigravity-cli:root-a',
+      'tmux:$40:1700000040',
+    ]);
+    // Hierarchy of rootTree1 (root -> [childB -> [leafC], siblingD]) is preserved verbatim
+    expect(included[0].children.map((c) => c.node_key)).toEqual([
+      'av:antigravity-cli:child-b',
+      'av:antigravity-cli:sibling-d',
+    ]);
+    expect(included[0].children[0].children.map((c) => c.node_key)).toEqual([
+      'av:antigravity-cli:leaf-c',
+    ]);
+    expect(countWorkspaceUnread(roots, ws)).toBe(1);
+  });
+
+  it('anchors workspace additions on the containing root and collects all tree keys for clean removal', () => {
+    const memberFromLeaf = buildWorkspaceMemberForTree(roots, leafC);
+    expect(memberFromLeaf.member_key).toBe('av:antigravity-cli:root-a');
+    expect(memberFromLeaf.av_session_id).toBe('antigravity-cli:root-a');
+
+    const removal = collectTreeRemovalPayload(roots, childB);
+    expect(removal.av_session_ids).toEqual(
+      expect.arrayContaining([
+        'antigravity-cli:root-a',
+        'antigravity-cli:child-b',
+        'antigravity-cli:leaf-c',
+        'antigravity-cli:sibling-d',
+      ]),
+    );
+    expect(removal.tmux_session_ids).toEqual(expect.arrayContaining(['$30', '$31', '$32']));
+  });
+
+  it('includes workspace_id in derive payload when creating a root inside an active workspace', () => {
+    const payload = buildDerivePayload({
+      parent: null,
+      project: 'web-ui',
+      cwd: '/tmp/web',
+      agentType: 'agy',
+      profileId: 'agy',
+      launchMode: 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+      workspaceId: 'ws_1',
+    });
+    expect(payload.workspace_id).toBe('ws_1');
   });
 });

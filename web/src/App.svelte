@@ -3,23 +3,29 @@
   import AuthGate from './lib/components/AuthGate.svelte';
   import DeriveModal from './lib/components/DeriveModal.svelte';
   import GhostCard from './lib/components/GhostCard.svelte';
+  import Icon from './lib/components/Icon.svelte';
   import RenameModal from './lib/components/RenameModal.svelte';
   import ReparentModal from './lib/components/ReparentModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
   import TerminalPane from './lib/components/TerminalPane.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
+  import WorkspaceModal from './lib/components/WorkspaceModal.svelte';
+  import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { handleGlobalJumpShortcut } from './lib/utils/terminalKeys';
 
-  let sidebarWidth = $state(310);
+  let sidebarWidth = $state(320);
   let sidebarCollapsed = $state(false);
   let killConfirmNode = $state<TreeNode | null>(null);
   let killing = $state(false);
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
     handleGlobalJumpShortcut(ev, () => void appStore.jumpToNextUrgent());
+    if (ev.key === 'Escape' && killConfirmNode) {
+      killConfirmNode = null;
+    }
   }
 
   async function confirmKill(): Promise<void> {
@@ -47,6 +53,11 @@
 
 <AuthGate>
   <div class="cockpit-shell">
+    <WorkspaceRail
+      {sidebarCollapsed}
+      onExpandSidebar={() => (sidebarCollapsed = false)}
+    />
+
     <TreeSidebar
       width={sidebarWidth}
       collapsed={sidebarCollapsed}
@@ -61,7 +72,13 @@
       {#if appStore.actionError}
         <div class="error-strip">
           <span>{appStore.actionError}</span>
-          <button type="button" onclick={() => (appStore.actionError = '')}>✕</button>
+          <button
+            type="button"
+            aria-label="关闭错误提示"
+            onclick={() => (appStore.actionError = '')}
+          >
+            <Icon name="x" size={14} />
+          </button>
         </div>
       {/if}
 
@@ -73,16 +90,64 @@
         <GhostCard node={appStore.selectedNode} />
       {:else}
         <div class="empty-focus">
-          <div class="empty-card">
-            <h2>AgentMux 活跃会话驾驶舱</h2>
-            <p>从左侧选择任意活跃终端或历史骨架节点，或创建一个新会话开始工作。</p>
-            <button
-              type="button"
-              class="create-btn"
-              onclick={() => appStore.openDeriveModal(null)}
-            >
-              + 新建根会话
-            </button>
+          <div class="empty-stage">
+            <div class="empty-emblem">
+              <Icon name="logo" size={28} strokeWidth={1.6} />
+            </div>
+            <h2>
+              {appStore.activeWorkspace
+                ? appStore.activeWorkspace.name
+                : 'AgentMux 终端驾驶舱'}
+            </h2>
+            <p>
+              {#if appStore.activeWorkspace && appStore.workspaceScopedRoots.length === 0}
+                当前工作区尚未加入任何会话树。你可以跨项目勾选已有会话树拉入，或直接在此新建会话。
+              {:else}
+                从左侧选择任意活跃终端或历史骨架节点，也可以创建新的根会话或跨项目工作区。
+              {/if}
+            </p>
+            <div class="empty-cta-row">
+              {#if appStore.activeWorkspace}
+                <button
+                  type="button"
+                  class="cta-btn primary"
+                  onclick={() =>
+                    appStore.activeWorkspace &&
+                    appStore.openEditWorkspaceModal(appStore.activeWorkspace.id)}
+                >
+                  <Icon name="folder-plus" size={14} />
+                  <span>拉入会话树</span>
+                </button>
+                <button
+                  type="button"
+                  class="cta-btn"
+                  onclick={() => appStore.openDeriveModal(null)}
+                >
+                  <Icon name="plus" size={14} />
+                  <span>新建根会话</span>
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="cta-btn primary"
+                  onclick={() => appStore.openDeriveModal(null)}
+                >
+                  <Icon name="plus" size={14} />
+                  <span>新建根会话</span>
+                </button>
+                <button
+                  type="button"
+                  class="cta-btn"
+                  onclick={() => appStore.openCreateWorkspaceModal(null)}
+                >
+                  <Icon name="folder-plus" size={14} />
+                  <span>新建工作区</span>
+                </button>
+              {/if}
+            </div>
+            <div class="shortcut-row">
+              <span>按 <kbd>Alt+N</kbd> 或 <kbd>Ctrl+Shift+U</kbd> 跳转至下一个待处理会话</span>
+            </div>
           </div>
         </div>
       {/if}
@@ -91,6 +156,10 @@
 
   {#if appStore.deriveModalOpen}
     <DeriveModal parent={appStore.deriveParentNode} />
+  {/if}
+
+  {#if appStore.workspaceModalOpen}
+    <WorkspaceModal />
   {/if}
 
   {#if appStore.settingsModalOpen}
@@ -119,11 +188,11 @@
         aria-modal="true"
         tabindex="-1"
       >
-        <h3>确认销毁终端？</h3>
+        <h3>销毁这个 tmux 终端？</h3>
         <p>
           将执行 <code>tmux kill-session</code> 结束
           <strong>{killConfirmNode.title || killConfirmNode.tmux_session_name}</strong>
-          ({killConfirmNode.tmux_session_id})。历史会话记录仍会保留在 AgentsView 中。
+          (<code>{killConfirmNode.tmux_session_id}</code>)。会话历史仍会保留在 AgentsView 中。
         </p>
         <div class="confirm-actions">
           <button
@@ -158,7 +227,7 @@
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: var(--bg-app);
+    background: var(--surface-canvas);
   }
 
   .main-pane {
@@ -174,11 +243,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 12px;
-    font-size: 12px;
-    color: #ff7b72;
-    background: rgba(248, 81, 73, 0.14);
-    border-bottom: 1px solid rgba(248, 81, 73, 0.35);
+    padding: 7px 14px;
+    font-size: 12.5px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border-bottom: 1px solid var(--signal-danger-border);
   }
 
   .error-strip button {
@@ -186,6 +255,8 @@
     background: transparent;
     color: inherit;
     cursor: pointer;
+    display: inline-flex;
+    padding: 2px;
   }
 
   .empty-focus {
@@ -193,46 +264,110 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px;
-  }
-
-  .empty-card {
-    max-width: 420px;
-    text-align: center;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 14px;
     padding: 28px;
+    background: var(--surface-canvas);
   }
 
-  .empty-card h2 {
-    margin: 0 0 8px;
-    font-size: 18px;
+  .empty-stage {
+    max-width: 460px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
   }
 
-  .empty-card p {
-    margin: 0 0 18px;
-    font-size: 13px;
-    color: var(--text-muted);
-    line-height: 1.5;
+  .empty-emblem {
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: var(--surface-panel);
+    border: 1px solid var(--border-strong);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
   }
 
-  .create-btn {
-    border: none;
-    background: var(--accent);
-    color: #fff;
-    border-radius: 8px;
-    padding: 9px 18px;
-    font-size: 13.5px;
+  .empty-stage h2 {
+    margin: 0;
+    font-size: 19px;
     font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink-primary);
+  }
+
+  .empty-stage p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-muted);
+    line-height: 1.6;
+    max-width: 44ch;
+  }
+
+  .empty-cta-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .cta-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-panel);
+    color: var(--ink-primary);
+    border-radius: var(--radius-md);
+    padding: 8px 15px;
+    font-size: 13px;
+    font-weight: 500;
     cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease;
+  }
+
+  .cta-btn:hover {
+    background: var(--surface-elevated);
+  }
+
+  .cta-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .cta-btn.primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .shortcut-row {
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .shortcut-row kbd {
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--surface-panel);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-secondary);
   }
 
   .modal-backdrop {
     position: fixed;
     inset: 0;
     z-index: 250;
-    background: rgba(9, 13, 20, 0.72);
+    background: var(--backdrop);
+    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -242,10 +377,10 @@
   .confirm-card {
     width: 100%;
     max-width: 420px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 20px;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+    padding: 22px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -253,36 +388,47 @@
 
   .confirm-card h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: 15.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
   }
 
   .confirm-card p {
     margin: 0;
     font-size: 13px;
-    color: var(--text-secondary);
-    line-height: 1.5;
+    color: var(--ink-secondary);
+    line-height: 1.55;
+  }
+
+  .confirm-card code {
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-inset);
+    color: var(--ink-primary);
   }
 
   .confirm-actions {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: 4px;
+    margin-top: 6px;
   }
 
   .btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
     padding: 7px 14px;
-    font-size: 13px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
   }
 
   .btn.danger {
-    background: #da3633;
-    border-color: #da3633;
+    background: var(--signal-danger);
+    border-color: var(--signal-danger);
     color: #fff;
     font-weight: 600;
   }
@@ -292,12 +438,12 @@
     right: 18px;
     bottom: 18px;
     z-index: 300;
-    background: var(--bg-panel);
-    border: 1px solid var(--accent);
-    color: var(--text-primary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
     font-size: 12.5px;
-    padding: 8px 14px;
-    border-radius: 8px;
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+    padding: 9px 14px;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
   }
 </style>

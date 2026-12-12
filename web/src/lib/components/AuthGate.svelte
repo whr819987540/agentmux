@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, type Snippet } from 'svelte';
+  import Icon from './Icon.svelte';
   import {
     checkAuth,
     getStoredToken,
@@ -14,6 +15,7 @@
   let authenticated = $state(false);
   let hasMountedApp = $state(false);
   let tokenInput = $state('');
+  let showToken = $state(false);
   let errorText = $state('');
   let submitting = $state(false);
 
@@ -81,7 +83,7 @@
     e.preventDefault();
     const trimmed = tokenInput.trim();
     if (!trimmed) {
-      errorText = '请输入访问 Token';
+      errorText = '请输入访问令牌以继续连接';
       return;
     }
     submitting = true;
@@ -89,10 +91,10 @@
     try {
       const ok = await verifyToken(trimmed);
       if (!ok) {
-        errorText = 'Token 无效或已过期 (401)';
+        errorText = '访问令牌无效或已过期 (401)';
       }
     } catch (err) {
-      errorText = err instanceof Error ? err.message : '连接服务端失败';
+      errorText = err instanceof Error ? err.message : '无法连接到服务端';
     } finally {
       submitting = false;
     }
@@ -104,7 +106,7 @@
     setUnauthorizedHandler(() => {
       appStore.disconnectSSE();
       authenticated = false;
-      errorText = '会话鉴权已失效 (401)，请重新输入 Token';
+      errorText = '会话鉴权已失效，请重新输入访问令牌';
     });
 
     (window as unknown as Record<string, unknown>).__agentmuxFocusNode = (nodeKey: string) => {
@@ -155,7 +157,7 @@
       try {
         const ok = await verifyToken(candidate);
         if (!ok) {
-          errorText = 'Token 验证失败，请重新输入';
+          errorText = '令牌验证失败，请核对后重新输入';
         }
       } catch (err) {
         errorText = err instanceof Error ? err.message : '无法连接到 AgentMux 服务';
@@ -180,37 +182,56 @@
 
 {#if checking}
   <div class="auth-backdrop">
-    <div class="auth-card">
-      <div class="auth-logo">AgentMux</div>
-      <p class="auth-subtitle">正在验证访问凭据...</p>
+    <div class="auth-shell checking-shell">
+      <div class="brand-mark">
+        <Icon name="logo" size={24} strokeWidth={1.7} />
+      </div>
+      <div class="auth-heading">AgentMux</div>
+      <p class="auth-subtitle">正在校验访问令牌...</p>
     </div>
   </div>
 {:else if !authenticated}
   <div class="auth-backdrop" class:auth-overlay={hasMountedApp}>
-    <form class="auth-card" onsubmit={handleSubmit}>
-      <div class="auth-header">
-        <span class="auth-badge">AgentMux</span>
-        <h2>活跃会话终端驾驶舱</h2>
-        <p class="auth-subtitle">请输入服务端 Auth Token 以继续连接</p>
+    <form class="auth-shell" onsubmit={handleSubmit}>
+      <div class="brand-row">
+        <div class="brand-mark">
+          <Icon name="logo" size={22} strokeWidth={1.7} />
+        </div>
+        <div>
+          <h1 class="auth-heading">AgentMux</h1>
+          <p class="auth-subtitle">输入服务端访问令牌进入终端驾驶舱</p>
+        </div>
       </div>
 
-      <label class="auth-label" for="agentmux-token-input">Access Token</label>
-      <input
-        id="agentmux-token-input"
-        class="auth-input"
-        type="password"
-        autocomplete="current-password"
-        placeholder="粘贴 ~/.config/agentmux/config.toml 中的 auth_token"
-        bind:value={tokenInput}
-        disabled={submitting}
-      />
+      <div class="field">
+        <label class="auth-label" for="agentmux-token-input">访问令牌</label>
+        <div class="input-wrap">
+          <input
+            id="agentmux-token-input"
+            class="auth-input"
+            type={showToken ? 'text' : 'password'}
+            autocomplete="current-password"
+            placeholder="来自 ~/.config/agentmux/config.toml"
+            bind:value={tokenInput}
+            disabled={submitting}
+          />
+          <button
+            type="button"
+            class="eye-btn"
+            aria-label={showToken ? '隐藏令牌' : '显示令牌'}
+            onclick={() => (showToken = !showToken)}
+          >
+            <Icon name={showToken ? 'eye-off' : 'eye'} size={15} />
+          </button>
+        </div>
+      </div>
 
       {#if errorText}
         <div class="auth-error" role="alert">{errorText}</div>
       {/if}
 
       <button class="auth-submit" type="submit" disabled={submitting}>
-        {submitting ? '验证中...' : '连接驾驶舱'}
+        {submitting ? '正在验证...' : '进入工作台'}
       </button>
     </form>
   </div>
@@ -224,106 +245,143 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: var(--bg-app, #0d1117);
-    padding: 20px;
+    background: var(--surface-canvas);
+    padding: 24px;
   }
 
   .auth-overlay {
-    background: rgba(9, 13, 20, 0.78);
-    backdrop-filter: blur(6px);
+    background: var(--backdrop);
+    backdrop-filter: blur(10px);
   }
 
-  .auth-card {
+  .auth-shell {
     width: 100%;
-    max-width: 420px;
-    background: var(--bg-panel, #161b22);
-    border: 1px solid var(--border-color, #30363d);
-    border-radius: 12px;
-    padding: 28px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    max-width: 400px;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    padding: 26px;
+    box-shadow: var(--shadow-modal);
     display: flex;
     flex-direction: column;
+    gap: 16px;
+  }
+
+  .checking-shell {
+    align-items: center;
+    text-align: center;
+    padding: 32px 26px;
+    gap: 10px;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
     gap: 12px;
   }
 
-  .auth-logo {
-    font-size: 20px;
-    font-weight: 700;
-    color: var(--text-primary, #f0f6fc);
+  .brand-mark {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
-  .auth-header h2 {
-    margin: 8px 0 4px;
-    font-size: 18px;
+  .auth-heading {
+    margin: 0;
+    font-size: 17px;
     font-weight: 600;
-    color: var(--text-primary, #f0f6fc);
-  }
-
-  .auth-badge {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: #58a6ff;
-    background: rgba(88, 166, 255, 0.14);
-    border: 1px solid rgba(88, 166, 255, 0.3);
-    padding: 2px 8px;
-    border-radius: 999px;
+    letter-spacing: -0.02em;
+    color: var(--ink-primary);
   }
 
   .auth-subtitle {
-    margin: 0;
-    font-size: 13px;
-    color: var(--text-muted, #8b949e);
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   .auth-label {
     font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary, #c9d1d9);
-    margin-top: 4px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+
+  .input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
   }
 
   .auth-input {
     width: 100%;
-    box-sizing: border-box;
-    padding: 10px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--border-color, #30363d);
-    background: var(--bg-input, #0d1117);
-    color: var(--text-primary, #f0f6fc);
-    font-size: 14px;
+    padding: 9px 36px 9px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 13.5px;
+    font-family: var(--font-mono);
     outline: none;
+    transition: border-color 0.14s ease;
   }
 
   .auth-input:focus {
-    border-color: #58a6ff;
+    border-color: var(--accent);
+  }
+
+  .eye-btn {
+    position: absolute;
+    right: 8px;
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .eye-btn:hover {
+    color: var(--ink-primary);
   }
 
   .auth-error {
     font-size: 12px;
-    color: #ff7b72;
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid rgba(248, 81, 73, 0.3);
-    border-radius: 6px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
     padding: 8px 10px;
   }
 
   .auth-submit {
-    margin-top: 6px;
-    padding: 10px 16px;
+    padding: 9px 16px;
     border: none;
-    border-radius: 8px;
-    background: #1f6feb;
-    color: #fff;
-    font-size: 14px;
+    border-radius: var(--radius-md);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: 13.5px;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 0.12s ease;
   }
 
   .auth-submit:hover:not(:disabled) {
-    background: #388bfd;
+    background: var(--accent-hover);
   }
 
   .auth-submit:disabled {

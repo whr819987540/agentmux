@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
 
@@ -10,48 +11,68 @@
 
   const active = $derived(appStore.selectedNode);
   const crumbs = $derived(appStore.breadcrumbs);
+  const activeWs = $derived(appStore.activeWorkspace);
 
   function wsLabel(): string {
     if (!active || active.kind !== 'live') return '无终端';
     switch (appStore.wsStatus) {
       case 'connected':
-        return 'Connected';
+        return '已连接';
       case 'reconnecting':
-        return 'Reconnecting';
+        return '重连中';
       default:
-        return 'Disconnected';
+        return '已断开';
     }
   }
 </script>
 
 <header class="topbar">
-  <div class="breadcrumbs" aria-label="会话祖先路径">
-    {#if crumbs.length === 0}
-      <span class="crumb-empty">请选择左侧会话节点</span>
-    {:else}
-      {#each crumbs as crumb, idx (crumb.node_key)}
-        {#if idx > 0}
-          <span class="crumb-sep">/</span>
-        {/if}
-        <button
-          type="button"
-          class="crumb-btn"
-          class:current={idx === crumbs.length - 1}
-          class:ghost={crumb.kind === 'ghost'}
-          onclick={() => void appStore.selectNode(crumb)}
-          title={crumb.title || crumb.tmux_session_name || crumb.node_key}
-        >
-          {crumb.title || crumb.tmux_session_name || crumb.node_key}
-        </button>
-      {/each}
+  <div class="topbar-left">
+    {#if activeWs}
+      <span
+        class="ws-context-pill"
+        style="--ws-color: {activeWs.color || '#6e8efb'}"
+        title="当前工作区: {activeWs.name}"
+      >
+        <span class="ws-pill-dot"></span>
+        <span>{activeWs.name}</span>
+      </span>
     {/if}
+
+    <div class="breadcrumbs" aria-label="会话祖先路径">
+      {#if crumbs.length === 0}
+        <span class="crumb-empty">从左侧选择一个会话开始工作</span>
+      {:else}
+        {#each crumbs as crumb, idx (crumb.node_key)}
+          {#if idx > 0}
+            <span class="crumb-sep"><Icon name="chevron-right" size={12} /></span>
+          {/if}
+          <button
+            type="button"
+            class="crumb-btn"
+            class:current={idx === crumbs.length - 1}
+            class:ghost={crumb.kind === 'ghost'}
+            onclick={() => void appStore.selectNode(crumb)}
+            title={crumb.title || crumb.tmux_session_name || crumb.node_key}
+          >
+            {crumb.title || crumb.tmux_session_name || crumb.node_key}
+          </button>
+        {/each}
+      {/if}
+    </div>
   </div>
 
   <div class="topbar-right">
     {#if active}
+      {#if active.tmux_session_id}
+        <code class="tmux-id-chip" title="tmux 会话 ID ({active.tmux_session_name || ''})">
+          {active.tmux_session_id}
+        </code>
+      {/if}
+
       <span
         class="active-badge"
-        style="--badge-color: {active.profile_color || '#64748B'}"
+        style="--badge-color: {active.profile_color || '#748094'}"
       >
         {active.profile_id || active.agent_type}
       </span>
@@ -59,10 +80,10 @@
       {#if active.kind === 'live'}
         <span
           class="ws-pill ws-{appStore.wsStatus}"
-          title={appStore.sseConnected ? 'SSE 实时通道已连接' : 'SSE 连接断开重连中'}
+          title={appStore.sseConnected ? 'SSE 实时通道已连接' : 'SSE 连接重连中'}
         >
           <span class="ws-dot"></span>
-          {wsLabel()}
+          <span>{wsLabel()}</span>
         </span>
       {:else}
         <span class="ws-pill ws-ghost">历史骨架</span>
@@ -76,16 +97,18 @@
       onclick={() => void appStore.jumpToNextUrgent()}
       title="跳转到下一个待处理会话 (Alt+N / Ctrl+Shift+U)"
     >
+      <Icon name="bell" size={13} />
+      <span>待处理</span>
       <span class="unread-count">{appStore.tree.unread_count}</span>
-      <span>跳至待处理</span>
+      <kbd class="kbd-hint">Alt+N</kbd>
     </button>
 
     <div class="divider"></div>
 
-    <div class="font-controls" title="终端字号">
+    <div class="font-controls" title="调整终端字号">
       <button
         type="button"
-        class="tool-btn"
+        class="seg-tool"
         onclick={() => void appStore.adjustFontSize(-1)}
         aria-label="减小字号"
       >
@@ -94,7 +117,7 @@
       <span class="font-val">{appStore.preferences.font_size}</span>
       <button
         type="button"
-        class="tool-btn"
+        class="seg-tool"
         onclick={() => void appStore.adjustFontSize(1)}
         aria-label="增大字号"
       >
@@ -102,23 +125,15 @@
       </button>
     </div>
 
-    <button
-      type="button"
-      class="tool-btn"
-      onclick={() => void appStore.toggleTheme()}
-      title="切换明/暗主题"
-    >
-      {appStore.preferences.theme === 'dark' ? '☀' : '☾'}
-    </button>
-
     {#if active?.av_session_id}
       <button
         type="button"
         class="tool-btn"
         onclick={() => appStore.openInAgentsView(active)}
-        title="在 AgentsView 中打开"
+        title="在 AgentsView 中打开完整记录"
       >
-        AV ↗
+        <Icon name="external-link" size={13} />
+        <span>AV</span>
       </button>
     {/if}
 
@@ -127,9 +142,10 @@
         type="button"
         class="tool-btn"
         onclick={() => void appStore.collapseNode(active)}
-        title="收起/归档此终端 (不杀 tmux)"
+        title="收起/归档此终端（保留 tmux 会话）"
       >
-        收起
+        <Icon name="archive" size={13} />
+        <span>收起</span>
       </button>
       <button
         type="button"
@@ -137,64 +153,94 @@
         onclick={() => onRequestKill(active)}
         title="销毁 tmux 终端"
       >
-        销毁
+        <Icon name="trash" size={13} />
+        <span>销毁</span>
       </button>
     {/if}
-
-    <button
-      type="button"
-      class="tool-btn"
-      onclick={() => (appStore.settingsModalOpen = true)}
-      title="驾驶舱设置"
-      aria-label="设置"
-    >
-      ⚙
-    </button>
   </div>
 </header>
 
 <style>
   .topbar {
-    height: 42px;
+    height: 44px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 0 12px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-color);
+    padding: 0 14px;
+    background: var(--surface-panel);
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ws-context-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    background: color-mix(in srgb, var(--ws-color) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ws-color) 34%, transparent);
+    flex-shrink: 0;
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 2px;
+    background: var(--ws-color);
+    flex-shrink: 0;
   }
 
   .breadcrumbs {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
   }
 
+  .breadcrumbs::-webkit-scrollbar {
+    display: none;
+  }
+
   .crumb-empty {
     font-size: 12.5px;
-    color: var(--text-muted);
+    color: var(--ink-muted);
   }
 
   .crumb-sep {
-    color: var(--text-muted);
-    font-size: 12px;
+    color: var(--ink-muted);
+    display: inline-flex;
     flex-shrink: 0;
+    opacity: 0.7;
   }
 
   .crumb-btn {
     border: none;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--ink-secondary);
     font-size: 12.5px;
     padding: 3px 6px;
     border-radius: 5px;
     cursor: pointer;
-    max-width: 210px;
+    max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -202,17 +248,17 @@
   }
 
   .crumb-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .crumb-btn.ghost {
-    color: var(--text-muted);
+    color: var(--ink-muted);
     font-style: italic;
   }
 
   .crumb-btn.current {
-    color: var(--text-primary);
+    color: var(--ink-primary);
     font-weight: 600;
     font-style: normal;
   }
@@ -224,14 +270,23 @@
     flex-shrink: 0;
   }
 
+  .tmux-id-chip {
+    font-size: 11px;
+    color: var(--ink-muted);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+
   .active-badge {
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     padding: 2px 7px;
     border-radius: 5px;
     color: var(--badge-color);
-    background: color-mix(in srgb, var(--badge-color) 16%, transparent);
-    border: 1px solid color-mix(in srgb, var(--badge-color) 40%, transparent);
+    background: color-mix(in srgb, var(--badge-color) 15%, transparent);
+    border: 1px solid color-mix(in srgb, var(--badge-color) 32%, transparent);
   }
 
   .ws-pill {
@@ -239,103 +294,167 @@
     align-items: center;
     gap: 5px;
     font-size: 11px;
+    font-weight: 500;
     padding: 2px 8px;
     border-radius: 999px;
-    border: 1px solid var(--border-color);
-    color: var(--text-secondary);
+    border: 1px solid var(--border-hairline);
+    color: var(--ink-secondary);
+    background: var(--surface-inset);
   }
 
   .ws-dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background: #64748b;
+    background: var(--signal-idle);
   }
 
   .ws-pill.ws-connected {
-    color: #22c55e;
-    border-color: rgba(34, 197, 94, 0.35);
-    background: rgba(34, 197, 94, 0.1);
+    color: var(--signal-done);
+    border-color: var(--signal-done-border);
+    background: var(--signal-done-bg);
   }
 
   .ws-pill.ws-connected .ws-dot {
-    background: #22c55e;
+    background: var(--signal-done);
   }
 
   .ws-pill.ws-reconnecting {
-    color: #f59e0b;
-    border-color: rgba(245, 158, 11, 0.35);
-    background: rgba(245, 158, 11, 0.1);
+    color: var(--signal-waiting);
+    border-color: var(--signal-waiting-border);
+    background: var(--signal-waiting-bg);
   }
 
   .ws-pill.ws-reconnecting .ws-dot {
-    background: #f59e0b;
+    background: var(--signal-waiting);
   }
 
   .jump-btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 6px;
-    padding: 3px 9px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .jump-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .jump-btn.has-unread {
-    border-color: rgba(249, 115, 22, 0.55);
-    background: rgba(249, 115, 22, 0.16);
-    color: #fb923c;
+    border-color: var(--signal-waiting-border);
+    background: var(--signal-waiting-bg);
+    color: var(--signal-waiting);
     font-weight: 600;
   }
 
   .unread-count {
     font-weight: 700;
+    font-variant-numeric: tabular-nums;
     padding: 0 5px;
     border-radius: 999px;
-    background: rgba(0, 0, 0, 0.22);
+    background: rgba(0, 0, 0, 0.2);
     font-size: 11px;
+  }
+
+  .kbd-hint {
+    font-size: 10px;
+    color: var(--ink-muted);
+    background: var(--surface-chip);
+    border: 1px solid var(--border-hairline);
+    border-radius: 4px;
+    padding: 0 4px;
+    line-height: 1.45;
+  }
+
+  .jump-btn.has-unread .kbd-hint {
+    color: var(--signal-waiting);
+    border-color: var(--signal-waiting-border);
+    background: transparent;
   }
 
   .divider {
     width: 1px;
     height: 18px;
-    background: var(--border-color);
+    background: var(--border-hairline);
     margin: 0 2px;
   }
 
   .font-controls {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 1px;
+  }
+
+  .seg-tool {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .seg-tool:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .font-val {
     font-size: 11px;
-    color: var(--text-muted);
-    min-width: 18px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 19px;
     text-align: center;
   }
 
   .tool-btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 6px;
-    padding: 3px 7px;
-    font-size: 11.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+    border-radius: var(--radius-sm);
+    padding: 4px 7px;
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
   }
 
   .tool-btn:hover {
-    background: var(--bg-hover);
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
-  .tool-btn.danger {
-    color: #f87171;
-    border-color: rgba(248, 113, 113, 0.35);
+  .tool-btn.danger:hover {
+    background: var(--signal-danger-bg);
+    color: var(--signal-danger);
+  }
+
+  @media (max-width: 960px) {
+    .kbd-hint,
+    .tmux-id-chip {
+      display: none;
+    }
   }
 </style>

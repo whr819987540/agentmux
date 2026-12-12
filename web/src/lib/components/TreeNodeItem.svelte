@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
@@ -28,13 +29,14 @@
 
   const hasChildren = $derived((node.children?.length ?? 0) > 0);
   const menuOpen = $derived(openMenuKey === node.node_key);
+  const activeWs = $derived(appStore.activeWorkspace);
 
   function badgeColor(n: TreeNode): string {
     if (n.profile_color) return n.profile_color;
-    if (n.agent_type === 'claude') return '#D97706';
-    if (n.agent_type === 'shell') return '#64748B';
-    if (n.agent_type === 'agy') return '#1565C0';
-    return '#6B7280';
+    if (n.agent_type === 'claude') return '#d98a36';
+    if (n.agent_type === 'shell') return '#748094';
+    if (n.agent_type === 'agy') return '#5b8def';
+    return '#748094';
   }
 
   function badgeLabel(n: TreeNode): string {
@@ -49,9 +51,9 @@
       case 'working':
         return '运行中';
       case 'waiting_input':
-        return '待审批/输入';
+        return '待审批或输入';
       case 'done':
-        return '已完成 (未读)';
+        return '已完成（未读）';
       case 'idle':
         return '空闲';
       case 'ghost':
@@ -90,7 +92,7 @@
     class:ghost={node.kind === 'ghost'}
     class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
     class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
-    style="padding-left: {8 + depth * 14}px"
+    style="--depth: {depth}; padding-left: {6 + depth * 16}px"
     onclick={handleSelect}
     oncontextmenu={handleContextMenu}
     role="treeitem"
@@ -103,6 +105,10 @@
       }
     }}
   >
+    {#if depth > 0}
+      <span class="elbow-tick" style="left: {depth * 16 - 5}px" aria-hidden="true"></span>
+    {/if}
+
     <button
       type="button"
       class="chevron-btn"
@@ -114,7 +120,7 @@
       aria-label={expanded ? '折叠子节点' : '展开子节点'}
       tabindex={hasChildren ? 0 : -1}
     >
-      {expanded ? '▾' : '▸'}
+      <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={12} strokeWidth={2} />
     </button>
 
     {#if node.kind === 'live'}
@@ -123,7 +129,7 @@
         title={stateLabel(node) + (node.state_detail ? `: ${node.state_detail}` : '')}
       ></span>
     {:else}
-      <span class="ghost-dot" title="历史骨架节点 (无活跃终端)"></span>
+      <span class="ghost-dot" title="历史骨架节点（无活跃终端）"></span>
     {/if}
 
     <span
@@ -154,12 +160,12 @@
       <span class="urgent-tag">待处理</span>
     {/if}
 
-    {#if node.project}
-      <span
-        class="project-tag"
-        style={node.project_color ? `--proj-color: ${node.project_color}` : ''}
-      >
-        {node.project}
+    {#if node.project && (!appStore.projectFilter || activeWs)}
+      <span class="project-tag" title="项目: {node.project}">
+        {#if node.project_color}
+          <span class="proj-dot" style="background: {node.project_color}"></span>
+        {/if}
+        <span class="proj-name">{node.project}</span>
       </span>
     {/if}
 
@@ -167,13 +173,13 @@
       <button
         type="button"
         class="quick-btn"
-        title="+ 续接 / 分叉子会话"
+        title="续接 / 分叉子会话"
         onclick={(e) => {
           e.stopPropagation();
           appStore.openDeriveModal(node);
         }}
       >
-        +
+        <Icon name="plus" size={13} strokeWidth={2} />
       </button>
       <button
         type="button"
@@ -182,7 +188,7 @@
         aria-expanded={menuOpen}
         onclick={handleMenuButton}
       >
-        ⋯
+        <Icon name="more" size={13} />
       </button>
     </div>
 
@@ -194,7 +200,8 @@
           class="menu-item"
           onclick={() => runAction(() => appStore.openDeriveModal(node))}
         >
-          + 续接 / 分叉子会话
+          <Icon name="git-branch" size={13} />
+          <span>续接 / 分叉子会话</span>
         </button>
 
         {#if node.kind === 'ghost' && node.raw_cid}
@@ -203,16 +210,67 @@
             class="menu-item"
             onclick={() => runAction(() => void appStore.reviveGhostNode(node))}
           >
-            一键复活终端
+            <Icon name="zap" size={13} />
+            <span>一键复活终端</span>
           </button>
         {/if}
+
+        <div class="menu-sep"></div>
+
+        {#if activeWs}
+          <button
+            type="button"
+            class="menu-item"
+            onclick={() => runAction(() => void appStore.removeTreeFromWorkspace(activeWs.id, node))}
+          >
+            <Icon name="minus-circle" size={13} />
+            <span>从「{activeWs.name}」移出整棵树</span>
+          </button>
+        {/if}
+
+        {#if appStore.workspaces.length > 0}
+          <div class="menu-group-label">工作区归属（整棵树）</div>
+          {#each appStore.workspaces as ws (ws.id)}
+            {@const memberInWs = appStore.isNodeInWorkspace(ws, node)}
+            <button
+              type="button"
+              class="menu-item ws-toggle-item"
+              onclick={() =>
+                runAction(() => {
+                  if (memberInWs) {
+                    void appStore.removeTreeFromWorkspace(ws.id, node);
+                  } else {
+                    void appStore.addTreeToWorkspace(ws.id, node);
+                  }
+                })}
+            >
+              <span class="ws-mini-dot" style="background: {ws.color || '#6e8efb'}"></span>
+              <span class="ws-toggle-name">{ws.name}</span>
+              {#if memberInWs}
+                <span class="ws-checked"><Icon name="check" size={12} strokeWidth={2.2} /></span>
+              {/if}
+            </button>
+          {/each}
+        {/if}
+
+        <button
+          type="button"
+          class="menu-item"
+          onclick={() => runAction(() => appStore.openCreateWorkspaceModal(node))}
+        >
+          <Icon name="folder-plus" size={13} />
+          <span>新建工作区并拉入整棵树</span>
+        </button>
+
+        <div class="menu-sep"></div>
 
         <button
           type="button"
           class="menu-item"
           onclick={() => runAction(() => (appStore.reparentTargetNode = node))}
         >
-          设为某节点的子会话...
+          <Icon name="link" size={13} />
+          <span>设为某节点的子会话...</span>
         </button>
 
         {#if node.parent_node_key || node.pending_sync}
@@ -221,7 +279,8 @@
             class="menu-item"
             onclick={() => runAction(() => void appStore.unparentNode(node))}
           >
-            解除父子关系
+            <Icon name="unlink" size={13} />
+            <span>解除父子关系</span>
           </button>
         {/if}
 
@@ -231,7 +290,8 @@
             class="menu-item"
             onclick={() => runAction(() => (appStore.renameTargetNode = node))}
           >
-            重命名会话...
+            <Icon name="edit" size={13} />
+            <span>重命名会话...</span>
           </button>
         {/if}
 
@@ -241,7 +301,8 @@
             class="menu-item"
             onclick={() => runAction(() => appStore.openInAgentsView(node))}
           >
-            在 AgentsView 中查看 ↗
+            <Icon name="external-link" size={13} />
+            <span>在 AgentsView 中查看</span>
           </button>
         {/if}
 
@@ -252,14 +313,16 @@
             class="menu-item"
             onclick={() => runAction(() => void appStore.collapseNode(node))}
           >
-            收起 / 归档
+            <Icon name="archive" size={13} />
+            <span>收起 / 归档</span>
           </button>
           <button
             type="button"
             class="menu-item danger"
             onclick={() => runAction(() => onRequestKill(node))}
           >
-            销毁终端 (Kill)
+            <Icon name="trash" size={13} />
+            <span>销毁终端</span>
           </button>
         {/if}
       </div>
@@ -267,7 +330,11 @@
   </div>
 
   {#if hasChildren && expanded}
-    <div class="tree-children" role="group">
+    <div
+      class="tree-children"
+      role="group"
+      style="--guide-x: {12 + depth * 16}px"
+    >
       {#each node.children as child (child.node_key)}
         <TreeNodeItem
           node={child}
@@ -286,51 +353,85 @@
     position: relative;
   }
 
+  .tree-children {
+    position: relative;
+  }
+
+  /* Precision architectural vertical tree guide */
+  .tree-children::before {
+    content: '';
+    position: absolute;
+    left: var(--guide-x);
+    top: 0;
+    bottom: 8px;
+    width: 1px;
+    background: var(--tree-guide);
+    pointer-events: none;
+    transition: background-color 0.14s ease;
+  }
+
+  .tree-branch:hover > .tree-children::before {
+    background: var(--tree-guide-hover);
+  }
+
   .tree-row {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 5px;
-    min-height: 30px;
-    padding: 4px 8px 4px 8px;
+    gap: 6px;
+    min-height: 31px;
+    padding: 4px 7px 4px 6px;
     border-radius: 6px;
-    margin: 1px 4px;
+    margin: 1px 0;
     cursor: pointer;
     user-select: none;
     font-size: 12.5px;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     transition: background-color 0.12s ease;
   }
 
+  .elbow-tick {
+    position: absolute;
+    top: 50%;
+    width: 7px;
+    height: 1px;
+    background: var(--tree-guide);
+    pointer-events: none;
+  }
+
   .tree-row:hover {
-    background: var(--bg-hover);
+    background: var(--surface-hover);
   }
 
   .tree-row.selected {
-    background: var(--bg-selected);
+    background: var(--surface-selected);
     box-shadow: inset 2px 0 0 var(--accent);
   }
 
   .tree-row.waiting {
-    background: rgba(249, 115, 22, 0.12);
+    background: var(--signal-waiting-bg);
+    box-shadow: inset 2px 0 0 var(--signal-waiting);
   }
 
   .tree-row.waiting.selected {
-    background: rgba(249, 115, 22, 0.22);
-    box-shadow: inset 2px 0 0 #f97316;
+    background: color-mix(in srgb, var(--signal-waiting) 20%, transparent);
+    box-shadow: inset 2px 0 0 var(--signal-waiting);
   }
 
   .tree-row.done:not(.selected) {
-    background: rgba(34, 197, 94, 0.08);
+    background: var(--signal-done-bg);
   }
 
   .tree-row.ghost {
-    color: var(--text-muted);
-    opacity: 0.78;
+    color: var(--ink-muted);
+  }
+
+  .tree-row.ghost .node-title {
+    font-weight: 400;
   }
 
   .tree-row.ghost:hover {
-    opacity: 0.96;
+    color: var(--ink-secondary);
   }
 
   .chevron-btn {
@@ -339,13 +440,17 @@
     padding: 0;
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--ink-muted);
     cursor: pointer;
-    font-size: 11px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    border-radius: 3px;
+  }
+
+  .chevron-btn:hover {
+    color: var(--ink-primary);
   }
 
   .chevron-btn.invisible {
@@ -353,85 +458,84 @@
   }
 
   .state-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
-    background: #6e7681;
+    background: var(--signal-idle);
   }
 
   .state-dot.state-working {
-    background: #06b6d4;
-    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.7);
-    animation: pulse-cyan 1.6s infinite;
+    background: var(--signal-working);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-working) 70%, transparent);
+    animation: pulse-working 1.8s infinite;
   }
 
   .state-dot.state-waiting_input {
-    background: #f97316;
-    box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.8);
-    animation: pulse-orange 1.2s infinite;
+    background: var(--signal-waiting);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-waiting) 80%, transparent);
+    animation: pulse-waiting 1.3s infinite;
   }
 
   .state-dot.state-done {
-    background: #22c55e;
-    box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+    background: var(--signal-done);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--signal-done) 65%, transparent);
   }
 
   .state-dot.state-idle,
   .state-dot.state-shell,
   .state-dot.state-other {
-    background: #64748b;
+    background: var(--signal-idle);
     opacity: 0.65;
   }
 
   .ghost-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    border: 1.5px dashed var(--text-muted);
+    border: 1.4px dashed var(--ink-muted);
     flex-shrink: 0;
-    box-sizing: border-box;
   }
 
-  @keyframes pulse-cyan {
+  @keyframes pulse-working {
     0% {
-      box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.7);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-working) 65%, transparent);
     }
     70% {
-      box-shadow: 0 0 0 5px rgba(6, 182, 212, 0);
+      box-shadow: 0 0 0 5px transparent;
     }
     100% {
-      box-shadow: 0 0 0 0 rgba(6, 182, 212, 0);
+      box-shadow: 0 0 0 0 transparent;
     }
   }
 
-  @keyframes pulse-orange {
+  @keyframes pulse-waiting {
     0% {
-      box-shadow: 0 0 0 0 rgba(249, 115, 22, 0.85);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-waiting) 75%, transparent);
     }
     70% {
-      box-shadow: 0 0 0 6px rgba(249, 115, 22, 0);
+      box-shadow: 0 0 0 6px transparent;
     }
     100% {
-      box-shadow: 0 0 0 0 rgba(249, 115, 22, 0);
+      box-shadow: 0 0 0 0 transparent;
     }
   }
 
   .profile-badge {
     font-size: 10px;
-    font-weight: 700;
-    line-height: 1.3;
+    font-weight: 600;
+    line-height: 1.25;
     padding: 1px 5px;
     border-radius: 4px;
-    background: color-mix(in srgb, var(--badge-color) 20%, transparent);
+    background: color-mix(in srgb, var(--badge-color) 16%, transparent);
     color: var(--badge-color);
-    border: 1px solid color-mix(in srgb, var(--badge-color) 45%, transparent);
+    border: 1px solid color-mix(in srgb, var(--badge-color) 32%, transparent);
     flex-shrink: 0;
   }
 
   .profile-badge.ghost-badge {
     border-style: dashed;
-    opacity: 0.75;
+    opacity: 0.72;
   }
 
   .node-title {
@@ -445,13 +549,13 @@
 
   .pending-badge {
     font-size: 11px;
-    color: #38bdf8;
+    color: var(--signal-working);
     animation: spin 1.6s linear infinite;
     flex-shrink: 0;
   }
 
   .pending-badge.failed {
-    color: #f87171;
+    color: var(--signal-danger);
     animation: none;
     font-weight: 700;
   }
@@ -467,100 +571,149 @@
 
   .urgent-tag {
     font-size: 10px;
-    font-weight: 700;
-    color: #fb923c;
-    background: rgba(249, 115, 22, 0.18);
-    border: 1px solid rgba(249, 115, 22, 0.4);
+    font-weight: 600;
+    color: var(--signal-waiting);
+    background: var(--signal-waiting-bg);
+    border: 1px solid var(--signal-waiting-border);
     border-radius: 4px;
     padding: 0 4px;
     flex-shrink: 0;
   }
 
   .project-tag {
-    font-size: 10px;
-    color: var(--proj-color, var(--text-muted));
-    background: var(--bg-chip);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    background: var(--surface-chip);
     border-radius: 4px;
     padding: 1px 5px;
-    max-width: 72px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: 78px;
     flex-shrink: 0;
   }
 
+  .proj-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .proj-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .row-actions {
-    display: flex;
+    display: none;
     align-items: center;
-    gap: 2px;
-    opacity: 0;
-    transition: opacity 0.1s ease;
+    gap: 1px;
     flex-shrink: 0;
   }
 
   .tree-row:hover .row-actions,
-  .tree-row.selected .row-actions,
-  .row-actions:focus-within {
-    opacity: 1;
+  .tree-row:focus-within .row-actions {
+    display: flex;
+  }
+
+  .tree-row:hover .project-tag,
+  .tree-row:focus-within .project-tag {
+    display: none;
   }
 
   .quick-btn {
-    width: 20px;
-    height: 20px;
+    width: 21px;
+    height: 21px;
     padding: 0;
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--ink-secondary);
     cursor: pointer;
-    font-size: 13px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
 
   .quick-btn:hover {
-    background: var(--bg-chip);
-    color: var(--text-primary);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
   }
 
   .node-menu {
     position: absolute;
-    right: 8px;
-    top: 28px;
-    z-index: 60;
-    min-width: 185px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
-    padding: 4px;
+    right: 6px;
+    top: 30px;
+    z-index: 80;
+    min-width: 216px;
+    max-width: 260px;
+    background: var(--surface-elevated);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
+    padding: 5px;
     display: flex;
     flex-direction: column;
+    gap: 1px;
+  }
+
+  .menu-group-label {
+    font-size: 11px;
+    color: var(--ink-muted);
+    padding: 4px 9px 2px;
   }
 
   .menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     text-align: left;
     border: none;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     font-size: 12.5px;
-    padding: 6px 10px;
+    padding: 6px 9px;
     border-radius: 5px;
     cursor: pointer;
   }
 
   .menu-item:hover {
-    background: var(--bg-hover);
+    background: var(--surface-hover);
   }
 
   .menu-item.danger {
-    color: #f87171;
+    color: var(--signal-danger);
+  }
+
+  .ws-toggle-item {
+    justify-content: flex-start;
+  }
+
+  .ws-mini-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 2.5px;
+    flex-shrink: 0;
+  }
+
+  .ws-toggle-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-checked {
+    color: var(--accent);
+    display: inline-flex;
+    flex-shrink: 0;
   }
 
   .menu-sep {
     height: 1px;
-    background: var(--border-color);
-    margin: 4px 0;
+    background: var(--border-hairline);
+    margin: 4px 2px;
   }
 </style>

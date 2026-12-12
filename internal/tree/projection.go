@@ -114,6 +114,17 @@ func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 		return nil, err
 	}
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+
+	// Backfill discovered av_session_id into workspace_members so transient tmux-only
+	// workspace anchors remain stable once the session upgrades to av:<id>.
+	if b.store != nil {
+		for i := range inspected {
+			it := &inspected[i]
+			if it.detected != nil && it.detected.AVSessionID != "" {
+				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
+			}
+		}
+	}
 	return toStateLiveSessions(inspected), nil
 }
 
@@ -133,6 +144,17 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	}
 
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+
+	// Backfill discovered av_session_id into workspace_members so transient tmux-only
+	// workspace anchors remain stable once the session upgrades to av:<id>.
+	if b.store != nil {
+		for i := range inspected {
+			it := &inspected[i]
+			if it.detected != nil && it.detected.AVSessionID != "" {
+				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
+			}
+		}
+	}
 
 	// Separate active (non-collapsed) vs collapsed sessions
 	var activeLive []*inspectedLive

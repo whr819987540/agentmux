@@ -20,6 +20,8 @@ jobs:
         run: go vet ./...
       - name: Run go test with race detector
         run: go test -race ./...
+      - name: Build agentmux binary
+        run: go build -o agentmux ./cmd/agentmux
 
   web:
     name: Web Check, Test & Build

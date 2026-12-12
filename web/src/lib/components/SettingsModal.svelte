@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { clearStoredToken, getStoredToken, setStoredToken } from '../api';
   import { appStore } from '../stores/app.svelte';
   import type { Preferences } from '../types';
@@ -46,6 +47,12 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') appStore.settingsModalOpen = false;
+  }}
+/>
+
 <div
   class="modal-backdrop"
   onclick={() => (appStore.settingsModalOpen = false)}
@@ -61,118 +68,123 @@
     tabindex="-1"
   >
     <form class="modal-form" onsubmit={handleSave}>
-    <div class="modal-header">
-      <h3 id="settings-modal-title">驾驶舱设置</h3>
-      <button
-        type="button"
-        class="close-btn"
-        onclick={() => (appStore.settingsModalOpen = false)}
-      >
-        ✕
-      </button>
-    </div>
-
-    <div class="form-grid">
-      <div class="field">
-        <label for="pref-launch-mode">默认派生启动模式</label>
-        <select id="pref-launch-mode" bind:value={form.launch_mode}>
-          <option value="direct">直启 Agent (direct)</option>
-          <option value="shell">Shell 先行 (shell)</option>
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="pref-profile-strategy">子会话账号策略</label>
-        <select id="pref-profile-strategy" bind:value={form.profile_strategy}>
-          <option value="inherit">继承父节点账号</option>
-          <option value="fixed">固定使用默认账号</option>
-        </select>
-      </div>
-    </div>
-
-    <div class="form-grid">
-      <div class="field">
-        <label for="pref-default-profile">默认 AGY 账号</label>
-        <select id="pref-default-profile" bind:value={form.default_profile}>
-          {#each appStore.profiles as prof (prof.id)}
-            <option value={prof.id}>{prof.label}</option>
-          {/each}
-        </select>
-      </div>
-
-      <div class="field">
-        <label for="pref-theme">界面主题</label>
-        <select id="pref-theme" bind:value={form.theme}>
-          <option value="dark">深色 (Dark)</option>
-          <option value="light">浅色 (Light)</option>
-        </select>
-      </div>
-    </div>
-
-    <div class="field">
-      <label for="pref-font-size">终端字号 ({form.font_size}px)</label>
-      <input
-        id="pref-font-size"
-        type="range"
-        min="10"
-        max="24"
-        bind:value={form.font_size}
-      />
-    </div>
-
-    <div class="field">
-      <label for="pref-template">父会话上下文提示词模板</label>
-      <input id="pref-template" bind:value={form.context_prompt_template} />
-    </div>
-
-    <div class="checks">
-      <label class="checkbox-row">
-        <input type="checkbox" bind:checked={form.inject_parent_context} />
-        <span>派生时默认勾选「携带父会话上下文参考」</span>
-      </label>
-      <label class="checkbox-row">
-        <input type="checkbox" bind:checked={form.notify_on_waiting} />
-        <span>等待审批 / 输入 (`waiting_input`) 时推送通知</span>
-      </label>
-      <label class="checkbox-row">
-        <input type="checkbox" bind:checked={form.notify_on_done} />
-        <span>本轮完成 (`done`) 时推送通知</span>
-      </label>
-    </div>
-
-    <div class="notif-row">
-      <span>浏览器桌面通知权限: <strong>{notifPermission}</strong></span>
-      {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
-        <button type="button" class="btn small" onclick={requestNotificationPermission}>
-          授权桌面通知
+      <div class="modal-header">
+        <h3 id="settings-modal-title">驾驶舱设置</h3>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="关闭"
+          onclick={() => (appStore.settingsModalOpen = false)}
+        >
+          <Icon name="x" size={16} />
         </button>
-      {/if}
-    </div>
-
-    <div class="field">
-      <label for="local-token">本地 Access Token</label>
-      <div class="token-row">
-        <input id="local-token" type="password" bind:value={localToken} />
-        <button type="button" class="btn danger" onclick={handleLogout}>退出登录</button>
       </div>
-    </div>
 
-    {#if errorText}
-      <div class="error-box" role="alert">{errorText}</div>
-    {/if}
+      <div class="form-grid">
+        <div class="field">
+          <label for="pref-launch-mode">默认派生启动模式</label>
+          <select id="pref-launch-mode" bind:value={form.launch_mode}>
+            <option value="direct">直启 Agent (direct)</option>
+            <option value="shell">Shell 先行 (shell)</option>
+          </select>
+        </div>
 
-    <div class="modal-footer">
-      <button
-        type="button"
-        class="btn"
-        onclick={() => (appStore.settingsModalOpen = false)}
-      >
-        取消
-      </button>
-      <button type="submit" class="btn primary" disabled={saving}>
-        {saving ? '保存中...' : '保存设置'}
-      </button>
-    </div>
+        <div class="field">
+          <label for="pref-profile-strategy">子会话账号策略</label>
+          <select id="pref-profile-strategy" bind:value={form.profile_strategy}>
+            <option value="inherit">继承父节点账号</option>
+            <option value="fixed">固定使用默认账号</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="pref-default-profile">默认 AGY 账号</label>
+          <select id="pref-default-profile" bind:value={form.default_profile}>
+            {#each appStore.profiles as prof (prof.id)}
+              <option value={prof.id}>{prof.label}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="pref-theme">界面外观</label>
+          <select id="pref-theme" bind:value={form.theme}>
+            <option value="dark">深色石墨 (Dark)</option>
+            <option value="light">浅色工作室 (Light)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="pref-font-size">终端字号 ({form.font_size}px)</label>
+        <input
+          id="pref-font-size"
+          type="range"
+          min="10"
+          max="24"
+          bind:value={form.font_size}
+        />
+      </div>
+
+      <div class="field">
+        <label for="pref-template">父会话上下文提示词模板</label>
+        <input id="pref-template" bind:value={form.context_prompt_template} />
+      </div>
+
+      <div class="checks">
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={form.inject_parent_context} />
+          <span>派生时默认勾选「携带父会话上下文参考」</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={form.notify_on_waiting} />
+          <span>等待审批 / 输入时发送提醒</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={form.notify_on_done} />
+          <span>本轮完成时发送提醒</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={form.detach_other_clients} />
+          <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
+        </label>
+      </div>
+
+      <div class="notif-row">
+        <span>浏览器桌面通知权限: <strong>{notifPermission}</strong></span>
+        {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
+          <button type="button" class="btn small" onclick={requestNotificationPermission}>
+            授权桌面通知
+          </button>
+        {/if}
+      </div>
+
+      <div class="field">
+        <label for="local-token">本地访问令牌</label>
+        <div class="token-row">
+          <input id="local-token" type="password" bind:value={localToken} />
+          <button type="button" class="btn danger" onclick={handleLogout}>退出登录</button>
+        </div>
+      </div>
+
+      {#if errorText}
+        <div class="error-box" role="alert">{errorText}</div>
+      {/if}
+
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn"
+          onclick={() => (appStore.settingsModalOpen = false)}
+        >
+          取消
+        </button>
+        <button type="submit" class="btn primary" disabled={saving}>
+          {saving ? '保存中...' : '保存设置'}
+        </button>
+      </div>
     </form>
   </div>
 </div>
@@ -182,7 +194,8 @@
     position: fixed;
     inset: 0;
     z-index: 200;
-    background: rgba(9, 13, 20, 0.72);
+    background: var(--backdrop);
+    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -192,11 +205,10 @@
   .modal-card {
     width: 100%;
     max-width: 540px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 20px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    padding: 22px;
+    box-shadow: var(--shadow-modal);
     max-height: 90vh;
     overflow-y: auto;
   }
@@ -216,15 +228,26 @@
   .modal-header h3 {
     margin: 0;
     font-size: 16px;
-    color: var(--text-primary);
+    font-weight: 600;
+    color: var(--ink-primary);
   }
 
   .close-btn {
     border: none;
     background: transparent;
-    color: var(--text-muted);
-    font-size: 16px;
+    color: var(--ink-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+  }
+
+  .close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .form-grid {
@@ -241,39 +264,48 @@
 
   .field label {
     font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
+    font-weight: 500;
+    color: var(--ink-secondary);
   }
 
   .field input:not([type='range']),
   .field select {
     width: 100%;
-    box-sizing: border-box;
     padding: 8px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-input);
-    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
     font-size: 13px;
+  }
+
+  .field input[type='range'] {
+    accent-color: var(--accent);
   }
 
   .checks {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    background: var(--bg-sidebar);
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    padding: 10px;
+    gap: 8px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 11px 12px;
   }
 
   .checkbox-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     font-size: 12.5px;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     cursor: pointer;
+    line-height: 1.4;
+  }
+
+  .checkbox-row input {
+    margin-top: 2px;
+    accent-color: var(--accent);
   }
 
   .notif-row {
@@ -281,7 +313,7 @@
     align-items: center;
     justify-content: space-between;
     font-size: 12px;
-    color: var(--text-secondary);
+    color: var(--ink-secondary);
   }
 
   .token-row {
@@ -291,10 +323,10 @@
 
   .error-box {
     font-size: 12px;
-    color: #ff7b72;
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid rgba(248, 81, 73, 0.35);
-    border-radius: 6px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
     padding: 8px 10px;
   }
 
@@ -302,15 +334,18 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-hairline);
   }
 
   .btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 7px;
-    padding: 8px 14px;
-    font-size: 13px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
   }
@@ -323,12 +358,13 @@
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
     font-weight: 600;
   }
 
   .btn.danger {
-    color: #f87171;
-    border-color: rgba(248, 113, 113, 0.35);
+    color: var(--signal-danger);
+    border-color: var(--signal-danger-border);
+    background: var(--signal-danger-bg);
   }
 </style>

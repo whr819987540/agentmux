@@ -1,0 +1,407 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type WorkspaceMember struct {
+	MemberKey     string `json:"member_key"`
+	AVSessionID   string `json:"av_session_id,omitempty"`
+	TmuxSessionID string `json:"tmux_session_id,omitempty"`
+	TmuxCreatedAt int64  `json:"tmux_created_at,omitempty"`
+	AddedAt       string `json:"added_at,omitempty"`
+}
+
+type Workspace struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Color       string            `json:"color"`
+	Description string            `json:"description"`
+	SortOrder   int               `json:"sort_order"`
+	Members     []WorkspaceMember `json:"members"`
+	CreatedAt   string            `json:"created_at"`
+	UpdatedAt   string            `json:"updated_at"`
+}
+
+func generateWorkspaceID() string {
+	buf := make([]byte, 8)
+	_, _ = rand.Read(buf)
+	return "ws_" + hex.EncodeToString(buf)
+}
+
+func normalizeWorkspaceMember(m WorkspaceMember) (WorkspaceMember, bool) {
+	m.MemberKey = strings.TrimSpace(m.MemberKey)
+	m.AVSessionID = strings.TrimSpace(m.AVSessionID)
+	m.TmuxSessionID = strings.TrimSpace(m.TmuxSessionID)
+	if m.MemberKey == "" {
+		if m.AVSessionID != "" {
+			m.MemberKey = "av:" + m.AVSessionID
+		} else if m.TmuxSessionID != "" {
+			m.MemberKey = fmt.Sprintf("tmux:%s:%d", m.TmuxSessionID, m.TmuxCreatedAt)
+		}
+	}
+	if m.MemberKey == "" {
+		return m, false
+	}
+	return m, true
+}
+
+func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, color, description, sort_order, created_at, updated_at
+FROM workspaces
+ORDER BY sort_order ASC, created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list workspaces: %w", err)
+	}
+	defer rows.Close()
+
+	var workspaces []Workspace
+	indexByID := make(map[string]int)
+	for rows.Next() {
+		var ws Workspace
+		if err := rows.Scan(
+			&ws.ID, &ws.Name, &ws.Color, &ws.Description,
+			&ws.SortOrder, &ws.CreatedAt, &ws.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan workspace: %w", err)
+		}
+		ws.Members = []WorkspaceMember{}
+		indexByID[ws.ID] = len(workspaces)
+		workspaces = append(workspaces, ws)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(workspaces) == 0 {
+		return []Workspace{}, nil
+	}
+
+	mRows, err := s.db.QueryContext(ctx, `
+SELECT workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+FROM workspace_members
+ORDER BY added_at ASC, member_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace_members: %w", err)
+	}
+	defer mRows.Close()
+
+	for mRows.Next() {
+		var wsID string
+		var m WorkspaceMember
+		if err := mRows.Scan(&wsID, &m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.AddedAt); err != nil {
+			return nil, fmt.Errorf("scan workspace_member: %w", err)
+		}
+		if idx, ok := indexByID[wsID]; ok {
+			workspaces[idx].Members = append(workspaces[idx].Members, m)
+		}
+	}
+	if err := mRows.Err(); err != nil {
+		return nil, err
+	}
+	return workspaces, nil
+}
+
+func (s *Store) GetWorkspace(ctx context.Context, id string) (*Workspace, error) {
+	return s.getWorkspaceWithQuerier(ctx, s.db, id)
+}
+
+type wsQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func (s *Store) getWorkspaceWithQuerier(ctx context.Context, q wsQuerier, id string) (*Workspace, error) {
+	var ws Workspace
+	err := q.QueryRowContext(ctx, `
+SELECT id, name, color, description, sort_order, created_at, updated_at
+FROM workspaces WHERE id = ?`, id).Scan(
+		&ws.ID, &ws.Name, &ws.Color, &ws.Description,
+		&ws.SortOrder, &ws.CreatedAt, &ws.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get workspace %s: %w", id, err)
+	}
+	ws.Members = []WorkspaceMember{}
+
+	mRows, err := q.QueryContext(ctx, `
+SELECT member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+FROM workspace_members
+WHERE workspace_id = ?
+ORDER BY added_at ASC, member_key ASC`, id)
+	if err != nil {
+		return nil, fmt.Errorf("get workspace_members %s: %w", id, err)
+	}
+	defer mRows.Close()
+
+	for mRows.Next() {
+		var m WorkspaceMember
+		if err := mRows.Scan(&m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.AddedAt); err != nil {
+			return nil, fmt.Errorf("scan workspace_member: %w", err)
+		}
+		ws.Members = append(ws.Members, m)
+	}
+	if err := mRows.Err(); err != nil {
+		return nil, err
+	}
+	return &ws, nil
+}
+
+func (s *Store) CreateWorkspace(ctx context.Context, ws Workspace) (*Workspace, error) {
+	name := strings.TrimSpace(ws.Name)
+	if name == "" {
+		return nil, errors.New("workspace name cannot be empty")
+	}
+	id := strings.TrimSpace(ws.ID)
+	if id == "" {
+		id = generateWorkspaceID()
+	}
+	color := strings.TrimSpace(ws.Color)
+	if color == "" {
+		color = "#6e8efb"
+	}
+	desc := strings.TrimSpace(ws.Description)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin create workspace tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var nextOrder int
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order) + 1, 0) FROM workspaces`).Scan(&nextOrder)
+	if ws.SortOrder > 0 {
+		nextOrder = ws.SortOrder
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO workspaces (id, name, color, description, sort_order, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+		id, name, color, desc, nextOrder,
+	); err != nil {
+		return nil, fmt.Errorf("insert workspace: %w", err)
+	}
+
+	for _, raw := range ws.Members {
+		m, ok := normalizeWorkspaceMember(raw)
+		if !ok {
+			continue
+		}
+		if err := upsertWorkspaceMemberTx(ctx, tx, id, m); err != nil {
+			return nil, err
+		}
+	}
+
+	created, err := s.getWorkspaceWithQuerier(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit create workspace: %w", err)
+	}
+	return created, nil
+}
+
+func (s *Store) UpdateWorkspace(ctx context.Context, id string, name, color, description *string, members *[]WorkspaceMember) (*Workspace, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update workspace tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := s.getWorkspaceWithQuerier(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	nextName := existing.Name
+	if name != nil {
+		trimmed := strings.TrimSpace(*name)
+		if trimmed == "" {
+			return nil, errors.New("workspace name cannot be empty")
+		}
+		nextName = trimmed
+	}
+	nextColor := existing.Color
+	if color != nil && strings.TrimSpace(*color) != "" {
+		nextColor = strings.TrimSpace(*color)
+	}
+	nextDesc := existing.Description
+	if description != nil {
+		nextDesc = strings.TrimSpace(*description)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE workspaces
+SET name = ?, color = ?, description = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?`, nextName, nextColor, nextDesc, id); err != nil {
+		return nil, fmt.Errorf("update workspace %s: %w", id, err)
+	}
+
+	if members != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ?`, id); err != nil {
+			return nil, fmt.Errorf("clear workspace_members %s: %w", id, err)
+		}
+		for _, raw := range *members {
+			m, ok := normalizeWorkspaceMember(raw)
+			if !ok {
+				continue
+			}
+			if err := upsertWorkspaceMemberTx(ctx, tx, id, m); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	updated, err := s.getWorkspaceWithQuerier(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit update workspace: %w", err)
+	}
+	return updated, nil
+}
+
+func (s *Store) DeleteWorkspace(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete workspace %s: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) AddWorkspaceMembers(ctx context.Context, workspaceID string, members []WorkspaceMember) (*Workspace, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin add workspace members tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID); err != nil {
+		return nil, err
+	}
+
+	for _, raw := range members {
+		m, ok := normalizeWorkspaceMember(raw)
+		if !ok {
+			continue
+		}
+		if err := upsertWorkspaceMemberTx(ctx, tx, workspaceID, m); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, workspaceID); err != nil {
+		return nil, fmt.Errorf("touch workspace %s: %w", workspaceID, err)
+	}
+
+	updated, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit add workspace members: %w", err)
+	}
+	return updated, nil
+}
+
+func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, memberKeys, avSessionIDs, tmuxSessionIDs []string) (*Workspace, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin remove workspace members tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID); err != nil {
+		return nil, err
+	}
+
+	for _, key := range memberKeys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND member_key = ?`, workspaceID, key); err != nil {
+			return nil, fmt.Errorf("remove workspace member key %s: %w", key, err)
+		}
+	}
+	for _, avID := range avSessionIDs {
+		avID = strings.TrimSpace(avID)
+		if avID == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND (av_session_id = ? OR member_key = ?)`, workspaceID, avID, "av:"+avID); err != nil {
+			return nil, fmt.Errorf("remove workspace member av %s: %w", avID, err)
+		}
+	}
+	for _, tid := range tmuxSessionIDs {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND tmux_session_id = ?`, workspaceID, tid); err != nil {
+			return nil, fmt.Errorf("remove workspace member tmux %s: %w", tid, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, workspaceID); err != nil {
+		return nil, fmt.Errorf("touch workspace %s: %w", workspaceID, err)
+	}
+
+	updated, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit remove workspace members: %w", err)
+	}
+	return updated, nil
+}
+
+// BackfillWorkspaceMemberAVID enriches transient tmux-only workspace memberships
+// with their discovered av_session_id so membership persists across node_key upgrades.
+func (s *Store) BackfillWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) error {
+	if s == nil || tmuxSessionID == "" || avSessionID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE workspace_members
+SET av_session_id = ?
+WHERE tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0) AND av_session_id = ''`,
+		avSessionID, tmuxSessionID, tmuxCreatedAt,
+	)
+	return err
+}
+
+func upsertWorkspaceMemberTx(ctx context.Context, tx *sql.Tx, workspaceID string, m WorkspaceMember) error {
+	const q = `
+INSERT INTO workspace_members (
+    workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+) VALUES (
+    ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+)
+ON CONFLICT(workspace_id, member_key) DO UPDATE SET
+    av_session_id = CASE WHEN excluded.av_session_id <> '' THEN excluded.av_session_id ELSE workspace_members.av_session_id END,
+    tmux_session_id = CASE WHEN excluded.tmux_session_id <> '' THEN excluded.tmux_session_id ELSE workspace_members.tmux_session_id END,
+    tmux_created_at = CASE WHEN excluded.tmux_created_at <> 0 THEN excluded.tmux_created_at ELSE workspace_members.tmux_created_at END;`
+	if _, err := tx.ExecContext(ctx, q, workspaceID, m.MemberKey, m.AVSessionID, m.TmuxSessionID, m.TmuxCreatedAt); err != nil {
+		return fmt.Errorf("upsert workspace_member (%s, %s): %w", workspaceID, m.MemberKey, err)
+	}
+	return nil
+}

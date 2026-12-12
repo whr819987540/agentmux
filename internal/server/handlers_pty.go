@@ -45,7 +45,22 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 
-	_ = s.deps.PTYManager.BridgeWebSocket(r.Context(), conn, tmuxID, cols, rows, s.deps.StateMachine)
+	detachOthers := false
+	if s.deps.Store != nil {
+		if prefs, err := s.deps.Store.GetPreferences(r.Context()); err == nil {
+			detachOthers = prefs.DetachOtherClients
+		}
+	}
+
+	_ = s.deps.PTYManager.BridgeWebSocketWithOptions(
+		r.Context(),
+		conn,
+		tmuxID,
+		cols,
+		rows,
+		s.deps.StateMachine,
+		pty.AttachOptions{DetachOthers: detachOthers},
+	)
 }
 
 func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {

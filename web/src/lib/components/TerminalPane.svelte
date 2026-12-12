@@ -40,51 +40,51 @@
   const textEncoder = new TextEncoder();
 
   const DARK_THEME: ITheme = {
-    background: '#0d1117',
-    foreground: '#e6edf3',
-    cursor: '#58a6ff',
-    cursorAccent: '#0d1117',
-    selectionBackground: 'rgba(88, 166, 255, 0.32)',
-    black: '#484f58',
-    red: '#ff7b72',
-    green: '#3fb950',
-    yellow: '#d29922',
-    blue: '#58a6ff',
-    magenta: '#bc8cff',
-    cyan: '#39c5cf',
-    white: '#b1bac4',
-    brightBlack: '#6e7681',
-    brightRed: '#ffa198',
-    brightGreen: '#56d364',
-    brightYellow: '#e3b341',
-    brightBlue: '#79c0ff',
-    brightMagenta: '#d2a8ff',
-    brightCyan: '#56d4dd',
-    brightWhite: '#f0f6fc',
+    background: '#121316',
+    foreground: '#eceef2',
+    cursor: '#6e8efb',
+    cursorAccent: '#121316',
+    selectionBackground: 'rgba(110, 142, 251, 0.3)',
+    black: '#3a3f4b',
+    red: '#f06565',
+    green: '#34d399',
+    yellow: '#f5b841',
+    blue: '#6e8efb',
+    magenta: '#c084fc',
+    cyan: '#38bdf8',
+    white: '#cbd1dc',
+    brightBlack: '#666d7e',
+    brightRed: '#ff8787',
+    brightGreen: '#6ee7b7',
+    brightYellow: '#fcd34d',
+    brightBlue: '#93afff',
+    brightMagenta: '#d8b4fe',
+    brightCyan: '#7dd3fc',
+    brightWhite: '#f8fafc',
   };
 
   const LIGHT_THEME: ITheme = {
-    background: '#ffffff',
-    foreground: '#1f2328',
-    cursor: '#0969da',
-    cursorAccent: '#ffffff',
-    selectionBackground: 'rgba(9, 105, 218, 0.22)',
-    black: '#24292f',
-    red: '#cf222e',
-    green: '#116329',
-    yellow: '#4d2d00',
-    blue: '#0969da',
-    magenta: '#8250df',
-    cyan: '#1b7c83',
-    white: '#6e7781',
-    brightBlack: '#57606a',
-    brightRed: '#a40e26',
-    brightGreen: '#1a7f37',
-    brightYellow: '#633c01',
-    brightBlue: '#218bff',
-    brightMagenta: '#a475f9',
-    brightCyan: '#3192aa',
-    brightWhite: '#8c959f',
+    background: '#fafaf9',
+    foreground: '#18191d',
+    cursor: '#4361ee',
+    cursorAccent: '#fafaf9',
+    selectionBackground: 'rgba(67, 97, 238, 0.2)',
+    black: '#252830',
+    red: '#dc2626',
+    green: '#059669',
+    yellow: '#b45309',
+    blue: '#4361ee',
+    magenta: '#7c3aed',
+    cyan: '#0284c7',
+    white: '#6b7280',
+    brightBlack: '#525763',
+    brightRed: '#ef4444',
+    brightGreen: '#10b981',
+    brightYellow: '#d97706',
+    brightBlue: '#5b76f7',
+    brightMagenta: '#8b5cf6',
+    brightCyan: '#0ea5e9',
+    brightWhite: '#9ca3af',
   };
 
   function getTheme(mode: 'light' | 'dark'): ITheme {
@@ -439,8 +439,8 @@
     flex: 1;
     min-height: 0;
     width: 100%;
-    background: var(--bg-terminal);
-    padding: 6px 8px;
+    background: var(--surface-canvas);
+    padding: 8px 12px;
     box-sizing: border-box;
     display: flex;
   }
@@ -460,13 +460,13 @@
     position: absolute;
     right: 16px;
     bottom: 16px;
-    background: var(--bg-panel);
-    border: 1px solid var(--accent);
-    color: var(--text-primary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--accent-border);
+    color: var(--ink-primary);
     font-size: 12px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    padding: 7px 12px;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
     z-index: 20;
   }
 </style>

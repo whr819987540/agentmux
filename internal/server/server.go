@@ -71,6 +71,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/preferences", s.handleGetPreferences)
 	s.mux.HandleFunc("PUT /api/preferences", s.handleUpdatePreferences)
 
+	s.mux.HandleFunc("GET /api/workspaces", s.handleListWorkspaces)
+	s.mux.HandleFunc("POST /api/workspaces", s.handleCreateWorkspace)
+	s.mux.HandleFunc("PATCH /api/workspaces/{id}", s.handleUpdateWorkspace)
+	s.mux.HandleFunc("DELETE /api/workspaces/{id}", s.handleDeleteWorkspace)
+	s.mux.HandleFunc("POST /api/workspaces/{id}/members", s.handleAddWorkspaceMembers)
+	s.mux.HandleFunc("POST /api/workspaces/{id}/members/remove", s.handleRemoveWorkspaceMembers)
+
 	s.mux.HandleFunc("POST /api/focus", s.handlePostFocus)
 	s.mux.HandleFunc("GET /api/jump-next", s.handleJumpNext)
 	s.mux.HandleFunc("POST /api/hooks/{agent}", s.handlePostHook)

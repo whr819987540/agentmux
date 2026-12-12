@@ -49,6 +49,49 @@ export interface TreeResponse {
   synced_at: string;
 }
 
+export interface WorkspaceMember {
+  member_key: string;
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+  added_at?: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  color: string;
+  description: string;
+  sort_order: number;
+  members: WorkspaceMember[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspacesResponse {
+  workspaces: Workspace[];
+}
+
+export interface CreateWorkspaceRequest {
+  name: string;
+  color?: string;
+  description?: string;
+  members?: WorkspaceMember[];
+}
+
+export interface UpdateWorkspaceRequest {
+  name?: string;
+  color?: string;
+  description?: string;
+  members?: WorkspaceMember[];
+}
+
+export interface RemoveWorkspaceMembersRequest {
+  member_keys?: string[];
+  av_session_ids?: string[];
+  tmux_session_ids?: string[];
+}
+
 export interface Profile {
   id: string;
   label: string;
@@ -71,6 +114,7 @@ export interface Preferences {
   font_size: number;
   notify_on_waiting: boolean;
   notify_on_done: boolean;
+  detach_other_clients: boolean;
 }
 
 export interface PreferencesResponse {
@@ -92,6 +136,7 @@ export interface DeriveRequest {
   inject_context: boolean;
   context_prompt?: string;
   initial_task?: string;
+  workspace_id?: string;
 }
 
 export interface DeriveResponse {

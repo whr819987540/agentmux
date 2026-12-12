@@ -25,17 +25,43 @@ type Session interface {
 	Terminate() error
 }
 
+// AttachOptions configures how `tmux attach-session` attaches to a session.
+type AttachOptions struct {
+	// DetachOthers passes `-d` to `tmux attach-session`, detaching other clients
+	// (such as Windows Terminal). Default false allows simultaneous multi-client viewing.
+	DetachOthers bool
+}
+
 // Starter starts a PTY attach session for a given tmux session ID.
 type Starter func(ctx context.Context, tmuxID string, cols, rows uint16) (Session, error)
 
+// StarterWithOpts starts a PTY attach session with explicit AttachOptions.
+type StarterWithOpts func(ctx context.Context, tmuxID string, cols, rows uint16, opts AttachOptions) (Session, error)
+
 // Manager bridges WebSocket clients to `tmux attach-session` PTY processes.
 type Manager struct {
-	tmuxBin    string
-	tmuxSocket string
-	starter    Starter
+	tmuxBin         string
+	tmuxSocket      string
+	starter         Starter
+	starterWithOpts StarterWithOpts
 }
 
-// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> [-L <socket>] attach-session -d -t =<tmuxID>`.
+// BuildAttachArgs constructs the tmux CLI arguments for attaching to tmuxID.
+func BuildAttachArgs(tmuxSocket, tmuxID string, detachOthers bool) []string {
+	args := make([]string, 0, 7)
+	if tmuxSocket != "" {
+		args = append(args, "-L", tmuxSocket)
+	}
+	args = append(args, "attach-session")
+	if detachOthers {
+		args = append(args, "-d")
+	}
+	args = append(args, "-t", "="+tmuxID)
+	return args
+}
+
+// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> [-L <socket>] attach-session [-d] -t =<tmuxID>`.
+// By default `-d` is omitted so AgentMux and external terminals (e.g. Windows Terminal) can co-attach simultaneously.
 func NewManager(tmuxBin, tmuxSocket string) *Manager {
 	if tmuxBin == "" {
 		tmuxBin = tmux.ResolveTmuxBinary()
@@ -44,7 +70,10 @@ func NewManager(tmuxBin, tmuxSocket string) *Manager {
 		tmuxBin:    tmuxBin,
 		tmuxSocket: tmuxSocket,
 	}
-	m.starter = m.defaultStarter
+	m.starter = func(ctx context.Context, tmuxID string, cols, rows uint16) (Session, error) {
+		return m.defaultStarter(ctx, tmuxID, cols, rows, AttachOptions{})
+	}
+	m.starterWithOpts = m.defaultStarter
 	return m
 }
 
@@ -52,6 +81,9 @@ func NewManager(tmuxBin, tmuxSocket string) *Manager {
 func NewManagerWithStarter(starter Starter) *Manager {
 	return &Manager{
 		starter: starter,
+		starterWithOpts: func(ctx context.Context, tmuxID string, cols, rows uint16, _ AttachOptions) (Session, error) {
+			return starter(ctx, tmuxID, cols, rows)
+		},
 	}
 }
 
@@ -115,16 +147,12 @@ func (s *osPTYSession) Terminate() error {
 	return nil
 }
 
-func (m *Manager) defaultStarter(_ context.Context, tmuxID string, cols, rows uint16) (Session, error) {
+func (m *Manager) defaultStarter(_ context.Context, tmuxID string, cols, rows uint16, opts AttachOptions) (Session, error) {
 	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
 		return nil, err
 	}
 
-	args := make([]string, 0, 7)
-	if m.tmuxSocket != "" {
-		args = append(args, "-L", m.tmuxSocket)
-	}
-	args = append(args, "attach-session", "-d", "-t", "="+tmuxID)
+	args := BuildAttachArgs(m.tmuxSocket, tmuxID, opts.DetachOthers)
 
 	// Intentionally NOT exec.CommandContext on the attach process lifetime unless Terminate() is called explicitly,
 	// and Terminate() only signals the attach client process, leaving the detached tmux session alive.
@@ -187,8 +215,8 @@ func ClampTerminalSize(cols, rows int) (uint16, uint16) {
 	return uint16(cols), uint16(rows)
 }
 
-// BridgeWebSocket attaches to the tmux session over a PTY and relays binary I/O,
-// resize/ping/pong JSON frames, BEL/OSC notifications, and graceful exit notices.
+// BridgeWebSocket attaches to the tmux session over a PTY (shared co-attach by default)
+// and relays binary I/O, resize/ping/pong JSON frames, BEL/OSC notifications, and graceful exit notices.
 func (m *Manager) BridgeWebSocket(
 	ctx context.Context,
 	conn *websocket.Conn,
@@ -196,12 +224,32 @@ func (m *Manager) BridgeWebSocket(
 	cols, rows uint16,
 	machine *state.Machine,
 ) error {
+	return m.BridgeWebSocketWithOptions(ctx, conn, tmuxID, cols, rows, machine, AttachOptions{})
+}
+
+// BridgeWebSocketWithOptions attaches to the tmux session over a PTY using explicit AttachOptions.
+func (m *Manager) BridgeWebSocketWithOptions(
+	ctx context.Context,
+	conn *websocket.Conn,
+	tmuxID string,
+	cols, rows uint16,
+	machine *state.Machine,
+	opts AttachOptions,
+) error {
 	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
 		return err
 	}
 	c, r := ClampTerminalSize(int(cols), int(rows))
 
-	sess, err := m.starter(ctx, tmuxID, c, r)
+	var (
+		sess Session
+		err  error
+	)
+	if m.starterWithOpts != nil {
+		sess, err = m.starterWithOpts(ctx, tmuxID, c, r, opts)
+	} else {
+		sess, err = m.starter(ctx, tmuxID, c, r)
+	}
 	if err != nil {
 		return err
 	}

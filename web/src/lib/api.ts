@@ -1,4 +1,5 @@
 import type {
+  CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
   FocusRequest,
@@ -6,9 +7,14 @@ import type {
   JumpNextResponse,
   Preferences,
   PreferencesResponse,
+  RemoveWorkspaceMembersRequest,
   ReviveRequest,
   ReviveResponse,
   TreeResponse,
+  UpdateWorkspaceRequest,
+  Workspace,
+  WorkspaceMember,
+  WorkspacesResponse,
 } from './types';
 
 export const TOKEN_STORAGE_KEY = 'agentmux_token';
@@ -232,6 +238,47 @@ export function updatePreferences(partial: Partial<Preferences>): Promise<Prefer
   return request<Preferences>('./api/preferences', {
     method: 'PUT',
     body: JSON.stringify(partial),
+  });
+}
+
+export function fetchWorkspaces(): Promise<WorkspacesResponse> {
+  return request<WorkspacesResponse>('./api/workspaces', { method: 'GET' });
+}
+
+export function createWorkspace(payload: CreateWorkspaceRequest): Promise<Workspace> {
+  return request<Workspace>('./api/workspaces', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateWorkspace(id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> {
+  return request<Workspace>(`./api/workspaces/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteWorkspace(id: string): Promise<void> {
+  return request<void>(`./api/workspaces/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function addWorkspaceMembers(id: string, members: WorkspaceMember[]): Promise<Workspace> {
+  return request<Workspace>(`./api/workspaces/${encodeURIComponent(id)}/members`, {
+    method: 'POST',
+    body: JSON.stringify({ members }),
+  });
+}
+
+export function removeWorkspaceMembers(
+  id: string,
+  payload: RemoveWorkspaceMembersRequest,
+): Promise<Workspace> {
+  return request<Workspace>(`./api/workspaces/${encodeURIComponent(id)}/members/remove`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

@@ -1,35 +1,57 @@
 import {
+  addWorkspaceMembers,
   buildEventsUrl,
   collapseSession,
+  createWorkspace,
   deleteContinuation,
+  deleteWorkspace,
   deriveSession,
   fetchPreferences,
   fetchTree,
+  fetchWorkspaces,
   getJumpNext,
   getStoredToken,
   killSession,
   postFocus,
+  removeWorkspaceMembers,
   renameSession,
   restoreSession,
   reviveSession,
   setContinuation,
   updatePreferences,
+  updateWorkspace,
 } from '../api';
 import type {
   AgentTypeFilter,
+  CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
   Preferences,
   Profile,
   ProjectInfo,
+  RemoveWorkspaceMembersRequest,
   ReviveRequest,
   ReviveResponse,
   SseSnapshotEvent,
   SseStateChangedEvent,
   TreeNode,
   TreeResponse,
+  UpdateWorkspaceRequest,
+  Workspace,
+  WorkspaceMember,
   WsConnectionStatus,
 } from '../types';
+
+const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
+
+export const WORKSPACE_COLORS = [
+  '#6e8efb',
+  '#34d399',
+  '#f59e0b',
+  '#f472b6',
+  '#a78bfa',
+  '#38bdf8',
+];
 
 export const DEFAULT_PREFERENCES: Preferences = {
   launch_mode: 'direct',
@@ -41,13 +63,14 @@ export const DEFAULT_PREFERENCES: Preferences = {
   font_size: 14,
   notify_on_waiting: true,
   notify_on_done: true,
+  detach_other_clients: false,
 };
 
 export const DEFAULT_PROFILES: Profile[] = [
-  { id: 'agy', label: 'agy', color: '#1565C0' },
-  { id: 'agy2', label: 'agy2', color: '#E65100' },
-  { id: 'agy3', label: 'agy3', color: '#8E24AA' },
-  { id: 'agy4', label: 'agy4', color: '#00838F' },
+  { id: 'agy', label: 'agy', color: '#4f86f7' },
+  { id: 'agy2', label: 'agy2', color: '#e67e22' },
+  { id: 'agy3', label: 'agy3', color: '#a774e8' },
+  { id: 'agy4', label: 'agy4', color: '#26a69a' },
 ];
 
 export function matchesNodeFilter(
@@ -136,6 +159,132 @@ export function findNodePath(
   return [];
 }
 
+/**
+ * Checks whether a single TreeNode matches a persisted WorkspaceMember anchor.
+ */
+export function memberMatchesNode(member: WorkspaceMember, node: TreeNode): boolean {
+  if (member.member_key && member.member_key === node.node_key) {
+    return true;
+  }
+  if (member.av_session_id && node.av_session_id && member.av_session_id === node.av_session_id) {
+    return true;
+  }
+  if (member.tmux_session_id && node.tmux_session_id && member.tmux_session_id === node.tmux_session_id) {
+    if (!member.tmux_created_at || !node.tmux_created_at || member.tmux_created_at === node.tmux_created_at) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if ANY node inside `root`'s entire session tree matches ANY workspace member.
+ * Because workspaces include whole session trees, matching any node pulls in the full tree.
+ */
+export function treeContainsMember(root: TreeNode, members: WorkspaceMember[]): boolean {
+  if (!members || members.length === 0) return false;
+  const nodes = flattenTree([root]);
+  for (const node of nodes) {
+    for (const member of members) {
+      if (memberMatchesNode(member, node)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Filters top-level session trees by workspace membership.
+ * Pulling in any node of a session tree preserves the entire tree and its parent-child hierarchy intact.
+ */
+export function filterRootsByWorkspace(
+  roots: TreeNode[],
+  workspace: Workspace | null,
+): TreeNode[] {
+  if (!workspace) return roots;
+  if (!workspace.members || workspace.members.length === 0) return [];
+  return roots.filter((root) => treeContainsMember(root, workspace.members));
+}
+
+/**
+ * Finds the top-level root tree in `roots` that contains `target`.
+ */
+export function findContainingRoot(roots: TreeNode[], target: TreeNode): TreeNode | null {
+  for (const root of roots) {
+    const matched = findNodeInTree(
+      [root],
+      (n) =>
+        n.node_key === target.node_key ||
+        (Boolean(target.av_session_id) && n.av_session_id === target.av_session_id) ||
+        (Boolean(target.tmux_session_id) && n.tmux_session_id === target.tmux_session_id),
+    );
+    if (matched) return root;
+  }
+  return null;
+}
+
+/**
+ * Builds the canonical WorkspaceMember anchor for the entire session tree containing `node`.
+ * Anchoring on the top-level root ensures future derived children stay in the workspace automatically.
+ */
+export function buildWorkspaceMemberForTree(roots: TreeNode[], node: TreeNode): WorkspaceMember {
+  const anchor = findContainingRoot(roots, node) ?? node;
+  if (anchor.av_session_id) {
+    return {
+      member_key: `av:${anchor.av_session_id}`,
+      av_session_id: anchor.av_session_id,
+      tmux_session_id: anchor.tmux_session_id || undefined,
+      tmux_created_at: anchor.tmux_created_at || undefined,
+    };
+  }
+  return {
+    member_key: anchor.node_key,
+    tmux_session_id: anchor.tmux_session_id || undefined,
+    tmux_created_at: anchor.tmux_created_at || undefined,
+  };
+}
+
+/**
+ * Collects all keys/IDs across the entire session tree containing `node` so removing any node
+ * cleanly detaches the entire tree from the workspace even if an interior node was originally added.
+ */
+export function collectTreeRemovalPayload(
+  roots: TreeNode[],
+  node: TreeNode,
+): RemoveWorkspaceMembersRequest {
+  const root = findContainingRoot(roots, node) ?? node;
+  const allNodes = flattenTree([root]);
+  const memberKeys = new Set<string>();
+  const avSessionIds = new Set<string>();
+  const tmuxSessionIds = new Set<string>();
+
+  for (const n of allNodes) {
+    if (n.node_key) memberKeys.add(n.node_key);
+    if (n.av_session_id) {
+      avSessionIds.add(n.av_session_id);
+      memberKeys.add(`av:${n.av_session_id}`);
+    }
+    if (n.tmux_session_id) tmuxSessionIds.add(n.tmux_session_id);
+  }
+  return {
+    member_keys: Array.from(memberKeys),
+    av_session_ids: Array.from(avSessionIds),
+    tmux_session_ids: Array.from(tmuxSessionIds),
+  };
+}
+
+/**
+ * Collects unique project names represented across a list of trees.
+ */
+export function collectTreeProjects(roots: TreeNode[]): string[] {
+  const set = new Set<string>();
+  for (const n of flattenTree(roots)) {
+    if (n.project) set.add(n.project);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
 export function countUnreadNodes(nodes: TreeNode[]): number {
   let count = 0;
   for (const node of flattenTree(nodes)) {
@@ -144,6 +293,15 @@ export function countUnreadNodes(nodes: TreeNode[]): number {
     }
   }
   return count;
+}
+
+export function countWorkspaceUnread(roots: TreeNode[], workspace: Workspace): number {
+  return countUnreadNodes(filterRootsByWorkspace(roots, workspace));
+}
+
+export function workspaceHasWaiting(roots: TreeNode[], workspace: Workspace): boolean {
+  const trees = filterRootsByWorkspace(roots, workspace);
+  return flattenTree(trees).some((n) => n.kind === 'live' && n.state === 'waiting_input');
 }
 
 /**
@@ -238,6 +396,7 @@ export interface DeriveFormValues {
   injectContext: boolean;
   contextPrompt: string;
   initialTask: string;
+  workspaceId?: string;
 }
 
 export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
@@ -246,8 +405,9 @@ export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
   const trimmedName = values.name.trim();
   const trimmedTask = values.initialTask.trim();
   const trimmedContext = values.contextPrompt.trim();
+  const trimmedWs = values.workspaceId?.trim();
 
-  return {
+  const req: DeriveRequest = {
     parent_node_key: parentNodeKey,
     parent_av_session_id: parentAvId,
     project: values.project.trim(),
@@ -260,6 +420,10 @@ export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
     context_prompt: values.injectContext && trimmedContext ? trimmedContext : undefined,
     initial_task: trimmedTask || undefined,
   };
+  if (trimmedWs) {
+    req.workspace_id = trimmedWs;
+  }
+  return req;
 }
 
 export function applyStateChangedToTree(
@@ -346,6 +510,31 @@ function createClientId(): string {
   }
 }
 
+function readStoredActiveWorkspace(): string {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      return localStorage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY) || '';
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function writeStoredActiveWorkspace(id: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (id && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, id);
+      } else if (!id && typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export class AppStore {
   tree = $state<TreeResponse>({
     roots: [],
@@ -358,6 +547,13 @@ export class AppStore {
   profiles = $state<Profile[]>([...DEFAULT_PROFILES]);
   configuredProjects = $state<ProjectInfo[]>([]);
   agentsviewPublicUrl = $state<string>('https://av.whrpc');
+
+  // Workspaces state
+  workspaces = $state<Workspace[]>([]);
+  activeWorkspaceId = $state<string>(readStoredActiveWorkspace());
+  workspaceModalOpen = $state<boolean>(false);
+  editingWorkspaceId = $state<string>('');
+  workspacePreselectNode = $state<TreeNode | null>(null);
 
   typeFilter = $state<AgentTypeFilter>('all');
   projectFilter = $state<string>('');
@@ -385,11 +581,37 @@ export class AppStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private hasAutoSelectedInitial = false;
 
-  filteredRoots = $derived.by(() =>
-    filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter),
+  activeWorkspace = $derived.by(
+    () => this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? null,
   );
 
+  workspaceScopedRoots = $derived.by(() =>
+    filterRootsByWorkspace(this.tree.roots, this.activeWorkspace),
+  );
+
+  filteredRoots = $derived.by(() => {
+    if (this.activeWorkspace) {
+      return filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '');
+    }
+    return filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter);
+  });
+
   filteredCollapsed = $derived.by(() => {
+    if (this.activeWorkspace) {
+      const members = this.activeWorkspace.members ?? [];
+      const includedAvIds = new Set(
+        flattenTree(this.workspaceScopedRoots)
+          .map((n) => n.av_session_id)
+          .filter(Boolean) as string[],
+      );
+      return this.tree.collapsed.filter((n) => {
+        const inWs =
+          members.some((m) => memberMatchesNode(m, n)) ||
+          Boolean(n.av_session_id && includedAvIds.has(n.av_session_id));
+        if (!inWs) return false;
+        return matchesNodeFilter(n, this.typeFilter, '');
+      });
+    }
     if (this.typeFilter === 'all' && !this.projectFilter) return this.tree.collapsed;
     return this.tree.collapsed.filter((n) =>
       matchesNodeFilter(n, this.typeFilter, this.projectFilter),
@@ -443,8 +665,118 @@ export class AppStore {
   }
 
   async bootstrap(): Promise<void> {
-    await Promise.all([this.loadPreferences(), this.refreshTree(false)]);
+    await Promise.all([this.loadPreferences(), this.loadWorkspaces(), this.refreshTree(false)]);
     this.connectSSE();
+  }
+
+  async loadWorkspaces(): Promise<void> {
+    try {
+      const res = await fetchWorkspaces();
+      this.workspaces = res.workspaces ?? [];
+      if (this.activeWorkspaceId && !this.workspaces.some((w) => w.id === this.activeWorkspaceId)) {
+        this.activeWorkspaceId = '';
+        writeStoredActiveWorkspace('');
+      }
+    } catch {
+      // keep existing workspaces if endpoint transiently fails
+    }
+  }
+
+  selectAllScope(project = ''): void {
+    this.activeWorkspaceId = '';
+    writeStoredActiveWorkspace('');
+    this.projectFilter = project;
+  }
+
+  selectWorkspace(workspaceId: string): void {
+    this.activeWorkspaceId = workspaceId;
+    writeStoredActiveWorkspace(workspaceId);
+    this.projectFilter = '';
+  }
+
+  openCreateWorkspaceModal(preselectNode: TreeNode | null = null): void {
+    this.editingWorkspaceId = '';
+    this.workspacePreselectNode = preselectNode;
+    this.workspaceModalOpen = true;
+  }
+
+  openEditWorkspaceModal(workspaceId: string): void {
+    this.editingWorkspaceId = workspaceId;
+    this.workspacePreselectNode = null;
+    this.workspaceModalOpen = true;
+  }
+
+  closeWorkspaceModal(): void {
+    this.workspaceModalOpen = false;
+    this.editingWorkspaceId = '';
+    this.workspacePreselectNode = null;
+  }
+
+  async saveNewWorkspace(payload: CreateWorkspaceRequest): Promise<Workspace> {
+    const created = await createWorkspace(payload);
+    this.workspaces = [...this.workspaces, created];
+    this.selectWorkspace(created.id);
+    this.closeWorkspaceModal();
+    this.showToast(`已创建工作区「${created.name}」`);
+    return created;
+  }
+
+  async saveUpdatedWorkspace(id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> {
+    const updated = await updateWorkspace(id, payload);
+    this.workspaces = this.workspaces.map((w) => (w.id === id ? updated : w));
+    this.closeWorkspaceModal();
+    this.showToast(`工作区「${updated.name}」已更新`);
+    return updated;
+  }
+
+  async removeWorkspace(id: string): Promise<boolean> {
+    const target = this.workspaces.find((w) => w.id === id);
+    try {
+      await deleteWorkspace(id);
+      this.workspaces = this.workspaces.filter((w) => w.id !== id);
+      if (this.activeWorkspaceId === id) {
+        this.selectAllScope('');
+      }
+      this.closeWorkspaceModal();
+      this.showToast(`已删除工作区${target ? `「${target.name}」` : ''}`);
+      return true;
+    } catch (err) {
+      this.reportActionError('删除工作区失败', err);
+      return false;
+    }
+  }
+
+  async addTreeToWorkspace(workspaceId: string, node: TreeNode): Promise<boolean> {
+    const member = buildWorkspaceMemberForTree(this.tree.roots, node);
+    const ws = this.workspaces.find((w) => w.id === workspaceId);
+    try {
+      const updated = await addWorkspaceMembers(workspaceId, [member]);
+      this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
+      this.showToast(`已将整棵会话树拉入「${ws?.name ?? updated.name}」`);
+      return true;
+    } catch (err) {
+      this.reportActionError('加入工作区失败', err);
+      return false;
+    }
+  }
+
+  async removeTreeFromWorkspace(workspaceId: string, node: TreeNode): Promise<boolean> {
+    const payload = collectTreeRemovalPayload(this.tree.roots, node);
+    const ws = this.workspaces.find((w) => w.id === workspaceId);
+    try {
+      const updated = await removeWorkspaceMembers(workspaceId, payload);
+      this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
+      this.showToast(`已从「${ws?.name ?? updated.name}」移出该会话树`);
+      return true;
+    } catch (err) {
+      this.reportActionError('移出工作区失败', err);
+      return false;
+    }
+  }
+
+  isNodeInWorkspace(workspace: Workspace, node: TreeNode): boolean {
+    const root = findContainingRoot(this.tree.roots, node) ?? node;
+    return treeContainsMember(root, workspace.members);
   }
 
   async loadPreferences(): Promise<void> {
@@ -494,6 +826,7 @@ export class AppStore {
       );
       if (found) {
         this.pendingFocusTarget = '';
+        this.ensureNodeVisibleInCurrentScope(found);
         void this.selectNode(found);
         return;
       }
@@ -505,7 +838,6 @@ export class AppStore {
       this.selectedNodeKey,
     );
     if (resolved) {
-      // Transparently update node_key (e.g. tmux:... -> av:...) without disturbing tmuxSessionID
       this.selectedNodeKey = resolved.node_key;
       if (resolved.kind === 'live' && resolved.tmux_session_id) {
         this.selectedTmuxSessionID = resolved.tmux_session_id;
@@ -514,17 +846,32 @@ export class AppStore {
       return;
     }
 
-    // Selected node disappeared (e.g. killed/collapsed)
     if (this.selectedNodeKey || this.selectedTmuxSessionID) {
       this.selectedNodeKey = '';
       this.selectedTmuxSessionID = '';
     }
 
     if (!this.hasAutoSelectedInitial) {
-      const firstLive = findNodeInTree(nextTree.roots, (n) => n.kind === 'live');
+      const candidateRoots = this.activeWorkspace
+        ? filterRootsByWorkspace(nextTree.roots, this.activeWorkspace)
+        : nextTree.roots;
+      const firstLive =
+        findNodeInTree(candidateRoots, (n) => n.kind === 'live') ??
+        findNodeInTree(nextTree.roots, (n) => n.kind === 'live');
       if (firstLive) {
         this.hasAutoSelectedInitial = true;
         void this.selectNode(firstLive);
+      }
+    }
+  }
+
+  private ensureNodeVisibleInCurrentScope(node: TreeNode): void {
+    if (this.activeWorkspace && !this.isNodeInWorkspace(this.activeWorkspace, node)) {
+      const containingWs = this.workspaces.find((w) => this.isNodeInWorkspace(w, node));
+      if (containingWs) {
+        this.selectWorkspace(containingWs.id);
+      } else {
+        this.selectAllScope('');
       }
     }
   }
@@ -568,6 +915,7 @@ export class AppStore {
         n.av_session_id === targetKey,
     );
     if (found) {
+      this.ensureNodeVisibleInCurrentScope(found);
       await this.selectNode(found);
       return;
     }
@@ -576,12 +924,26 @@ export class AppStore {
   }
 
   async jumpToNextUrgent(): Promise<void> {
+    // Prefer urgent node inside current workspace first, then global
+    if (this.activeWorkspace) {
+      const inWsTarget = pickNextUrgentNode(
+        this.workspaceScopedRoots,
+        this.selectedNodeKey,
+        this.selectedTmuxSessionID,
+      );
+      if (inWsTarget) {
+        await this.selectNode(inWsTarget);
+        return;
+      }
+    }
+
     const localTarget = pickNextUrgentNode(
       this.tree.roots,
       this.selectedNodeKey,
       this.selectedTmuxSessionID,
     );
     if (localTarget) {
+      this.ensureNodeVisibleInCurrentScope(localTarget);
       await this.selectNode(localTarget);
       return;
     }
@@ -636,8 +998,18 @@ export class AppStore {
       }
     });
 
-    es.addEventListener('tree_updated', () => {
+    es.addEventListener('tree_updated', (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(ev.data) as { reason?: string };
+        if (parsed?.reason === 'workspaces_updated') {
+          void this.loadWorkspaces();
+          return;
+        }
+      } catch {
+        // ignore
+      }
       void this.refreshTree(false);
+      void this.loadWorkspaces();
     });
 
     es.addEventListener('heartbeat', () => {
@@ -711,7 +1083,7 @@ export class AppStore {
     this.selectedTmuxSessionID = res.tmux_session_id;
     this.selectedNodeKey = res.node_key;
     this.hasAutoSelectedInitial = true;
-    await this.refreshTree(true);
+    await Promise.all([this.refreshTree(true), payload.workspace_id ? this.loadWorkspaces() : Promise.resolve()]);
     this.showToast(`已创建会话 ${res.tmux_session_name}`);
     return res;
   }

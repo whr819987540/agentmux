@@ -71,6 +71,7 @@ type Preferences struct {
 	FontSize              int    `json:"font_size"`
 	NotifyOnWaiting       bool   `json:"notify_on_waiting"`
 	NotifyOnDone          bool   `json:"notify_on_done"`
+	DetachOtherClients    bool   `json:"detach_other_clients"`
 }
 
 func DefaultPreferences() Preferences {
@@ -84,6 +85,7 @@ func DefaultPreferences() Preferences {
 		FontSize:              14,
 		NotifyOnWaiting:       true,
 		NotifyOnDone:          true,
+		DetachOtherClients:    false,
 	}
 }
 
@@ -185,6 +187,29 @@ CREATE TABLE IF NOT EXISTS preferences (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    color       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_id    TEXT NOT NULL,
+    member_key      TEXT NOT NULL,
+    av_session_id   TEXT NOT NULL DEFAULT '',
+    tmux_session_id TEXT NOT NULL DEFAULT '',
+    tmux_created_at INTEGER NOT NULL DEFAULT 0,
+    added_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (workspace_id, member_key),
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ws_members_ws ON workspace_members(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session_id, tmux_created_at);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
@@ -562,7 +587,8 @@ func isAllowedPreferenceKey(k string) bool {
 	switch k {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
-		"theme", "font_size", "notify_on_waiting", "notify_on_done":
+		"theme", "font_size", "notify_on_waiting", "notify_on_done",
+		"detach_other_clients":
 		return true
 	default:
 		return false
@@ -642,6 +668,12 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
 			return fmt.Errorf("invalid notify_on_done: %w", err)
 		}
 		p.NotifyOnDone = v
+	case "detach_other_clients":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid detach_other_clients: %w", err)
+		}
+		p.DetachOtherClients = v
 	}
 	return nil
 }
@@ -666,6 +698,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.NotifyOnWaiting)
 	case "notify_on_done":
 		return json.Marshal(p.NotifyOnDone)
+	case "detach_other_clients":
+		return json.Marshal(p.DetachOtherClients)
 	default:
 		return nil, fmt.Errorf("unknown preference key %q", key)
 	}

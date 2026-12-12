@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
 
@@ -35,6 +36,12 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') appStore.renameTargetNode = null;
+  }}
+/>
+
 <div
   class="modal-backdrop"
   onclick={() => (appStore.renameTargetNode = null)}
@@ -49,43 +56,44 @@
     tabindex="-1"
   >
     <form class="modal-form" onsubmit={handleSubmit}>
-    <div class="modal-header">
-      <h3>重命名 tmux 会话</h3>
-      <button
-        type="button"
-        class="close-btn"
-        onclick={() => (appStore.renameTargetNode = null)}
-      >
-        ✕
-      </button>
-    </div>
+      <div class="modal-header">
+        <h3>重命名 tmux 会话</h3>
+        <button
+          type="button"
+          class="close-btn"
+          aria-label="关闭"
+          onclick={() => (appStore.renameTargetNode = null)}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
 
-    <div class="field">
-      <label for="rename-input">新名称</label>
-      <input id="rename-input" bind:this={inputEl} bind:value={newName} />
-    </div>
+      <div class="field">
+        <label for="rename-input">新名称</label>
+        <input id="rename-input" bind:this={inputEl} bind:value={newName} />
+      </div>
 
-    <label class="checkbox-row">
-      <input type="checkbox" bind:checked={fullName} />
-      <span>完整替换会话名 (不自动追加项目前缀)</span>
-    </label>
+      <label class="checkbox-row">
+        <input type="checkbox" bind:checked={fullName} />
+        <span>完整替换会话名（不自动追加项目前缀）</span>
+      </label>
 
-    {#if errorText}
-      <div class="error-box" role="alert">{errorText}</div>
-    {/if}
+      {#if errorText}
+        <div class="error-box" role="alert">{errorText}</div>
+      {/if}
 
-    <div class="modal-footer">
-      <button
-        type="button"
-        class="btn"
-        onclick={() => (appStore.renameTargetNode = null)}
-      >
-        取消
-      </button>
-      <button type="submit" class="btn primary" disabled={submitting}>
-        {submitting ? '保存中...' : '确定'}
-      </button>
-    </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn"
+          onclick={() => (appStore.renameTargetNode = null)}
+        >
+          取消
+        </button>
+        <button type="submit" class="btn primary" disabled={submitting}>
+          {submitting ? '保存中...' : '保存名称'}
+        </button>
+      </div>
     </form>
   </div>
 </div>
@@ -95,7 +103,8 @@
     position: fixed;
     inset: 0;
     z-index: 210;
-    background: rgba(9, 13, 20, 0.72);
+    background: var(--backdrop);
+    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -105,16 +114,16 @@
   .modal-card {
     width: 100%;
     max-width: 400px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 20px;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    padding: 22px;
+    box-shadow: var(--shadow-modal);
   }
 
   .modal-form {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 13px;
   }
 
   .modal-header {
@@ -125,15 +134,27 @@
 
   .modal-header h3 {
     margin: 0;
-    font-size: 15px;
-    color: var(--text-primary);
+    font-size: 15.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
   }
 
   .close-btn {
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--ink-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     cursor: pointer;
+  }
+
+  .close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .field {
@@ -144,17 +165,22 @@
 
   .field label {
     font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
+    font-weight: 500;
+    color: var(--ink-secondary);
   }
 
   .field input {
     padding: 8px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-input);
-    color: var(--text-primary);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
     font-size: 13px;
+  }
+
+  .field input:focus {
+    outline: none;
+    border-color: var(--accent);
   }
 
   .checkbox-row {
@@ -162,15 +188,16 @@
     align-items: center;
     gap: 8px;
     font-size: 12.5px;
-    color: var(--text-primary);
+    color: var(--ink-primary);
+    cursor: pointer;
   }
 
   .error-box {
     font-size: 12px;
-    color: #ff7b72;
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid rgba(248, 81, 73, 0.35);
-    border-radius: 6px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
     padding: 8px 10px;
   }
 
@@ -178,22 +205,25 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-hairline);
   }
 
   .btn {
-    border: 1px solid var(--border-color);
-    background: var(--bg-chip);
-    color: var(--text-primary);
-    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
     padding: 7px 14px;
-    font-size: 13px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
   }
 
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
     font-weight: 600;
   }
 </style>

@@ -51,6 +51,7 @@ type deriveRequest struct {
 	InjectContext     bool   `json:"inject_context"`
 	ContextPrompt     string `json:"context_prompt"`
 	InitialTask       string `json:"initial_task"`
+	WorkspaceID       string `json:"workspace_id,omitempty"`
 }
 
 type deriveResponse struct {
@@ -175,6 +176,16 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		if s.deps.Syncer != nil {
 			s.deps.Syncer.Trigger()
 		}
+	}
+
+	if wsID := strings.TrimSpace(req.WorkspaceID); wsID != "" && s.deps.Store != nil {
+		_, _ = s.deps.Store.AddWorkspaceMembers(ctx, wsID, []store.WorkspaceMember{
+			{
+				MemberKey:     nodeKey,
+				TmuxSessionID: sess.ID,
+				TmuxCreatedAt: sess.CreatedAt,
+			},
+		})
 	}
 
 	if plan.PrefillText != "" {
