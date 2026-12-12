@@ -587,22 +587,6 @@ pub fn open_release_page_url(raw_url: &str) -> Result<(), String> {
     if !is_allowed_release_page_url(trimmed, DEFAULT_UPDATE_REPO) {
         return Err("仅允许打开 AgentMux 官方 GitHub 发布页面".to_string());
     }
-
-    #[cfg(windows)]
-    {
-        std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", trimmed])
-            .spawn()
-            .map_err(|e| format!("打开浏览器失败: {e}"))?;
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("打开浏览器失败: {e}"))?;
-        Ok(())
-    }
+    let validated = agentmux_core::normalize_external_http_url(trimmed)?;
+    crate::win32::open_external_url(&validated)
 }

@@ -9,6 +9,7 @@ import {
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
   applyStateChangedToTree,
+  buildAgentsViewSessionUrl,
   buildDerivePayload,
   buildQuickProjectDeriveValues,
   buildWorkspaceMemberForTree,
@@ -1475,5 +1476,135 @@ describe('server self-update restart polling and modal close lifecycle', () => {
     store.closeUpdateModal();
     expect(store.updateModalOpen).toBe(false);
     store.disconnectSSE();
+  });
+});
+
+describe('buildAgentsViewSessionUrl & openInAgentsView', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('builds canonical AgentsView session URLs for provider-prefixed and bare IDs', () => {
+    expect(
+      buildAgentsViewSessionUrl(
+        'https://av.whrpc/',
+        'antigravity-cli:cf1d4e9e-5d73-490a-afb3-5caa8f54edba',
+      ),
+    ).toBe('https://av.whrpc/sessions/antigravity-cli/cf1d4e9e-5d73-490a-afb3-5caa8f54edba');
+
+    expect(buildAgentsViewSessionUrl('https://av.whrpc', 'provider:part:detail')).toBe(
+      'https://av.whrpc/sessions/provider/part%3Adetail',
+    );
+
+    expect(buildAgentsViewSessionUrl('https://av.whrpc', 'plain-uuid-123')).toBe(
+      'https://av.whrpc/sessions/plain-uuid-123',
+    );
+
+    expect(buildAgentsViewSessionUrl('', 'antigravity-cli:abc')).toBe(
+      'https://av.whrpc/sessions/antigravity-cli/abc',
+    );
+
+    expect(buildAgentsViewSessionUrl('https://av.whrpc', '')).toBe('');
+    expect(buildAgentsViewSessionUrl('https://av.whrpc', undefined)).toBe('');
+  });
+
+  it('opens AgentsView via window.open in a standard web browser', () => {
+    const openMock = vi.fn();
+    vi.stubGlobal('window', { open: openMock });
+
+    const store = new AppStore();
+    store.agentsviewPublicUrl = 'https://av.whrpc';
+    store.openInAgentsView(
+      makeNode({
+        node_key: 'av:antigravity-cli:sess-1',
+        av_session_id: 'antigravity-cli:sess-1',
+      }),
+    );
+
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(openMock).toHaveBeenCalledWith(
+      'https://av.whrpc/sessions/antigravity-cli/sess-1',
+      '_blank',
+      'noopener,noreferrer',
+    );
+  });
+
+  it('opens AgentsView via Tauri open_external_url command without double-opening window.open', async () => {
+    const openMock = vi.fn();
+    const invokeMock = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('window', {
+      open: openMock,
+      __TAURI__: { core: { invoke: invokeMock } },
+    });
+
+    const store = new AppStore();
+    store.agentsviewPublicUrl = 'https://av.whrpc';
+    store.openInAgentsView(
+      makeNode({
+        node_key: 'av:antigravity-cli:sess-2',
+        av_session_id: 'antigravity-cli:sess-2',
+      }),
+    );
+
+    await Promise.resolve();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('open_external_url', {
+      url: 'https://av.whrpc/sessions/antigravity-cli/sess-2',
+    });
+    expect(openMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to window.open if an older Tauri desktop client lacks open_external_url', async () => {
+    const openMock = vi.fn();
+    const invokeMock = vi
+      .fn()
+      .mockRejectedValue(new Error('Command open_external_url not found'));
+    vi.stubGlobal('window', {
+      open: openMock,
+      __TAURI__: { core: { invoke: invokeMock } },
+    });
+
+    const store = new AppStore();
+    store.agentsviewPublicUrl = 'https://av.whrpc';
+    store.openInAgentsView(
+      makeNode({
+        node_key: 'av:antigravity-cli:sess-3',
+        av_session_id: 'antigravity-cli:sess-3',
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(openMock).toHaveBeenCalledWith(
+      'https://av.whrpc/sessions/antigravity-cli/sess-3',
+      '_blank',
+      'noopener,noreferrer',
+    );
+  });
+
+  it('surfaces an error toast instead of silently failing when Tauri browser launch fails', async () => {
+    const openMock = vi.fn();
+    const invokeMock = vi
+      .fn()
+      .mockRejectedValue(new Error('打开系统默认浏览器失败 (ShellExecuteW 返回 5)'));
+    vi.stubGlobal('window', {
+      open: openMock,
+      __TAURI__: { core: { invoke: invokeMock } },
+    });
+
+    const store = new AppStore();
+    store.agentsviewPublicUrl = 'https://av.whrpc';
+    store.openInAgentsView(
+      makeNode({
+        node_key: 'av:antigravity-cli:sess-4',
+        av_session_id: 'antigravity-cli:sess-4',
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(openMock).not.toHaveBeenCalled();
+    expect(store.actionError).toContain('打开外部链接失败');
+    expect(store.toastMessage).toContain('ShellExecuteW');
   });
 });

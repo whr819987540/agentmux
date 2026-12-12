@@ -5,6 +5,7 @@ use thiserror::Error;
 use url::Url;
 
 pub const DEFAULT_REMOTE_URL: &str = "https://av.whrpc/term/";
+const MAX_EXTERNAL_URL_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -192,6 +193,38 @@ pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
     }
 }
 
+/// Validates and normalizes an external `http://` or `https://` URL before handing it
+/// off to the OS default browser. Rejects non-HTTP(S) schemes, missing hosts, embedded
+/// credentials, control characters, and excessively long strings.
+pub fn normalize_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接不能为空".to_string());
+    }
+    if trimmed.len() > MAX_EXTERNAL_URL_BYTES {
+        return Err("外部链接过长".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("外部链接包含非法控制字符".to_string());
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| format!("无效的外部链接: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "仅允许打开 http/https 链接（不支持 {}）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("外部链接缺少主机名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("不允许打开包含认证凭据的外部链接".to_string());
+    }
+
+    Ok(parsed.into())
+}
+
 /// Builds the Tauri WebView initialization script injected into the remote cockpit page.
 ///
 /// - Seeds `localStorage['agentmux_token']` when `token` is non-empty.
@@ -359,6 +392,55 @@ close_to_tray = true
         let loaded = load_from_path(&path).unwrap();
         assert!(loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version, None);
+    }
+
+    #[test]
+    fn normalize_external_http_url_accepts_valid_http_and_https_links() {
+        assert_eq!(
+            normalize_external_http_url(
+                "  https://av.whrpc/sessions/antigravity-cli/cf1d4e9e-5d73-490a-afb3-5caa8f54edba  "
+            )
+            .unwrap(),
+            "https://av.whrpc/sessions/antigravity-cli/cf1d4e9e-5d73-490a-afb3-5caa8f54edba"
+        );
+        assert_eq!(
+            normalize_external_http_url("https://av.whrpc/sessions/antigravity-cli%3Aabc-123")
+                .unwrap(),
+            "https://av.whrpc/sessions/antigravity-cli%3Aabc-123"
+        );
+        assert_eq!(
+            normalize_external_http_url("http://127.0.0.1:22000/sessions/abc?msg=3#top").unwrap(),
+            "http://127.0.0.1:22000/sessions/abc?msg=3#top"
+        );
+    }
+
+    #[test]
+    fn normalize_external_http_url_rejects_unsafe_or_malformed_inputs() {
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-msdt:/id",
+            "ftp://av.whrpc/sessions/1",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\server\\share\\file.exe",
+            "https://user:pass@av.whrpc/sessions/1",
+            "https://user@av.whrpc/sessions/1",
+            "https://av.whrpc/sessions/1\r\nInjected",
+            "https://av.whrpc/sessions/1\0",
+            "http://",
+            "http://:8080/path",
+            "not-a-url",
+        ] {
+            assert!(
+                normalize_external_http_url(bad).is_err(),
+                "expected external URL validator to reject {bad:?}"
+            );
+        }
+
+        let too_long = format!("https://av.whrpc/sessions/{}", "a".repeat(5000));
+        assert!(normalize_external_http_url(&too_long).is_err());
     }
 
     #[test]

@@ -21,6 +21,7 @@
     "allow-open-update-dialog",
     "allow-start-desktop-update",
     "allow-send-test-notification",
-    "allow-open-settings-dialog"
+    "allow-open-settings-dialog",
+    "allow-open-external-url"
   ]
 }

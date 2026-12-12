@@ -95,6 +95,26 @@ export function clampFontSize(size: number): number {
   return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(size)));
 }
 
+/**
+ * Builds the canonical AgentsView session URL.
+ *
+ * Matches AgentsView's RouterStore format: provider-prefixed IDs (`provider:rawId`)
+ * split into `/sessions/<provider>/<rawId>`, while bare IDs stay `/sessions/<id>`.
+ */
+export function buildAgentsViewSessionUrl(publicUrl: string, avSessionId?: string): string {
+  const trimmedId = (avSessionId ?? '').trim();
+  if (!trimmedId) return '';
+  const base = (publicUrl || 'https://av.whrpc').trim().replace(/\/+$/, '');
+  if (!base) return '';
+  const sep = trimmedId.indexOf(':');
+  if (sep > 0 && sep < trimmedId.length - 1) {
+    const provider = trimmedId.slice(0, sep);
+    const rawId = trimmedId.slice(sep + 1);
+    return `${base}/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(rawId)}`;
+  }
+  return `${base}/sessions/${encodeURIComponent(trimmedId)}`;
+}
+
 export const DEFAULT_PREFERENCES: Preferences = {
   launch_mode: 'direct',
   profile_strategy: 'inherit',
@@ -2351,11 +2371,32 @@ export class AppStore {
     return next;
   }
 
+  openExternalUrl(rawUrl: string): void {
+    const url = rawUrl.trim();
+    if (!url) return;
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      void invoke('open_external_url', { url }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (/not found|not allowed|unknown command|acl|permission/i.test(msg)) {
+          if (typeof window !== 'undefined') {
+            window.open(url, '_blank', 'noopener,noreferrer');
+          }
+          return;
+        }
+        this.reportActionError('打开外部链接失败', err);
+      });
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
   openInAgentsView(node: TreeNode | null): void {
-    if (!node?.av_session_id) return;
-    const base = (this.agentsviewPublicUrl || 'https://av.whrpc').replace(/\/+$/, '');
-    const url = `${base}/sessions/${encodeURIComponent(node.av_session_id)}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    const url = buildAgentsViewSessionUrl(this.agentsviewPublicUrl, node?.av_session_id);
+    if (!url) return;
+    this.openExternalUrl(url);
   }
 }
 

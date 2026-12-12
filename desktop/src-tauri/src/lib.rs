@@ -3,14 +3,15 @@ mod updater;
 mod win32;
 
 use agentmux_core::{
-    build_init_script, normalize_tag, ActiveSession, DesktopConfig, NotificationStatusSnapshot,
-    UpdateStatusSnapshot,
+    build_init_script, normalize_external_http_url, normalize_tag, ActiveSession, DesktopConfig,
+    NotificationStatusSnapshot, UpdateStatusSnapshot,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::watch;
 
@@ -34,6 +35,7 @@ const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
     "allow-start-desktop-update",
     "allow-send-test-notification",
     "allow-open-settings-dialog",
+    "allow-open-external-url",
 ];
 
 pub(crate) struct AppState {
@@ -140,6 +142,24 @@ fn notify_main_webview_focus(app: &AppHandle, focused: bool) {
     let _ = app.emit(WINDOW_FOCUS_EVENT, focused);
 }
 
+fn handle_new_window_request_with(
+    url: url::Url,
+    open_fn: impl FnOnce(String),
+) -> NewWindowResponse<tauri::Wry> {
+    if let Ok(validated) = normalize_external_http_url(url.as_str()) {
+        open_fn(validated);
+    }
+    NewWindowResponse::Deny
+}
+
+fn handle_new_window_request(url: url::Url) -> NewWindowResponse<tauri::Wry> {
+    handle_new_window_request_with(url, |validated| {
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = win32::open_external_url(&validated);
+        });
+    })
+}
+
 fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> Result<(), String> {
     grant_remote_origin_capability(app, cfg)?;
     if recreate {
@@ -162,6 +182,7 @@ fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> R
         .min_inner_size(900.0, 600.0)
         .center()
         .initialization_script(&init_script)
+        .on_new_window(|url, _features| handle_new_window_request(url))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -428,8 +449,18 @@ fn open_update_dialog(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_release_page(url: String) -> Result<(), String> {
-    updater::open_release_page_url(&url)
+async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = normalize_external_http_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || win32::open_external_url(&validated))
+        .await
+        .map_err(|e| format!("打开外部链接任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn open_release_page(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || updater::open_release_page_url(&url))
+        .await
+        .map_err(|e| format!("打开发布页面任务异常: {e}"))?
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -524,6 +555,7 @@ pub fn run() {
             skip_update_version,
             dismiss_update_window,
             open_update_dialog,
+            open_external_url,
             open_release_page
         ])
         .setup(move |app| {
@@ -633,6 +665,7 @@ mod tests {
         "start_desktop_update",
         "send_test_notification",
         "open_settings_dialog",
+        "open_external_url",
         "plugin:event|listen",
     ];
 
@@ -761,6 +794,7 @@ mod tests {
             "check_for_updates",
             "start_desktop_update",
             "open_update_dialog",
+            "open_external_url",
             "plugin:event|listen",
         ];
         for cmd in settings_cmds {
@@ -778,6 +812,7 @@ mod tests {
             "start_desktop_update",
             "skip_update_version",
             "dismiss_update_window",
+            "open_external_url",
             "open_release_page",
             "plugin:event|listen",
         ];
@@ -796,5 +831,28 @@ mod tests {
                 .is_none(),
             "main window should not receive local settings permissions"
         );
+    }
+
+    #[test]
+    fn new_window_handler_opens_http_urls_externally_and_denies_webview_popup() {
+        let mut opened: Option<String> = None;
+        let valid_url =
+            Url::parse("https://av.whrpc/sessions/antigravity-cli/cf1d4e9e-5d73-490a").unwrap();
+        let resp = handle_new_window_request_with(valid_url, |u| {
+            opened = Some(u);
+        });
+        assert!(matches!(resp, NewWindowResponse::Deny));
+        assert_eq!(
+            opened.as_deref(),
+            Some("https://av.whrpc/sessions/antigravity-cli/cf1d4e9e-5d73-490a")
+        );
+
+        let mut blocked_opened: Option<String> = None;
+        let unsafe_url = Url::parse("file:///C:/Windows/System32/calc.exe").unwrap();
+        let unsafe_resp = handle_new_window_request_with(unsafe_url, |u| {
+            blocked_opened = Some(u);
+        });
+        assert!(matches!(unsafe_resp, NewWindowResponse::Deny));
+        assert_eq!(blocked_opened, None);
     }
 }
