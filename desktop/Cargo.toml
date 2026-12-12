@@ -5,9 +5,13 @@ members = [
     "src-tauri",
 ]
 
+# Disable ThinLTO-local and embedded LLVM bitcode in release rlibs to cut
+# release codegen time and shrink target/release cache size.
+[profile.release]
+lto = false
+
 # Thin WebView2 shell crate: keep all external dependencies at full opt-level=3
-# while using lighter LLVM optimization for the local Tauri glue crate so release
-# builds compile significantly faster without invalidating dependency caches.
+# while using lighter LLVM optimization for the local Tauri glue crate.
 [profile.release.package.agentmux-desktop]
 opt-level = 1
 codegen-units = 32
