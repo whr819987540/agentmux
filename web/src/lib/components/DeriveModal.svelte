@@ -8,8 +8,11 @@
     interpolateContextPrompt,
   } from '../stores/app.svelte';
   import type { FsDirEntry, FsDirsResponse, ProjectInfo, TreeNode } from '../types';
+  import { decideDeriveModalKeyAction } from '../utils/deriveModalKeys';
 
   let { parent }: { parent: TreeNode | null } = $props();
+
+  let modalCardEl: HTMLDivElement | undefined = $state();
 
   let project = $state('');
   let cwd = $state('');
@@ -133,6 +136,7 @@
 
   onMount(() => {
     initForm();
+    modalCardEl?.focus({ preventScroll: true });
   });
 
   function handleProjectInput(nextProj: string): void {
@@ -240,10 +244,11 @@
     );
     applyChosenDirectory(fsData.display_path, fsData.path, matched?.name);
     browserOpen = false;
+    modalCardEl?.focus({ preventScroll: true });
   }
 
-  async function handleSubmit(e: Event): Promise<void> {
-    e.preventDefault();
+  async function submitForm(): Promise<void> {
+    if (submitting) return;
     submitting = true;
     errorText = '';
     try {
@@ -266,18 +271,37 @@
       submitting = false;
     }
   }
+
+  function handleSubmit(e: Event): void {
+    e.preventDefault();
+    void submitForm();
+  }
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    const action = decideDeriveModalKeyAction(e, { submitting });
+    if (action === 'close') {
+      e.preventDefault();
+      appStore.closeDeriveModal();
+      return;
+    }
+    if (action === 'prevent') {
+      e.preventDefault();
+      return;
+    }
+    if (action === 'submit') {
+      e.preventDefault();
+      void submitForm();
+    }
+  }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (e.key === 'Escape') appStore.closeDeriveModal();
-  }}
-/>
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 <div class="modal-backdrop" onclick={() => appStore.closeDeriveModal()} role="presentation">
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
+    bind:this={modalCardEl}
     onclick={(e) => e.stopPropagation()}
     role="dialog"
     aria-modal="true"
@@ -293,6 +317,7 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
+          data-enter-native="true"
           onclick={() => appStore.closeDeriveModal()}
         >
           <Icon name="x" size={16} />
@@ -327,6 +352,7 @@
             type="button"
             class="browse-btn"
             class:active={browserOpen}
+            aria-expanded={browserOpen}
             onclick={toggleBrowser}
           >
             <Icon name={browserOpen ? 'folder-open' : 'folder'} size={14} />
@@ -344,6 +370,7 @@
                 type="button"
                 class="proj-chip"
                 class:selected
+                aria-pressed={selected}
                 title="{proj.name} ({proj.path || proj.expanded_path || ''})"
                 onclick={() => selectQuickProject(proj)}
               >
@@ -450,7 +477,13 @@
                     onclick={() => handleSelectEntry(entry)}
                     ondblclick={() => handleEnterEntry(entry)}
                     onkeydown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (
+                        e.key === 'Enter' &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
+                        !e.altKey &&
+                        !e.shiftKey
+                      ) {
                         e.preventDefault();
                         handleEnterEntry(entry);
                       } else if (e.key === ' ') {
@@ -551,6 +584,7 @@
               type="button"
               class="mode-btn"
               class:active={launchMode === 'direct'}
+              aria-pressed={launchMode === 'direct'}
               onclick={() => (launchMode = 'direct')}
             >
               直启 Agent
@@ -559,6 +593,7 @@
               type="button"
               class="mode-btn"
               class:active={launchMode === 'shell'}
+              aria-pressed={launchMode === 'shell'}
               onclick={() => (launchMode = 'shell')}
             >
               Shell 先行
@@ -591,7 +626,10 @@
       {/if}
 
       <div class="field">
-        <label for="derive-task">首句任务（可选；留空则仅预填提示词等待确认）</label>
+        <div class="field-label-row">
+          <label for="derive-task">首句任务（可选；留空则仅预填提示词等待确认）</label>
+          <span class="field-hint">Enter 创建，Shift+Enter 换行</span>
+        </div>
         <textarea
           id="derive-task"
           rows="2"
@@ -605,7 +643,12 @@
       {/if}
 
       <div class="modal-footer">
-        <button type="button" class="btn" onclick={() => appStore.closeDeriveModal()}>
+        <button
+          type="button"
+          class="btn"
+          data-enter-native="true"
+          onclick={() => appStore.closeDeriveModal()}
+        >
           取消
         </button>
         <button type="submit" class="btn primary" disabled={submitting}>
@@ -638,6 +681,10 @@
     border-radius: var(--radius-lg);
     padding: 20px 22px;
     box-shadow: var(--shadow-modal);
+  }
+
+  .modal-card:focus {
+    outline: none;
   }
 
   .modal-form {
