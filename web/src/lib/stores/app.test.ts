@@ -10,6 +10,7 @@ import {
   MIN_FONT_SIZE,
   applyStateChangedToTree,
   buildDerivePayload,
+  buildQuickProjectDeriveValues,
   buildWorkspaceMemberForTree,
   chooseDefaultProfile,
   clampFontSize,
@@ -18,9 +19,11 @@ import {
   countWorkspaceUnread,
   filterRootsByWorkspace,
   filterTreeNodes,
+  findNavHistoryTarget,
   formatByteSize,
   interpolateContextPrompt,
   pickNextUrgentNode,
+  pushTerminalHistory,
   resolveSelectedNode,
   shouldShowUpdateBanner,
 } from './app.svelte';
@@ -625,6 +628,303 @@ describe('auto-update prompt helpers', () => {
     expect(formatByteSize(512)).toBe('512 B');
     expect(formatByteSize(2048)).toBe('2.0 KB');
     expect(formatByteSize(5 * 1024 * 1024)).toBe('5.00 MB');
+  });
+});
+
+describe('live terminal navigation history and same-project quick terminal creation', () => {
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('tracks live terminal navigation history, branches cleanly, skips closed sessions, and ignores ghosts', async () => {
+    const store = new AppStore();
+    const nodeA = makeNode({
+      node_key: 'tmux:$1:100',
+      tmux_session_id: '$1',
+      title: 'alpha-1',
+      project: 'alpha',
+    });
+    const nodeB = makeNode({
+      node_key: 'tmux:$2:200',
+      tmux_session_id: '$2',
+      title: 'beta-1',
+      project: 'beta',
+    });
+    const nodeC = makeNode({
+      node_key: 'tmux:$3:300',
+      tmux_session_id: '$3',
+      title: 'gamma-1',
+      project: 'gamma',
+    });
+    const ghostG = makeNode({
+      node_key: 'av:antigravity-cli:ghost-1',
+      kind: 'ghost',
+      state: 'ghost',
+      tmux_session_id: undefined,
+      title: 'old-ghost',
+    });
+
+    const tree3: TreeResponse = {
+      roots: [nodeA, nodeB, nodeC, ghostG],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['alpha', 'beta', 'gamma'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    store.tree = tree3;
+    await store.selectNode(nodeA);
+    await store.selectNode(nodeB);
+    await store.selectNode(nodeC);
+
+    expect(store.navHistory.map((e) => e.tmuxSessionId)).toEqual(['$1', '$2', '$3']);
+    expect(store.navHistoryIndex).toBe(2);
+    expect(store.canNavigateBack).toBe(true);
+    expect(store.canNavigateForward).toBe(false);
+
+    // Selecting a ghost does not add a ghost entry; Alt+Left jumps back to the last live terminal C
+    await store.selectNode(ghostG);
+    expect(store.navHistory.map((e) => e.tmuxSessionId)).toEqual(['$1', '$2', '$3']);
+    expect(await store.navigateBack()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$3');
+    expect(store.navHistoryIndex).toBe(2);
+
+    // Navigate back C -> B -> A and forward A -> B
+    expect(await store.navigateBack()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$2');
+    expect(store.canNavigateBack).toBe(true);
+    expect(store.canNavigateForward).toBe(true);
+
+    expect(await store.navigateBack()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$1');
+    expect(store.canNavigateBack).toBe(false);
+    expect(store.canNavigateForward).toBe(true);
+
+    expect(await store.navigateForward()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$2');
+
+    // If B is killed while history is [A, B, C] and we're on C, navigating back skips dead B and lands on A
+    await store.navigateForward();
+    expect(store.selectedTmuxSessionID).toBe('$3');
+    store.tree = {
+      ...tree3,
+      roots: [nodeA, nodeC],
+    };
+    expect(await store.navigateBack()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$1');
+    expect(store.navHistoryIndex).toBe(0);
+
+    // Selecting a new terminal while at index 0 truncates forward history
+    const nodeD = makeNode({
+      node_key: 'tmux:$4:400',
+      tmux_session_id: '$4',
+      title: 'delta-1',
+    });
+    store.tree = { ...tree3, roots: [nodeA, nodeC, nodeD] };
+    await store.selectNode(nodeD);
+    expect(store.navHistory.map((e) => e.tmuxSessionId)).toEqual(['$1', '$4']);
+    expect(store.canNavigateForward).toBe(false);
+  });
+
+  it('builds pure history helpers without duplicates', () => {
+    const step1 = pushTerminalHistory([], -1, {
+      tmuxSessionId: '$1',
+      nodeKey: 'tmux:$1:100',
+      title: 's1',
+      project: 'p1',
+    });
+    const step2 = pushTerminalHistory(step1.history, step1.index, {
+      tmuxSessionId: '$1',
+      nodeKey: 'av:antigravity-cli:c1',
+      title: 'renamed',
+      project: 'p1',
+    });
+    expect(step2.history).toHaveLength(1);
+    expect(step2.history[0].nodeKey).toBe('av:antigravity-cli:c1');
+    expect(step2.history[0].title).toBe('renamed');
+
+    const tree: TreeResponse = {
+      roots: [makeNode({ node_key: 'av:antigravity-cli:c1', tmux_session_id: '$1' })],
+      collapsed: [],
+      unread_count: 0,
+      projects: [],
+      synced_at: '',
+    };
+    expect(findNavHistoryTarget(tree, step2.history, 0, -1, '$1', 'av:antigravity-cli:c1')).toBeNull();
+  });
+
+  it('creates a new independent root terminal in the current terminal project and records history', async () => {
+    const store = new AppStore();
+    store.preferences = {
+      ...DEFAULT_PREFERENCES,
+      launch_mode: 'shell',
+    };
+    store.workspaces = [
+      {
+        id: 'ws_demo',
+        name: 'Demo WS',
+        color: '#6e8efb',
+        description: '',
+        sort_order: 0,
+        members: [],
+        created_at: '',
+        updated_at: '',
+      },
+    ];
+    store.activeWorkspaceId = 'ws_demo';
+
+    const currentNode = makeNode({
+      node_key: 'av:antigravity-cli:parent-1',
+      av_session_id: 'antigravity-cli:parent-1',
+      tmux_session_id: '$10',
+      project: 'agentmux',
+      cwd: '/home/whr/projects/agentmux',
+      agent_type: 'agy',
+      profile_id: 'agy3',
+      title: 'agentmux-1',
+    });
+
+    const newNode = makeNode({
+      node_key: 'tmux:$11:1700000111',
+      tmux_session_id: '$11',
+      project: 'agentmux',
+      cwd: '/home/whr/projects/agentmux',
+      agent_type: 'agy',
+      profile_id: 'agy3',
+      title: 'agentmux-2',
+    });
+
+    const values = buildQuickProjectDeriveValues(
+      currentNode,
+      store.activeWorkspace,
+      '',
+      [],
+      store.preferences,
+      DEFAULT_PROFILES,
+    );
+    expect(values).toEqual({
+      parent: null,
+      project: 'agentmux',
+      cwd: '/home/whr/projects/agentmux',
+      agentType: 'agy',
+      profileId: 'agy3',
+      launchMode: 'shell',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+      workspaceId: 'ws_demo',
+    });
+
+    // Claude and shell inheritance checks
+    const claudeValues = buildQuickProjectDeriveValues(
+      makeNode({ agent_type: 'claude', profile_id: 'claude', project: 'p', cwd: '/p' }),
+      null,
+      '',
+      [],
+      DEFAULT_PREFERENCES,
+      DEFAULT_PROFILES,
+    );
+    expect(claudeValues?.agentType).toBe('claude');
+    expect(claudeValues?.profileId).toBe('claude');
+
+    const shellValues = buildQuickProjectDeriveValues(
+      makeNode({ agent_type: 'shell', profile_id: '', project: 'p', cwd: '/p' }),
+      null,
+      '',
+      [],
+      DEFAULT_PREFERENCES,
+      DEFAULT_PROFILES,
+    );
+    expect(shellValues?.agentType).toBe('shell');
+    expect(shellValues?.profileId).toBe('');
+
+    const fetchMock = vi
+      .fn()
+      // selectNode focus POST
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      )
+      // deriveSession POST
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            node_key: 'tmux:$11:1700000111',
+            tmux_session_id: '$11',
+            tmux_session_name: 'agentmux-2',
+          }),
+          { status: 200 },
+        ),
+      )
+      // refreshTree GET
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            roots: [currentNode, newNode],
+            collapsed: [],
+            unread_count: 0,
+            projects: ['agentmux'],
+            synced_at: '',
+          }),
+          { status: 200 },
+        ),
+      )
+      // loadWorkspaces GET
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ workspaces: store.workspaces }), { status: 200 }),
+      )
+      // navigateBack focus POST
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    store.tree = {
+      roots: [currentNode],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    await store.selectNode(currentNode);
+
+    const created = await store.quickCreateTerminalInCurrentProject();
+    expect(created?.tmux_session_id).toBe('$11');
+    expect(store.selectedTmuxSessionID).toBe('$11');
+    expect(store.toastMessage).toContain('agentmux-2');
+
+    // Verify derive POST payload had no parent and included workspace_id
+    const deriveCall = fetchMock.mock.calls[1] as [string, RequestInit];
+    const sentPayload = JSON.parse(String(deriveCall[1].body));
+    expect(sentPayload.parent_node_key).toBeUndefined();
+    expect(sentPayload.parent_av_session_id).toBeUndefined();
+    expect(sentPayload.inject_context).toBe(false);
+    expect(sentPayload.project).toBe('agentmux');
+    expect(sentPayload.cwd).toBe('/home/whr/projects/agentmux');
+    expect(sentPayload.workspace_id).toBe('ws_demo');
+
+    // Pressing Alt+Left immediately returns to $10
+    expect(await store.navigateBack()).toBe(true);
+    expect(store.selectedTmuxSessionID).toBe('$10');
+  });
+
+  it('toggles sidebar state via executeShortcutAction', () => {
+    const store = new AppStore();
+    expect(store.sidebarCollapsed).toBe(false);
+    store.executeShortcutAction('toggle_sidebar');
+    expect(store.sidebarCollapsed).toBe(true);
+    store.executeShortcutAction('toggle_sidebar');
+    expect(store.sidebarCollapsed).toBe(false);
   });
 });
 

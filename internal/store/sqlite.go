@@ -62,19 +62,51 @@ type RuntimeState struct {
 }
 
 type Preferences struct {
-	LaunchMode            string `json:"launch_mode"`
-	ProfileStrategy       string `json:"profile_strategy"`
-	DefaultProfile        string `json:"default_profile"`
-	InjectParentContext   bool   `json:"inject_parent_context"`
-	ContextPromptTemplate string `json:"context_prompt_template"`
-	Theme                 string `json:"theme"`
-	TerminalTheme         string `json:"terminal_theme"`
-	FontSize              int    `json:"font_size"`
-	NotifyOnWaiting       bool   `json:"notify_on_waiting"`
-	NotifyOnDone          bool   `json:"notify_on_done"`
-	DetachOtherClients    bool   `json:"detach_other_clients"`
-	AutoCheckUpdates      bool   `json:"auto_check_updates"`
-	SkippedUpdateVersion  string `json:"skipped_update_version"`
+	LaunchMode            string            `json:"launch_mode"`
+	ProfileStrategy       string            `json:"profile_strategy"`
+	DefaultProfile        string            `json:"default_profile"`
+	InjectParentContext   bool              `json:"inject_parent_context"`
+	ContextPromptTemplate string            `json:"context_prompt_template"`
+	Theme                 string            `json:"theme"`
+	TerminalTheme         string            `json:"terminal_theme"`
+	FontSize              int               `json:"font_size"`
+	NotifyOnWaiting       bool              `json:"notify_on_waiting"`
+	NotifyOnDone          bool              `json:"notify_on_done"`
+	DetachOtherClients    bool              `json:"detach_other_clients"`
+	AutoCheckUpdates      bool              `json:"auto_check_updates"`
+	SkippedUpdateVersion  string            `json:"skipped_update_version"`
+	Shortcuts             map[string]string `json:"shortcuts"`
+}
+
+var shortcutActionOrder = []string{
+	"font_zoom_in",
+	"font_zoom_out",
+	"toggle_sidebar",
+	"nav_back",
+	"nav_forward",
+	"new_project_terminal",
+	"jump_urgent",
+}
+
+func DefaultShortcuts() map[string]string {
+	return map[string]string{
+		"font_zoom_in":         "Ctrl++",
+		"font_zoom_out":        "Ctrl+-",
+		"toggle_sidebar":       "Ctrl+B",
+		"nav_back":             "Alt+ArrowLeft",
+		"nav_forward":          "Alt+ArrowRight",
+		"new_project_terminal": "Alt+ArrowDown",
+		"jump_urgent":          "Alt+N",
+	}
+}
+
+func isAllowedShortcutAction(action string) bool {
+	for _, id := range shortcutActionOrder {
+		if id == action {
+			return true
+		}
+	}
+	return false
 }
 
 func DefaultPreferences() Preferences {
@@ -92,6 +124,7 @@ func DefaultPreferences() Preferences {
 		DetachOtherClients:    false,
 		AutoCheckUpdates:      true,
 		SkippedUpdateVersion:  "",
+		Shortcuts:             DefaultShortcuts(),
 	}
 }
 
@@ -515,7 +548,7 @@ func (s *Store) GetPreferences(ctx context.Context) (Preferences, error) {
 		if err := rows.Scan(&key, &rawVal); err != nil {
 			return prefs, fmt.Errorf("scan preference: %w", err)
 		}
-		applyPreferenceKV(&prefs, key, []byte(rawVal))
+		_ = applyPreferenceKV(&prefs, key, []byte(rawVal), false)
 	}
 	return prefs, rows.Err()
 }
@@ -544,7 +577,7 @@ func (s *Store) UpdatePreferences(ctx context.Context, patch map[string]any) (Pr
 		if err != nil {
 			return Preferences{}, fmt.Errorf("marshal preference %q: %w", key, err)
 		}
-		if err := applyPreferenceKV(&current, key, b); err != nil {
+		if err := applyPreferenceKV(&current, key, b, true); err != nil {
 			return Preferences{}, err
 		}
 		normBytes, err := marshalNormalizedPreference(&current, key)
@@ -584,7 +617,7 @@ func (s *Store) getPreferencesWithQuerier(ctx context.Context, q rowQuerier) (Pr
 		if err := rows.Scan(&key, &rawVal); err != nil {
 			return prefs, err
 		}
-		_ = applyPreferenceKV(&prefs, key, []byte(rawVal))
+		_ = applyPreferenceKV(&prefs, key, []byte(rawVal), false)
 	}
 	return prefs, rows.Err()
 }
@@ -594,14 +627,163 @@ func isAllowedPreferenceKey(k string) bool {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
 		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
-		"detach_other_clients", "auto_check_updates", "skipped_update_version":
+		"detach_other_clients", "auto_check_updates", "skipped_update_version",
+		"shortcuts":
 		return true
 	default:
 		return false
 	}
 }
 
-func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
+func normalizeShortcutKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if len(trimmed) == 1 {
+		ch := trimmed[0]
+		switch {
+		case ch >= 'a' && ch <= 'z':
+			return strings.ToUpper(trimmed), true
+		case ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9':
+			return trimmed, true
+		case ch == '=' || ch == '+':
+			return "+", true
+		case ch == '-', ch == '[', ch == ']', ch == '\\', ch == ';', ch == '\'', ch == ',', ch == '.', ch == '/', ch == '`':
+			return trimmed, true
+		default:
+			return "", false
+		}
+	}
+
+	switch strings.ToLower(trimmed) {
+	case "arrowleft", "left":
+		return "ArrowLeft", true
+	case "arrowright", "right":
+		return "ArrowRight", true
+	case "arrowup", "up":
+		return "ArrowUp", true
+	case "arrowdown", "down":
+		return "ArrowDown", true
+	case "tab":
+		return "Tab", true
+	case "enter", "return":
+		return "Enter", true
+	case "space", "spacebar":
+		return "Space", true
+	case "backspace":
+		return "Backspace", true
+	case "delete", "del":
+		return "Delete", true
+	case "home":
+		return "Home", true
+	case "end":
+		return "End", true
+	case "pageup", "pgup":
+		return "PageUp", true
+	case "pagedown", "pgdn":
+		return "PageDown", true
+	case "insert", "ins":
+		return "Insert", true
+	case "plus", "equal":
+		return "+", true
+	case "minus":
+		return "-", true
+	}
+
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "F") && len(upper) >= 2 && len(upper) <= 3 {
+		switch upper {
+		case "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12":
+			return upper, true
+		}
+	}
+	return "", false
+}
+
+func isFunctionKey(k string) bool {
+	switch k {
+	case "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeShortcutBinding(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) > 64 {
+		return "", fmt.Errorf("shortcut binding too long: %q", raw)
+	}
+
+	var modParts []string
+	var mainKeyRaw string
+	if strings.HasSuffix(s, "++") {
+		mainKeyRaw = "+"
+		prefix := strings.TrimSuffix(s, "++")
+		if prefix != "" {
+			modParts = strings.Split(prefix, "+")
+		}
+	} else if s == "+" {
+		mainKeyRaw = "+"
+	} else {
+		parts := strings.Split(s, "+")
+		mainKeyRaw = parts[len(parts)-1]
+		modParts = parts[:len(parts)-1]
+	}
+
+	var hasCtrl, hasAlt, hasShift, hasMeta bool
+	for _, mp := range modParts {
+		switch strings.ToLower(strings.TrimSpace(mp)) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "meta", "cmd", "command", "super", "win":
+			hasMeta = true
+		default:
+			return "", fmt.Errorf("invalid shortcut modifier %q in %q", mp, raw)
+		}
+	}
+
+	key, ok := normalizeShortcutKey(mainKeyRaw)
+	if !ok {
+		return "", fmt.Errorf("invalid shortcut key %q in %q", mainKeyRaw, raw)
+	}
+
+	// '+' is shifted '=' on standard keyboards; canonicalize Ctrl+Shift++ to Ctrl++
+	// so Ctrl+= and Ctrl+Shift+= always map to one canonical binding.
+	if key == "+" && hasShift && (hasCtrl || hasAlt || hasMeta) {
+		hasShift = false
+	}
+
+	if !hasCtrl && !hasAlt && !hasMeta && !isFunctionKey(key) {
+		return "", fmt.Errorf("shortcut %q must include Ctrl, Alt, or Meta (or be F1-F12)", raw)
+	}
+
+	var out []string
+	if hasCtrl {
+		out = append(out, "Ctrl")
+	}
+	if hasAlt {
+		out = append(out, "Alt")
+	}
+	if hasShift {
+		out = append(out, "Shift")
+	}
+	if hasMeta {
+		out = append(out, "Meta")
+	}
+	out = append(out, key)
+	return strings.Join(out, "+"), nil
+}
+
+func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) error {
 	switch key {
 	case "launch_mode":
 		var v string
@@ -703,6 +885,47 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
 			return fmt.Errorf("invalid skipped_update_version: %w", err)
 		}
 		p.SkippedUpdateVersion = strings.TrimSpace(v)
+	case "shortcuts":
+		var incoming map[string]string
+		if err := json.Unmarshal(raw, &incoming); err != nil {
+			return fmt.Errorf("invalid shortcuts: %w", err)
+		}
+		merged := DefaultShortcuts()
+		for k, v := range p.Shortcuts {
+			if isAllowedShortcutAction(k) {
+				merged[k] = v
+			}
+		}
+		for action, binding := range incoming {
+			if !isAllowedShortcutAction(action) {
+				if strict {
+					return fmt.Errorf("unknown shortcut action %q", action)
+				}
+				continue
+			}
+			norm, err := normalizeShortcutBinding(binding)
+			if err != nil {
+				if strict {
+					return fmt.Errorf("invalid shortcut for %q: %w", action, err)
+				}
+				continue
+			}
+			merged[action] = norm
+		}
+		if strict {
+			seen := make(map[string]string, len(merged))
+			for _, action := range shortcutActionOrder {
+				b := merged[action]
+				if b == "" {
+					continue
+				}
+				if other, dup := seen[b]; dup {
+					return fmt.Errorf("duplicate shortcut %q assigned to %q and %q", b, other, action)
+				}
+				seen[b] = action
+			}
+		}
+		p.Shortcuts = merged
 	}
 	return nil
 }
@@ -735,6 +958,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.AutoCheckUpdates)
 	case "skipped_update_version":
 		return json.Marshal(p.SkippedUpdateVersion)
+	case "shortcuts":
+		return json.Marshal(p.Shortcuts)
 	default:
 		return nil, fmt.Errorf("unknown preference key %q", key)
 	}

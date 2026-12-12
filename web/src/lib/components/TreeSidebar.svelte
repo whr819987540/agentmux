@@ -123,7 +123,7 @@
             <button
               type="button"
               class="icon-btn"
-              title="折叠侧边栏"
+              title="折叠侧边栏{appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''}"
               onclick={onToggleCollapse}
             >
               <Icon name="panel-close" size={14} />
@@ -192,7 +192,7 @@
             <button
               type="button"
               class="icon-btn"
-              title="折叠侧边栏"
+              title="折叠侧边栏{appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''}"
               onclick={onToggleCollapse}
             >
               <Icon name="panel-close" size={14} />

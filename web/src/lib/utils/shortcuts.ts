@@ -1,0 +1,714 @@
+import type { ShortcutActionId, ShortcutMap } from '../types';
+import type { KeyLikeEvent } from './terminalKeys';
+
+export type ShortcutCategoryId = 'layout' | 'navigation' | 'session';
+
+export interface ShortcutActionMeta {
+  id: ShortcutActionId;
+  category: ShortcutCategoryId;
+  label: string;
+  description: string;
+  defaultBinding: string;
+}
+
+export interface ParsedShortcut {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  meta: boolean;
+  key: string;
+  canonical: string;
+}
+
+export interface ShortcutWarning {
+  severity: 'warning' | 'info';
+  message: string;
+}
+
+export interface ShortcutCaptureResult {
+  kind: 'captured' | 'modifier-only' | 'cancelled' | 'invalid';
+  shortcut?: string;
+  error?: string;
+}
+
+export const SHORTCUT_CATEGORIES: Array<{ id: ShortcutCategoryId; label: string }> = [
+  { id: 'layout', label: '外观与布局' },
+  { id: 'navigation', label: '终端导航与跳转' },
+  { id: 'session', label: '会话操作' },
+];
+
+export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
+  {
+    id: 'font_zoom_in',
+    category: 'layout',
+    label: '增大终端字号',
+    description: '放大终端字体尺寸（默认支持 Ctrl++ / Ctrl+= 与小键盘 +）',
+    defaultBinding: 'Ctrl++',
+  },
+  {
+    id: 'font_zoom_out',
+    category: 'layout',
+    label: '减小终端字号',
+    description: '缩小终端字体尺寸（默认保留 Ctrl+Shift+- 供终端撤销）',
+    defaultBinding: 'Ctrl+-',
+  },
+  {
+    id: 'toggle_sidebar',
+    category: 'layout',
+    label: '折叠 / 展开侧边栏',
+    description: '快速折叠或展开左侧会话树面板以扩大终端视野',
+    defaultBinding: 'Ctrl+B',
+  },
+  {
+    id: 'nav_back',
+    category: 'navigation',
+    label: '返回上一个终端',
+    description: '按访问历史后退到上一次打开的活跃终端',
+    defaultBinding: 'Alt+ArrowLeft',
+  },
+  {
+    id: 'nav_forward',
+    category: 'navigation',
+    label: '前进到下一个终端',
+    description: '按访问历史前进到下一次打开的活跃终端',
+    defaultBinding: 'Alt+ArrowRight',
+  },
+  {
+    id: 'jump_urgent',
+    category: 'navigation',
+    label: '跳转至待处理会话',
+    description: '优先跳至等待审批 / 输入或刚完成的活跃终端',
+    defaultBinding: 'Alt+N',
+  },
+  {
+    id: 'new_project_terminal',
+    category: 'session',
+    label: '同项目新建终端',
+    description: '在本终端对应的项目与目录下直接再开一个独立终端并进入',
+    defaultBinding: 'Alt+ArrowDown',
+  },
+];
+
+export const SHORTCUT_ACTION_MAP: Record<ShortcutActionId, ShortcutActionMeta> =
+  SHORTCUT_ACTIONS.reduce(
+    (acc, item) => {
+      acc[item.id] = item;
+      return acc;
+    },
+    {} as Record<ShortcutActionId, ShortcutActionMeta>,
+  );
+
+export const DEFAULT_SHORTCUTS: ShortcutMap = {
+  font_zoom_in: 'Ctrl++',
+  font_zoom_out: 'Ctrl+-',
+  toggle_sidebar: 'Ctrl+B',
+  nav_back: 'Alt+ArrowLeft',
+  nav_forward: 'Alt+ArrowRight',
+  new_project_terminal: 'Alt+ArrowDown',
+  jump_urgent: 'Alt+N',
+};
+
+const MODIFIER_KEYS = new Set([
+  'Control',
+  'Shift',
+  'Alt',
+  'Meta',
+  'OS',
+  'AltGraph',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+]);
+
+const FUNCTION_KEYS = new Set([
+  'F1',
+  'F2',
+  'F3',
+  'F4',
+  'F5',
+  'F6',
+  'F7',
+  'F8',
+  'F9',
+  'F10',
+  'F11',
+  'F12',
+]);
+
+const NAMED_KEY_ALIASES: Record<string, string> = {
+  arrowleft: 'ArrowLeft',
+  left: 'ArrowLeft',
+  arrowright: 'ArrowRight',
+  right: 'ArrowRight',
+  arrowup: 'ArrowUp',
+  up: 'ArrowUp',
+  arrowdown: 'ArrowDown',
+  down: 'ArrowDown',
+  tab: 'Tab',
+  enter: 'Enter',
+  return: 'Enter',
+  space: 'Space',
+  spacebar: 'Space',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  del: 'Delete',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pgup: 'PageUp',
+  pagedown: 'PageDown',
+  pgdn: 'PageDown',
+  insert: 'Insert',
+  ins: 'Insert',
+  plus: '+',
+  equal: '+',
+  minus: '-',
+};
+
+const CODE_TO_CANONICAL_KEY: Record<string, string> = {
+  Equal: '+',
+  NumpadAdd: '+',
+  Minus: '-',
+  NumpadSubtract: '-',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backquote: '`',
+  Space: 'Space',
+  Tab: 'Tab',
+  Enter: 'Enter',
+  NumpadEnter: 'Enter',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  Insert: 'Insert',
+};
+
+const PUNCTUATION_KEYS = new Set(['-', '[', ']', '\\', ';', "'", ',', '.', '/', '`']);
+
+export function normalizeKeyToken(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.length === 1) {
+    const ch = trimmed;
+    if (/^[a-zA-Z]$/.test(ch)) return ch.toUpperCase();
+    if (/^[0-9]$/.test(ch)) return ch;
+    if (ch === '+' || ch === '=') return '+';
+    if (PUNCTUATION_KEYS.has(ch)) return ch;
+    return null;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (NAMED_KEY_ALIASES[lower]) {
+    return NAMED_KEY_ALIASES[lower];
+  }
+
+  const upper = trimmed.toUpperCase();
+  if (FUNCTION_KEYS.has(upper)) {
+    return upper;
+  }
+
+  return null;
+}
+
+export function keyFromEventCode(code?: string): string | null {
+  if (!code) return null;
+  if (CODE_TO_CANONICAL_KEY[code]) {
+    return CODE_TO_CANONICAL_KEY[code];
+  }
+  const keyMatch = /^Key([A-Z])$/.exec(code);
+  if (keyMatch) return keyMatch[1];
+  const digitMatch = /^Digit([0-9])$/.exec(code);
+  if (digitMatch) return digitMatch[1];
+  if (FUNCTION_KEYS.has(code)) return code;
+  return null;
+}
+
+export function extractCanonicalKeyFromEvent(ev: KeyLikeEvent): string | null {
+  const rawKey = ev.key ?? '';
+  if (MODIFIER_KEYS.has(rawKey)) {
+    return null;
+  }
+  if (rawKey === 'Escape') {
+    return 'Escape';
+  }
+  if (rawKey === ' ') {
+    return 'Space';
+  }
+  if (rawKey === '+' || rawKey === '=') {
+    return '+';
+  }
+  if (rawKey === '-' || (rawKey === '_' && ev.code === 'Minus')) {
+    return '-';
+  }
+
+  // Prefer explicit ASCII letter / digit / named key when unambiguous,
+  // falling back to physical `code` for IME ('Process'/'Unidentified'),
+  // shifted digits ('!' on Digit1), numpad ('Add'/'Subtract'), or Option dead keys.
+  const normalizedKey = normalizeKeyToken(rawKey);
+  if (normalizedKey) {
+    return normalizedKey;
+  }
+
+  return keyFromEventCode(ev.code);
+}
+
+export function buildCanonicalShortcut(parts: {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  meta: boolean;
+  key: string;
+}): string {
+  let shift = parts.shift;
+  // '+' is shifted '=' on standard keyboards; canonicalize Ctrl+Shift++ to Ctrl++
+  // so Ctrl+= and Ctrl+Shift+= always collapse to one binding.
+  if (parts.key === '+' && shift && (parts.ctrl || parts.alt || parts.meta)) {
+    shift = false;
+  }
+  const tokens: string[] = [];
+  if (parts.ctrl) tokens.push('Ctrl');
+  if (parts.alt) tokens.push('Alt');
+  if (shift) tokens.push('Shift');
+  if (parts.meta) tokens.push('Meta');
+  tokens.push(parts.key);
+  return tokens.join('+');
+}
+
+export function parseShortcut(raw: string): ParsedShortcut | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+
+  let modParts: string[] = [];
+  let mainKeyRaw = '';
+
+  if (trimmed.endsWith('++')) {
+    mainKeyRaw = '+';
+    const prefix = trimmed.slice(0, -2);
+    if (prefix) {
+      modParts = prefix.split('+');
+    }
+  } else if (trimmed === '+') {
+    mainKeyRaw = '+';
+  } else {
+    const split = trimmed.split('+');
+    mainKeyRaw = split[split.length - 1] ?? '';
+    modParts = split.slice(0, -1);
+  }
+
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  let meta = false;
+
+  for (const mp of modParts) {
+    switch (mp.trim().toLowerCase()) {
+      case 'ctrl':
+      case 'control':
+        ctrl = true;
+        break;
+      case 'alt':
+      case 'option':
+        alt = true;
+        break;
+      case 'shift':
+        shift = true;
+        break;
+      case 'meta':
+      case 'cmd':
+      case 'command':
+      case 'super':
+      case 'win':
+        meta = true;
+        break;
+      default:
+        return null;
+    }
+  }
+
+  const key = normalizeKeyToken(mainKeyRaw);
+  if (!key) return null;
+
+  if (key === '+' && shift && (ctrl || alt || meta)) {
+    shift = false;
+  }
+
+  if (!ctrl && !alt && !meta && !FUNCTION_KEYS.has(key)) {
+    return null;
+  }
+
+  const canonical = buildCanonicalShortcut({ ctrl, alt, shift, meta, key });
+  return { ctrl, alt, shift, meta, key, canonical };
+}
+
+export function normalizeShortcut(raw: string): string {
+  const parsed = parseShortcut(raw);
+  return parsed ? parsed.canonical : '';
+}
+
+export function mergeShortcuts(partial?: Partial<Record<string, string>> | null): ShortcutMap {
+  const out: ShortcutMap = { ...DEFAULT_SHORTCUTS };
+  if (!partial || typeof partial !== 'object') {
+    return out;
+  }
+  for (const action of SHORTCUT_ACTIONS) {
+    const raw = partial[action.id];
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      out[action.id] = '';
+    } else {
+      const norm = normalizeShortcut(trimmed);
+      out[action.id] = norm || action.defaultBinding;
+    }
+  }
+  return out;
+}
+
+export function areShortcutsDefault(shortcuts: ShortcutMap): boolean {
+  for (const action of SHORTCUT_ACTIONS) {
+    if ((shortcuts[action.id] ?? '') !== action.defaultBinding) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Captures a user keystroke while recording a new shortcut in Settings.
+ */
+export function captureShortcutFromEvent(ev: KeyLikeEvent): ShortcutCaptureResult {
+  if (ev.isComposing) {
+    return { kind: 'modifier-only' };
+  }
+
+  const rawKey = ev.key ?? '';
+  if (MODIFIER_KEYS.has(rawKey)) {
+    return { kind: 'modifier-only' };
+  }
+
+  if (rawKey === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+    return { kind: 'cancelled' };
+  }
+
+  const key = extractCanonicalKeyFromEvent(ev);
+  if (!key || key === 'Escape') {
+    return {
+      kind: 'invalid',
+      error: '不支持该按键，请尝试字母、数字、方向键或功能键组合',
+    };
+  }
+
+  if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && !FUNCTION_KEYS.has(key)) {
+    return {
+      kind: 'invalid',
+      error: '请搭配 Ctrl / Alt / Meta 修饰键使用，或直接使用 F1–F12 功能键',
+    };
+  }
+
+  const canonical = buildCanonicalShortcut({
+    ctrl: ev.ctrlKey,
+    alt: ev.altKey,
+    shift: ev.shiftKey,
+    meta: ev.metaKey,
+    key,
+  });
+
+  return { kind: 'captured', shortcut: canonical };
+}
+
+/**
+ * Formats currently held modifier keys during recording (e.g. "Ctrl + Shift + ...").
+ */
+export function formatHeldModifiers(ev: KeyLikeEvent): string {
+  const mods: string[] = [];
+  if (ev.ctrlKey) mods.push('Ctrl');
+  if (ev.altKey) mods.push('Alt');
+  if (ev.shiftKey) mods.push('Shift');
+  if (ev.metaKey) mods.push('Meta');
+  return mods.length > 0 ? `${mods.join(' + ')} + ...` : '请按下新快捷键...';
+}
+
+const DISPLAY_KEY_LABELS: Record<string, string> = {
+  ArrowLeft: '←',
+  ArrowRight: '→',
+  ArrowUp: '↑',
+  ArrowDown: '↓',
+  Space: 'Space',
+  Escape: 'Esc',
+  Backspace: 'Backspace',
+  Delete: 'Del',
+  PageUp: 'PgUp',
+  PageDown: 'PgDn',
+  Insert: 'Ins',
+};
+
+export function formatShortcutParts(binding: string): string[] {
+  const parsed = parseShortcut(binding);
+  if (!parsed) return [];
+  const parts: string[] = [];
+  if (parsed.ctrl) parts.push('Ctrl');
+  if (parsed.alt) parts.push('Alt');
+  if (parsed.shift) parts.push('Shift');
+  if (parsed.meta) parts.push('Meta');
+  parts.push(DISPLAY_KEY_LABELS[parsed.key] ?? parsed.key);
+  return parts;
+}
+
+export function formatShortcutLabel(binding: string): string {
+  const parts = formatShortcutParts(binding);
+  if (parts.length === 0) return '未绑定';
+  return parts.join('+');
+}
+
+/**
+ * Checks whether a KeyboardEvent matches a configured shortcut binding.
+ */
+export function matchesShortcut(ev: KeyLikeEvent, binding: string): boolean {
+  if (!binding || ev.isComposing) return false;
+  const parsed = parseShortcut(binding);
+  if (!parsed) return false;
+
+  if (
+    ev.ctrlKey !== parsed.ctrl ||
+    ev.altKey !== parsed.alt ||
+    ev.metaKey !== parsed.meta
+  ) {
+    return false;
+  }
+
+  const key = extractCanonicalKeyFromEvent(ev);
+  if (!key) return false;
+
+  // For '+' without required Shift (e.g. Ctrl++), accept both Ctrl+= (shift=false),
+  // Ctrl+Shift+= (shift=true), and Ctrl+NumpadAdd (shift=false).
+  if (parsed.key === '+' && !parsed.shift) {
+    return key === '+';
+  }
+
+  if (ev.shiftKey !== parsed.shift) {
+    return false;
+  }
+
+  return key === parsed.key;
+}
+
+export function findMatchingShortcutAction(
+  ev: KeyLikeEvent,
+  shortcuts: ShortcutMap,
+): ShortcutActionId | null {
+  for (const action of SHORTCUT_ACTIONS) {
+    const binding = shortcuts[action.id];
+    if (binding && matchesShortcut(ev, binding)) {
+      return action.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Detects duplicate in-app shortcut assignments across all actions.
+ * Returns a map from each conflicting action to the other action(s) sharing its binding.
+ */
+export function findAppConflicts(
+  shortcuts: ShortcutMap,
+): Map<ShortcutActionId, ShortcutActionId[]> {
+  const byBinding = new Map<string, ShortcutActionId[]>();
+  for (const action of SHORTCUT_ACTIONS) {
+    const norm = normalizeShortcut(shortcuts[action.id] ?? '');
+    if (!norm) continue;
+    const list = byBinding.get(norm) ?? [];
+    list.push(action.id);
+    byBinding.set(norm, list);
+  }
+
+  const conflicts = new Map<ShortcutActionId, ShortcutActionId[]>();
+  for (const ids of byBinding.values()) {
+    if (ids.length < 2) continue;
+    for (const id of ids) {
+      conflicts.set(
+        id,
+        ids.filter((other) => other !== id),
+      );
+    }
+  }
+  return conflicts;
+}
+
+const RESERVED_SHORTCUT_WARNINGS: Record<string, ShortcutWarning> = {
+  'Ctrl+C': {
+    severity: 'warning',
+    message: '与终端智能复制 / SIGINT 中断按键重叠，终端聚焦时将优先触发本功能',
+  },
+  'Ctrl+V': {
+    severity: 'warning',
+    message: '与终端粘贴快捷键重叠，终端聚焦时将优先触发本功能',
+  },
+  'Ctrl+B': {
+    severity: 'info',
+    message: '与 tmux 默认前缀键重叠，终端聚焦时将优先触发本功能（如需给 tmux 使用可修改此键）',
+  },
+  'Ctrl+D': {
+    severity: 'warning',
+    message: '与终端 EOF / 退出 Shell 快捷键重叠，终端聚焦时将优先触发本功能',
+  },
+  'Ctrl+Z': {
+    severity: 'warning',
+    message: '与终端挂起进程 (SIGTSTP) 快捷键重叠，终端聚焦时将优先触发本功能',
+  },
+  'Ctrl+R': {
+    severity: 'warning',
+    message: '与终端历史搜索 / 浏览器刷新快捷键重叠',
+  },
+  'Ctrl+L': {
+    severity: 'warning',
+    message: '与终端清屏 / 浏览器地址栏快捷键重叠',
+  },
+  'Ctrl+A': {
+    severity: 'warning',
+    message: '与终端行首跳转 / 全选快捷键重叠',
+  },
+  'Ctrl+E': {
+    severity: 'warning',
+    message: '与终端行尾跳转快捷键重叠',
+  },
+  'Ctrl+U': {
+    severity: 'warning',
+    message: '与终端清空当前行快捷键重叠',
+  },
+  'Ctrl+K': {
+    severity: 'warning',
+    message: '与终端删除至行尾快捷键重叠',
+  },
+  'Ctrl+W': {
+    severity: 'warning',
+    message: '在普通浏览器中通常被关闭标签页强制拦截（桌面客户端可用，且与终端删词重叠）',
+  },
+  'Ctrl+T': {
+    severity: 'warning',
+    message: '在普通浏览器中通常被新建标签页强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+N': {
+    severity: 'warning',
+    message: '在普通浏览器中通常被新建窗口强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Tab': {
+    severity: 'warning',
+    message: '在普通浏览器中通常被切换标签页强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Shift+Tab': {
+    severity: 'warning',
+    message: '在普通浏览器中通常被切换标签页强制拦截（桌面客户端可用）',
+  },
+  'Alt+F4': {
+    severity: 'warning',
+    message: '与操作系统关闭窗口快捷键冲突，可能无法正常触发',
+  },
+};
+
+/**
+ * Returns a non-blocking warning if a binding overlaps a common terminal or browser key.
+ */
+export function getReservedShortcutWarning(binding: string): ShortcutWarning | null {
+  const norm = normalizeShortcut(binding);
+  if (!norm) return null;
+  return RESERVED_SHORTCUT_WARNINGS[norm] ?? null;
+}
+
+/**
+ * Checks whether an event target is an editable form control (excluding xterm's hidden textarea).
+ */
+export function isEditableFormTarget(target: EventTarget | null | undefined): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    classList?: { contains?(cls: string): boolean };
+  };
+  if (el.classList?.contains?.('xterm-helper-textarea')) {
+    return false;
+  }
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  return Boolean(el.isContentEditable);
+}
+
+export interface ShortcutEventLike extends KeyLikeEvent {
+  target?: EventTarget | null;
+  preventDefault(): void;
+  stopPropagation?(): void;
+}
+
+export type ShortcutDispatchHandlers = Partial<Record<ShortcutActionId, () => void>>;
+
+export const handledShortcutEvents = new WeakSet<object>();
+
+/**
+ * Dispatches configured cockpit shortcuts inside TerminalPane's custom key event handler.
+ * Handles keydown/keypress/keyup so xterm suppresses matched shortcuts and never forwards them to PTY.
+ */
+export function handleTerminalShortcut(
+  ev: ShortcutEventLike,
+  shortcuts: ShortcutMap,
+  handlers: ShortcutDispatchHandlers,
+  disabled = false,
+): boolean {
+  if (disabled) return false;
+  const action = findMatchingShortcutAction(ev, shortcuts);
+  if (!action) return false;
+
+  if (ev.type === 'keydown') {
+    if (!handledShortcutEvents.has(ev)) {
+      handledShortcutEvents.add(ev);
+      handlers[action]?.();
+    }
+    ev.preventDefault();
+    ev.stopPropagation?.();
+  }
+  return true;
+}
+
+/**
+ * Dispatches configured cockpit shortcuts at window level, deduplicating against
+ * TerminalPane via handledShortcutEvents so each keydown runs strictly once.
+ */
+export function handleGlobalShortcut(
+  ev: ShortcutEventLike,
+  shortcuts: ShortcutMap,
+  handlers: ShortcutDispatchHandlers,
+  options?: {
+    disabled?: boolean;
+    allowInEditable?: Set<ShortcutActionId>;
+  },
+): ShortcutActionId | null {
+  if (options?.disabled) return null;
+  const action = findMatchingShortcutAction(ev, shortcuts);
+  if (!action) return null;
+
+  if (isEditableFormTarget(ev.target) && !options?.allowInEditable?.has(action)) {
+    return null;
+  }
+
+  ev.preventDefault();
+  if (handledShortcutEvents.has(ev)) {
+    return null;
+  }
+  handledShortcutEvents.add(ev);
+  handlers[action]?.();
+  return action;
+}

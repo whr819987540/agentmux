@@ -15,12 +15,11 @@
     decideCtrlC,
     extractPastePayload,
     formatUploadedPathForTerminal,
-    handleTerminalFontZoomShortcut,
-    handleTerminalJumpShortcut,
     isCtrlV,
     isShiftEnter,
     isTerminalPassthroughShortcut,
   } from '../utils/terminalKeys';
+  import { handleTerminalShortcut } from '../utils/shortcuts';
   import {
     attachTerminalImeGuard,
     type TerminalImeGuard,
@@ -311,14 +310,13 @@
     );
 
     terminal.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
-      if (handleTerminalJumpShortcut(ev, () => void appStore.jumpToNextUrgent())) {
-        return false;
-      }
-
       if (
-        handleTerminalFontZoomShortcut(ev, (delta) => {
-          appStore.adjustFontSize(delta, true);
-        })
+        handleTerminalShortcut(
+          ev,
+          appStore.shortcuts,
+          appStore.buildShortcutHandlers(),
+          appStore.hasBlockingModalOpen,
+        )
       ) {
         return false;
       }

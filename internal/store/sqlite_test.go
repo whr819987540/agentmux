@@ -220,3 +220,107 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 		t.Errorf("expected error for invalid terminal_theme")
 	}
 }
+
+func TestPreferencesShortcutsPersistenceAndValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	prefs, err := st.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDefaults := DefaultShortcuts()
+	for action, want := range wantDefaults {
+		if got := prefs.Shortcuts[action]; got != want {
+			t.Errorf("default shortcut[%q] = %q, want %q", action, got, want)
+		}
+	}
+
+	// Update with normalization (ctrl+shift+b -> Ctrl+Shift+B, ctrl+shift+= -> Ctrl++, "" -> unbound)
+	updated, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"toggle_sidebar":       "ctrl+shift+b",
+			"font_zoom_in":         "ctrl+shift+=",
+			"new_project_terminal": "",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences shortcuts error = %v", err)
+	}
+	if updated.Shortcuts["toggle_sidebar"] != "Ctrl+Shift+B" {
+		t.Errorf("toggle_sidebar = %q, want Ctrl+Shift+B", updated.Shortcuts["toggle_sidebar"])
+	}
+	if updated.Shortcuts["font_zoom_in"] != "Ctrl++" {
+		t.Errorf("font_zoom_in = %q, want Ctrl++", updated.Shortcuts["font_zoom_in"])
+	}
+	if updated.Shortcuts["new_project_terminal"] != "" {
+		t.Errorf("new_project_terminal = %q, want empty", updated.Shortcuts["new_project_terminal"])
+	}
+	// Unmodified actions retain defaults
+	if updated.Shortcuts["nav_back"] != "Alt+ArrowLeft" {
+		t.Errorf("nav_back = %q, want Alt+ArrowLeft", updated.Shortcuts["nav_back"])
+	}
+
+	// Re-read from DB to confirm persistence
+	reloaded, err := st.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Shortcuts["toggle_sidebar"] != "Ctrl+Shift+B" || reloaded.Shortcuts["new_project_terminal"] != "" {
+		t.Fatalf("reloaded shortcuts mismatch: %+v", reloaded.Shortcuts)
+	}
+
+	// Duplicate shortcut rejection
+	if _, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"nav_back":    "Alt+J",
+			"nav_forward": "alt+j",
+		},
+	}); err == nil {
+		t.Errorf("expected error for duplicate shortcut bindings")
+	}
+
+	// Duplicate against existing stored shortcut
+	if _, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"jump_urgent": "Ctrl+Shift+B",
+		},
+	}); err == nil {
+		t.Errorf("expected error for shortcut conflicting with existing toggle_sidebar")
+	}
+
+	// Invalid key without modifier
+	if _, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"toggle_sidebar": "b",
+		},
+	}); err == nil {
+		t.Errorf("expected error for unmodified letter shortcut")
+	}
+
+	// Function key without modifier is allowed
+	fnUpdated, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"toggle_sidebar": "f2",
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected F2 without modifier to be accepted, got %v", err)
+	}
+	if fnUpdated.Shortcuts["toggle_sidebar"] != "F2" {
+		t.Errorf("toggle_sidebar = %q, want F2", fnUpdated.Shortcuts["toggle_sidebar"])
+	}
+
+	// Unknown action ID rejected
+	if _, err := st.UpdatePreferences(ctx, map[string]any{
+		"shortcuts": map[string]string{
+			"unknown_action": "Ctrl+K",
+		},
+	}); err == nil {
+		t.Errorf("expected error for unknown shortcut action")
+	}
+}

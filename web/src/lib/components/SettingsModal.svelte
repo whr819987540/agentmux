@@ -1,9 +1,26 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { clearStoredToken, getStoredToken, setStoredToken } from '../api';
   import { appStore } from '../stores/app.svelte';
-  import type { Preferences } from '../types';
+  import type { Preferences, ShortcutActionId } from '../types';
+  import {
+    DEFAULT_SHORTCUTS,
+    SHORTCUT_ACTIONS,
+    SHORTCUT_ACTION_MAP,
+    SHORTCUT_CATEGORIES,
+    areShortcutsDefault,
+    captureShortcutFromEvent,
+    findAppConflicts,
+    formatHeldModifiers,
+    formatShortcutLabel,
+    formatShortcutParts,
+    getReservedShortcutWarning,
+    handledShortcutEvents,
+    mergeShortcuts,
+  } from '../utils/shortcuts';
+
+  type SettingsTab = 'general' | 'shortcuts';
 
   interface DesktopUpdateSnapshot {
     current_version?: string;
@@ -25,9 +42,19 @@
     return win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke ?? null;
   }
 
-  let form = $state<Preferences>({ ...appStore.preferences });
+  let activeTab = $state<SettingsTab>('general');
+  let form = $state<Preferences>({
+    ...appStore.preferences,
+    shortcuts: mergeShortcuts(appStore.preferences.shortcuts),
+  });
   let syncedFontSize = appStore.preferences.font_size;
   let localToken = $state(getStoredToken());
+
+  // Shortcut recording state
+  let recordingActionId = $state<ShortcutActionId | null>(null);
+  let recordingPreview = $state('请按下新快捷键...');
+  let recordingErrorActionId = $state<ShortcutActionId | null>(null);
+  let recordingErrorText = $state('');
 
   $effect(() => {
     const latest = appStore.preferences.font_size;
@@ -35,6 +62,10 @@
       syncedFontSize = latest;
       form.font_size = latest;
     }
+  });
+
+  $effect(() => {
+    appStore.shortcutRecordingActive = recordingActionId !== null;
   });
 
   let notifPermission = $state<NotificationPermission>(
@@ -57,7 +88,139 @@
       appStore.updateStatus?.state === 'restarting',
   );
 
+  const appConflicts = $derived.by(() => findAppConflicts(form.shortcuts));
+  const conflictCount = $derived(appConflicts.size);
+  const shortcutsAllDefault = $derived.by(() => areShortcutsDefault(form.shortcuts));
+
+  const fontSizeShortcutHint = $derived.by(() => {
+    const inc = form.shortcuts.font_zoom_in ? formatShortcutLabel(form.shortcuts.font_zoom_in) : '';
+    const dec = form.shortcuts.font_zoom_out
+      ? formatShortcutLabel(form.shortcuts.font_zoom_out)
+      : '';
+    if (inc && dec) return `（快捷键 ${inc} / ${dec}）`;
+    if (inc) return `（放大 ${inc}）`;
+    if (dec) return `（缩小 ${dec}）`;
+    return '';
+  });
+
+  function stopRecording(): void {
+    recordingActionId = null;
+    recordingPreview = '请按下新快捷键...';
+  }
+
+  function startRecording(actionId: ShortcutActionId): void {
+    if (recordingActionId === actionId) {
+      stopRecording();
+      return;
+    }
+    recordingActionId = actionId;
+    recordingPreview = '请按下新快捷键...';
+    recordingErrorActionId = null;
+    recordingErrorText = '';
+    errorText = '';
+  }
+
+  function switchTab(tab: SettingsTab): void {
+    if (tab !== activeTab) {
+      stopRecording();
+      activeTab = tab;
+    }
+  }
+
+  function clearShortcut(actionId: ShortcutActionId): void {
+    if (recordingActionId === actionId) {
+      stopRecording();
+    }
+    if (recordingErrorActionId === actionId) {
+      recordingErrorActionId = null;
+      recordingErrorText = '';
+    }
+    form.shortcuts = { ...form.shortcuts, [actionId]: '' };
+    errorText = '';
+  }
+
+  function resetShortcut(actionId: ShortcutActionId): void {
+    if (recordingActionId === actionId) {
+      stopRecording();
+    }
+    if (recordingErrorActionId === actionId) {
+      recordingErrorActionId = null;
+      recordingErrorText = '';
+    }
+    form.shortcuts = {
+      ...form.shortcuts,
+      [actionId]: SHORTCUT_ACTION_MAP[actionId].defaultBinding,
+    };
+    errorText = '';
+  }
+
+  function resetAllShortcuts(): void {
+    stopRecording();
+    recordingErrorActionId = null;
+    recordingErrorText = '';
+    form.shortcuts = { ...DEFAULT_SHORTCUTS };
+    errorText = '';
+  }
+
+  function overrideConflictingActions(keepActionId: ShortcutActionId): void {
+    const others = appConflicts.get(keepActionId);
+    if (!others || others.length === 0) return;
+    const next = { ...form.shortcuts };
+    for (const otherId of others) {
+      next[otherId] = '';
+    }
+    form.shortcuts = next;
+    errorText = '';
+  }
+
+  function handleRecordKeyDown(ev: KeyboardEvent): void {
+    if (!recordingActionId) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    handledShortcutEvents.add(ev);
+
+    const result = captureShortcutFromEvent(ev);
+    if (result.kind === 'modifier-only') {
+      recordingPreview = formatHeldModifiers(ev);
+      return;
+    }
+    if (result.kind === 'cancelled') {
+      recordingErrorActionId = null;
+      recordingErrorText = '';
+      stopRecording();
+      return;
+    }
+    if (result.kind === 'invalid') {
+      recordingErrorActionId = recordingActionId;
+      recordingErrorText = result.error || '无效的快捷键组合';
+      return;
+    }
+    if (result.kind === 'captured' && result.shortcut) {
+      const targetId = recordingActionId;
+      form.shortcuts = { ...form.shortcuts, [targetId]: result.shortcut };
+      recordingErrorActionId = null;
+      recordingErrorText = '';
+      errorText = '';
+      stopRecording();
+    }
+  }
+
+  function handleRecordKeyUp(ev: KeyboardEvent): void {
+    if (!recordingActionId) return;
+    recordingPreview = formatHeldModifiers(ev);
+  }
+
+  function handleWindowBlur(): void {
+    if (recordingActionId) {
+      stopRecording();
+    }
+  }
+
   onMount(() => {
+    window.addEventListener('keydown', handleRecordKeyDown, true);
+    window.addEventListener('keyup', handleRecordKeyUp, true);
+    window.addEventListener('blur', handleWindowBlur);
+
     const invoke = getTauriInvoke();
     if (!invoke) return;
     hasDesktopBridge = true;
@@ -70,6 +233,13 @@
       .catch(() => {
         // ignore if desktop client is older and doesn't expose updater commands yet
       });
+  });
+
+  onDestroy(() => {
+    appStore.shortcutRecordingActive = false;
+    window.removeEventListener('keydown', handleRecordKeyDown, true);
+    window.removeEventListener('keyup', handleRecordKeyUp, true);
+    window.removeEventListener('blur', handleWindowBlur);
   });
 
   async function requestNotificationPermission(): Promise<void> {
@@ -114,10 +284,12 @@
       if (snap?.update_available && snap?.latest_version) {
         appStore.showToast(`发现桌面客户端新版本 ${snap.latest_version}`);
       } else {
-        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.1.4'})`);
+        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.0'})`);
       }
     } catch (err) {
-      appStore.showToast(`检查桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`);
+      appStore.showToast(
+        `检查桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       checkingDesktop = false;
     }
@@ -137,7 +309,9 @@
         desktopUpdate = snap;
       }
     } catch (err) {
-      appStore.showToast(`桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`);
+      appStore.showToast(
+        `桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -167,6 +341,14 @@
 
   async function handleSave(e: Event): Promise<void> {
     e.preventDefault();
+    if (recordingActionId) {
+      stopRecording();
+    }
+    if (appConflicts.size > 0) {
+      activeTab = 'shortcuts';
+      errorText = '存在快捷键冲突，请修改或点击「覆盖原绑定」解决冲突后再保存';
+      return;
+    }
     saving = true;
     errorText = '';
     try {
@@ -193,7 +375,9 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === 'Escape') appStore.settingsModalOpen = false;
+    if (e.key === 'Escape' && !recordingActionId) {
+      appStore.settingsModalOpen = false;
+    }
   }}
 />
 
@@ -219,7 +403,7 @@
           </span>
           <div>
             <h3 id="settings-modal-title">驾驶舱设置</h3>
-            <p class="header-subtitle">终端外观、派生行为、提醒与版本更新</p>
+            <p class="header-subtitle">终端外观、快捷键绑定、派生行为与版本更新</p>
           </div>
         </div>
         <button
@@ -232,260 +416,446 @@
         </button>
       </div>
 
-      <div class="modal-body">
-        <section class="settings-section">
-          <div class="section-head">
-            <Icon name="download" size={14} />
-            <h4>版本与自动更新</h4>
-          </div>
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="设置分类">
+          <button
+            type="button"
+            class="nav-item"
+            class:active={activeTab === 'general'}
+            onclick={() => switchTab('general')}
+          >
+            <Icon name="sliders" size={14} />
+            <span>常规设置</span>
+          </button>
+          <button
+            type="button"
+            class="nav-item"
+            class:active={activeTab === 'shortcuts'}
+            onclick={() => switchTab('shortcuts')}
+          >
+            <Icon name="keyboard" size={14} />
+            <span>快捷键</span>
+            {#if conflictCount > 0}
+              <span class="nav-conflict-badge" title="存在快捷键冲突">{conflictCount}</span>
+            {/if}
+          </button>
+        </nav>
 
-          <div class="section-card update-card">
-            <div class="update-row">
-              <div class="update-meta">
-                <span class="update-target">Linux 服务端</span>
-                <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.1.4'}</code>
-                {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
-                  <span class="version-badge available">可更新至 {appStore.updateStatus.latest_version}</span>
-                {:else if appStore.updateStatus?.state === 'up_to_date'}
-                  <span class="version-badge ok">已是最新</span>
-                {:else if serverBusy}
-                  <span class="version-badge available">更新中...</span>
-                {/if}
+        <div class="modal-body">
+          {#if activeTab === 'general'}
+            <section class="settings-section">
+              <div class="section-head">
+                <Icon name="download" size={14} />
+                <h4>版本与自动更新</h4>
               </div>
-              <div class="update-actions">
-                <button
-                  type="button"
-                  class="btn small"
-                  disabled={appStore.checkingUpdates || serverBusy}
-                  onclick={() => void appStore.checkForUpdates(false)}
-                >
-                  {appStore.checkingUpdates ? '检查中...' : '检查更新'}
-                </button>
-                <button
-                  type="button"
-                  class="btn small primary"
-                  disabled={appStore.checkingUpdates}
-                  onclick={() => void handleServerAutoUpdate()}
-                >
-                  <Icon name="download" size={12} />
-                  <span>
-                    {#if serverBusy}
-                      查看进度
-                    {:else if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
-                      自动更新 ({appStore.updateStatus.latest_version})
-                    {:else}
-                      自动更新
+
+              <div class="section-card update-card">
+                <div class="update-row">
+                  <div class="update-meta">
+                    <span class="update-target">Linux 服务端</span>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.0'}</code>
+                    {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
+                      <span class="version-badge available"
+                        >可更新至 {appStore.updateStatus.latest_version}</span
+                      >
+                    {:else if appStore.updateStatus?.state === 'up_to_date'}
+                      <span class="version-badge ok">已是最新</span>
+                    {:else if serverBusy}
+                      <span class="version-badge available">更新中...</span>
                     {/if}
-                  </span>
-                </button>
+                  </div>
+                  <div class="update-actions">
+                    <button
+                      type="button"
+                      class="btn small"
+                      disabled={appStore.checkingUpdates || serverBusy}
+                      onclick={() => void appStore.checkForUpdates(false)}
+                    >
+                      {appStore.checkingUpdates ? '检查中...' : '检查更新'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={appStore.checkingUpdates}
+                      onclick={() => void handleServerAutoUpdate()}
+                    >
+                      <Icon name="download" size={12} />
+                      <span>
+                        {#if serverBusy}
+                          查看进度
+                        {:else if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
+                          自动更新 ({appStore.updateStatus.latest_version})
+                        {:else}
+                          自动更新
+                        {/if}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {#if hasDesktopBridge}
+                  <div class="section-divider"></div>
+                  <div class="update-row">
+                    <div class="update-meta">
+                      <span class="update-target">桌面客户端</span>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.0'}</code>
+                      {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
+                        <span class="version-badge available"
+                          >可更新至 {desktopUpdate.latest_version}</span
+                        >
+                      {:else if desktopUpdate?.phase === 'up_to_date'}
+                        <span class="version-badge ok">已是最新</span>
+                      {/if}
+                    </div>
+                    <div class="update-actions">
+                      <button
+                        type="button"
+                        class="btn small"
+                        disabled={checkingDesktop}
+                        onclick={() => void handleDesktopCheckUpdate()}
+                      >
+                        {checkingDesktop ? '检查中...' : '检查更新'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn small primary"
+                        disabled={checkingDesktop}
+                        onclick={() => void handleDesktopAutoUpdate()}
+                      >
+                        <Icon name="download" size={12} />
+                        <span>
+                          {desktopUpdate?.update_available && desktopUpdate?.latest_version
+                            ? `自动更新 (${desktopUpdate.latest_version})`
+                            : '自动更新'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="section-divider"></div>
+                <label class="checkbox-row">
+                  <input type="checkbox" bind:checked={form.auto_check_updates} />
+                  <span>启动时自动检测 GitHub Releases 新版本（发现后由用户选择是否更新）</span>
+                </label>
               </div>
+            </section>
+
+            <section class="settings-section">
+              <div class="section-head">
+                <Icon name="sliders" size={14} />
+                <h4>外观与终端</h4>
+              </div>
+
+              <div class="section-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="pref-theme">整体界面外观</label>
+                    <select id="pref-theme" bind:value={form.theme}>
+                      <option value="dark">深色石墨 (Dark)</option>
+                      <option value="light">浅色工作室 (Light)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="pref-terminal-theme">终端配色主题</label>
+                    <select id="pref-terminal-theme" bind:value={form.terminal_theme}>
+                      <option value="almond">护眼米黄 · Windows Terminal 同款</option>
+                      <option value="follow">跟随界面外观 (Follow UI)</option>
+                      <option value="dark">深色石墨 (Dark)</option>
+                      <option value="light">浅色纯白 (Light)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="range-header">
+                    <label for="pref-font-size">终端字号{fontSizeShortcutHint}</label>
+                    <span class="range-val">{form.font_size}px</span>
+                  </div>
+                  <input
+                    id="pref-font-size"
+                    type="range"
+                    min="10"
+                    max="24"
+                    bind:value={form.font_size}
+                  />
+                </div>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" bind:checked={form.detach_other_clients} />
+                  <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <div class="section-head">
+                <Icon name="terminal" size={14} />
+                <h4>会话派生与提醒</h4>
+              </div>
+
+              <div class="section-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="pref-launch-mode">默认派生启动模式</label>
+                    <select id="pref-launch-mode" bind:value={form.launch_mode}>
+                      <option value="direct">直启 Agent (direct)</option>
+                      <option value="shell">Shell 先行 (shell)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="pref-profile-strategy">子会话账号策略</label>
+                    <select id="pref-profile-strategy" bind:value={form.profile_strategy}>
+                      <option value="inherit">继承父节点账号</option>
+                      <option value="fixed">固定使用默认账号</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="pref-default-profile">默认 AGY 账号</label>
+                    <select id="pref-default-profile" bind:value={form.default_profile}>
+                      {#each appStore.profiles as prof (prof.id)}
+                        <option value={prof.id}>{prof.label}</option>
+                      {/each}
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    {#if hasDesktopBridge}
+                      <span class="field-caption">Windows 桌面通知</span>
+                      <div class="perm-inline">
+                        <button
+                          type="button"
+                          class="btn small"
+                          disabled={sendingTestNotif}
+                          onclick={() => void handleDesktopTestNotification()}
+                        >
+                          {sendingTestNotif ? '发送中...' : '发送测试通知'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn small"
+                          onclick={() => void handleOpenDesktopSettings()}
+                        >
+                          客户端设置
+                        </button>
+                      </div>
+                    {:else}
+                      <span class="field-caption">浏览器桌面通知权限</span>
+                      <div class="perm-inline">
+                        <span class="perm-state">{notifPermission}</span>
+                        {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
+                          <button type="button" class="btn small" onclick={requestNotificationPermission}>
+                            授权通知
+                          </button>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="pref-template">父会话上下文提示词模板</label>
+                  <input id="pref-template" bind:value={form.context_prompt_template} />
+                </div>
+
+                <div class="check-stack">
+                  <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.inject_parent_context} />
+                    <span>派生时默认勾选「携带父会话上下文参考」</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.notify_on_waiting} />
+                    <span>等待审批 / 输入时发送提醒</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.notify_on_done} />
+                    <span>本轮完成时发送提醒</span>
+                  </label>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <div class="section-head">
+                <Icon name="link" size={14} />
+                <h4>访问凭证</h4>
+              </div>
+
+              <div class="section-card">
+                <div class="field">
+                  <label for="local-token">本地访问令牌</label>
+                  <div class="token-row">
+                    <input id="local-token" type="password" bind:value={localToken} />
+                    <button type="button" class="btn danger" onclick={handleLogout}>退出登录</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          {:else}
+            <div class="shortcuts-header-bar">
+              <div>
+                <h4 class="shortcuts-title">全局快捷键</h4>
+                <p class="shortcuts-desc">
+                  点击右侧按键框后直接按下新组合键即可修改；按 <kbd>Esc</kbd> 取消录制，配置将随偏好同步保存。
+                </p>
+              </div>
+              <button
+                type="button"
+                class="btn small"
+                disabled={shortcutsAllDefault}
+                onclick={resetAllShortcuts}
+              >
+                <Icon name="rotate-ccw" size={12} />
+                <span>全部恢复默认</span>
+              </button>
             </div>
 
-            {#if hasDesktopBridge}
-              <div class="section-divider"></div>
-              <div class="update-row">
-                <div class="update-meta">
-                  <span class="update-target">桌面客户端</span>
-                  <code class="ver-chip">{desktopUpdate?.current_version || 'v0.1.4'}</code>
-                  {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
-                    <span class="version-badge available">可更新至 {desktopUpdate.latest_version}</span>
-                  {:else if desktopUpdate?.phase === 'up_to_date'}
-                    <span class="version-badge ok">已是最新</span>
-                  {/if}
-                </div>
-                <div class="update-actions">
-                  <button
-                    type="button"
-                    class="btn small"
-                    disabled={checkingDesktop}
-                    onclick={() => void handleDesktopCheckUpdate()}
-                  >
-                    {checkingDesktop ? '检查中...' : '检查更新'}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn small primary"
-                    disabled={checkingDesktop}
-                    onclick={() => void handleDesktopAutoUpdate()}
-                  >
-                    <Icon name="download" size={12} />
-                    <span>
-                      {desktopUpdate?.update_available && desktopUpdate?.latest_version
-                        ? `自动更新 (${desktopUpdate.latest_version})`
-                        : '自动更新'}
-                    </span>
-                  </button>
-                </div>
+            {#if conflictCount > 0}
+              <div class="conflict-summary-banner" role="alert">
+                <Icon name="alert-triangle" size={15} />
+                <span>
+                  检测到 <strong>{conflictCount}</strong> 项快捷键冲突，请重新录制或点击「覆盖原绑定」解决后再保存。
+                </span>
               </div>
             {/if}
 
-            <div class="section-divider"></div>
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={form.auto_check_updates} />
-              <span>启动时自动检测 GitHub Releases 新版本（发现后由用户选择是否更新）</span>
-            </label>
-          </div>
-        </section>
+            {#each SHORTCUT_CATEGORIES as category (category.id)}
+              {@const items = SHORTCUT_ACTIONS.filter((a) => a.category === category.id)}
+              <section class="settings-section">
+                <div class="section-head">
+                  <h4>{category.label}</h4>
+                </div>
 
-        <section class="settings-section">
-          <div class="section-head">
-            <Icon name="sliders" size={14} />
-            <h4>外观与终端</h4>
-          </div>
+                <div class="section-card shortcut-card">
+                  {#each items as action, idx (action.id)}
+                    {@const binding = form.shortcuts[action.id] ?? ''}
+                    {@const parts = formatShortcutParts(binding)}
+                    {@const isRecording = recordingActionId === action.id}
+                    {@const conflicts = appConflicts.get(action.id) ?? []}
+                    {@const hasConflict = conflicts.length > 0}
+                    {@const reservedWarn = !hasConflict ? getReservedShortcutWarning(binding) : null}
+                    {@const isModified = binding !== action.defaultBinding}
 
-          <div class="section-card">
-            <div class="form-grid">
-              <div class="field">
-                <label for="pref-theme">整体界面外观</label>
-                <select id="pref-theme" bind:value={form.theme}>
-                  <option value="dark">深色石墨 (Dark)</option>
-                  <option value="light">浅色工作室 (Light)</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <label for="pref-terminal-theme">终端配色主题</label>
-                <select id="pref-terminal-theme" bind:value={form.terminal_theme}>
-                  <option value="almond">护眼米黄 · Windows Terminal 同款</option>
-                  <option value="follow">跟随界面外观 (Follow UI)</option>
-                  <option value="dark">深色石墨 (Dark)</option>
-                  <option value="light">浅色纯白 (Light)</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="field">
-              <div class="range-header">
-                <label for="pref-font-size">终端字号（快捷键 Ctrl+ / Ctrl-）</label>
-                <span class="range-val">{form.font_size}px</span>
-              </div>
-              <input
-                id="pref-font-size"
-                type="range"
-                min="10"
-                max="24"
-                bind:value={form.font_size}
-              />
-            </div>
-
-            <label class="checkbox-row">
-              <input type="checkbox" bind:checked={form.detach_other_clients} />
-              <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
-            </label>
-          </div>
-        </section>
-
-        <section class="settings-section">
-          <div class="section-head">
-            <Icon name="terminal" size={14} />
-            <h4>会话派生与提醒</h4>
-          </div>
-
-          <div class="section-card">
-            <div class="form-grid">
-              <div class="field">
-                <label for="pref-launch-mode">默认派生启动模式</label>
-                <select id="pref-launch-mode" bind:value={form.launch_mode}>
-                  <option value="direct">直启 Agent (direct)</option>
-                  <option value="shell">Shell 先行 (shell)</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <label for="pref-profile-strategy">子会话账号策略</label>
-                <select id="pref-profile-strategy" bind:value={form.profile_strategy}>
-                  <option value="inherit">继承父节点账号</option>
-                  <option value="fixed">固定使用默认账号</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-grid">
-              <div class="field">
-                <label for="pref-default-profile">默认 AGY 账号</label>
-                <select id="pref-default-profile" bind:value={form.default_profile}>
-                  {#each appStore.profiles as prof (prof.id)}
-                    <option value={prof.id}>{prof.label}</option>
-                  {/each}
-                </select>
-              </div>
-
-              <div class="field">
-                {#if hasDesktopBridge}
-                  <span class="field-caption">Windows 桌面通知</span>
-                  <div class="perm-inline">
-                    <button
-                      type="button"
-                      class="btn small"
-                      disabled={sendingTestNotif}
-                      onclick={() => void handleDesktopTestNotification()}
-                    >
-                      {sendingTestNotif ? '发送中...' : '发送测试通知'}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn small"
-                      onclick={() => void handleOpenDesktopSettings()}
-                    >
-                      客户端设置
-                    </button>
-                  </div>
-                {:else}
-                  <span class="field-caption">浏览器桌面通知权限</span>
-                  <div class="perm-inline">
-                    <span class="perm-state">{notifPermission}</span>
-                    {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
-                      <button type="button" class="btn small" onclick={requestNotificationPermission}>
-                        授权通知
-                      </button>
+                    {#if idx > 0}
+                      <div class="section-divider"></div>
                     {/if}
-                  </div>
-                {/if}
-              </div>
-            </div>
 
-            <div class="field">
-              <label for="pref-template">父会话上下文提示词模板</label>
-              <input id="pref-template" bind:value={form.context_prompt_template} />
-            </div>
+                    <div class="shortcut-item" class:has-conflict={hasConflict}>
+                      <div class="shortcut-main-row">
+                        <div class="shortcut-info">
+                          <div class="shortcut-label-row">
+                            <span class="shortcut-label">{action.label}</span>
+                            {#if isModified}
+                              <span class="modified-pill">已自定义</span>
+                            {/if}
+                          </div>
+                          <p class="shortcut-help">{action.description}</p>
+                        </div>
 
-            <div class="check-stack">
-              <label class="checkbox-row">
-                <input type="checkbox" bind:checked={form.inject_parent_context} />
-                <span>派生时默认勾选「携带父会话上下文参考」</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" bind:checked={form.notify_on_waiting} />
-                <span>等待审批 / 输入时发送提醒</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" bind:checked={form.notify_on_done} />
-                <span>本轮完成时发送提醒</span>
-              </label>
-            </div>
-          </div>
-        </section>
+                        <div class="shortcut-controls">
+                          <button
+                            type="button"
+                            class="key-recorder"
+                            class:recording={isRecording}
+                            class:conflict={hasConflict}
+                            class:unbound={!binding && !isRecording}
+                            onclick={() => startRecording(action.id)}
+                            title={isRecording
+                              ? '正在录制，按下新组合键或按 Esc 取消'
+                              : '点击修改快捷键'}
+                          >
+                            {#if isRecording}
+                              <span class="recording-dot"></span>
+                              <span class="recording-text">{recordingPreview}</span>
+                            {:else if parts.length > 0}
+                              <span class="keycap-group">
+                                {#each parts as part, partIdx (`${part}-${partIdx}`)}
+                                  {#if partIdx > 0}
+                                    <span class="key-plus">+</span>
+                                  {/if}
+                                  <kbd class="keycap">{part}</kbd>
+                                {/each}
+                              </span>
+                            {:else}
+                              <span class="unbound-label">未绑定</span>
+                            {/if}
+                          </button>
 
-        <section class="settings-section">
-          <div class="section-head">
-            <Icon name="link" size={14} />
-            <h4>访问凭证</h4>
-          </div>
+                          <button
+                            type="button"
+                            class="mini-icon-btn"
+                            title="清空绑定（禁用此快捷键）"
+                            aria-label="清空 {action.label} 快捷键"
+                            disabled={!binding}
+                            onclick={() => clearShortcut(action.id)}
+                          >
+                            <Icon name="x" size={13} />
+                          </button>
 
-          <div class="section-card">
-            <div class="field">
-              <label for="local-token">本地访问令牌</label>
-              <div class="token-row">
-                <input id="local-token" type="password" bind:value={localToken} />
-                <button type="button" class="btn danger" onclick={handleLogout}>退出登录</button>
-              </div>
-            </div>
-          </div>
-        </section>
+                          <button
+                            type="button"
+                            class="mini-icon-btn"
+                            title="恢复默认 ({formatShortcutLabel(action.defaultBinding)})"
+                            aria-label="恢复 {action.label} 默认快捷键"
+                            disabled={!isModified}
+                            onclick={() => resetShortcut(action.id)}
+                          >
+                            <Icon name="rotate-ccw" size={13} />
+                          </button>
+                        </div>
+                      </div>
 
-        {#if errorText}
-          <div class="error-box" role="alert">{errorText}</div>
-        {/if}
+                      {#if recordingErrorActionId === action.id && recordingErrorText}
+                        <div class="shortcut-feedback error" role="alert">
+                          <Icon name="alert-triangle" size={12} />
+                          <span>{recordingErrorText}</span>
+                        </div>
+                      {/if}
+
+                      {#if hasConflict}
+                        <div class="shortcut-feedback conflict" role="alert">
+                          <div class="feedback-left">
+                            <Icon name="alert-triangle" size={12} />
+                            <span>
+                              与「{conflicts
+                                .map((id) => SHORTCUT_ACTION_MAP[id].label)
+                                .join('、')}」冲突
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            class="override-btn"
+                            onclick={() => overrideConflictingActions(action.id)}
+                          >
+                            覆盖原绑定
+                          </button>
+                        </div>
+                      {:else if reservedWarn}
+                        <div
+                          class="shortcut-feedback"
+                          class:warn={reservedWarn.severity === 'warning'}
+                          class:info={reservedWarn.severity === 'info'}
+                        >
+                          <Icon name="alert-triangle" size={12} />
+                          <span>{reservedWarn.message}</span>
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/each}
+          {/if}
+
+          {#if errorText}
+            <div class="error-box" role="alert">{errorText}</div>
+          {/if}
+        </div>
       </div>
 
       <div class="modal-footer">
@@ -496,7 +866,12 @@
         >
           取消
         </button>
-        <button type="submit" class="btn primary" disabled={saving}>
+        <button
+          type="submit"
+          class="btn primary"
+          disabled={saving || conflictCount > 0}
+          title={conflictCount > 0 ? '请先解决快捷键冲突' : undefined}
+        >
           {saving ? '保存中...' : '保存设置'}
         </button>
       </div>
@@ -519,7 +894,7 @@
 
   .modal-card {
     width: 100%;
-    max-width: 600px;
+    max-width: 760px;
     max-height: 90vh;
     background: var(--surface-panel);
     border: 1px solid var(--border-strong);
@@ -541,7 +916,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 20px 14px;
+    padding: 15px 20px 13px;
     border-bottom: 1px solid var(--border-hairline);
     flex-shrink: 0;
   }
@@ -596,9 +971,71 @@
     color: var(--ink-primary);
   }
 
+  .settings-layout {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .settings-nav {
+    width: 156px;
+    flex-shrink: 0;
+    padding: 14px 10px;
+    border-right: 1px solid var(--border-hairline);
+    background: var(--surface-sidebar);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease,
+      border-color 0.12s ease;
+  }
+
+  .nav-item:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .nav-item.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .nav-conflict-badge {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    padding: 2px 6px;
+    border-radius: 999px;
+    color: #fff;
+    background: var(--signal-danger);
+  }
+
   .modal-body {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow-y: auto;
     padding: 16px 20px;
     display: flex;
@@ -636,6 +1073,10 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .shortcut-card {
+    gap: 10px;
   }
 
   .update-card {
@@ -798,6 +1239,293 @@
     gap: 8px;
   }
 
+  /* --- Shortcuts Subpage --- */
+
+  .shortcuts-header-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .shortcuts-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .shortcuts-desc {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.45;
+  }
+
+  .shortcuts-desc kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-secondary);
+  }
+
+  .conflict-summary-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+  }
+
+  .shortcut-item {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .shortcut-main-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .shortcut-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .shortcut-label-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .shortcut-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .modified-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .shortcut-help {
+    margin: 2px 0 0;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    line-height: 1.4;
+  }
+
+  .shortcut-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .key-recorder {
+    min-width: 132px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-panel);
+    color: var(--ink-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    transition:
+      border-color 0.14s ease,
+      background-color 0.14s ease,
+      box-shadow 0.14s ease;
+  }
+
+  .key-recorder:hover {
+    border-color: var(--accent-border);
+    background: var(--surface-elevated);
+  }
+
+  .key-recorder.recording {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .key-recorder.conflict {
+    border-color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+  }
+
+  .key-recorder.unbound {
+    border-style: dashed;
+    color: var(--ink-muted);
+  }
+
+  .recording-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: rec-pulse 1s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  @keyframes rec-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.4;
+      transform: scale(0.8);
+    }
+  }
+
+  .recording-text {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .keycap-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .keycap {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.25;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-primary);
+  }
+
+  .key-plus {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+  }
+
+  .unbound-label {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+
+  .mini-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease,
+      opacity 0.12s ease;
+  }
+
+  .mini-icon-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .mini-icon-btn:disabled {
+    opacity: 0.28;
+    cursor: default;
+  }
+
+  .shortcut-feedback {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .shortcut-feedback .feedback-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .shortcut-feedback.conflict,
+  .shortcut-feedback.error {
+    justify-content: space-between;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+  }
+
+  .shortcut-feedback.error {
+    justify-content: flex-start;
+  }
+
+  .shortcut-feedback.warn {
+    justify-content: flex-start;
+    color: var(--signal-waiting);
+    background: var(--signal-waiting-bg);
+    border: 1px solid var(--signal-waiting-border);
+  }
+
+  .shortcut-feedback.info {
+    justify-content: flex-start;
+    color: var(--ink-secondary);
+    background: var(--surface-panel);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .override-btn {
+    border: 1px solid var(--signal-danger-border);
+    background: var(--surface-panel);
+    color: var(--signal-danger);
+    border-radius: 5px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .override-btn:hover {
+    background: var(--signal-danger);
+    border-color: var(--signal-danger);
+    color: #fff;
+  }
+
   .error-box {
     font-size: 12px;
     color: var(--signal-danger);
@@ -865,7 +1593,38 @@
     background: var(--signal-danger-bg);
   }
 
-  @media (max-width: 560px) {
+  @media (max-width: 640px) {
+    .settings-layout {
+      flex-direction: column;
+    }
+
+    .settings-nav {
+      width: 100%;
+      flex-direction: row;
+      border-right: none;
+      border-bottom: 1px solid var(--border-hairline);
+      padding: 10px 14px;
+    }
+
+    .nav-item {
+      width: auto;
+      flex: 1;
+      justify-content: center;
+    }
+
+    .shortcut-main-row {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .shortcut-controls {
+      width: 100%;
+    }
+
+    .key-recorder {
+      flex: 1;
+    }
+
     .form-grid {
       grid-template-columns: 1fr;
     }

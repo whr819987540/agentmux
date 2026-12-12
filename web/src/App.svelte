@@ -15,24 +15,24 @@
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
-  import {
-    handleGlobalFontZoomShortcut,
-    handleGlobalJumpShortcut,
-  } from './lib/utils/terminalKeys';
+  import { handleGlobalShortcut } from './lib/utils/shortcuts';
 
   let sidebarWidth = $state(320);
-  let sidebarCollapsed = $state(false);
   let killConfirmNode = $state<TreeNode | null>(null);
   let killing = $state(false);
 
+  $effect(() => {
+    appStore.killConfirmOpen = Boolean(killConfirmNode);
+  });
+
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
-    handleGlobalJumpShortcut(ev, () => void appStore.jumpToNextUrgent());
-    handleGlobalFontZoomShortcut(ev, (delta) => {
-      appStore.adjustFontSize(delta, true);
-    });
     if (ev.key === 'Escape' && killConfirmNode) {
       killConfirmNode = null;
+      return;
     }
+    handleGlobalShortcut(ev, appStore.shortcuts, appStore.buildShortcutHandlers(), {
+      disabled: appStore.hasBlockingModalOpen,
+    });
   }
 
   async function confirmKill(): Promise<void> {
@@ -61,14 +61,14 @@
 <AuthGate>
   <div class="cockpit-shell">
     <WorkspaceRail
-      {sidebarCollapsed}
-      onExpandSidebar={() => (sidebarCollapsed = false)}
+      sidebarCollapsed={appStore.sidebarCollapsed}
+      onExpandSidebar={() => appStore.setSidebarCollapsed(false)}
     />
 
     <TreeSidebar
       width={sidebarWidth}
-      collapsed={sidebarCollapsed}
-      onToggleCollapse={() => (sidebarCollapsed = !sidebarCollapsed)}
+      collapsed={appStore.sidebarCollapsed}
+      onToggleCollapse={() => appStore.toggleSidebar()}
       onResizeWidth={(w) => (sidebarWidth = w)}
       onRequestKill={(node) => (killConfirmNode = node)}
     />
@@ -190,9 +190,28 @@
               {/if}
             </div>
             <div class="shortcut-row">
-              <span>按 <kbd>Alt+N</kbd> 或 <kbd>Ctrl+Shift+U</kbd> 跳转至下一个待处理会话</span>
-              <span class="shortcut-sep">·</span>
-              <span><kbd>Ctrl++</kbd> / <kbd>Ctrl+-</kbd> 缩放字号</span>
+              {#if appStore.shortcuts.jump_urgent}
+                <span>
+                  按 <kbd>{appStore.getShortcutLabel('jump_urgent')}</kbd> 跳转至待处理会话
+                </span>
+              {/if}
+              {#if appStore.shortcuts.toggle_sidebar}
+                <span class="shortcut-sep">·</span>
+                <span><kbd>{appStore.getShortcutLabel('toggle_sidebar')}</kbd> 折叠侧边栏</span>
+              {/if}
+              {#if appStore.shortcuts.font_zoom_in || appStore.shortcuts.font_zoom_out}
+                <span class="shortcut-sep">·</span>
+                <span>
+                  <kbd>{appStore.getShortcutLabel('font_zoom_in')}</kbd> /
+                  <kbd>{appStore.getShortcutLabel('font_zoom_out')}</kbd> 缩放字号
+                </span>
+              {/if}
+              {#if appStore.shortcuts.new_project_terminal}
+                <span class="shortcut-sep">·</span>
+                <span>
+                  <kbd>{appStore.getShortcutLabel('new_project_terminal')}</kbd> 同项目新建终端
+                </span>
+              {/if}
             </div>
           </div>
         </div>
