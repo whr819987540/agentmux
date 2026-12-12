@@ -680,13 +680,27 @@ func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
 		t.Fatalf("preferences response missing fields: %s", recPref.Body.String())
 	}
 
-	// PUT preferences
+	// PUT preferences (including custom shortcuts)
 	recPut := doAuthReq(t, env.handler, http.MethodPut, "/api/preferences", env.token, map[string]any{
 		"theme":     "light",
 		"font_size": 16,
+		"shortcuts": map[string]string{
+			"toggle_sidebar": "Ctrl+Shift+B",
+		},
 	})
-	if recPut.Code != http.StatusOK || !strings.Contains(recPut.Body.String(), `"light"`) {
+	if recPut.Code != http.StatusOK || !strings.Contains(recPut.Body.String(), `"light"`) || !strings.Contains(recPut.Body.String(), `"Ctrl+Shift+B"`) {
 		t.Fatalf("PUT preferences = %d %s", recPut.Code, recPut.Body.String())
+	}
+
+	// PUT preferences rejects conflicting shortcuts with 400
+	recDup := doAuthReq(t, env.handler, http.MethodPut, "/api/preferences", env.token, map[string]any{
+		"shortcuts": map[string]string{
+			"nav_back":    "Alt+J",
+			"nav_forward": "Alt+J",
+		},
+	})
+	if recDup.Code != http.StatusBadRequest {
+		t.Fatalf("PUT duplicate shortcuts = %d, want 400: %s", recDup.Code, recDup.Body.String())
 	}
 
 	// Sync live session into state machine, trigger done via hook, verify jump-next and focus clearing done

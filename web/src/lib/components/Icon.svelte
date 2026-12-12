@@ -6,6 +6,8 @@
     | 'folder-open'
     | 'folder-plus'
     | 'arrow-up'
+    | 'arrow-left'
+    | 'arrow-right'
     | 'plus'
     | 'refresh'
     | 'panel-close'
@@ -34,7 +36,9 @@
     | 'zap'
     | 'minus-circle'
     | 'sliders'
-    | 'download';
+    | 'download'
+    | 'keyboard'
+    | 'alert-triangle';
 
   let {
     name,
@@ -75,6 +79,12 @@
   {:else if name === 'arrow-up'}
     <path d="M12 19V5" />
     <path d="M5 12l7-7 7 7" />
+  {:else if name === 'arrow-left'}
+    <path d="M19 12H5" />
+    <path d="M12 19l-7-7 7-7" />
+  {:else if name === 'arrow-right'}
+    <path d="M5 12h14" />
+    <path d="M12 5l7 7-7 7" />
   {:else if name === 'folder-plus'}
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
     <path d="M12 11v6" />
@@ -190,5 +200,20 @@
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
     <polyline points="7 10 12 15 17 10" />
     <line x1="12" y1="15" x2="12" y2="3" />
+  {:else if name === 'keyboard'}
+    <rect x="2" y="5" width="20" height="14" rx="2.5" />
+    <path d="M6 9h.01" />
+    <path d="M10 9h.01" />
+    <path d="M14 9h.01" />
+    <path d="M18 9h.01" />
+    <path d="M6 13h.01" />
+    <path d="M10 13h.01" />
+    <path d="M14 13h.01" />
+    <path d="M18 13h.01" />
+    <path d="M8 16h8" />
+  {:else if name === 'alert-triangle'}
+    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+    <line x1="12" y1="9" x2="12" y2="13" />
+    <line x1="12" y1="17" x2="12.01" y2="17" />
   {/if}
 </svg>

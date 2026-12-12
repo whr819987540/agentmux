@@ -110,7 +110,7 @@
       <button
         type="button"
         class="rail-util"
-        title="展开会话侧边栏"
+        title="展开会话侧边栏{appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''}"
         onclick={onExpandSidebar}
       >
         <Icon name="panel-open" size={16} />

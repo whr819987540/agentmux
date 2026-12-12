@@ -37,6 +37,8 @@ import type {
   RemoveWorkspaceMembersRequest,
   ReviveRequest,
   ReviveResponse,
+  ShortcutActionId,
+  ShortcutMap,
   SseSnapshotEvent,
   SseStateChangedEvent,
   TreeNode,
@@ -47,6 +49,12 @@ import type {
   WorkspaceMember,
   WsConnectionStatus,
 } from '../types';
+import {
+  DEFAULT_SHORTCUTS,
+  formatShortcutLabel,
+  mergeShortcuts,
+  type ShortcutDispatchHandlers,
+} from '../utils/shortcuts';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 
@@ -83,7 +91,196 @@ export const DEFAULT_PREFERENCES: Preferences = {
   detach_other_clients: false,
   auto_check_updates: true,
   skipped_update_version: '',
+  shortcuts: { ...DEFAULT_SHORTCUTS },
 };
+
+export interface TerminalHistoryEntry {
+  tmuxSessionId: string;
+  nodeKey: string;
+  title: string;
+  project: string;
+}
+
+export const MAX_NAV_HISTORY = 50;
+
+export function historyEntryMatchesNode(entry: TerminalHistoryEntry, node: TreeNode): boolean {
+  if (entry.tmuxSessionId && node.tmux_session_id) {
+    return entry.tmuxSessionId === node.tmux_session_id;
+  }
+  return Boolean(entry.nodeKey && entry.nodeKey === node.node_key);
+}
+
+export function resolveLiveHistoryEntry(
+  tree: TreeResponse,
+  entry: TerminalHistoryEntry,
+): TreeNode | null {
+  if (entry.tmuxSessionId) {
+    const byTmux = findNodeInTree(
+      tree.roots,
+      (n) => n.kind === 'live' && n.tmux_session_id === entry.tmuxSessionId,
+    );
+    if (byTmux) return byTmux;
+  }
+  if (entry.nodeKey) {
+    const byKey = findNodeInTree(
+      tree.roots,
+      (n) => n.kind === 'live' && n.node_key === entry.nodeKey,
+    );
+    if (byKey) return byKey;
+  }
+  return null;
+}
+
+export function pushTerminalHistory(
+  history: TerminalHistoryEntry[],
+  index: number,
+  entry: TerminalHistoryEntry,
+): { history: TerminalHistoryEntry[]; index: number } {
+  if (!entry.tmuxSessionId && !entry.nodeKey) {
+    return { history, index };
+  }
+
+  const current = index >= 0 && index < history.length ? history[index] : null;
+  if (
+    current &&
+    ((entry.tmuxSessionId && current.tmuxSessionId === entry.tmuxSessionId) ||
+      (!entry.tmuxSessionId && entry.nodeKey === current.nodeKey))
+  ) {
+    const updated = [...history];
+    updated[index] = {
+      tmuxSessionId: entry.tmuxSessionId || current.tmuxSessionId,
+      nodeKey: entry.nodeKey || current.nodeKey,
+      title: entry.title || current.title,
+      project: entry.project || current.project,
+    };
+    return { history: updated, index };
+  }
+
+  const truncated = index >= 0 ? history.slice(0, index + 1) : [];
+  truncated.push(entry);
+  if (truncated.length > MAX_NAV_HISTORY) {
+    const trimmed = truncated.slice(truncated.length - MAX_NAV_HISTORY);
+    return { history: trimmed, index: trimmed.length - 1 };
+  }
+  return { history: truncated, index: truncated.length - 1 };
+}
+
+export function findNavHistoryTarget(
+  tree: TreeResponse,
+  history: TerminalHistoryEntry[],
+  index: number,
+  direction: -1 | 1,
+  currentTmuxSessionId: string,
+  currentNodeKey: string,
+): { index: number; node: TreeNode } | null {
+  if (history.length === 0) return null;
+
+  const isCurrentNode = (node: TreeNode): boolean =>
+    (Boolean(currentTmuxSessionId) && node.tmux_session_id === currentTmuxSessionId) ||
+    (Boolean(currentNodeKey) && node.node_key === currentNodeKey);
+
+  const clampedIdx = Math.min(history.length - 1, Math.max(-1, index));
+
+  if (direction === -1) {
+    if (clampedIdx < 0) return null;
+    const atIndex = history[clampedIdx];
+    const atIndexLive = atIndex ? resolveLiveHistoryEntry(tree, atIndex) : null;
+    const onIndexNode = Boolean(atIndexLive && isCurrentNode(atIndexLive));
+    const startIdx = onIndexNode ? clampedIdx - 1 : clampedIdx;
+    for (let i = startIdx; i >= 0; i--) {
+      const live = resolveLiveHistoryEntry(tree, history[i]);
+      if (live && !isCurrentNode(live)) {
+        return { index: i, node: live };
+      }
+    }
+    return null;
+  }
+
+  for (let i = clampedIdx + 1; i < history.length; i++) {
+    const live = resolveLiveHistoryEntry(tree, history[i]);
+    if (live && !isCurrentNode(live)) {
+      return { index: i, node: live };
+    }
+  }
+  return null;
+}
+
+export function buildQuickProjectDeriveValues(
+  selectedNode: TreeNode | null,
+  activeWorkspace: Workspace | null,
+  projectFilter: string,
+  configuredProjects: ProjectInfo[],
+  prefs: Preferences,
+  availableProfiles: Profile[],
+): DeriveFormValues | null {
+  const findProjectInfo = (projName: string): ProjectInfo | undefined => {
+    const trimmed = projName.trim();
+    if (!trimmed) return undefined;
+    return (
+      configuredProjects.find((p) => p.name === trimmed) ??
+      configuredProjects.find((p) => p.name.toLowerCase() === trimmed.toLowerCase())
+    );
+  };
+
+  if (selectedNode) {
+    const project = (selectedNode.project || '').trim();
+    let cwd = (selectedNode.cwd || '').trim();
+    if (!cwd && project) {
+      const info = findProjectInfo(project);
+      if (info) {
+        cwd = info.path || info.expanded_path || '';
+      }
+    }
+
+    let agentType = 'agy';
+    let profileId = '';
+    if (selectedNode.agent_type === 'claude') {
+      agentType = 'claude';
+      profileId = selectedNode.profile_id || 'claude';
+    } else if (selectedNode.agent_type === 'shell' || selectedNode.agent_type === 'other') {
+      agentType = 'shell';
+      profileId = '';
+    } else {
+      agentType = 'agy';
+      profileId =
+        selectedNode.profile_id || chooseDefaultProfile(selectedNode, prefs, availableProfiles);
+    }
+
+    return {
+      parent: null,
+      project,
+      cwd,
+      agentType,
+      profileId,
+      launchMode: prefs.launch_mode || 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+      workspaceId: activeWorkspace ? activeWorkspace.id : undefined,
+    };
+  }
+
+  const filterProj = projectFilter.trim();
+  if (filterProj) {
+    const info = findProjectInfo(filterProj);
+    return {
+      parent: null,
+      project: filterProj,
+      cwd: info?.path || info?.expanded_path || '',
+      agentType: 'agy',
+      profileId: chooseDefaultProfile(null, prefs, availableProfiles),
+      launchMode: prefs.launch_mode || 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+      workspaceId: activeWorkspace ? activeWorkspace.id : undefined,
+    };
+  }
+
+  return null;
+}
 
 export function shouldShowUpdateBanner(
   status: UpdateStatus | null,
@@ -612,13 +809,21 @@ export class AppStore {
   actionError = $state<string>('');
   toastMessage = $state<string>('');
 
-  // Modal state
+  // Modal & layout state
+  sidebarCollapsed = $state<boolean>(false);
   deriveModalOpen = $state<boolean>(false);
   deriveParentNode = $state<TreeNode | null>(null);
   settingsModalOpen = $state<boolean>(false);
   updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
+  killConfirmOpen = $state<boolean>(false);
+  shortcutRecordingActive = $state<boolean>(false);
+  creatingQuickTerminal = $state<boolean>(false);
+
+  // Live terminal navigation history (Alt+Left / Alt+Right)
+  navHistory = $state<TerminalHistoryEntry[]>([]);
+  navHistoryIndex = $state<number>(-1);
 
   // Update state
   updateStatus = $state<UpdateStatus | null>(null);
@@ -723,6 +928,154 @@ export class AppStore {
       this.updateBannerDismissed,
     ),
   );
+
+  shortcuts = $derived.by<ShortcutMap>(() => mergeShortcuts(this.preferences.shortcuts));
+
+  hasBlockingModalOpen = $derived.by(
+    () =>
+      this.settingsModalOpen ||
+      this.deriveModalOpen ||
+      this.workspaceModalOpen ||
+      this.updateModalOpen ||
+      Boolean(this.reparentTargetNode) ||
+      Boolean(this.renameTargetNode) ||
+      this.killConfirmOpen ||
+      this.shortcutRecordingActive,
+  );
+
+  backHistoryTarget = $derived.by(() =>
+    findNavHistoryTarget(
+      this.tree,
+      this.navHistory,
+      this.navHistoryIndex,
+      -1,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+    ),
+  );
+
+  forwardHistoryTarget = $derived.by(() =>
+    findNavHistoryTarget(
+      this.tree,
+      this.navHistory,
+      this.navHistoryIndex,
+      1,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+    ),
+  );
+
+  canNavigateBack = $derived.by(() => this.backHistoryTarget !== null);
+  canNavigateForward = $derived.by(() => this.forwardHistoryTarget !== null);
+
+  getShortcutLabel(action: ShortcutActionId): string {
+    return formatShortcutLabel(this.shortcuts[action] ?? '');
+  }
+
+  toggleSidebar(): void {
+    this.sidebarCollapsed = !this.sidebarCollapsed;
+  }
+
+  setSidebarCollapsed(collapsed: boolean): void {
+    this.sidebarCollapsed = collapsed;
+  }
+
+  executeShortcutAction(action: ShortcutActionId): void {
+    switch (action) {
+      case 'font_zoom_in':
+        this.adjustFontSize(1, true);
+        break;
+      case 'font_zoom_out':
+        this.adjustFontSize(-1, true);
+        break;
+      case 'toggle_sidebar':
+        this.toggleSidebar();
+        break;
+      case 'nav_back':
+        void this.navigateBack();
+        break;
+      case 'nav_forward':
+        void this.navigateForward();
+        break;
+      case 'new_project_terminal':
+        void this.quickCreateTerminalInCurrentProject();
+        break;
+      case 'jump_urgent':
+        void this.jumpToNextUrgent();
+        break;
+    }
+  }
+
+  buildShortcutHandlers(): ShortcutDispatchHandlers {
+    return {
+      font_zoom_in: () => this.executeShortcutAction('font_zoom_in'),
+      font_zoom_out: () => this.executeShortcutAction('font_zoom_out'),
+      toggle_sidebar: () => this.executeShortcutAction('toggle_sidebar'),
+      nav_back: () => this.executeShortcutAction('nav_back'),
+      nav_forward: () => this.executeShortcutAction('nav_forward'),
+      new_project_terminal: () => this.executeShortcutAction('new_project_terminal'),
+      jump_urgent: () => this.executeShortcutAction('jump_urgent'),
+    };
+  }
+
+  private recordLiveHistoryEntry(entry: TerminalHistoryEntry): void {
+    const next = pushTerminalHistory(this.navHistory, this.navHistoryIndex, entry);
+    this.navHistory = next.history;
+    this.navHistoryIndex = next.index;
+  }
+
+  private syncHistoryMetadata(nextTree: TreeResponse): void {
+    if (this.navHistory.length === 0) return;
+    let changed = false;
+    const synced = this.navHistory.map((entry) => {
+      const live = resolveLiveHistoryEntry(nextTree, entry);
+      if (!live) return entry;
+      const nextNodeKey = live.node_key || entry.nodeKey;
+      const nextTitle = live.title || live.tmux_session_name || entry.title;
+      const nextProject = live.project || entry.project;
+      if (
+        nextNodeKey !== entry.nodeKey ||
+        nextTitle !== entry.title ||
+        nextProject !== entry.project
+      ) {
+        changed = true;
+        return {
+          tmuxSessionId: live.tmux_session_id || entry.tmuxSessionId,
+          nodeKey: nextNodeKey,
+          title: nextTitle,
+          project: nextProject,
+        };
+      }
+      return entry;
+    });
+    if (changed) {
+      this.navHistory = synced;
+    }
+  }
+
+  async navigateBack(): Promise<boolean> {
+    const target = this.backHistoryTarget;
+    if (!target) {
+      this.showToast('没有上一个终端记录', 1200);
+      return false;
+    }
+    this.navHistoryIndex = target.index;
+    this.ensureNodeVisibleInCurrentScope(target.node);
+    await this.selectNode(target.node, { recordHistory: false });
+    return true;
+  }
+
+  async navigateForward(): Promise<boolean> {
+    const target = this.forwardHistoryTarget;
+    if (!target) {
+      this.showToast('没有下一个终端记录', 1200);
+      return false;
+    }
+    this.navHistoryIndex = target.index;
+    this.ensureNodeVisibleInCurrentScope(target.node);
+    await this.selectNode(target.node, { recordHistory: false });
+    return true;
+  }
 
   showToast(msg: string, durationMs = 3500): void {
     this.toastMessage = msg;
@@ -1025,7 +1378,11 @@ export class AppStore {
     try {
       const res = await fetchPreferences();
       if (res.preferences) {
-        this.preferences = { ...DEFAULT_PREFERENCES, ...res.preferences };
+        this.preferences = {
+          ...DEFAULT_PREFERENCES,
+          ...res.preferences,
+          shortcuts: mergeShortcuts(res.preferences.shortcuts),
+        };
       }
       if (res.profiles?.length) {
         this.profiles = res.profiles;
@@ -1068,6 +1425,7 @@ export class AppStore {
 
   private applyTreeSnapshot(nextTree: TreeResponse): void {
     this.tree = nextTree;
+    this.syncHistoryMetadata(nextTree);
 
     if (this.pendingFocusTarget) {
       const target = this.pendingFocusTarget;
@@ -1127,10 +1485,20 @@ export class AppStore {
     }
   }
 
-  async selectNode(node: TreeNode): Promise<void> {
+  async selectNode(node: TreeNode, options?: { recordHistory?: boolean }): Promise<void> {
     this.selectedNodeKey = node.node_key;
     this.selectedTmuxSessionID = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
     this.hasAutoSelectedInitial = true;
+
+    const recordHistory = options?.recordHistory ?? true;
+    if (node.kind === 'live' && recordHistory) {
+      this.recordLiveHistoryEntry({
+        tmuxSessionId: node.tmux_session_id ?? '',
+        nodeKey: node.node_key,
+        title: node.title || node.tmux_session_name || node.node_key,
+        project: node.project || '',
+      });
+    }
 
     if (node.kind === 'live') {
       const wasDone = node.state === 'done' || node.unread_done;
@@ -1357,16 +1725,60 @@ export class AppStore {
     this.deriveParentNode = null;
   }
 
-  async submitDerive(values: DeriveFormValues): Promise<DeriveResponse> {
+  async submitDerive(
+    values: DeriveFormValues,
+    options?: { toastMessage?: (res: DeriveResponse) => string },
+  ): Promise<DeriveResponse> {
     const payload = buildDerivePayload(values);
     const res = await deriveSession(payload);
     this.closeDeriveModal();
     this.selectedTmuxSessionID = res.tmux_session_id;
     this.selectedNodeKey = res.node_key;
     this.hasAutoSelectedInitial = true;
-    await Promise.all([this.refreshTree(true), payload.workspace_id ? this.loadWorkspaces() : Promise.resolve()]);
-    this.showToast(`已创建会话 ${res.tmux_session_name}`);
+    this.recordLiveHistoryEntry({
+      tmuxSessionId: res.tmux_session_id,
+      nodeKey: res.node_key,
+      title: res.tmux_session_name || res.node_key,
+      project: payload.project || '',
+    });
+    await Promise.all([
+      this.refreshTree(true),
+      payload.workspace_id ? this.loadWorkspaces() : Promise.resolve(),
+    ]);
+    this.showToast(
+      options?.toastMessage ? options.toastMessage(res) : `已创建会话 ${res.tmux_session_name}`,
+    );
     return res;
+  }
+
+  async quickCreateTerminalInCurrentProject(): Promise<DeriveResponse | null> {
+    if (this.creatingQuickTerminal) return null;
+
+    const values = buildQuickProjectDeriveValues(
+      this.selectedNode,
+      this.activeWorkspace,
+      this.projectFilter,
+      this.configuredProjects,
+      this.preferences,
+      this.profiles,
+    );
+    if (!values) {
+      this.showToast('请先选择一个终端以确定所属项目', 2200);
+      return null;
+    }
+
+    this.creatingQuickTerminal = true;
+    try {
+      const label = values.project || values.cwd || '当前目录';
+      return await this.submitDerive(values, {
+        toastMessage: (res) => `已在「${label}」新建终端 ${res.tmux_session_name}`,
+      });
+    } catch (err) {
+      this.reportActionError('新建同项目终端失败', err);
+      return null;
+    } finally {
+      this.creatingQuickTerminal = false;
+    }
   }
 
   private reportActionError(prefix: string, err: unknown): string {
@@ -1393,6 +1805,12 @@ export class AppStore {
       this.actionError = '';
       this.selectedTmuxSessionID = res.tmux_session_id;
       this.selectedNodeKey = res.node_key;
+      this.recordLiveHistoryEntry({
+        tmuxSessionId: res.tmux_session_id,
+        nodeKey: res.node_key,
+        title: node.title || res.tmux_session_name || res.node_key,
+        project: node.project || '',
+      });
       await this.refreshTree(true);
       this.showToast(`已复活终端 ${res.tmux_session_name}`);
       return res;
@@ -1489,7 +1907,11 @@ export class AppStore {
       this.fontSizeSaveTimer = null;
     }
     const updated = await updatePreferences(partial);
-    this.preferences = { ...this.preferences, ...updated };
+    this.preferences = {
+      ...this.preferences,
+      ...updated,
+      shortcuts: mergeShortcuts(updated.shortcuts ?? this.preferences.shortcuts),
+    };
     this.applyThemeToDocument();
   }
 

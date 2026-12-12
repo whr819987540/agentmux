@@ -135,6 +135,17 @@ export interface FsDirsResponse {
 
 export type TerminalThemeMode = 'almond' | 'follow' | 'light' | 'dark';
 
+export type ShortcutActionId =
+  | 'font_zoom_in'
+  | 'font_zoom_out'
+  | 'toggle_sidebar'
+  | 'nav_back'
+  | 'nav_forward'
+  | 'new_project_terminal'
+  | 'jump_urgent';
+
+export type ShortcutMap = Record<ShortcutActionId, string>;
+
 export interface Preferences {
   launch_mode: 'direct' | 'shell';
   profile_strategy: 'inherit' | 'fixed';
@@ -149,6 +160,7 @@ export interface Preferences {
   detach_other_clients: boolean;
   auto_check_updates: boolean;
   skipped_update_version: string;
+  shortcuts: ShortcutMap;
 }
 
 export interface PreferencesResponse {

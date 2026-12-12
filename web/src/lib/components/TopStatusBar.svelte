@@ -12,6 +12,35 @@
   const active = $derived(appStore.selectedNode);
   const crumbs = $derived(appStore.breadcrumbs);
   const activeWs = $derived(appStore.activeWorkspace);
+  const backTarget = $derived(appStore.backHistoryTarget);
+  const forwardTarget = $derived(appStore.forwardHistoryTarget);
+
+  const backTitle = $derived.by(() => {
+    const keyHint = appStore.shortcuts.nav_back ? ` (${appStore.getShortcutLabel('nav_back')})` : '';
+    if (!backTarget) return `返回上一个终端${keyHint}`;
+    const name = backTarget.node.title || backTarget.node.tmux_session_name || backTarget.node.node_key;
+    return `返回上一个终端: ${name}${keyHint}`;
+  });
+
+  const forwardTitle = $derived.by(() => {
+    const keyHint = appStore.shortcuts.nav_forward
+      ? ` (${appStore.getShortcutLabel('nav_forward')})`
+      : '';
+    if (!forwardTarget) return `前进到下一个终端${keyHint}`;
+    const name =
+      forwardTarget.node.title || forwardTarget.node.tmux_session_name || forwardTarget.node.node_key;
+    return `前进到下一个终端: ${name}${keyHint}`;
+  });
+
+  const jumpKeyHint = $derived(
+    appStore.shortcuts.jump_urgent ? appStore.getShortcutLabel('jump_urgent') : '',
+  );
+  const zoomInHint = $derived(
+    appStore.shortcuts.font_zoom_in ? ` (${appStore.getShortcutLabel('font_zoom_in')})` : '',
+  );
+  const zoomOutHint = $derived(
+    appStore.shortcuts.font_zoom_out ? ` (${appStore.getShortcutLabel('font_zoom_out')})` : '',
+  );
 
   function wsLabel(): string {
     if (!active || active.kind !== 'live') return '无终端';
@@ -28,6 +57,29 @@
 
 <header class="topbar">
   <div class="topbar-left">
+    <div class="nav-history-group" role="group" aria-label="终端访问历史导航">
+      <button
+        type="button"
+        class="nav-hist-btn"
+        disabled={!appStore.canNavigateBack}
+        onclick={() => void appStore.navigateBack()}
+        aria-label="返回上一个终端"
+        title={backTitle}
+      >
+        <Icon name="arrow-left" size={13} />
+      </button>
+      <button
+        type="button"
+        class="nav-hist-btn"
+        disabled={!appStore.canNavigateForward}
+        onclick={() => void appStore.navigateForward()}
+        aria-label="前进到下一个终端"
+        title={forwardTitle}
+      >
+        <Icon name="arrow-right" size={13} />
+      </button>
+    </div>
+
     {#if activeWs}
       <span
         class="ws-context-pill"
@@ -107,23 +159,28 @@
       class="jump-btn"
       class:has-unread={appStore.tree.unread_count > 0}
       onclick={() => void appStore.jumpToNextUrgent()}
-      title="跳转到下一个待处理会话 (Alt+N / Ctrl+Shift+U)"
+      title="跳转到下一个待处理会话{jumpKeyHint ? ` (${jumpKeyHint})` : ''}"
     >
       <Icon name="bell" size={13} />
       <span>待处理</span>
       <span class="unread-count">{appStore.tree.unread_count}</span>
-      <kbd class="kbd-hint">Alt+N</kbd>
+      {#if jumpKeyHint}
+        <kbd class="kbd-hint">{jumpKeyHint}</kbd>
+      {/if}
     </button>
 
     <div class="divider"></div>
 
-    <div class="font-controls" title="调整终端字号 (Ctrl+ / Ctrl-)">
+    <div
+      class="font-controls"
+      title="调整终端字号{zoomInHint || zoomOutHint ? ` (${appStore.getShortcutLabel('font_zoom_in')} / ${appStore.getShortcutLabel('font_zoom_out')})` : ''}"
+    >
       <button
         type="button"
         class="seg-tool"
         onclick={() => appStore.adjustFontSize(-1)}
         aria-label="减小字号"
-        title="减小字号 (Ctrl+-)"
+        title="减小字号{zoomOutHint}"
       >
         A-
       </button>
@@ -133,7 +190,7 @@
         class="seg-tool"
         onclick={() => appStore.adjustFontSize(1)}
         aria-label="增大字号"
-        title="增大字号 (Ctrl++)"
+        title="增大字号{zoomInHint}"
       >
         A+
       </button>
@@ -190,9 +247,47 @@
   .topbar-left {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
     flex: 1;
+  }
+
+  .nav-history-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 1px;
+    flex-shrink: 0;
+  }
+
+  .nav-hist-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    width: 24px;
+    height: 22px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease,
+      opacity 0.12s ease;
+  }
+
+  .nav-hist-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .nav-hist-btn:disabled {
+    opacity: 0.34;
+    cursor: default;
   }
 
   .ws-context-pill {
