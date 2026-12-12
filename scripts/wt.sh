@@ -217,6 +217,15 @@ cmd_tag() {
     exit 1
   fi
 
+  if [ "${force}" != "--force" ] && [ -f "${repo_root}/scripts/release_version.py" ] && command -v python3 >/dev/null 2>&1; then
+    if ! git -C "${repo_root}" ls-remote --tags --refs origin 'refs/tags/v*' \
+      | python3 "${repo_root}/scripts/release_version.py" check-tag --tag "${tag}" --tags-stdin --fail-if-older >/dev/null; then
+      echo "error: tag '${tag}' is older than the highest existing SemVer tag on origin." >&2
+      echo "Only the newest SemVer tag triggers a release build (pass '--force' to override)." >&2
+      exit 1
+    fi
+  fi
+
   sha="$(git -C "${repo_root}" rev-parse origin/main)"
   if [ "${force}" != "--force" ]; then
     local ci_conclusion
