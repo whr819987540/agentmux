@@ -284,7 +284,7 @@
       if (snap?.update_available && snap?.latest_version) {
         appStore.showToast(`发现桌面客户端新版本 ${snap.latest_version}`);
       } else {
-        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.0'})`);
+        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.1'})`);
       }
     } catch (err) {
       appStore.showToast(
@@ -453,7 +453,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.0'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.1'}</code>
                     {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
                       <span class="version-badge available"
                         >可更新至 {appStore.updateStatus.latest_version}</span
@@ -498,7 +498,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.0'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.1'}</code>
                       {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
                         <span class="version-badge available"
                           >可更新至 {desktopUpdate.latest_version}</span

@@ -14,10 +14,40 @@ import (
 	"time"
 )
 
-var (
-	tmuxSessionIDRe = regexp.MustCompile(`^\$\d+$`)
-	tmuxPaneIDRe    = regexp.MustCompile(`^%\d+$`)
+const (
+	OptionCCProject  = "@cc_project"
+	OptionNameOrigin = "@agentmux_name_origin"
+
+	nameOriginManualPrefix = "manual:"
+	nameOriginAutoPrefix   = "auto:"
 )
+
+var (
+	tmuxSessionIDRe        = regexp.MustCompile(`^\$\d+$`)
+	tmuxPaneIDRe           = regexp.MustCompile(`^%\d+$`)
+	tmuxInvalidNameCharsRe = regexp.MustCompile(`[.:\s]+`)
+)
+
+// SanitizeSessionName normalizes a tmux session name by replacing invalid
+// characters (dots, colons, whitespace) with hyphens and trimming edge hyphens.
+func SanitizeSessionName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	name = tmuxInvalidNameCharsRe.ReplaceAllString(name, "-")
+	return strings.Trim(name, "-")
+}
+
+// ManualNameOrigin encodes @agentmux_name_origin for a user-supplied session name.
+func ManualNameOrigin(name string) string {
+	return nameOriginManualPrefix + strings.TrimSpace(name)
+}
+
+// AutoNameOrigin encodes @agentmux_name_origin for an auto-incremented default session name.
+func AutoNameOrigin(name string) string {
+	return nameOriginAutoPrefix + strings.TrimSpace(name)
+}
 
 func ValidateTmuxID(id string) error {
 	if !tmuxSessionIDRe.MatchString(id) {
@@ -62,6 +92,7 @@ type Session struct {
 	ActivityAt int64  `json:"activity_at"`
 	Attached   bool   `json:"attached"`
 	CCProject  string `json:"cc_project"`
+	NameOrigin string `json:"name_origin,omitempty"`
 }
 
 type Pane struct {
@@ -78,10 +109,11 @@ type Pane struct {
 }
 
 type NewSessionOpts struct {
-	Name      string
-	CWD       string
-	CCProject string
-	Command   string
+	Name       string
+	CWD        string
+	CCProject  string
+	NameOrigin string
+	Command    string
 }
 
 type Runner interface {
@@ -188,7 +220,7 @@ func isNoServerError(err error) bool {
 }
 
 func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
-	const format = "#{session_id}\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{@cc_project}"
+	const format = "#{session_id}\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{@cc_project}\t#{@agentmux_name_origin}"
 	out, err := c.runner.Run(ctx, "list-sessions", "-F", format)
 	if err != nil {
 		if isNoServerError(err) {
@@ -202,7 +234,7 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 6)
+		parts := strings.SplitN(line, "\t", 7)
 		if len(parts) < 5 {
 			continue
 		}
@@ -213,6 +245,10 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 		if len(parts) >= 6 {
 			ccProj = strings.TrimSpace(parts[5])
 		}
+		nameOrigin := ""
+		if len(parts) >= 7 {
+			nameOrigin = strings.TrimSpace(parts[6])
+		}
 		sessions = append(sessions, Session{
 			ID:         parts[0],
 			Name:       parts[1],
@@ -220,6 +256,7 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 			ActivityAt: activity,
 			Attached:   attached,
 			CCProject:  ccProj,
+			NameOrigin: nameOrigin,
 		})
 	}
 	return sessions, nil
@@ -295,12 +332,21 @@ func (c *ExecClient) NewSession(ctx context.Context, opts NewSessionOpts) (Sessi
 	}
 
 	if opts.CCProject != "" && ValidateTmuxID(sess.ID) == nil {
-		if err := c.SetOption(ctx, sess.ID, "@cc_project", opts.CCProject); err != nil {
+		if err := c.SetOption(ctx, sess.ID, OptionCCProject, opts.CCProject); err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			_ = c.KillSession(cleanupCtx, sess.ID)
 			cancel()
 			return Session{}, err
 		}
+	}
+	if opts.NameOrigin != "" && ValidateTmuxID(sess.ID) == nil {
+		if err := c.SetOption(ctx, sess.ID, OptionNameOrigin, opts.NameOrigin); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = c.KillSession(cleanupCtx, sess.ID)
+			cancel()
+			return Session{}, err
+		}
+		sess.NameOrigin = opts.NameOrigin
 	}
 	return sess, nil
 }

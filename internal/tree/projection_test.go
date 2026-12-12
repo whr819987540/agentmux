@@ -497,3 +497,212 @@ func TestEmptyAndAllCollapsedTreeJSONRootsNotNull(t *testing.T) {
 		t.Fatalf("expected all-collapsed JSON to encode roots as [] (not null), got %s", string(raw2))
 	}
 }
+
+func makeTestAGYRegistryWithTitles(t *testing.T, pidCID map[int]string, cidTitle map[string]string) *provider.Registry {
+	t.Helper()
+	tmp := t.TempDir()
+	mainDir := filepath.Join(tmp, ".gemini", "antigravity-cli")
+	procRoot := filepath.Join(tmp, "proc")
+	if err := os.MkdirAll(filepath.Join(mainDir, "presence"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainDir, "annotations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for cid, title := range cidTitle {
+		content := fmt.Sprintf("title:%q\n", title)
+		if err := os.WriteFile(filepath.Join(mainDir, "annotations", cid+".pbtxt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pid, cid := range pidCID {
+		pidDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		_ = os.MkdirAll(filepath.Join(pidDir, "task", fmt.Sprintf("%d", pid)), 0o755)
+		_ = os.MkdirAll(filepath.Join(pidDir, "fd"), 0o755)
+		_ = os.WriteFile(filepath.Join(pidDir, "comm"), []byte("agy\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("agy\x00"), 0o644)
+		if cid != "" {
+			_ = os.Symlink(filepath.Join(mainDir, "presence", cid+".lock"), filepath.Join(pidDir, "fd", "10"))
+		}
+	}
+	agy := provider.NewAGYProvider(provider.AGYOptions{
+		MainDir:     mainDir,
+		ProfilesDir: filepath.Join(tmp, "profiles"),
+		BinDir:      filepath.Join(tmp, "bin"),
+		ProcRoot:    procRoot,
+	})
+	return provider.NewRegistry(agy, provider.NewClaudeProvider(procRoot))
+}
+
+func TestLiveTitleResolutionPriority(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := makeTestAGYRegistryWithTitles(t,
+		map[int]string{
+			101: "cid-manual-explicit",
+			102: "cid-auto-cli-renamed",
+			103: "cid-auto-pbtxt",
+			104: "cid-auto-av-display",
+			105: "cid-auto-av-firstmsg",
+			106: "cid-auto-fallback",
+			107: "cid-legacy-auto",
+			108: "cid-legacy-manual",
+			109: "cid-legacy-numeric",
+			110: "cid-legacy-sprint",
+			111: "cid-collapsed-manual",
+			112: "cid-collapsed-child",
+		},
+		map[string]string{
+			"cid-manual-explicit":  "AGY Title Should Lose To Manual",
+			"cid-auto-cli-renamed": "AGY Title Should Lose To CLI Rename",
+			"cid-auto-pbtxt":       "AGY Live Title",
+			"cid-legacy-auto":      "Legacy Auto Uses AGY Title",
+			"cid-legacy-manual":    "AGY Title Should Lose To Legacy Manual",
+			"cid-legacy-numeric":   "Numeric Tmux Uses AGY Title",
+			"cid-legacy-sprint":    "AGY Title Should Lose To Non-Project Numbered Name",
+			"cid-collapsed-manual": "AGY Title Should Lose On Collapsed Manual",
+		},
+	)
+
+	proj := &config.ProjectRegistry{
+		Projects: []config.ProjectInfo{
+			{Name: "agentmux", Path: "/work/agentmux", ExpandedPath: "/work/agentmux"},
+		},
+		ByName: map[string]config.ProjectInfo{
+			"agentmux": {Name: "agentmux", Path: "/work/agentmux", ExpandedPath: "/work/agentmux"},
+		},
+	}
+
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			"antigravity-cli:cid-manual-explicit":  {ID: "antigravity-cli:cid-manual-explicit", Agent: "antigravity-cli", DisplayName: "AV Display"},
+			"antigravity-cli:cid-auto-pbtxt":       {ID: "antigravity-cli:cid-auto-pbtxt", Agent: "antigravity-cli", DisplayName: "AV Display Lower Than AGY"},
+			"antigravity-cli:cid-auto-av-display":  {ID: "antigravity-cli:cid-auto-av-display", Agent: "antigravity-cli", DisplayName: "AV Display Title", FirstMessage: "AV First Msg"},
+			"antigravity-cli:cid-auto-av-firstmsg": {ID: "antigravity-cli:cid-auto-av-firstmsg", Agent: "antigravity-cli", FirstMessage: "AV First Message Title"},
+			"antigravity-cli:cid-collapsed-manual": {ID: "antigravity-cli:cid-collapsed-manual", Agent: "antigravity-cli", DisplayName: "AV Collapsed Ancestor"},
+			"antigravity-cli:cid-collapsed-child":  {ID: "antigravity-cli:cid-collapsed-child", Agent: "antigravity-cli", DisplayName: "Active Child Under Manual Ancestor"},
+		},
+		continuations: []agentsview.Continuation{
+			{SessionID: "antigravity-cli:cid-collapsed-child", PreviousSessionID: "antigravity-cli:cid-collapsed-manual"},
+		},
+	}
+
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			// 1. Explicitly manual name (even matching <project>-<digits>!) -> manual wins
+			{ID: "$1", Name: "agentmux-99", CreatedAt: 1001, CCProject: "agentmux", NameOrigin: tmux.ManualNameOrigin("agentmux-99")},
+			// 2. Auto-named initially, then renamed via tmux CLI -> manual wins
+			{ID: "$2", Name: "cli-renamed", CreatedAt: 1002, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-2")},
+			// 3. Auto-named with AGY pbtxt + AV DisplayName -> AGY live title wins
+			{ID: "$3", Name: "agentmux-3", CreatedAt: 1003, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-3")},
+			// 4. Auto-named without AGY pbtxt, with AV DisplayName -> AV DisplayName wins
+			{ID: "$4", Name: "agentmux-4", CreatedAt: 1004, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-4")},
+			// 5. Auto-named without AGY pbtxt or AV DisplayName, with AV FirstMessage -> AV FirstMessage wins
+			{ID: "$5", Name: "agentmux-5", CreatedAt: 1005, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-5")},
+			// 6. Auto-named with neither AGY nor AV title -> falls back to default tmux session name
+			{ID: "$6", Name: "agentmux-6", CreatedAt: 1006, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-6")},
+			// 7. Legacy (unset NameOrigin) "<project>-<digits>" -> treated as auto -> AGY title wins
+			{ID: "$7", Name: "agentmux-7", CreatedAt: 1007, CCProject: "agentmux"},
+			// 8. Legacy (unset NameOrigin) custom name -> treated as manual -> tmux name wins
+			{ID: "$8", Name: "fix-auth-flow", CreatedAt: 1008, CCProject: "agentmux"},
+			// 9. Legacy pure numeric tmux default ("0") -> treated as auto -> AGY title wins
+			{ID: "$9", Name: "0", CreatedAt: 1009, CCProject: "agentmux"},
+			// 10. Legacy external "sprint-2" in project "agentmux" -> prefix != project -> manual wins
+			{ID: "$10", Name: "sprint-2", CreatedAt: 1010, CCProject: "agentmux"},
+			// 11 & 12. Collapsed ancestor with manual name -> keeps manual name in Collapsed & Ghost skeleton
+			{ID: "$11", Name: "epic-root", CreatedAt: 1011, CCProject: "agentmux", NameOrigin: tmux.ManualNameOrigin("epic-root")},
+			{ID: "$12", Name: "agentmux-12", CreatedAt: 1012, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-12")},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101, CWD: "/work/agentmux"},
+			{SessionID: "$2", WindowID: "@2", WindowActive: true, PaneID: "%2", PaneActive: true, Command: "agy", PID: 102, CWD: "/work/agentmux"},
+			{SessionID: "$3", WindowID: "@3", WindowActive: true, PaneID: "%3", PaneActive: true, Command: "agy", PID: 103, CWD: "/work/agentmux"},
+			{SessionID: "$4", WindowID: "@4", WindowActive: true, PaneID: "%4", PaneActive: true, Command: "agy", PID: 104, CWD: "/work/agentmux"},
+			{SessionID: "$5", WindowID: "@5", WindowActive: true, PaneID: "%5", PaneActive: true, Command: "agy", PID: 105, CWD: "/work/agentmux"},
+			{SessionID: "$6", WindowID: "@6", WindowActive: true, PaneID: "%6", PaneActive: true, Command: "agy", PID: 106, CWD: "/work/agentmux"},
+			{SessionID: "$7", WindowID: "@7", WindowActive: true, PaneID: "%7", PaneActive: true, Command: "agy", PID: 107, CWD: "/work/agentmux"},
+			{SessionID: "$8", WindowID: "@8", WindowActive: true, PaneID: "%8", PaneActive: true, Command: "agy", PID: 108, CWD: "/work/agentmux"},
+			{SessionID: "$9", WindowID: "@9", WindowActive: true, PaneID: "%9", PaneActive: true, Command: "agy", PID: 109, CWD: "/work/agentmux"},
+			{SessionID: "$10", WindowID: "@10", WindowActive: true, PaneID: "%10", PaneActive: true, Command: "agy", PID: 110, CWD: "/work/agentmux"},
+			{SessionID: "$11", WindowID: "@11", WindowActive: true, PaneID: "%11", PaneActive: true, Command: "agy", PID: 111, CWD: "/work/agentmux"},
+			{SessionID: "$12", WindowID: "@12", WindowActive: true, PaneID: "%12", PaneActive: true, Command: "agy", PID: 112, CWD: "/work/agentmux"},
+		},
+	}
+
+	if err := st.HideSession(ctx, store.HiddenSession{TmuxSessionID: "$11", TmuxCreatedAt: 1011, TmuxSessionName: "epic-root"}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := NewBuilder(tm, av, st, reg, proj, state.NewMachine(st))
+	res, err := b.Build(ctx, true)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+
+	nodesByTmux := make(map[string]*TreeNode)
+	nodesByAV := make(map[string]*TreeNode)
+	var walk func([]*TreeNode)
+	walk = func(list []*TreeNode) {
+		for _, n := range list {
+			if n.TmuxSessionID != "" {
+				nodesByTmux[n.TmuxSessionID] = n
+			}
+			if n.AVSessionID != "" {
+				nodesByAV[n.AVSessionID] = n
+			}
+			walk(n.Children)
+		}
+	}
+	walk(res.Tree.Roots)
+
+	wantByTmux := map[string]string{
+		"$1":  "agentmux-99",
+		"$2":  "cli-renamed",
+		"$3":  "AGY Live Title",
+		"$4":  "AV Display Title",
+		"$5":  "AV First Message Title",
+		"$6":  "agentmux-6",
+		"$7":  "Legacy Auto Uses AGY Title",
+		"$8":  "fix-auth-flow",
+		"$9":  "Numeric Tmux Uses AGY Title",
+		"$10": "sprint-2",
+		"$12": "Active Child Under Manual Ancestor",
+	}
+	for sid, want := range wantByTmux {
+		n, ok := nodesByTmux[sid]
+		if !ok {
+			t.Fatalf("missing node for tmux %s", sid)
+		}
+		if n.Title != want {
+			t.Errorf("tmux %s Title = %q, want %q", sid, n.Title, want)
+		}
+	}
+
+	// Collapsed manual ancestor keeps manual title in both Collapsed and Ghost root.
+	if len(res.Tree.Collapsed) != 1 || res.Tree.Collapsed[0].Title != "epic-root" {
+		t.Fatalf("collapsed manual node = %+v, want Title=epic-root", res.Tree.Collapsed)
+	}
+	if ghostAnc := nodesByAV["antigravity-cli:cid-collapsed-manual"]; ghostAnc == nil || ghostAnc.Title != "epic-root" {
+		t.Fatalf("collapsed ghost ancestor = %+v, want Title=epic-root", ghostAnc)
+	}
+
+	// Verify LiveSessions (used by state machine & notifications) also respect manual title priority.
+	liveByTmux := make(map[string]state.LiveSessionInfo, len(res.LiveSessions))
+	for _, ls := range res.LiveSessions {
+		liveByTmux[ls.TmuxSessionID] = ls
+	}
+	if got := liveByTmux["$1"].Title; got != "agentmux-99" {
+		t.Errorf("LiveSession $1 Title = %q, want agentmux-99", got)
+	}
+	if got := liveByTmux["$3"].Title; got != "AGY Live Title" {
+		t.Errorf("LiveSession $3 Title = %q, want AGY Live Title", got)
+	}
+	if got := liveByTmux["$8"].Title; got != "fix-auth-flow" {
+		t.Errorf("LiveSession $8 Title = %q, want fix-auth-flow", got)
+	}
+}
