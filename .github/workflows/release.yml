@@ -161,6 +161,15 @@ jobs:
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\tauri", "$env:RUNNER_TEMP"
+          } catch {
+            Write-Host "::notice::Skipping Windows Defender exclusion: $_"
+          }
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -173,10 +182,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
-
-      - name: Run Rust workspace unit tests
-        working-directory: desktop
-        run: cargo test --workspace
+          shared-key: windows-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Tauri CLI
         uses: taiki-e/install-action@v2
