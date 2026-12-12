@@ -1264,3 +1264,216 @@ describe('jumpToNextUrgent cross-workspace cycling and manual clearPendingNode',
     expect(store.toastMessage).toContain('已清除');
   });
 });
+
+describe('server self-update restart polling and modal close lifecycle', () => {
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps restart health polling alive across SSE reconnects and reloads once new version is up', async () => {
+    vi.useFakeTimers();
+
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+      listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+
+      constructor(public url: string) {
+        FakeEventSource.instances.push(this);
+      }
+
+      addEventListener(type: string, cb: (ev: MessageEvent) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+
+      emit(type: string, data: unknown): void {
+        const list = this.listeners.get(type) ?? [];
+        for (const cb of list) {
+          cb({ data: JSON.stringify(data) } as MessageEvent);
+        }
+      }
+
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    const reloadMock = vi.fn();
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('window', {
+      location: {
+        href: 'https://av.whrpc/term/',
+        reload: reloadMock,
+      },
+    });
+
+    let healthCalls = 0;
+    const fetchMock = vi.fn().mockImplementation(async (input: string) => {
+      if (String(input).includes('/api/health')) {
+        healthCalls += 1;
+        // First two health polls fail while systemd RestartSec=3 restarts the server
+        if (healthCalls <= 2) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(JSON.stringify({ status: 'ok', version: 'v0.2.7' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    store.connectSSE();
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    // Server broadcasts restarting right before shutting down
+    FakeEventSource.instances[0].emit('update_status', {
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'restarting',
+      can_self_update: true,
+    } satisfies UpdateStatus);
+
+    expect(store.updateModalOpen).toBe(true);
+    expect(store.restartingAfterUpdate).toBe(true);
+    // While actively restarting, closeUpdateModal guards against accidental dismissal
+    store.closeUpdateModal();
+    expect(store.updateModalOpen).toBe(true);
+
+    // 350ms later, server shuts down -> SSE drops and schedules reconnect in 3000ms
+    await vi.advanceTimersByTimeAsync(350);
+    FakeEventSource.instances[0].onerror?.();
+
+    // Advance past 3000ms SSE reconnect (at t=3350ms); connectSSE() runs but must NOT kill restart polling
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(healthCalls).toBe(2);
+    expect(reloadMock).not.toHaveBeenCalled();
+
+    // At t=3600ms, the 3rd health poll succeeds with v0.2.7 -> unlocks state and reloads
+    await vi.advanceTimersByTimeAsync(500);
+    expect(healthCalls).toBe(3);
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(false);
+
+    // Even if a WebView didn't unload immediately, clicking 关闭 must close the modal
+    store.closeUpdateModal();
+    expect(store.updateModalOpen).toBe(false);
+    store.disconnectSSE();
+  });
+
+  it('clears restartingAfterUpdate on post-restart up_to_date or error events and ignores stale installing polls', () => {
+    vi.useFakeTimers();
+
+    const reloadMock = vi.fn();
+    vi.stubGlobal('window', {
+      location: {
+        href: 'https://av.whrpc/term/',
+        reload: reloadMock,
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new Error('offline')),
+    );
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'restarting',
+      can_self_update: true,
+    });
+    expect(store.restartingAfterUpdate).toBe(true);
+    expect(store.updateModalOpen).toBe(true);
+
+    // Stale in-flight installing response from the old binary must not overwrite restarting state
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'installing',
+      can_self_update: true,
+    });
+    expect(store.updateStatus?.state).toBe('restarting');
+    expect(store.restartingAfterUpdate).toBe(true);
+
+    // Post-restart up_to_date status from the upgraded server clears restart state and lets user close
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.7',
+      latest_version: 'v0.2.7',
+      update_available: false,
+      state: 'up_to_date',
+      can_self_update: true,
+    });
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(false);
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+
+    store.closeUpdateModal();
+    expect(store.updateModalOpen).toBe(false);
+
+    // Error during/after restart also clears restartingAfterUpdate so modal can be closed
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'restarting',
+      can_self_update: true,
+    });
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'error',
+      last_error: 'checksum mismatch',
+      can_self_update: true,
+    });
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(false);
+    expect(store.updateActionError).toBe('checksum mismatch');
+    store.closeUpdateModal();
+    expect(store.updateModalOpen).toBe(false);
+    store.disconnectSSE();
+  });
+
+  it('unlocks update modal with an error message if server restart health polling times out', async () => {
+    vi.useFakeTimers();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new Error('offline')),
+    );
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent({
+      current_version: 'v0.2.6',
+      latest_version: 'v0.2.7',
+      update_available: true,
+      state: 'restarting',
+      can_self_update: true,
+    });
+    expect(store.restartingAfterUpdate).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(false);
+    expect(store.updateActionError).toContain('超时');
+
+    store.closeUpdateModal();
+    expect(store.updateModalOpen).toBe(false);
+    store.disconnectSSE();
+  });
+});
