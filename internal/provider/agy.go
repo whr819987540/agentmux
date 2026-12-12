@@ -565,6 +565,8 @@ func (p *AGYProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		TerminationReason     string   `json:"terminationReason"`
 		Error                 any      `json:"error"`
 		LastUserInput         string   `json:"lastUserInput"`
+		FullyIdle             *bool    `json:"fullyIdle"`
+		FullyIdleSnake        *bool    `json:"fully_idle"`
 		ToolCall              *struct {
 			Name string         `json:"name"`
 			Args map[string]any `json:"args"`
@@ -628,6 +630,9 @@ func (p *AGYProvider) ParseHook(payload []byte) (*HookSignal, error) {
 			sig.ErrorText = errStr
 			sig.WaitingHint = true
 			sig.Detail = errStr
+		}
+		if (raw.FullyIdle != nil && !*raw.FullyIdle) || (raw.FullyIdleSnake != nil && !*raw.FullyIdleSnake) {
+			sig.NotFullyIdle = true
 		}
 	}
 

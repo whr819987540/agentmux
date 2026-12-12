@@ -260,6 +260,69 @@ func TestAGYParseHook(t *testing.T) {
 	if !sigErr.WaitingHint || sigErr.ErrorText != "rate limit exceeded" {
 		t.Fatalf("unexpected error Stop signal: %+v", sigErr)
 	}
+
+	// Stop with fullyIdle: false (background tasks/subagents still running)
+	sigBg, err := p.ParseHook([]byte(`{
+		"hookEventName": "Stop",
+		"conversationId": "abc-123",
+		"fullyIdle": false
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sigBg.EventName != "stop" || !sigBg.NotFullyIdle || sigBg.WaitingHint || sigBg.Canceled {
+		t.Fatalf("unexpected non-fully-idle Stop signal: %+v", sigBg)
+	}
+
+	// Stop with fullyIdle: true
+	sigIdle, err := p.ParseHook([]byte(`{
+		"hookEventName": "Stop",
+		"conversationId": "abc-123",
+		"fullyIdle": true
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sigIdle.EventName != "stop" || sigIdle.NotFullyIdle {
+		t.Fatalf("unexpected fully-idle Stop signal: %+v", sigIdle)
+	}
+
+	// Claude ParseHook: background_tasks on Stop, StopFailure, and Notification filtering
+	cp := NewClaudeProvider(t.TempDir())
+	cStopBg, err := cp.ParseHook([]byte(`{
+		"hook_event_name": "Stop",
+		"session_id": "cc-1",
+		"background_tasks": [{"id": "task-1"}]
+	}`))
+	if err != nil || cStopBg.EventName != "stop" || !cStopBg.NotFullyIdle {
+		t.Fatalf("unexpected claude background Stop signal: %+v err=%v", cStopBg, err)
+	}
+	cStopFail, err := cp.ParseHook([]byte(`{
+		"hook_event_name": "StopFailure",
+		"session_id": "cc-1",
+		"error_details": "API 500"
+	}`))
+	if err != nil || cStopFail.EventName != "stop" || !cStopFail.WaitingHint || cStopFail.ErrorText != "API 500" {
+		t.Fatalf("unexpected claude StopFailure signal: %+v err=%v", cStopFail, err)
+	}
+	cNotifIgnored, err := cp.ParseHook([]byte(`{
+		"hook_event_name": "Notification",
+		"session_id": "cc-1",
+		"notification_type": "auth_success",
+		"message": "Logged in"
+	}`))
+	if err != nil || cNotifIgnored.EventName != "" || cNotifIgnored.WaitingHint {
+		t.Fatalf("expected informational Notification to be ignored, got %+v err=%v", cNotifIgnored, err)
+	}
+	cNotifPerm, err := cp.ParseHook([]byte(`{
+		"hook_event_name": "Notification",
+		"session_id": "cc-1",
+		"notification_type": "permission_prompt",
+		"message": "Allow bash?"
+	}`))
+	if err != nil || cNotifPerm.EventName != "pre_tool" || !cNotifPerm.WaitingHint || cNotifPerm.Detail != "Allow bash?" {
+		t.Fatalf("unexpected claude permission Notification: %+v err=%v", cNotifPerm, err)
+	}
 }
 
 func TestRegistryFallbackAndClaude(t *testing.T) {

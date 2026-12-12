@@ -101,7 +101,7 @@ impl NotificationRouter {
         window_focused_and_active: bool,
         active_session: Option<&ActiveSession>,
     ) -> Option<NotificationAction> {
-        if !event.should_notify {
+        if !event.should_notify || event.tmux_session_id.trim().is_empty() {
             return None;
         }
 
@@ -329,6 +329,10 @@ mod tests {
         let mut suppressed = sample_event("waiting_input", "2026-12-11T10:03:00Z");
         suppressed.should_notify = false;
         assert!(router.evaluate(&suppressed, &cfg, false, None).is_none());
+
+        let mut non_tmux = sample_event("done", "2026-12-11T10:04:00Z");
+        non_tmux.tmux_session_id.clear();
+        assert!(router.evaluate(&non_tmux, &cfg, false, None).is_none());
     }
 
     #[test]

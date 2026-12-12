@@ -15,6 +15,7 @@ import {
   chooseDefaultProfile,
   clampFontSize,
   clearDoneOnNodeInTree,
+  clearPendingOnNodeInTree,
   collectTreeRemovalPayload,
   countWorkspaceUnread,
   filterRootsByWorkspace,
@@ -22,6 +23,7 @@ import {
   findNavHistoryTarget,
   formatByteSize,
   interpolateContextPrompt,
+  isNodePending,
   pickNextUrgentNode,
   pushTerminalHistory,
   resolveSelectedNode,
@@ -133,7 +135,7 @@ describe('tree filtering, projection, priority jump, and derive payload', () => 
     expect(cleared.unread_count).toBe(1);
   });
 
-  it('prioritizes waiting_input over done in jumpToNext and cycles', () => {
+  it('prioritizes waiting_input over done in jumpToNext and cycles through all pending nodes', () => {
     const doneNode = makeNode({
       node_key: 'n-done',
       tmux_session_id: '$1',
@@ -151,10 +153,71 @@ describe('tree filtering, projection, priority jump, and derive payload', () => 
       state: 'waiting_input',
     });
 
+    expect(pickNextUrgentNode([doneNode, wait1, wait2], '', '')?.node_key).toBe('n-wait-1');
     expect(pickNextUrgentNode([doneNode, wait1, wait2], 'n-done', '$1')?.node_key).toBe('n-wait-1');
     expect(pickNextUrgentNode([doneNode, wait1, wait2], 'n-wait-1', '$2')?.node_key).toBe('n-wait-2');
-    expect(pickNextUrgentNode([doneNode, wait1, wait2], 'n-wait-2', '$3')?.node_key).toBe('n-wait-1');
+    expect(pickNextUrgentNode([doneNode, wait1, wait2], 'n-wait-2', '$3')?.node_key).toBe('n-done');
+    expect(pickNextUrgentNode([doneNode, wait1], 'n-wait-1', '$2')?.node_key).toBe('n-done');
     expect(pickNextUrgentNode([doneNode], '', '')?.node_key).toBe('n-done');
+  });
+
+  it('clears waiting_input and done via clearPendingOnNodeInTree and ignores ghost nodes in applyStateChangedToTree', () => {
+    const waitNode = makeNode({
+      node_key: 'av:antigravity-cli:c1',
+      av_session_id: 'antigravity-cli:c1',
+      tmux_session_id: '$10',
+      state: 'waiting_input',
+      state_detail: 'Proceed?',
+    });
+    const ghostAncestor = makeNode({
+      node_key: 'av:antigravity-cli:c1',
+      av_session_id: 'antigravity-cli:c1',
+      kind: 'ghost',
+      state: 'ghost',
+      tmux_session_id: undefined,
+      children: [
+        makeNode({
+          node_key: 'tmux:$11:100',
+          tmux_session_id: '$11',
+          state: 'idle',
+        }),
+      ],
+    });
+    expect(isNodePending(waitNode)).toBe(true);
+    expect(isNodePending(ghostAncestor)).toBe(false);
+
+    const tree: TreeResponse = {
+      roots: [waitNode],
+      collapsed: [],
+      unread_count: 1,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    const cleared = clearPendingOnNodeInTree(tree, waitNode.node_key, '$10');
+    expect(cleared.roots[0].state).toBe('idle');
+    expect(cleared.roots[0].state_detail).toBe('');
+    expect(cleared.roots[0].unread_done).toBe(false);
+    expect(cleared.unread_count).toBe(0);
+
+    const ghostTree: TreeResponse = {
+      roots: [ghostAncestor],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    const patched = applyStateChangedToTree(ghostTree, {
+      node_key: 'av:antigravity-cli:c1',
+      av_session_id: 'antigravity-cli:c1',
+      state: 'waiting_input',
+      detail: 'should not hit ghost',
+      unread_done: false,
+      unread_count: 0,
+      should_notify: false,
+      timestamp: '2026-12-12T17:00:00Z',
+    });
+    expect(patched.matched).toBe(false);
+    expect(patched.tree.roots[0].state).toBe('ghost');
   });
 
   it('keeps PTY selection stable when node_key upgrades from tmux:... to av:...', () => {
@@ -1102,5 +1165,102 @@ describe('sidebar project tag toggle preference and Ctrl+P shortcut', () => {
     expect(rehydrated.preferences.show_project_tags).toBe(true);
     expect(storageMap.get('agentmux_show_project_tags')).toBe('1');
     expect(rehydrated.toastMessage).toContain('已显示终端末尾项目名');
+  });
+});
+
+describe('jumpToNextUrgent cross-workspace cycling and manual clearPendingNode', () => {
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('escapes active workspace to jump to global pending sessions and clears waiting_input manually', async () => {
+    const store = new AppStore();
+    const inWsWait = makeNode({
+      node_key: 'av:antigravity-cli:ws-wait',
+      av_session_id: 'antigravity-cli:ws-wait',
+      tmux_session_id: '$151',
+      project: 'agentmux',
+      title: 'ws-wait-session',
+      state: 'waiting_input',
+      state_detail: 'Confirm?',
+    });
+    const outsideDone = makeNode({
+      node_key: 'av:antigravity-cli:outside-done',
+      av_session_id: 'antigravity-cli:outside-done',
+      tmux_session_id: '$160',
+      project: 'chat',
+      title: 'outside-chat',
+      state: 'done',
+      unread_done: true,
+    });
+    store.workspaces = [
+      {
+        id: 'ws_1',
+        name: 'agentmux',
+        color: '#6e8efb',
+        description: '',
+        sort_order: 0,
+        created_at: '',
+        updated_at: '',
+        members: [
+          {
+            member_key: 'av:antigravity-cli:ws-wait',
+            av_session_id: 'antigravity-cli:ws-wait',
+            tmux_session_id: '$151',
+          },
+        ],
+      },
+    ];
+    store.activeWorkspaceId = 'ws_1';
+    store.tree = {
+      roots: [inWsWait, outsideDone],
+      collapsed: [],
+      unread_count: 2,
+      projects: ['agentmux', 'chat'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi
+      .fn()
+      // 1st jump -> select inWsWait -> POST /api/focus
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 2, state: 'waiting_input' }), { status: 200 }),
+      )
+      // 2nd jump -> escapes ws_1 to outsideDone -> POST /api/focus (clears done)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 1, state: 'idle' }), { status: 200 }),
+      )
+      // manual clearPendingNode on inWsWait -> POST /api/sessions/$151/clear-pending
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ok: true, cleared: true, state: 'idle', unread_count: 0 }),
+          { status: 200 },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1st click jumps to waiting_input inside active workspace
+    await store.jumpToNextUrgent();
+    expect(store.selectedTmuxSessionID).toBe('$151');
+    expect(store.activeWorkspaceId).toBe('ws_1');
+
+    // 2nd click sees $151 is the only pending node in ws_1 and already selected -> escapes to $160
+    await store.jumpToNextUrgent();
+    expect(store.selectedTmuxSessionID).toBe('$160');
+    expect(store.activeWorkspaceId).toBe('');
+    expect(store.tree.unread_count).toBe(1);
+
+    // Manual clearPendingNode clears waiting_input on $151 to idle
+    const ok = await store.clearPendingNode(inWsWait);
+    expect(ok).toBe(true);
+    expect(store.tree.roots[0].state).toBe('idle');
+    expect(store.tree.roots[0].state_detail).toBe('');
+    expect(store.tree.unread_count).toBe(0);
+    expect(store.toastMessage).toContain('已清除');
   });
 });

@@ -457,6 +457,7 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store != nil {
 		_ = s.deps.Store.UnhideSession(ctx, tmuxID)
 		_ = s.deps.Store.DeletePendingContinuationByTmux(ctx, tmuxID)
+		_ = s.deps.Store.DeleteRuntimeStateByTmux(ctx, tmuxID)
 	}
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.BroadcastTreeUpdated("session_killed")

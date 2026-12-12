@@ -2,11 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/whr-pc/agentmux/internal/tmux"
 	"github.com/whr-pc/agentmux/internal/tree"
 )
 
@@ -72,6 +74,34 @@ func (s *Server) handleJumpNext(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, target)
+}
+
+func (s *Server) handleClearPendingSession(w http.ResponseWriter, r *http.Request) {
+	if s.deps.StateMachine == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "state machine unavailable")
+		return
+	}
+	tmuxID := strings.TrimSpace(r.PathValue("tmuxID"))
+	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		NodeKey string `json:"node_key"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req, 64<<10); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+	unread, curState, cleared := s.deps.StateMachine.ClearPending(r.Context(), req.NodeKey, tmuxID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"cleared":      cleared,
+		"state":        curState,
+		"unread_count": unread,
+	})
 }
 
 func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {

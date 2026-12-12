@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
-  import { appStore } from '../stores/app.svelte';
+  import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
 
   let {
@@ -40,6 +40,7 @@
   const guideX = $derived(CHEVRON_CENTER_OFFSET_PX + depth * INDENT_STEP_PX);
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
+  const isPending = $derived(isNodePending(node));
   const titleText = $derived(node.title || node.tmux_session_name || node.node_key);
   const titleTooltip = $derived(
     node.cwd
@@ -193,6 +194,20 @@
     {/if}
 
     <div class="row-actions">
+      {#if isPending && node.tmux_session_id}
+        <button
+          type="button"
+          class="quick-btn clear-pending-quick"
+          title="手动清除待处理"
+          aria-label="手动清除待处理"
+          onclick={(e) => {
+            e.stopPropagation();
+            void appStore.clearPendingNode(node);
+          }}
+        >
+          <Icon name="check" size={13} strokeWidth={2.2} />
+        </button>
+      {/if}
       <button
         type="button"
         class="quick-btn"
@@ -218,6 +233,18 @@
     {#if menuOpen}
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div class="node-menu" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+        {#if isPending && node.tmux_session_id}
+          <button
+            type="button"
+            class="menu-item clear-pending-item"
+            onclick={() => runAction(() => void appStore.clearPendingNode(node))}
+          >
+            <Icon name="check" size={13} strokeWidth={2.2} />
+            <span>清除待处理</span>
+          </button>
+          <div class="menu-sep"></div>
+        {/if}
+
         <button
           type="button"
           class="menu-item"
@@ -662,6 +689,15 @@
     color: var(--ink-primary);
   }
 
+  .quick-btn.clear-pending-quick {
+    color: var(--signal-waiting);
+  }
+
+  .quick-btn.clear-pending-quick:hover {
+    background: var(--signal-waiting-bg);
+    color: var(--signal-waiting);
+  }
+
   .node-menu {
     position: absolute;
     right: 6px;
@@ -704,6 +740,15 @@
 
   .menu-item.danger {
     color: var(--signal-danger);
+  }
+
+  .menu-item.clear-pending-item {
+    color: var(--signal-waiting);
+    font-weight: 500;
+  }
+
+  .menu-item.clear-pending-item:hover {
+    background: var(--signal-waiting-bg);
   }
 
   .ws-toggle-item {

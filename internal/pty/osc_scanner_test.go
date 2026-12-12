@@ -222,9 +222,21 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 		t.Fatalf("unexpected pong payload: %s", string(data))
 	}
 
-	// Send binary keystroke with newline
+	// Send binary keystroke with newline and wait until the server WS->PTY pump processes it
+	// before injecting OSC 9, so HandlePTYInput("ls\r") cannot race after waiting_input.
 	if err := client.Write(ctx, websocket.MessageBinary, []byte("ls\r")); err != nil {
 		t.Fatalf("write binary: %v", err)
+	}
+	inputDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(inputDeadline) {
+		fake.mu.Lock()
+		wLen := len(fake.written)
+		rLen := len(fake.resizes)
+		fake.mu.Unlock()
+		if wLen >= 3 && rLen >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Emit PTY output with OSC 9

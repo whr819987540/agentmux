@@ -113,14 +113,20 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		return nil, errors.New("empty claude hook payload")
 	}
 	var raw struct {
-		HookEventName string         `json:"hook_event_name"`
-		EventCamel    string         `json:"hookEventName"`
-		SessionID     string         `json:"session_id"`
-		CWD           string         `json:"cwd"`
-		ToolName      string         `json:"tool_name"`
-		ToolInput     map[string]any `json:"tool_input"`
-		Message       string         `json:"message"`
-		StopReason    string         `json:"stop_reason"`
+		HookEventName        string         `json:"hook_event_name"`
+		EventCamel           string         `json:"hookEventName"`
+		SessionID            string         `json:"session_id"`
+		CWD                  string         `json:"cwd"`
+		ToolName             string         `json:"tool_name"`
+		ToolInput            map[string]any `json:"tool_input"`
+		Message              string         `json:"message"`
+		NotificationType     string         `json:"notification_type"`
+		StopReason           string         `json:"stop_reason"`
+		Error                any            `json:"error"`
+		ErrorDetails         string         `json:"error_details"`
+		LastAssistantMessage string         `json:"last_assistant_message"`
+		BackgroundTasks      []any          `json:"background_tasks"`
+		SessionCrons         []any          `json:"session_crons"`
 	}
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return nil, fmt.Errorf("parse claude hook payload: %w", err)
@@ -150,11 +156,27 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 	case "PostToolUse":
 		sig.EventName = "post_tool"
 	case "Notification":
-		sig.EventName = "pre_tool"
-		sig.WaitingHint = true
-		sig.Detail = raw.Message
+		ntype := strings.TrimSpace(raw.NotificationType)
+		switch ntype {
+		case "", "permission_prompt", "elicitation_dialog", "idle_prompt":
+			sig.EventName = "pre_tool"
+			sig.WaitingHint = true
+			sig.Detail = raw.Message
+		default:
+			// Ignore non-actionable informational notifications (e.g. auth_success, quota_*)
+			sig.EventName = ""
+		}
 	case "Stop":
 		sig.EventName = "stop"
+		if len(raw.BackgroundTasks) > 0 || len(raw.SessionCrons) > 0 {
+			sig.NotFullyIdle = true
+		}
+	case "StopFailure":
+		sig.EventName = "stop"
+		sig.WaitingHint = true
+		errText := firstNonEmpty(extractErrorText(raw.Error), raw.ErrorDetails, raw.LastAssistantMessage, "Stopped with error")
+		sig.ErrorText = errText
+		sig.Detail = errText
 	default:
 		return nil, fmt.Errorf("unknown claude hook event %q", ev)
 	}

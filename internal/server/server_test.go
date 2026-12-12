@@ -476,6 +476,17 @@ func TestHooksToSSEStream(t *testing.T) {
 		t.Fatalf("first SSE event = (%q, %s), want snapshot", ev1, data1)
 	}
 
+	// Register live tmux session for cid-sse-1 so canonical live notifications fire
+	env.sm.SyncLiveSessions([]state.LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:cid-sse-1",
+			TmuxSessionID: "$42",
+			TmuxCreatedAt: 1700000042,
+			AVSessionID:   "antigravity-cli:cid-sse-1",
+			AgentType:     "agy",
+		},
+	})
+
 	// Send hook via localhost directly on handler (or httpSrv which is 127.0.0.1)
 	hookReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/agy", strings.NewReader(`{
 		"hookEventName": "PreToolUse",
@@ -501,6 +512,28 @@ func TestHooksToSSEStream(t *testing.T) {
 	}
 	if payload.State != state.StateWaitingInput || payload.Detail != "Deploy now?" || !payload.ShouldNotify {
 		t.Fatalf("unexpected state_changed payload: %+v", payload)
+	}
+
+	// Non-tmux external hook must NOT set should_notify=true
+	extReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/agy", strings.NewReader(`{
+		"hookEventName": "Stop",
+		"conversationId": "cid-external-subagent"
+	}`))
+	extResp, err := httpSrv.Client().Do(extReq)
+	if err != nil {
+		t.Fatalf("post external hook: %v", err)
+	}
+	_ = extResp.Body.Close()
+	ev3, data3 := readEvent()
+	if ev3 != "state_changed" {
+		t.Fatalf("third SSE event = %q, want state_changed (%s)", ev3, data3)
+	}
+	var extPayload state.StateChangedPayload
+	if err := json.Unmarshal([]byte(data3), &extPayload); err != nil {
+		t.Fatalf("unmarshal external state_changed: %v", err)
+	}
+	if extPayload.ShouldNotify {
+		t.Fatalf("external non-tmux hook should not set should_notify=true: %+v", extPayload)
 	}
 }
 
@@ -786,6 +819,37 @@ func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
 	})
 	if st := env.sm.GetNodeState("av:antigravity-cli:c1", "$10", "antigravity-cli:c1", "agy"); st.State != state.StateDone {
 		t.Fatalf("expected done after DELETE /api/focus, got %+v", st)
+	}
+
+	// Transition to waiting_input and verify manual POST /api/sessions/$10/clear-pending clears it to idle
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_tool",
+		ToolName:    "ask_question",
+		WaitingHint: true,
+		Detail:      "Confirm?",
+	})
+	recClearPending := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$10/clear-pending", env.token, map[string]any{
+		"node_key": "av:antigravity-cli:c1",
+	})
+	if recClearPending.Code != http.StatusOK {
+		t.Fatalf("clear-pending = %d %s", recClearPending.Code, recClearPending.Body.String())
+	}
+	var clearResp struct {
+		OK          bool   `json:"ok"`
+		Cleared     bool   `json:"cleared"`
+		State       string `json:"state"`
+		UnreadCount int    `json:"unread_count"`
+	}
+	if err := json.Unmarshal(recClearPending.Body.Bytes(), &clearResp); err != nil {
+		t.Fatalf("decode clear-pending resp: %v", err)
+	}
+	if !clearResp.OK || !clearResp.Cleared || clearResp.State != state.StateIdle || clearResp.UnreadCount != 0 {
+		t.Fatalf("unexpected clear-pending response: %+v", clearResp)
+	}
+	if st := env.sm.GetNodeState("av:antigravity-cli:c1", "$10", "antigravity-cli:c1", "agy"); st.State != state.StateIdle {
+		t.Fatalf("expected idle after clear-pending, got %+v", st)
 	}
 
 	// Multipart image upload (PNG magic bytes)

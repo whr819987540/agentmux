@@ -1001,7 +1001,7 @@ func wouldCreateCycle(childKey, parentKey string, parentEdge map[string]string) 
 func countUnreadRecursive(nodes []*TreeNode) int {
 	total := 0
 	for _, n := range nodes {
-		if n.Kind == "live" && !n.Collapsed && (n.State == state.StateWaitingInput || n.UnreadDone) {
+		if n.Kind == "live" && !n.Collapsed && (n.State == state.StateWaitingInput || n.State == state.StateDone || n.UnreadDone) {
 			total++
 		}
 		total += countUnreadRecursive(n.Children)

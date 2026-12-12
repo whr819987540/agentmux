@@ -221,6 +221,13 @@ export interface FocusResponse {
   state: NodeState | string;
 }
 
+export interface ClearPendingResponse {
+  ok: boolean;
+  cleared: boolean;
+  state: NodeState | string;
+  unread_count: number;
+}
+
 export interface JumpNextResponse {
   node_key?: string;
   tmux_session_id?: string;
