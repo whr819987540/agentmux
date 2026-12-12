@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0; optional when run directly on a tag)"
+        description: "Release tag (e.g. v0.1.3; optional when run directly on a tag)"
         required: false
         type: string
 
@@ -28,11 +28,21 @@ jobs:
       tauri_version: ${{ steps.meta.outputs.tauri_version }}
       msi_version: ${{ steps.meta.outputs.msi_version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      highest_tag: ${{ steps.meta.outputs.highest_tag }}
+      highest_stable_tag: ${{ steps.meta.outputs.highest_stable_tag }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
     steps:
-      - name: Resolve tag and version
+      - name: Checkout release helper
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Resolve tag and check latest SemVer
         id: meta
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
@@ -47,49 +57,38 @@ jobs:
           elif [[ "${REF_TYPE}" == "tag" ]]; then
             TAG="${REF_NAME}"
           else
-            echo "::error::Please trigger this workflow by pushing a v* tag or supplying the 'tag' input (e.g. v0.1.0)."
+            echo "::error::Please trigger this workflow by pushing a v* tag or supplying the 'tag' input (e.g. v0.1.3)."
             exit 1
           fi
 
-          VERSION="${TAG#v}"
+          git ls-remote --tags --refs origin 'refs/tags/v*' > /tmp/remote_tags.txt
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" > /tmp/releases.json 2>/dev/null || echo '[]' > /tmp/releases.json
 
-          if [[ "${VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            TAURI_VERSION="${VERSION}"
-            MSI_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
-            PRERELEASE_PART="${BASH_REMATCH[4]:-}"
-          elif [[ "${VERSION}" =~ ^([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            TAURI_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0${BASH_REMATCH[3]:-}${BASH_REMATCH[4]:-}"
-            MSI_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0"
-            PRERELEASE_PART="${BASH_REMATCH[3]:-}"
-          else
-            echo "::error::Tag '${TAG}' is not a valid SemVer tag (expected e.g. v0.1.0 or v0.1.0-rc.1)."
-            exit 1
+          python3 scripts/release_version.py check-tag \
+            --tag "${TAG}" \
+            --tags-file /tmp/remote_tags.txt \
+            --releases-json /tmp/releases.json \
+            --github-output "${GITHUB_OUTPUT}" | tee /tmp/meta_check.txt
+
+          SHOULD_BUILD="$(awk -F= '$1=="should_build"{print $2}' /tmp/meta_check.txt)"
+          HIGHEST_TAG="$(awk -F= '$1=="highest_tag"{print $2}' /tmp/meta_check.txt)"
+          REASON="$(awk -F= '$1=="reason"{sub(/^reason=/,""); print}' /tmp/meta_check.txt)"
+
+          if [[ "${SHOULD_BUILD}" != "true" ]]; then
+            echo "::notice::${REASON}"
+            {
+              echo "### Release Skipped"
+              echo ""
+              echo "- Target tag: \`${TAG}\`"
+              echo "- Highest existing SemVer tag: \`${HIGHEST_TAG}\`"
+              echo "- Reason: ${REASON}"
+            } >> "${GITHUB_STEP_SUMMARY}"
           fi
-
-          if [[ -n "${PRERELEASE_PART}" ]]; then
-            IS_PRERELEASE="true"
-          else
-            IS_PRERELEASE="false"
-          fi
-
-          {
-            echo "tag=${TAG}"
-            echo "version=${VERSION}"
-            echo "tauri_version=${TAURI_VERSION}"
-            echo "msi_version=${MSI_VERSION}"
-            echo "is_prerelease=${IS_PRERELEASE}"
-          } >> "${GITHUB_OUTPUT}"
-
-          echo "Resolved release metadata:"
-          echo "  tag=${TAG}"
-          echo "  version=${VERSION}"
-          echo "  tauri_version=${TAURI_VERSION}"
-          echo "  msi_version=${MSI_VERSION}"
-          echo "  is_prerelease=${IS_PRERELEASE}"
 
   build-linux:
     name: Build Linux Server (amd64 & arm64)
     needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -159,6 +158,7 @@ jobs:
   build-windows:
     name: Build Windows Tauri Client (Portable, NSIS, MSI)
     needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -248,10 +248,33 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [prepare, build-linux, build-windows]
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout release helper
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Re-evaluate SemVer Latest before publish
+        id: publish_guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git ls-remote --tags --refs origin 'refs/tags/v*' > /tmp/remote_tags_publish.txt
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" > /tmp/releases_publish.json 2>/dev/null || echo '[]' > /tmp/releases_publish.json
+
+          python3 scripts/release_version.py check-tag \
+            --tag "${TAG}" \
+            --tags-file /tmp/remote_tags_publish.txt \
+            --releases-json /tmp/releases_publish.json \
+            --github-output "${GITHUB_OUTPUT}"
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -319,7 +342,33 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: ${{ needs.prepare.outputs.is_prerelease }}
-          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          make_latest: ${{ steps.publish_guard.outputs.make_latest }}
           fail_on_unmatched_files: true
           overwrite_files: true
           files: release-assets/*
+
+      - name: Enforce GitHub Latest points to highest SemVer stable release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" > /tmp/releases_after.json
+          python3 scripts/release_version.py resolve-latest-release \
+            --releases-json /tmp/releases_after.json \
+            --github-output /tmp/resolved_latest.txt
+
+          HIGHEST_ID="$(awk -F= '$1=="highest_release_id"{print $2}' /tmp/resolved_latest.txt)"
+          HIGHEST_TAG="$(awk -F= '$1=="highest_release_tag"{print $2}' /tmp/resolved_latest.txt)"
+          if [[ -z "${HIGHEST_ID}" ]]; then
+            echo "No published stable SemVer releases found; skipping Latest sync."
+            exit 0
+          fi
+
+          CURRENT_LATEST_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.id' 2>/dev/null || true)"
+          if [[ "${CURRENT_LATEST_ID}" != "${HIGHEST_ID}" ]]; then
+            echo "Syncing GitHub Latest release to highest SemVer tag ${HIGHEST_TAG} (id=${HIGHEST_ID}, was id=${CURRENT_LATEST_ID:-none})..."
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${HIGHEST_ID}" -f make_latest=true >/dev/null
+          else
+            echo "Verified GitHub Latest release already points to highest SemVer tag ${HIGHEST_TAG} (id=${HIGHEST_ID})."
+          fi

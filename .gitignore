@@ -14,6 +14,8 @@ desktop/src-tauri/target/
 .DS_Store
 *.swp
 tmp/
+__pycache__/
+*.pyc
 
 # Local git worktrees
 .worktrees/
