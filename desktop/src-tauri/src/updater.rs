@@ -139,13 +139,12 @@ pub fn spawn_auto_update_checker(app: AppHandle) {
         tokio::time::sleep(Duration::from_secs(INITIAL_AUTO_CHECK_DELAY_SECS)).await;
 
         loop {
-            let (auto_enabled, skipped) = {
-                let state = app.state::<AppState>();
-                match state.config.read() {
-                    Ok(cfg) => (cfg.auto_check_updates, cfg.skipped_update_version.clone()),
-                    Err(_) => (true, None),
-                }
-            };
+            let (auto_enabled, skipped) = app
+                .state::<AppState>()
+                .config
+                .read()
+                .map(|cfg| (cfg.auto_check_updates, cfg.skipped_update_version.clone()))
+                .unwrap_or((true, None));
 
             if auto_enabled {
                 if let Ok(snapshot) = check_for_updates_impl(&app, false).await {
