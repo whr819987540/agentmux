@@ -63,6 +63,18 @@ export const MIN_FONT_SIZE = 10;
 export const MAX_FONT_SIZE = 24;
 export const DEFAULT_FONT_SIZE = 14;
 const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
+const FOCUS_HEARTBEAT_INTERVAL_MS = 30_000;
+
+type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+function getTauriInvoke(): TauriInvokeFn | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
+    __TAURI_INTERNALS__?: { invoke?: TauriInvokeFn };
+  };
+  return win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke ?? null;
+}
 
 export function clampFontSize(size: number): number {
   if (!Number.isFinite(size)) return DEFAULT_FONT_SIZE;
@@ -638,6 +650,9 @@ export class AppStore {
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
   private fontSizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private windowFocusedOverride: boolean | null = null;
+  private focusLifecycleActive = false;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
   private activeTreeRefreshes = 0;
@@ -738,8 +753,12 @@ export class AppStore {
   }
 
   async bootstrap(): Promise<void> {
+    this.focusLifecycleActive = true;
     await Promise.all([this.loadPreferences(), this.loadWorkspaces(), this.refreshTree(false)]);
     this.connectSSE();
+    if (this.isWindowForegroundFocused()) {
+      this.startFocusHeartbeat();
+    }
     void this.loadUpdateStatus();
   }
 
@@ -1093,6 +1112,7 @@ export class AppStore {
       if (resolved.kind === 'live' && resolved.tmux_session_id) {
         this.selectedTmuxSessionID = resolved.tmux_session_id;
       }
+      this.syncDesktopActiveSession(resolved);
       this.hasAutoSelectedInitial = true;
       return;
     }
@@ -1100,6 +1120,8 @@ export class AppStore {
     if (this.selectedNodeKey || this.selectedTmuxSessionID) {
       this.selectedNodeKey = '';
       this.selectedTmuxSessionID = '';
+      this.syncDesktopActiveSession(null);
+      void this.clearServerFocus();
     }
 
     if (!this.hasAutoSelectedInitial) {
@@ -1127,12 +1149,133 @@ export class AppStore {
     }
   }
 
+  private isWindowForegroundFocused(): boolean {
+    if (this.windowFocusedOverride !== null) {
+      return this.windowFocusedOverride;
+    }
+    if (typeof document === 'undefined') return true;
+    return !document.hidden;
+  }
+
+  private isEventForSelectedNode(evt: SseStateChangedEvent): boolean {
+    const sel = this.selectedNode;
+    if (sel) {
+      if (sel.tmux_session_id && evt.tmux_session_id && sel.tmux_session_id === evt.tmux_session_id) {
+        return true;
+      }
+      if (sel.av_session_id && evt.av_session_id && sel.av_session_id === evt.av_session_id) {
+        return true;
+      }
+      if (sel.node_key && evt.node_key && sel.node_key === evt.node_key) {
+        return true;
+      }
+    }
+    if (this.selectedTmuxSessionID && evt.tmux_session_id && this.selectedTmuxSessionID === evt.tmux_session_id) {
+      return true;
+    }
+    if (this.selectedNodeKey && evt.node_key && this.selectedNodeKey === evt.node_key) {
+      return true;
+    }
+    return false;
+  }
+
+  private syncDesktopActiveSession(node: TreeNode | null): void {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    const isLive = Boolean(node && node.kind === 'live');
+    void invoke('set_active_session', {
+      nodeKey: isLive ? (node?.node_key ?? '') : '',
+      tmuxSessionId: isLive ? (node?.tmux_session_id ?? '') : '',
+      avSessionId: isLive ? (node?.av_session_id ?? '') : '',
+    }).catch(() => {
+      // ignore if desktop client is older or command unavailable
+    });
+  }
+
+  private startFocusHeartbeat(): void {
+    if (this.focusHeartbeatTimer || typeof setInterval === 'undefined') return;
+    this.focusHeartbeatTimer = setInterval(() => {
+      if (!this.isWindowForegroundFocused()) {
+        this.stopFocusHeartbeat();
+        return;
+      }
+      void this.syncServerFocusForSelected({ silent: true });
+    }, FOCUS_HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopFocusHeartbeat(): void {
+    if (this.focusHeartbeatTimer) {
+      clearInterval(this.focusHeartbeatTimer);
+      this.focusHeartbeatTimer = null;
+    }
+  }
+
+  private async clearServerFocus(opts: { keepalive?: boolean } = {}): Promise<void> {
+    if (!getStoredToken()) return;
+    try {
+      await postFocus({ client_id: this.clientId, clear: true }, opts);
+    } catch {
+      // non-fatal if focus clear transiently fails
+    }
+  }
+
+  private async syncServerFocusForSelected(opts: { silent?: boolean } = {}): Promise<void> {
+    if (!getStoredToken()) return;
+    const node = this.selectedNode;
+    if (!node || node.kind !== 'live') {
+      if (!opts.silent) {
+        await this.clearServerFocus();
+      }
+      return;
+    }
+    const wasDone = node.state === 'done' || node.unread_done;
+    if (wasDone) {
+      this.tree = clearDoneOnNodeInTree(
+        this.tree,
+        node.node_key,
+        node.tmux_session_id ?? '',
+      );
+    }
+    try {
+      const res = await postFocus({
+        client_id: this.clientId,
+        node_key: node.node_key,
+        tmux_session_id: node.tmux_session_id,
+      });
+      if (typeof res?.unread_count === 'number') {
+        this.tree = { ...this.tree, unread_count: res.unread_count };
+      }
+    } catch {
+      // non-fatal if focus report transiently fails
+    }
+  }
+
+  async handleWindowFocusChange(
+    focused: boolean,
+    opts: { keepalive?: boolean } = {},
+  ): Promise<void> {
+    this.windowFocusedOverride = focused;
+    if (!focused) {
+      this.stopFocusHeartbeat();
+      await this.clearServerFocus(opts);
+      return;
+    }
+    if (this.focusLifecycleActive) {
+      this.startFocusHeartbeat();
+    }
+    await this.syncServerFocusForSelected();
+  }
+
   async selectNode(node: TreeNode): Promise<void> {
     this.selectedNodeKey = node.node_key;
     this.selectedTmuxSessionID = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
     this.hasAutoSelectedInitial = true;
+    this.syncDesktopActiveSession(node);
 
     if (node.kind === 'live') {
+      if (!this.isWindowForegroundFocused()) {
+        return;
+      }
       const wasDone = node.state === 'done' || node.unread_done;
       if (wasDone) {
         this.tree = clearDoneOnNodeInTree(
@@ -1140,6 +1283,9 @@ export class AppStore {
           node.node_key,
           node.tmux_session_id ?? '',
         );
+      }
+      if (this.focusLifecycleActive) {
+        this.startFocusHeartbeat();
       }
       try {
         const res = await postFocus({
@@ -1153,6 +1299,9 @@ export class AppStore {
       } catch {
         // non-fatal if focus report transiently fails
       }
+    } else {
+      this.stopFocusHeartbeat();
+      await this.clearServerFocus();
     }
   }
 
@@ -1292,6 +1441,8 @@ export class AppStore {
   }
 
   disconnectSSE(): void {
+    this.focusLifecycleActive = false;
+    this.stopFocusHeartbeat();
     this.stopUpdateProgressPolling();
     this.stopRestartHealthPolling();
     if (this.sseReconnectTimer) {
@@ -1308,7 +1459,8 @@ export class AppStore {
   private maybeNotifyWeb(evt: SseStateChangedEvent): void {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     if ((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) return;
-    if (!document.hidden || !evt.should_notify) return;
+    if (!evt.should_notify) return;
+    if (this.isWindowForegroundFocused() && this.isEventForSelectedNode(evt)) return;
 
     if (evt.state === 'waiting_input' && !this.preferences.notify_on_waiting) return;
     if (evt.state === 'done' && !this.preferences.notify_on_done) return;

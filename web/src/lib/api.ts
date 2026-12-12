@@ -222,10 +222,14 @@ export function deleteContinuation(avId: string): Promise<void> {
   });
 }
 
-export function postFocus(payload: FocusRequest): Promise<FocusResponse> {
+export function postFocus(
+  payload: FocusRequest,
+  options: { keepalive?: boolean } = {},
+): Promise<FocusResponse> {
   return request<FocusResponse>('./api/focus', {
     method: 'POST',
     body: JSON.stringify(payload),
+    keepalive: options.keepalive,
   });
 }
 

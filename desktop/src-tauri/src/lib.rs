@@ -2,17 +2,56 @@ mod sse_client;
 mod updater;
 mod win32;
 
-use agentmux_core::{build_init_script, normalize_tag, DesktopConfig, UpdateStatusSnapshot};
+use agentmux_core::{
+    build_init_script, normalize_tag, ActiveSession, DesktopConfig, NotificationStatusSnapshot,
+    UpdateStatusSnapshot,
+};
 use std::sync::{Arc, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::watch;
 
+const NOTIFICATION_STATUS_EVENT: &str = "agentmux://notification-status";
+const WINDOW_FOCUS_EVENT: &str = "agentmux://window-focus";
+
 pub(crate) struct AppState {
     pub(crate) config: RwLock<DesktopConfig>,
     pub(crate) config_tx: watch::Sender<DesktopConfig>,
     pub(crate) updater: Arc<updater::DesktopUpdater>,
+    pub(crate) active_session: RwLock<Option<ActiveSession>>,
+    pub(crate) notif_status: RwLock<NotificationStatusSnapshot>,
+}
+
+pub(crate) fn update_notification_status(
+    app: &AppHandle,
+    mutate: impl FnOnce(&mut NotificationStatusSnapshot),
+) -> NotificationStatusSnapshot {
+    let snapshot = {
+        let state = app.state::<AppState>();
+        let mut guard = state
+            .notif_status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mutate(&mut guard);
+        guard.clone()
+    };
+    let _ = app.emit(NOTIFICATION_STATUS_EVENT, &snapshot);
+    snapshot
+}
+
+pub fn record_toast_async_failure(app: &AppHandle, err: String) {
+    let _ = update_notification_status(app, |st| {
+        st.last_toast_error = Some(err);
+    });
+}
+
+pub fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
@@ -28,6 +67,16 @@ pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
         }
     }
     let _ = app.emit("agentmux://focus-node", node_key.to_string());
+}
+
+fn notify_main_webview_focus(app: &AppHandle, focused: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let js = format!(
+            "window.__agentmuxWindowFocusChanged && window.__agentmuxWindowFocusChanged({focused});"
+        );
+        let _ = win.eval(&js);
+    }
+    let _ = app.emit(WINDOW_FOCUS_EVENT, focused);
 }
 
 fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> Result<(), String> {
@@ -70,8 +119,8 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
 
     let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AgentMux 设置")
-        .inner_size(580.0, 690.0)
-        .min_inner_size(460.0, 540.0)
+        .inner_size(580.0, 780.0)
+        .min_inner_size(460.0, 560.0)
         .center()
         .build()
         .map_err(|e| e.to_string())?;
@@ -147,6 +196,77 @@ fn save_desktop_config(
     }
 
     Ok(normalized)
+}
+
+#[tauri::command]
+fn set_active_session(
+    state: State<'_, AppState>,
+    node_key: Option<String>,
+    tmux_session_id: Option<String>,
+    av_session_id: Option<String>,
+) -> Result<(), String> {
+    let candidate = ActiveSession {
+        node_key: node_key.unwrap_or_default().trim().to_string(),
+        tmux_session_id: tmux_session_id.unwrap_or_default().trim().to_string(),
+        av_session_id: av_session_id.unwrap_or_default().trim().to_string(),
+    };
+    let mut guard = state.active_session.write().map_err(|e| e.to_string())?;
+    if candidate.is_empty() {
+        *guard = None;
+    } else {
+        *guard = Some(candidate);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_notification_status(app: AppHandle) -> NotificationStatusSnapshot {
+    let win_setting = win32::query_notification_setting();
+    update_notification_status(&app, |st| {
+        st.aumid = win32::AUMID.to_string();
+        st.windows_setting = win_setting;
+    })
+}
+
+#[tauri::command]
+async fn send_test_notification(app: AppHandle) -> Result<NotificationStatusSnapshot, String> {
+    let app_for_toast = app.clone();
+    let title = "AgentMux 测试通知".to_string();
+    let body = "如果你看到这条 Windows Toast，说明桌面通知工作正常。点击可返回工作台。".to_string();
+    let summary = format!("{title} — {body}");
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        win32::show_toast_with_click(app_for_toast, title, body, String::new())
+    })
+    .await
+    .map_err(|e| format!("测试通知任务异常: {e}"))?;
+
+    match res {
+        Ok(report) => {
+            let snap = update_notification_status(&app, |st| {
+                st.toasts_sent = st.toasts_sent.saturating_add(1);
+                st.aumid = report.aumid;
+                st.windows_setting = report.windows_setting;
+                st.last_toast_summary = Some(summary);
+                st.last_toast_error = None;
+            });
+            Ok(snap)
+        }
+        Err(err) => {
+            let win_setting = win32::query_notification_setting();
+            let _ = update_notification_status(&app, |st| {
+                st.aumid = win32::AUMID.to_string();
+                st.windows_setting = win_setting;
+                st.last_toast_error = Some(err.clone());
+            });
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+fn open_settings_dialog(app: AppHandle) -> Result<(), String> {
+    open_settings_window(&app)
 }
 
 #[tauri::command]
@@ -314,6 +434,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn run() {
+    win32::init_process_aumid();
+
     let initial_config = agentmux_core::config::load().unwrap_or_default();
     let (config_tx, config_rx) = watch::channel(initial_config.clone());
 
@@ -321,6 +443,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_desktop_config,
             save_desktop_config,
+            set_active_session,
+            get_notification_status,
+            send_test_notification,
+            open_settings_dialog,
             open_main_window,
             close_settings_window,
             get_app_version,
@@ -339,10 +465,18 @@ pub fn run() {
                 initial_config.skipped_update_version.clone(),
             ));
 
+            let initial_notif_status = NotificationStatusSnapshot {
+                aumid: win32::AUMID.to_string(),
+                windows_setting: win32::query_notification_setting(),
+                ..Default::default()
+            };
+
             app.manage(AppState {
                 config: RwLock::new(initial_config.clone()),
                 config_tx,
                 updater: desktop_updater,
+                active_session: RwLock::new(None),
+                notif_status: RwLock::new(initial_notif_status),
             });
 
             setup_tray(app)?;
@@ -362,30 +496,37 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let label = window.label();
-                if label == "main" {
-                    let close_to_tray = window
-                        .app_handle()
-                        .state::<AppState>()
-                        .config
-                        .read()
-                        .map(|c| c.close_to_tray)
-                        .unwrap_or(true);
-                    if close_to_tray {
+            let label = window.label();
+            match event {
+                WindowEvent::Focused(focused) if label == "main" => {
+                    notify_main_webview_focus(window.app_handle(), *focused);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    if label == "main" {
+                        let close_to_tray = window
+                            .app_handle()
+                            .state::<AppState>()
+                            .config
+                            .read()
+                            .map(|c| c.close_to_tray)
+                            .unwrap_or(true);
+                        if close_to_tray {
+                            notify_main_webview_focus(window.app_handle(), false);
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    } else if label == "settings" {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else if label == "update" {
+                        window
+                            .app_handle()
+                            .state::<AppState>()
+                            .updater
+                            .mark_session_dismissed();
                     }
-                } else if label == "settings" {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else if label == "update" {
-                    window
-                        .app_handle()
-                        .state::<AppState>()
-                        .updater
-                        .mark_session_dismissed();
                 }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

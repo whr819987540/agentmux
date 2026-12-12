@@ -105,10 +105,13 @@ type HeartbeatPayload struct {
 	TS string `json:"ts"`
 }
 
+const focusLeaseTTL = 90 * time.Second
+
 type focusTarget struct {
 	nodeKey       string
 	tmuxSessionID string
 	avSessionID   string
+	updatedAt     time.Time
 }
 
 type sessionRecord struct {
@@ -682,7 +685,12 @@ func (m *Machine) isFocusedLocked(rec *sessionRecord) bool {
 	if rec == nil {
 		return false
 	}
-	for _, ft := range m.focusClients {
+	now := m.now()
+	for cid, ft := range m.focusClients {
+		if !ft.updatedAt.IsZero() && now.Sub(ft.updatedAt) > focusLeaseTTL {
+			delete(m.focusClients, cid)
+			continue
+		}
 		if ft.tmuxSessionID != "" && rec.tmuxSessionID != "" && ft.tmuxSessionID == rec.tmuxSessionID {
 			return true
 		}
@@ -878,9 +886,19 @@ func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
 }
 
 // SetFocus records active focused node for a client and clears done -> idle (never waiting_input).
+// Passing empty nodeKey and tmuxID clears focus for clientID.
 func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) (unreadCount int, currentState string) {
 	if clientID == "" {
 		clientID = "default"
+	}
+	nodeKey = strings.TrimSpace(nodeKey)
+	tmuxID = strings.TrimSpace(tmuxID)
+	if nodeKey == "" && tmuxID == "" {
+		m.mu.Lock()
+		delete(m.focusClients, clientID)
+		unreadCount = m.unreadCountLocked()
+		m.mu.Unlock()
+		return unreadCount, ""
 	}
 	var evt *SSEEvent
 
@@ -889,6 +907,7 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 	target := focusTarget{
 		nodeKey:       nodeKey,
 		tmuxSessionID: tmuxID,
+		updatedAt:     m.now(),
 	}
 	if rec != nil {
 		if target.tmuxSessionID == "" {
@@ -922,6 +941,9 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 }
 
 func (m *Machine) ClearFocus(clientID string) {
+	if clientID == "" {
+		clientID = "default"
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.focusClients, clientID)

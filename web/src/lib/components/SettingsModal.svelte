@@ -47,6 +47,7 @@
   let hasDesktopBridge = $state(false);
   let desktopUpdate = $state<DesktopUpdateSnapshot | null>(null);
   let checkingDesktop = $state(false);
+  let sendingTestNotif = $state(false);
 
   const serverBusy = $derived(
     appStore.applyingUpdate ||
@@ -137,6 +138,30 @@
       }
     } catch (err) {
       appStore.showToast(`桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleDesktopTestNotification(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (!invoke || sendingTestNotif) return;
+    sendingTestNotif = true;
+    try {
+      await invoke('send_test_notification');
+      appStore.showToast('已发送 Windows 测试通知，请查看系统右下角/通知中心');
+    } catch (err) {
+      appStore.showToast(`测试通知失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      sendingTestNotif = false;
+    }
+  }
+
+  async function handleOpenDesktopSettings(): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('open_settings_dialog');
+    } catch (err) {
+      appStore.showToast(`无法打开客户端设置: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -386,15 +411,36 @@
               </div>
 
               <div class="field">
-                <span class="field-caption">浏览器桌面通知权限</span>
-                <div class="perm-inline">
-                  <span class="perm-state">{notifPermission}</span>
-                  {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
-                    <button type="button" class="btn small" onclick={requestNotificationPermission}>
-                      授权通知
+                {#if hasDesktopBridge}
+                  <span class="field-caption">Windows 桌面通知</span>
+                  <div class="perm-inline">
+                    <button
+                      type="button"
+                      class="btn small"
+                      disabled={sendingTestNotif}
+                      onclick={() => void handleDesktopTestNotification()}
+                    >
+                      {sendingTestNotif ? '发送中...' : '发送测试通知'}
                     </button>
-                  {/if}
-                </div>
+                    <button
+                      type="button"
+                      class="btn small"
+                      onclick={() => void handleOpenDesktopSettings()}
+                    >
+                      客户端设置
+                    </button>
+                  </div>
+                {:else}
+                  <span class="field-caption">浏览器桌面通知权限</span>
+                  <div class="perm-inline">
+                    <span class="perm-state">{notifPermission}</span>
+                    {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
+                      <button type="button" class="btn small" onclick={requestNotificationPermission}>
+                        授权通知
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               </div>
             </div>
 

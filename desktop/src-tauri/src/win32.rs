@@ -1,34 +1,107 @@
+pub const AUMID: &str = "com.whrpc.agentmux";
+
+#[derive(Debug, Clone)]
+pub struct ToastDispatchReport {
+    pub aumid: String,
+    pub windows_setting: String,
+}
+
 #[cfg(windows)]
 mod imp {
-    use std::sync::Once;
+    use super::{ToastDispatchReport, AUMID};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::{mpsc, Once, OnceLock};
     use tauri::AppHandle;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-    use windows::core::{Interface, HSTRING};
+    use windows::core::{Interface, HSTRING, PCWSTR};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::UI::Notifications::{
+        NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
+    };
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
     };
 
-    const AUMID: &str = "com.whrpc.agentmux";
-    static AUMID_INIT: Once = Once::new();
+    const MAX_RETAINED_TOASTS: usize = 32;
+    const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
-    fn ensure_aumid_registered() {
+    static AUMID_INIT: Once = Once::new();
+    static TOAST_WORKER: OnceLock<mpsc::Sender<ToastCommand>> = OnceLock::new();
+
+    struct ToastCommand {
+        app: AppHandle,
+        title: String,
+        body: String,
+        node_key: String,
+        reply: mpsc::Sender<Result<ToastDispatchReport, String>>,
+    }
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn ensure_toast_icon_file() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("agentmux");
+        std::fs::create_dir_all(&dir).ok()?;
+        let icon_path = dir.join("toast-icon.png");
+        let needs_write = match std::fs::metadata(&icon_path) {
+            Ok(meta) => meta.len() != TOAST_ICON_PNG.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
+            std::fs::write(&icon_path, TOAST_ICON_PNG).ok()?;
+        }
+        Some(icon_path)
+    }
+
+    unsafe fn reg_set_sz(hkey: HKEY, name: &str, value: &str) {
+        let name_w = wide_null(name);
+        let value_w = wide_null(value);
+        let bytes =
+            std::slice::from_raw_parts(value_w.as_ptr() as *const u8, value_w.len() * 2);
+        let _ = RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            REG_SZ,
+            Some(bytes),
+        );
+    }
+
+    unsafe fn reg_set_dword(hkey: HKEY, name: &str, value: u32) {
+        let name_w = wide_null(name);
+        let bytes = value.to_le_bytes();
+        let _ = RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            REG_DWORD,
+            Some(&bytes),
+        );
+    }
+
+    pub fn init_process_aumid() {
         AUMID_INIT.call_once(|| unsafe {
-            let subkey: Vec<u16> = format!("Software\\Classes\\AppUserModelId\\{AUMID}\0")
-                .encode_utf16()
-                .collect();
+            let aumid_w = wide_null(AUMID);
+            let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid_w.as_ptr()));
+
+            let subkey = wide_null(&format!("Software\\Classes\\AppUserModelId\\{AUMID}"));
             let mut hkey = HKEY::default();
             let rc = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
-                windows::core::PCWSTR(subkey.as_ptr()),
+                PCWSTR(subkey.as_ptr()),
                 None,
                 None,
                 REG_OPTION_NON_VOLATILE,
@@ -38,22 +111,51 @@ mod imp {
                 None,
             );
             if rc == ERROR_SUCCESS {
-                let value_name: Vec<u16> = "DisplayName\0".encode_utf16().collect();
-                let display_name: Vec<u16> = "AgentMux\0".encode_utf16().collect();
-                let bytes = std::slice::from_raw_parts(
-                    display_name.as_ptr() as *const u8,
-                    display_name.len() * 2,
-                );
-                let _ = RegSetValueExW(
-                    hkey,
-                    windows::core::PCWSTR(value_name.as_ptr()),
-                    None,
-                    REG_SZ,
-                    Some(bytes),
-                );
+                reg_set_sz(hkey, "DisplayName", "AgentMux");
+                reg_set_dword(hkey, "ShowInSettings", 1);
+                if let Some(icon_path) = ensure_toast_icon_file() {
+                    reg_set_sz(hkey, "IconUri", &icon_path.to_string_lossy());
+                }
                 let _ = RegCloseKey(hkey);
             }
         });
+    }
+
+    fn format_notification_setting(setting: NotificationSetting) -> (&'static str, Option<&'static str>) {
+        match setting {
+            NotificationSetting::Enabled => ("enabled", None),
+            NotificationSetting::DisabledForApplication => (
+                "disabled_for_app",
+                Some("Windows 通知设置已对 AgentMux 关闭，请在「系统 → 通知」中开启 AgentMux"),
+            ),
+            NotificationSetting::DisabledForUser => (
+                "disabled_for_user",
+                Some("Windows 系统通知已全局关闭，请在「系统 → 通知」中开启通知"),
+            ),
+            NotificationSetting::DisabledByGroupPolicy => (
+                "disabled_by_group_policy",
+                Some("Windows 组策略已禁用系统通知"),
+            ),
+            NotificationSetting::DisabledByManifest => (
+                "disabled_by_manifest",
+                Some("应用 AUMID 未被系统识别为可通知应用，建议通过 NSIS/MSI 安装版启动"),
+            ),
+            _ => ("unknown", None),
+        }
+    }
+
+    pub fn query_notification_setting() -> String {
+        init_process_aumid();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)) {
+            Ok(notifier) => match notifier.Setting() {
+                Ok(setting) => format_notification_setting(setting).0.to_string(),
+                Err(e) => format!("error: {e}"),
+            },
+            Err(e) => format!("error: {e}"),
+        }
     }
 
     pub fn configure_webview2(window: &tauri::WebviewWindow) {
@@ -99,53 +201,146 @@ mod imp {
         out
     }
 
+    fn dispatch_toast_on_worker(
+        cmd: &ToastCommand,
+        active_toasts: &mut VecDeque<ToastNotification>,
+    ) -> Result<ToastDispatchReport, String> {
+        init_process_aumid();
+
+        let launch_arg = if cmd.node_key.is_empty() {
+            "agentmux:test"
+        } else {
+            cmd.node_key.as_str()
+        };
+        let xml = format!(
+            "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+            xml_escape(launch_arg),
+            xml_escape(&cmd.title),
+            xml_escape(&cmd.body)
+        );
+
+        let doc = XmlDocument::new().map_err(|e| format!("创建 Toast XML 文档失败: {e}"))?;
+        doc.LoadXml(&HSTRING::from(xml))
+            .map_err(|e| format!("解析 Toast XML 失败: {e}"))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)
+            .map_err(|e| format!("创建 ToastNotification 对象失败: {e}"))?;
+
+        let app_for_click = cmd.app.clone();
+        let node_for_click = cmd.node_key.clone();
+        let activated_handler = TypedEventHandler::new(move |_sender, _args| {
+            if node_for_click.is_empty() {
+                crate::focus_main_window(&app_for_click);
+            } else {
+                crate::focus_main_and_select_node(&app_for_click, &node_for_click);
+            }
+            Ok(())
+        });
+        let _ = toast.Activated(&activated_handler);
+
+        let app_for_fail = cmd.app.clone();
+        let failed_handler = TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
+            move |_sender, args| {
+                let detail = args
+                    .as_ref()
+                    .and_then(|a| a.ErrorCode().ok())
+                    .map(|hr| {
+                        format!(
+                            "Windows Toast 投递失败 (HRESULT 0x{:08X})",
+                            hr.0 as u32
+                        )
+                    })
+                    .unwrap_or_else(|| "Windows Toast 投递失败 (未知 WinRT 错误)".to_string());
+                crate::record_toast_async_failure(&app_for_fail, detail);
+                Ok(())
+            },
+        );
+        let _ = toast.Failed(&failed_handler);
+
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
+                .map_err(|e| format!("CreateToastNotifierWithId({AUMID}) 失败: {e}"))?;
+
+        let setting_label = match notifier.Setting() {
+            Ok(setting) => {
+                let (label, blocked_msg) = format_notification_setting(setting);
+                if let Some(msg) = blocked_msg {
+                    return Err(msg.to_string());
+                }
+                label.to_string()
+            }
+            Err(_) => "unknown".to_string(),
+        };
+
+        notifier
+            .Show(&toast)
+            .map_err(|e| format!("ToastNotifier::Show 失败: {e}"))?;
+
+        // Retain ToastNotification handles so in-process Activated / Failed callbacks stay alive.
+        active_toasts.push_back(toast);
+        while active_toasts.len() > MAX_RETAINED_TOASTS {
+            active_toasts.pop_front();
+        }
+
+        Ok(ToastDispatchReport {
+            aumid: AUMID.to_string(),
+            windows_setting: setting_label,
+        })
+    }
+
+    fn toast_worker_sender() -> &'static mpsc::Sender<ToastCommand> {
+        TOAST_WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<ToastCommand>();
+            std::thread::Builder::new()
+                .name("agentmux-win-toast".to_string())
+                .spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    }
+                    init_process_aumid();
+                    let mut active_toasts: VecDeque<ToastNotification> = VecDeque::new();
+                    while let Ok(cmd) = rx.recv() {
+                        let res = dispatch_toast_on_worker(&cmd, &mut active_toasts);
+                        let _ = cmd.reply.send(res);
+                    }
+                })
+                .expect("failed to spawn windows toast worker thread");
+            tx
+        })
+    }
+
     pub fn show_toast_with_click(
         app: AppHandle,
         title: String,
         body: String,
         node_key: String,
-    ) {
-        ensure_aumid_registered();
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-
-        let xml = format!(
-            "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-            xml_escape(&node_key),
-            xml_escape(&title),
-            xml_escape(&body)
-        );
-
-        let Ok(doc) = XmlDocument::new() else {
-            return;
+    ) -> Result<ToastDispatchReport, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let cmd = ToastCommand {
+            app,
+            title,
+            body,
+            node_key,
+            reply: reply_tx,
         };
-        if doc.LoadXml(&HSTRING::from(xml)).is_err() {
-            return;
-        }
-        let Ok(toast) = ToastNotification::CreateToastNotification(&doc) else {
-            return;
-        };
-
-        let app_for_click = app.clone();
-        let node_for_click = node_key.clone();
-        let handler = TypedEventHandler::new(move |_sender, _args| {
-            crate::focus_main_and_select_node(&app_for_click, &node_for_click);
-            Ok(())
-        });
-        let _ = toast.Activated(&handler);
-
-        if let Ok(notifier) =
-            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
-        {
-            let _ = notifier.Show(&toast);
-        }
+        toast_worker_sender()
+            .send(cmd)
+            .map_err(|e| format!("发送通知到 WinRT 通知线程失败: {e}"))?;
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "等待 Windows Toast 响应超时".to_string())?
     }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use super::{ToastDispatchReport, AUMID};
     use tauri::AppHandle;
+
+    pub fn init_process_aumid() {}
+
+    pub fn query_notification_setting() -> String {
+        "non_windows".to_string()
+    }
 
     pub fn configure_webview2(_window: &tauri::WebviewWindow) {}
 
@@ -156,8 +351,14 @@ mod imp {
         _title: String,
         _body: String,
         _node_key: String,
-    ) {
+    ) -> Result<ToastDispatchReport, String> {
+        Err(format!(
+            "当前非 Windows 平台，无法触发 Windows Toast (AUMID={AUMID})"
+        ))
     }
 }
 
-pub use imp::{configure_webview2, flash_window, show_toast_with_click};
+pub use imp::{
+    configure_webview2, flash_window, init_process_aumid, query_notification_setting,
+    show_toast_with_click,
+};

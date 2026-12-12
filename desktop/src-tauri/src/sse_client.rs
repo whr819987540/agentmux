@@ -6,7 +6,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION};
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
-use crate::win32;
+use crate::{update_notification_status, win32, AppState};
 
 pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<DesktopConfig>) {
     tauri::async_runtime::spawn(async move {
@@ -16,6 +16,14 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
         loop {
             let cfg = config_rx.borrow_and_update().clone();
             if cfg.auth_token.trim().is_empty() {
+                update_notification_status(&app, |st| {
+                    st.sse_state = "idle".to_string();
+                    st.sse_url = cfg
+                        .sse_events_url(false)
+                        .map(|u| u.to_string())
+                        .unwrap_or_default();
+                    st.sse_error = Some("未配置访问令牌 (Auth Token)".to_string());
+                });
                 if config_rx.changed().await.is_err() {
                     break;
                 }
@@ -57,7 +65,7 @@ fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
 
     if let Some(ca_path) = cfg.ca_cert_path.as_deref() {
         let pem_bytes = std::fs::read(ca_path)
-            .map_err(|e| format!("failed to read ca_cert_path '{ca_path}': {e}"))?;
+            .map_err(|e| format!("读取自定义根证书 '{ca_path}' 失败: {e}"))?;
         let certs = reqwest::Certificate::from_pem_bundle(&pem_bytes).or_else(|_| {
             reqwest::Certificate::from_pem(&pem_bytes).map(|single| vec![single])
         });
@@ -68,17 +76,17 @@ fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
                 }
             }
             Ok(_) => {
-                return Err(format!("no certificates found in '{ca_path}'"));
+                return Err(format!("证书文件 '{ca_path}' 中未找到有效 PEM 证书"));
             }
             Err(e) => {
-                return Err(format!("invalid PEM certificate '{ca_path}': {e}"));
+                return Err(format!("解析 PEM 证书 '{ca_path}' 失败: {e}"));
             }
         }
     }
 
     builder
         .build()
-        .map_err(|e| format!("failed to build reqwest client: {e}"))
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
 fn is_window_focused_and_active(app: &AppHandle) -> bool {
@@ -91,17 +99,49 @@ fn is_window_focused_and_active(app: &AppHandle) -> bool {
     visible && !minimized && focused
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let base = err.to_string();
+    let lower = base.to_ascii_lowercase();
+    if lower.contains("cert") || lower.contains("tls") || lower.contains("ssl") || lower.contains("schannel") {
+        format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）")
+    } else {
+        format!("SSE 连接失败: {base}")
+    }
+}
+
 async fn run_single_connection(
     app: &AppHandle,
     cfg: &DesktopConfig,
     router: &mut NotificationRouter,
     backoff: &mut ReconnectBackoff,
 ) {
-    let Ok(events_url) = cfg.sse_events_url(false) else {
-        return;
+    let events_url = match cfg.sse_events_url(false) {
+        Ok(u) => u,
+        Err(e) => {
+            update_notification_status(app, |st| {
+                st.sse_state = "error".to_string();
+                st.sse_error = Some(format!("远端地址无效: {e}"));
+            });
+            return;
+        }
     };
-    let Ok(client) = build_http_client(cfg) else {
-        return;
+
+    let url_str = events_url.to_string();
+    update_notification_status(app, |st| {
+        st.sse_state = "connecting".to_string();
+        st.sse_url = url_str.clone();
+        st.sse_error = None;
+    });
+
+    let client = match build_http_client(cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            update_notification_status(app, |st| {
+                st.sse_state = "error".to_string();
+                st.sse_error = Some(e);
+            });
+            return;
+        }
     };
 
     let resp = match client
@@ -112,40 +152,132 @@ async fn run_single_connection(
         .await
     {
         Ok(r) => r,
-        Err(_) => return,
+        Err(e) => {
+            let msg = format_reqwest_error(&e);
+            update_notification_status(app, |st| {
+                st.sse_state = "error".to_string();
+                st.sse_error = Some(msg);
+            });
+            return;
+        }
     };
 
     if !resp.status().is_success() {
+        let code = resp.status();
+        let msg = if code.as_u16() == 401 {
+            "SSE 鉴权失败 (HTTP 401)，请检查访问令牌 (Auth Token)".to_string()
+        } else {
+            format!("SSE 服务端返回异常状态码: HTTP {code}")
+        };
+        update_notification_status(app, |st| {
+            st.sse_state = "error".to_string();
+            st.sse_error = Some(msg);
+        });
         return;
     }
 
     backoff.reset();
+    update_notification_status(app, |st| {
+        st.sse_state = "connected".to_string();
+        st.sse_error = None;
+    });
+
     let mut parser = SseParser::new();
     let mut stream = resp.bytes_stream();
 
     while let Some(item) = stream.next().await {
-        let Ok(chunk) = item else {
-            break;
+        let chunk = match item {
+            Ok(c) => c,
+            Err(e) => {
+                update_notification_status(app, |st| {
+                    st.sse_state = "error".to_string();
+                    st.sse_error = Some(format!("SSE 数据流中断: {e}"));
+                });
+                return;
+            }
         };
         for frame in parser.push_bytes(&chunk) {
-            if let Ok(Some(ev)) = parse_state_changed(&frame) {
-                let focused = is_window_focused_and_active(app);
-                if let Some(action) = router.evaluate(&ev, cfg, focused) {
-                    if action.flash_taskbar {
-                        if let Some(win) = app.get_webview_window("main") {
-                            win32::flash_window(&win);
+            match parse_state_changed(&frame) {
+                Ok(Some(ev)) => {
+                    let ev_label = if !ev.title.trim().is_empty() {
+                        ev.title.trim().to_string()
+                    } else {
+                        ev.node_key.clone()
+                    };
+                    let summary = format!(
+                        "{} · {} (should_notify={})",
+                        ev.state, ev_label, ev.should_notify
+                    );
+                    update_notification_status(app, |st| {
+                        st.events_received = st.events_received.saturating_add(1);
+                        st.last_event_summary = Some(summary);
+                    });
+
+                    let focused = is_window_focused_and_active(app);
+                    let active_session = app
+                        .state::<AppState>()
+                        .active_session
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+
+                    if let Some(action) =
+                        router.evaluate(&ev, cfg, focused, active_session.as_ref())
+                    {
+                        if action.flash_taskbar {
+                            if let Some(win) = app.get_webview_window("main") {
+                                win32::flash_window(&win);
+                            }
+                        }
+                        if action.show_toast {
+                            let app_clone = app.clone();
+                            let title = action.title.clone();
+                            let body = action.body.clone();
+                            let node_key = action.node_key.clone();
+                            let toast_summary = format!("{} — {}", action.title, action.body);
+
+                            let dispatch_res = tauri::async_runtime::spawn_blocking(move || {
+                                win32::show_toast_with_click(app_clone, title, body, node_key)
+                            })
+                            .await;
+
+                            match dispatch_res {
+                                Ok(Ok(report)) => {
+                                    update_notification_status(app, |st| {
+                                        st.toasts_sent = st.toasts_sent.saturating_add(1);
+                                        st.aumid = report.aumid;
+                                        st.windows_setting = report.windows_setting;
+                                        st.last_toast_summary = Some(toast_summary);
+                                        st.last_toast_error = None;
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    update_notification_status(app, |st| {
+                                        st.last_toast_error = Some(err);
+                                    });
+                                }
+                                Err(join_err) => {
+                                    update_notification_status(app, |st| {
+                                        st.last_toast_error =
+                                            Some(format!("Toast 后台任务异常: {join_err}"));
+                                    });
+                                }
+                            }
                         }
                     }
-                    if action.show_toast {
-                        win32::show_toast_with_click(
-                            app.clone(),
-                            action.title,
-                            action.body,
-                            action.node_key,
-                        );
-                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    update_notification_status(app, |st| {
+                        st.last_event_summary = Some(format!("解析 state_changed 失败: {e}"));
+                    });
                 }
             }
         }
     }
+
+    update_notification_status(app, |st| {
+        st.sse_state = "error".to_string();
+        st.sse_error = Some("SSE 连接已关闭，正在自动重连...".to_string());
+    });
 }

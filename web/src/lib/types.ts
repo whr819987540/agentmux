@@ -199,6 +199,7 @@ export interface FocusRequest {
   client_id: string;
   node_key?: string;
   tmux_session_id?: string;
+  clear?: boolean;
 }
 
 export interface FocusResponse {
