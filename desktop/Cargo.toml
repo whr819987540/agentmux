@@ -4,3 +4,10 @@ members = [
     "crates/agentmux-core",
     "src-tauri",
 ]
+
+# Thin WebView2 shell crate: keep all external dependencies at full opt-level=3
+# while using lighter LLVM optimization for the local Tauri glue crate so release
+# builds compile significantly faster without invalidating dependency caches.
+[profile.release.package.agentmux-desktop]
+opt-level = 1
+codegen-units = 32
