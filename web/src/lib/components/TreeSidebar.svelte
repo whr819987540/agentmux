@@ -617,7 +617,7 @@
   .tree-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 8px 6px;
+    padding: 8px 4px;
   }
 
   .empty-tree {
