@@ -68,6 +68,7 @@ type Preferences struct {
 	InjectParentContext   bool   `json:"inject_parent_context"`
 	ContextPromptTemplate string `json:"context_prompt_template"`
 	Theme                 string `json:"theme"`
+	TerminalTheme         string `json:"terminal_theme"`
 	FontSize              int    `json:"font_size"`
 	NotifyOnWaiting       bool   `json:"notify_on_waiting"`
 	NotifyOnDone          bool   `json:"notify_on_done"`
@@ -82,6 +83,7 @@ func DefaultPreferences() Preferences {
 		InjectParentContext:   true,
 		ContextPromptTemplate: "前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：",
 		Theme:                 "dark",
+		TerminalTheme:         "almond",
 		FontSize:              14,
 		NotifyOnWaiting:       true,
 		NotifyOnDone:          true,
@@ -587,7 +589,7 @@ func isAllowedPreferenceKey(k string) bool {
 	switch k {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
-		"theme", "font_size", "notify_on_waiting", "notify_on_done",
+		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients":
 		return true
 	default:
@@ -645,6 +647,17 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
 			return fmt.Errorf("invalid theme %q", v)
 		}
 		p.Theme = v
+	case "terminal_theme":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid terminal_theme: %w", err)
+		}
+		switch v {
+		case "almond", "follow", "light", "dark":
+			p.TerminalTheme = v
+		default:
+			return fmt.Errorf("invalid terminal_theme %q", v)
+		}
 	case "font_size":
 		var v int
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -692,6 +705,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.ContextPromptTemplate)
 	case "theme":
 		return json.Marshal(p.Theme)
+	case "terminal_theme":
+		return json.Marshal(p.TerminalTheme)
 	case "font_size":
 		return json.Marshal(p.FontSize)
 	case "notify_on_waiting":

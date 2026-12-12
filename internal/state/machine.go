@@ -135,6 +135,17 @@ type sessionRecord struct {
 	lastCaptureSum string
 }
 
+type liveTopologyEntry struct {
+	tmuxCreatedAt   int64
+	tmuxSessionName string
+	agentType       string
+	profileID       string
+	avSessionID     string
+	agyTitle        string
+	project         string
+	hidden          bool
+}
+
 type Machine struct {
 	store *store.Store
 	nowFn func() time.Time
@@ -146,6 +157,9 @@ type Machine struct {
 
 	avToTmux map[string]string
 	tmuxToAV map[string]string
+
+	hasSyncedLive bool
+	liveTopology  map[string]liveTopologyEntry
 
 	focusClients map[string]focusTarget
 
@@ -313,6 +327,10 @@ func (m *Machine) RunPoller(ctx context.Context, tmuxClient tmux.Client, liveFn 
 // SyncLiveSessions reconciles live tmux sessions with in-memory state records
 // and bidirectional avToTmux / tmuxToAV alias maps.
 func (m *Machine) SyncLiveSessions(sessions []LiveSessionInfo) {
+	m.syncLiveSessions(sessions)
+}
+
+func (m *Machine) syncLiveSessions(sessions []LiveSessionInfo) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -361,6 +379,48 @@ func (m *Machine) SyncLiveSessions(sessions []LiveSessionInfo) {
 		kept = append(kept, rec)
 	}
 	m.records = kept
+
+	nextTopo := buildLiveTopology(sessions)
+	topologyChanged := m.hasSyncedLive && !topologiesEqual(m.liveTopology, nextTopo)
+	m.liveTopology = nextTopo
+	m.hasSyncedLive = true
+	return topologyChanged
+}
+
+func buildLiveTopology(sessions []LiveSessionInfo) map[string]liveTopologyEntry {
+	topo := make(map[string]liveTopologyEntry, len(sessions))
+	for _, info := range sessions {
+		if info.TmuxSessionID == "" {
+			continue
+		}
+		agyTitle := ""
+		if info.AgentType == "agy" {
+			agyTitle = info.Title
+		}
+		topo[info.TmuxSessionID] = liveTopologyEntry{
+			tmuxCreatedAt:   info.TmuxCreatedAt,
+			tmuxSessionName: info.TmuxSessionName,
+			agentType:       info.AgentType,
+			profileID:       info.ProfileID,
+			avSessionID:     info.AVSessionID,
+			agyTitle:        agyTitle,
+			project:         info.Project,
+			hidden:          info.Hidden,
+		}
+	}
+	return topo
+}
+
+func topologiesEqual(a, b map[string]liveTopologyEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultStateForAgent(agentType string) string {
@@ -903,9 +963,12 @@ func (m *Machine) JumpNext() *JumpTarget {
 }
 
 // PollTick runs one iteration of Layer 2 & Layer 3 detection across live sessions.
-// It only invokes CapturePane when a session is working OR its tmux activity changed.
+// It broadcasts tree_updated when the live tmux topology changes, and only invokes
+// CapturePane when a session is working OR its tmux activity changed.
 func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []LiveSessionInfo) {
-	m.SyncLiveSessions(live)
+	if m.syncLiveSessions(live) {
+		m.BroadcastTreeUpdated("sessions_changed")
+	}
 
 	type captureReq struct {
 		tmuxID     string

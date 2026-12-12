@@ -353,6 +353,73 @@ describe('AppStore integration with mocked fetch', () => {
     expect(await store.reviveGhostNode(ghostNode)).toBeNull();
     expect(store.actionError).toContain('复活终端失败');
   });
+
+  it('ignores out-of-order stale refreshTree responses and clears selection when exited session vanishes', async () => {
+    const store = new AppStore();
+    const withThree: TreeResponse = {
+      roots: [
+        makeNode({ node_key: 'tmux:$1:100', tmux_session_id: '$1', title: 'agentmux-1', agent_type: 'shell' }),
+        makeNode({ node_key: 'tmux:$3:300', tmux_session_id: '$3', title: 'agentmux-3', agent_type: 'shell' }),
+      ],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    const withoutThree: TreeResponse = {
+      roots: [
+        makeNode({ node_key: 'tmux:$1:100', tmux_session_id: '$1', title: 'agentmux-1', agent_type: 'shell' }),
+      ],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    let resolveFirst!: (res: Response) => void;
+    let resolveSecond!: (res: Response) => void;
+    const p1 = new Promise<Response>((r) => {
+      resolveFirst = r;
+    });
+    const p2 = new Promise<Response>((r) => {
+      resolveSecond = r;
+    });
+
+    const fetchMock = vi
+      .fn()
+      // Initial load
+      .mockResolvedValueOnce(new Response(JSON.stringify(withThree), { status: 200 }))
+      // Focus POST for auto-selected $1
+      .mockResolvedValueOnce(new Response(JSON.stringify({ unread_count: 0, state: 'shell' }), { status: 200 }))
+      // Focus POST for selecting $3
+      .mockResolvedValueOnce(new Response(JSON.stringify({ unread_count: 0, state: 'shell' }), { status: 200 }))
+      // Overlapping refresh #1 (stale) and #2 (fresh without $3)
+      .mockReturnValueOnce(p1)
+      .mockReturnValueOnce(p2);
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await store.refreshTree();
+    await store.selectNode(withThree.roots[1]);
+    expect(store.selectedTmuxSessionID).toBe('$3');
+
+    const r1 = store.refreshTree(false);
+    const r2 = store.refreshTree(false);
+    expect(store.loadingTree).toBe(true);
+
+    // Newer refresh resolves first without $3; older refresh resolves later with stale $3.
+    resolveSecond(new Response(JSON.stringify(withoutThree), { status: 200 }));
+    await r2;
+    expect(store.loadingTree).toBe(true);
+    expect(store.tree.roots.map((n) => n.tmux_session_id)).toEqual(['$1']);
+    expect(store.selectedTmuxSessionID).toBe('');
+
+    resolveFirst(new Response(JSON.stringify(withThree), { status: 200 }));
+    await r1;
+    expect(store.loadingTree).toBe(false);
+    // Stale response must NOT bring $3 back!
+    expect(store.tree.roots.map((n) => n.tmux_session_id)).toEqual(['$1']);
+  });
 });
 
 describe('cross-project workspaces with whole-tree inclusion and hierarchy preservation', () => {

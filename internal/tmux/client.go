@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -39,10 +40,11 @@ func ValidateTarget(target string) error {
 	return fmt.Errorf("invalid tmux target %q", target)
 }
 
+// formatTarget validates/normalizes a tmux target.
+// Session IDs ($N) and pane IDs (%N) are already exact identifiers in tmux;
+// prefixing them with "=" is invalid for commands like set-option and send-keys
+// ("=" is only for exact session/window name matching).
 func formatTarget(target string) string {
-	if strings.HasPrefix(target, "$") {
-		return "=" + target
-	}
 	return target
 }
 
@@ -292,7 +294,10 @@ func (c *ExecClient) NewSession(ctx context.Context, opts NewSessionOpts) (Sessi
 
 	if opts.CCProject != "" && ValidateTmuxID(sess.ID) == nil {
 		if err := c.SetOption(ctx, sess.ID, "@cc_project", opts.CCProject); err != nil {
-			return sess, err
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = c.KillSession(cleanupCtx, sess.ID)
+			cancel()
+			return Session{}, err
 		}
 	}
 	return sess, nil

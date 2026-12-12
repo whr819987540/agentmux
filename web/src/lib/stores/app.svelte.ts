@@ -60,6 +60,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   inject_parent_context: true,
   context_prompt_template: '前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：',
   theme: 'dark',
+  terminal_theme: 'almond',
   font_size: 14,
   notify_on_waiting: true,
   notify_on_done: true,
@@ -580,6 +581,8 @@ export class AppStore {
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private hasAutoSelectedInitial = false;
+  private treeRefreshSeq = 0;
+  private activeTreeRefreshes = 0;
 
   activeWorkspace = $derived.by(
     () => this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? null,
@@ -803,15 +806,24 @@ export class AppStore {
   }
 
   async refreshTree(forceRefresh = false): Promise<void> {
+    const seq = ++this.treeRefreshSeq;
+    this.activeTreeRefreshes += 1;
     this.loadingTree = true;
     try {
       const nextTree = await fetchTree(forceRefresh);
-      this.applyTreeSnapshot(nextTree);
-      this.actionError = '';
+      if (seq === this.treeRefreshSeq) {
+        this.applyTreeSnapshot(nextTree);
+        this.actionError = '';
+      }
     } catch (err) {
-      this.actionError = err instanceof Error ? err.message : '加载会话树失败';
+      if (seq === this.treeRefreshSeq) {
+        this.actionError = err instanceof Error ? err.message : '加载会话树失败';
+      }
     } finally {
-      this.loadingTree = false;
+      this.activeTreeRefreshes = Math.max(0, this.activeTreeRefreshes - 1);
+      if (this.activeTreeRefreshes === 0) {
+        this.loadingTree = false;
+      }
     }
   }
 
@@ -1066,9 +1078,26 @@ export class AppStore {
     };
   }
 
+  async refreshProjects(): Promise<void> {
+    try {
+      const res = await fetchPreferences();
+      if (res.projects) {
+        this.configuredProjects = res.projects.map((p) =>
+          typeof p === 'string' ? { name: p } : p,
+        );
+      }
+      if (res.profiles?.length) {
+        this.profiles = res.profiles;
+      }
+    } catch {
+      // keep existing project list if refresh transiently fails
+    }
+  }
+
   openDeriveModal(parent: TreeNode | null): void {
     this.deriveParentNode = parent;
     this.deriveModalOpen = true;
+    void this.refreshProjects();
   }
 
   closeDeriveModal(): void {

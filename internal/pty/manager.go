@@ -56,11 +56,11 @@ func BuildAttachArgs(tmuxSocket, tmuxID string, detachOthers bool) []string {
 	if detachOthers {
 		args = append(args, "-d")
 	}
-	args = append(args, "-t", "="+tmuxID)
+	args = append(args, "-t", tmuxID)
 	return args
 }
 
-// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> [-L <socket>] attach-session [-d] -t =<tmuxID>`.
+// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> [-L <socket>] attach-session [-d] -t <tmuxID>`.
 // By default `-d` is omitted so AgentMux and external terminals (e.g. Windows Terminal) can co-attach simultaneously.
 func NewManager(tmuxBin, tmuxSocket string) *Manager {
 	if tmuxBin == "" {
@@ -157,17 +157,15 @@ func (m *Manager) defaultStarter(_ context.Context, tmuxID string, cols, rows ui
 	// Intentionally NOT exec.CommandContext on the attach process lifetime unless Terminate() is called explicitly,
 	// and Terminate() only signals the attach client process, leaving the detached tmux session alive.
 	cmd := exec.Command(m.tmuxBin, args...)
-	env := os.Environ()
-	hasTerm := false
-	for _, e := range env {
-		if len(e) >= 5 && e[:5] == "TERM=" {
-			hasTerm = true
-			break
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+2)
+	for _, e := range rawEnv {
+		if (len(e) >= 5 && e[:5] == "TERM=") || (len(e) >= 10 && e[:10] == "COLORTERM=") {
+			continue
 		}
+		env = append(env, e)
 	}
-	if !hasTerm {
-		env = append(env, "TERM=xterm-256color")
-	}
+	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
 	cmd.Env = env
 
 	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{
@@ -320,6 +318,9 @@ func (m *Manager) BridgeWebSocketWithOptions(
 				if bridgeCtx.Err() == nil {
 					_ = writeJSON(serverControlMsg{Type: "closed", Reason: "session_ended"})
 					_ = conn.Close(websocket.StatusNormalClosure, "session_ended")
+					if machine != nil {
+						machine.BroadcastTreeUpdated("session_ended")
+					}
 				}
 				cancel()
 				return

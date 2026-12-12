@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -19,67 +21,312 @@ type ProjectInfo struct {
 	ExpandedPath string `json:"expanded_path"`
 	Worktrees    string `json:"worktrees,omitempty"`
 	Color        string `json:"color,omitempty"`
+	Source       string `json:"source,omitempty"` // "registered" | "discovered"
 }
 
 type ProjectRegistry struct {
 	Projects []ProjectInfo
 	ByName   map[string]ProjectInfo
+
+	mu          sync.RWMutex
+	sourcePath  string
+	dynamic     bool
+	scanRoots   []string
+	lastRefresh time.Time
 }
 
-var sessionNumSuffixRe = regexp.MustCompile(`^(.+)-(\d+)$`)
+const projectRefreshTTL = 2 * time.Second
 
-// LoadProjects parses ~/.cc/projects.toml. Missing file returns an empty registry.
+var (
+	sessionNumSuffixRe = regexp.MustCompile(`^(.+)-(\d+)$`)
+	commonProjectRoots = map[string]bool{
+		"projects":   true,
+		"work":       true,
+		"repos":      true,
+		"code":       true,
+		"workspace":  true,
+		"workspaces": true,
+		"src":        true,
+	}
+)
+
+// LoadProjects parses ~/.cc/projects.toml and also auto-discovers sibling project
+// directories under common project roots (such as ~/projects). Missing projects.toml
+// still returns a registry with discovered projects.
 func LoadProjects(path string) (*ProjectRegistry, error) {
 	reg := &ProjectRegistry{
-		ByName: make(map[string]ProjectInfo),
+		ByName:     make(map[string]ProjectInfo),
+		sourcePath: ExpandPath(path),
+		dynamic:    true,
 	}
-	if path == "" {
-		return reg, nil
+	if err := reg.refreshLocked(); err != nil {
+		return nil, err
 	}
-	path = ExpandPath(path)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return reg, nil
-		}
-		return nil, fmt.Errorf("read projects.toml %s: %w", path, err)
-	}
-
-	raw := make(map[string]struct {
-		Host      string `toml:"host"`
-		Path      string `toml:"path"`
-		Worktrees string `toml:"worktrees"`
-		Color     string `toml:"color"`
-	})
-	if _, err := toml.Decode(string(data), &raw); err != nil {
-		return nil, fmt.Errorf("parse projects.toml %s: %w", path, err)
-	}
-
-	names := make([]string, 0, len(raw))
-	for name := range raw {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		entry := raw[name]
-		expanded := ""
-		if entry.Path != "" {
-			expanded = filepath.Clean(ExpandPath(entry.Path))
-		}
-		info := ProjectInfo{
-			Name:         name,
-			Host:         entry.Host,
-			Path:         entry.Path,
-			ExpandedPath: expanded,
-			Worktrees:    entry.Worktrees,
-			Color:        entry.Color,
-		}
-		reg.Projects = append(reg.Projects, info)
-		reg.ByName[name] = info
-	}
-
 	return reg, nil
+}
+
+// Refresh reloads projects.toml and re-scans project roots if the cache TTL has expired.
+func (r *ProjectRegistry) Refresh() {
+	if r == nil || !r.dynamic {
+		return
+	}
+	r.mu.RLock()
+	fresh := time.Since(r.lastRefresh) < projectRefreshTTL
+	r.mu.RUnlock()
+	if fresh {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if time.Since(r.lastRefresh) < projectRefreshTTL {
+		return
+	}
+	_ = r.refreshLocked()
+}
+
+// ForceRefresh unconditionally reloads projects.toml and re-scans project roots.
+func (r *ProjectRegistry) ForceRefresh() {
+	if r == nil || !r.dynamic {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_ = r.refreshLocked()
+}
+
+func (r *ProjectRegistry) refreshLocked() error {
+	projects, byName, scanRoots, err := loadAndDiscoverProjects(r.sourcePath)
+	if err != nil {
+		return err
+	}
+	r.Projects = projects
+	r.ByName = byName
+	r.scanRoots = scanRoots
+	r.lastRefresh = time.Now()
+	return nil
+}
+
+func loadAndDiscoverProjects(tomlPath string) ([]ProjectInfo, map[string]ProjectInfo, []string, error) {
+	byName := make(map[string]ProjectInfo)
+	byExpanded := make(map[string]string)
+	var registered []ProjectInfo
+
+	if tomlPath != "" {
+		data, err := os.ReadFile(tomlPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil, fmt.Errorf("read projects.toml %s: %w", tomlPath, err)
+		}
+		if err == nil {
+			raw := make(map[string]struct {
+				Host      string `toml:"host"`
+				Path      string `toml:"path"`
+				Worktrees string `toml:"worktrees"`
+				Color     string `toml:"color"`
+			})
+			if _, err := toml.Decode(string(data), &raw); err != nil {
+				return nil, nil, nil, fmt.Errorf("parse projects.toml %s: %w", tomlPath, err)
+			}
+
+			names := make([]string, 0, len(raw))
+			for name := range raw {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+
+			for _, name := range names {
+				entry := raw[name]
+				expanded := ""
+				if entry.Path != "" {
+					expanded = filepath.Clean(ExpandPath(entry.Path))
+				}
+				info := ProjectInfo{
+					Name:         name,
+					Host:         entry.Host,
+					Path:         entry.Path,
+					ExpandedPath: expanded,
+					Worktrees:    entry.Worktrees,
+					Color:        entry.Color,
+					Source:       "registered",
+				}
+				registered = append(registered, info)
+				byName[name] = info
+				if expanded != "" {
+					byExpanded[expanded] = name
+				}
+			}
+		}
+	}
+
+	home, _ := os.UserHomeDir()
+	cleanHome := ""
+	if home != "" {
+		cleanHome = filepath.Clean(home)
+	}
+
+	scanRoots := determineScanRoots(registered, cleanHome)
+
+	// Discover sibling directories under scanRoots that are not already registered.
+	for _, root := range scanRoots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || strings.HasPrefix(name, ".") {
+				continue
+			}
+			fullPath := filepath.Clean(filepath.Join(root, name))
+			if _, pathTaken := byExpanded[fullPath]; pathTaken {
+				continue
+			}
+			if _, nameTaken := byName[name]; nameTaken {
+				continue
+			}
+			// Use os.Stat so symlinked project directories are discovered too.
+			st, err := os.Stat(fullPath)
+			if err != nil || !st.IsDir() {
+				continue
+			}
+			displayPath := ContractPath(fullPath, cleanHome)
+			info := ProjectInfo{
+				Name:         name,
+				Host:         "local",
+				Path:         displayPath,
+				ExpandedPath: fullPath,
+				Source:       "discovered",
+			}
+			byName[name] = info
+			byExpanded[fullPath] = name
+		}
+	}
+
+	allNames := make([]string, 0, len(byName))
+	for name := range byName {
+		allNames = append(allNames, name)
+	}
+	sort.Slice(allNames, func(i, j int) bool {
+		return strings.ToLower(allNames[i]) < strings.ToLower(allNames[j])
+	})
+
+	projects := make([]ProjectInfo, 0, len(allNames))
+	for _, name := range allNames {
+		projects = append(projects, byName[name])
+	}
+	return projects, byName, scanRoots, nil
+}
+
+func determineScanRoots(registered []ProjectInfo, cleanHome string) []string {
+	parentCount := make(map[string]int)
+	for _, p := range registered {
+		if p.ExpandedPath == "" {
+			continue
+		}
+		parent := filepath.Clean(filepath.Dir(p.ExpandedPath))
+		if isUnsafeScanRoot(parent, cleanHome) {
+			continue
+		}
+		parentCount[parent]++
+	}
+
+	rootSet := make(map[string]struct{})
+	if cleanHome != "" {
+		for _, sub := range []string{"projects", "work"} {
+			cand := filepath.Clean(filepath.Join(cleanHome, sub))
+			if st, err := os.Stat(cand); err == nil && st.IsDir() {
+				rootSet[cand] = struct{}{}
+			}
+		}
+	}
+
+	for parent, count := range parentCount {
+		base := strings.ToLower(filepath.Base(parent))
+		if count >= 2 || commonProjectRoots[base] {
+			if st, err := os.Stat(parent); err == nil && st.IsDir() {
+				rootSet[parent] = struct{}{}
+			}
+		}
+	}
+
+	roots := make([]string, 0, len(rootSet))
+	for root := range rootSet {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+	return roots
+}
+
+func isUnsafeScanRoot(dir, cleanHome string) bool {
+	if dir == "" || dir == "/" || dir == "." || dir == "/tmp" {
+		return true
+	}
+	if cleanHome != "" && dir == cleanHome {
+		return true
+	}
+	return false
+}
+
+// ContractPath replaces a leading home directory with "~" for concise display.
+func ContractPath(p, home string) string {
+	clean := filepath.Clean(p)
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = filepath.Clean(h)
+		}
+	}
+	if home == "" {
+		return clean
+	}
+	if clean == home {
+		return "~"
+	}
+	prefix := home + string(filepath.Separator)
+	if strings.HasPrefix(clean, prefix) {
+		return "~" + string(filepath.Separator) + strings.TrimPrefix(clean, prefix)
+	}
+	return clean
+}
+
+// List returns a copy of all known (registered + discovered) projects.
+func (r *ProjectRegistry) List() []ProjectInfo {
+	if r == nil {
+		return nil
+	}
+	r.Refresh()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]ProjectInfo(nil), r.Projects...)
+}
+
+// ScanRoots returns the auto-discovered project root directories (e.g. ~/projects).
+func (r *ProjectRegistry) ScanRoots() []string {
+	if r == nil {
+		return nil
+	}
+	r.Refresh()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.scanRoots...)
+}
+
+// Lookup finds a project by exact name (or case-insensitive fallback).
+func (r *ProjectRegistry) Lookup(projectName string) (ProjectInfo, bool) {
+	if r == nil || projectName == "" {
+		return ProjectInfo{}, false
+	}
+	r.Refresh()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if p, ok := r.ByName[projectName]; ok {
+		return p, true
+	}
+	for _, p := range r.Projects {
+		if strings.EqualFold(p.Name, projectName) {
+			return p, true
+		}
+	}
+	return ProjectInfo{}, false
 }
 
 // ColorFor returns the registered hex color for projectName, or "" if unknown.
@@ -87,6 +334,9 @@ func (r *ProjectRegistry) ColorFor(projectName string) string {
 	if r == nil || projectName == "" {
 		return ""
 	}
+	r.Refresh()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if p, ok := r.ByName[projectName]; ok {
 		return p.Color
 	}
@@ -95,7 +345,7 @@ func (r *ProjectRegistry) ColorFor(projectName string) string {
 
 // InferProject resolves a session's project name and color in priority order:
 // 1. Explicit @cc_project option
-// 2. Longest prefix path match against ~/.cc/projects.toml
+// 2. Longest prefix path match against registered & discovered projects
 // 3. <proj>-<num> session name pattern
 // 4. Empty string
 func (r *ProjectRegistry) InferProject(ccProject, cwd, sessionName string) (string, string) {
@@ -104,7 +354,9 @@ func (r *ProjectRegistry) InferProject(ccProject, cwd, sessionName string) (stri
 	}
 
 	if r != nil && cwd != "" {
+		r.Refresh()
 		cleanCWD := filepath.Clean(ExpandPath(cwd))
+		r.mu.RLock()
 		bestName := ""
 		bestColor := ""
 		bestLen := -1
@@ -120,6 +372,7 @@ func (r *ProjectRegistry) InferProject(ccProject, cwd, sessionName string) (stri
 				}
 			}
 		}
+		r.mu.RUnlock()
 		if bestName != "" {
 			return bestName, bestColor
 		}

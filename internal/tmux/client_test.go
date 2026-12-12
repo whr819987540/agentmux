@@ -3,8 +3,13 @@ package tmux
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 type recordedCall struct {
@@ -127,7 +132,7 @@ func TestNewRenameKillSendCapture(t *testing.T) {
 	if !reflect.DeepEqual(r.calls[0].args, wantNew) {
 		t.Errorf("new-session args = %v, want %v", r.calls[0].args, wantNew)
 	}
-	wantSetOpt := []string{"set-option", "-t", "=$200", "@cc_project", "autodl-tmp"}
+	wantSetOpt := []string{"set-option", "-t", "$200", "@cc_project", "autodl-tmp"}
 	if !reflect.DeepEqual(r.calls[1].args, wantSetOpt) {
 		t.Errorf("set-option args = %v, want %v", r.calls[1].args, wantSetOpt)
 	}
@@ -135,8 +140,26 @@ func TestNewRenameKillSendCapture(t *testing.T) {
 	if err := c.RenameSession(ctx, "$200", "autodl-tmp-99"); err != nil {
 		t.Fatal(err)
 	}
+	wantRename := []string{"rename-session", "-t", "$200", "autodl-tmp-99"}
+	if !reflect.DeepEqual(r.calls[2].args, wantRename) {
+		t.Errorf("rename-session args = %v, want %v", r.calls[2].args, wantRename)
+	}
 	if err := c.SendKeysLiteral(ctx, "%175", "hello world"); err != nil {
 		t.Fatal(err)
+	}
+	if err := c.SendKeysLiteral(ctx, "$200", "session target"); err != nil {
+		t.Fatal(err)
+	}
+	wantSendSess := []string{"send-keys", "-l", "-t", "$200", "--", "session target"}
+	if !reflect.DeepEqual(r.calls[4].args, wantSendSess) {
+		t.Errorf("send-keys (session target) args = %v, want %v", r.calls[4].args, wantSendSess)
+	}
+	if err := c.SendKeys(ctx, "$200", "Enter"); err != nil {
+		t.Fatal(err)
+	}
+	wantSendKey := []string{"send-keys", "-t", "$200", "Enter"}
+	if !reflect.DeepEqual(r.calls[5].args, wantSendKey) {
+		t.Errorf("send-keys Enter args = %v, want %v", r.calls[5].args, wantSendKey)
 	}
 	out, err := c.CapturePane(ctx, "%175", 10)
 	if err != nil || out != "Allow once? [y/n]\n" {
@@ -144,6 +167,10 @@ func TestNewRenameKillSendCapture(t *testing.T) {
 	}
 	if err := c.KillSession(ctx, "$200"); err != nil {
 		t.Fatal(err)
+	}
+	wantKill := []string{"kill-session", "-t", "$200"}
+	if !reflect.DeepEqual(r.calls[7].args, wantKill) {
+		t.Errorf("kill-session args = %v, want %v", r.calls[7].args, wantKill)
 	}
 
 	// Invalid IDs rejected before calling runner
@@ -159,5 +186,137 @@ func TestNewRenameKillSendCapture(t *testing.T) {
 	}
 	if len(r.calls) != prevCalls {
 		t.Errorf("runner was called despite validation failure")
+	}
+}
+
+func TestNewSessionRollsBackOnSetOptionError(t *testing.T) {
+	ctx := context.Background()
+	r := &fakeRunner{
+		fn: func(args []string) (string, error) {
+			switch args[0] {
+			case "new-session":
+				return "$201\tautodl-tmp-12\t1797009001\t1797009001\t0\n", nil
+			case "set-option":
+				return "", errors.New("set-option failed")
+			default:
+				return "", nil
+			}
+		},
+	}
+	c := NewClientWithRunner(r, "tmux", "")
+
+	sess, err := c.NewSession(ctx, NewSessionOpts{
+		Name:      "autodl-tmp-12",
+		CWD:       "/tmp",
+		CCProject: "autodl-tmp",
+	})
+	if err == nil {
+		t.Fatalf("expected error from NewSession when SetOption fails, got sess=%+v", sess)
+	}
+	if sess.ID != "" {
+		t.Errorf("expected empty session on rollback, got %+v", sess)
+	}
+	if len(r.calls) != 3 {
+		t.Fatalf("expected 3 runner calls (new-session, set-option, kill-session), got %d: %+v", len(r.calls), r.calls)
+	}
+	wantKill := []string{"kill-session", "-t", "$201"}
+	if !reflect.DeepEqual(r.calls[2].args, wantKill) {
+		t.Errorf("rollback call = %v, want %v", r.calls[2].args, wantKill)
+	}
+}
+
+func TestExecClient_RealTmuxLifecycle(t *testing.T) {
+	bin := ResolveTmuxBinary()
+	if _, err := exec.LookPath(bin); err != nil {
+		t.Skipf("tmux binary %q unavailable: %v", bin, err)
+	}
+
+	sock := fmt.Sprintf("agentmux-unit-%d-%d", os.Getpid(), time.Now().UnixNano())
+	c := NewClient(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	defer func() {
+		_, _ = c.runner.Run(context.Background(), "kill-server")
+	}()
+
+	tmpDir := t.TempDir()
+	sess, err := c.NewSession(ctx, NewSessionOpts{
+		Name:      "autodl-tmp-1",
+		CWD:       tmpDir,
+		CCProject: "autodl-tmp",
+		Command:   "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	if err := ValidateTmuxID(sess.ID); err != nil {
+		t.Fatalf("unexpected session id %q: %v", sess.ID, err)
+	}
+	if sess.Name != "autodl-tmp-1" || sess.CCProject != "autodl-tmp" {
+		t.Fatalf("unexpected session metadata: %+v", sess)
+	}
+
+	sessions, err := c.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != sess.ID || sessions[0].CCProject != "autodl-tmp" {
+		t.Fatalf("ListSessions = %+v, want session %s with @cc_project=autodl-tmp", sessions, sess.ID)
+	}
+
+	if err := c.SetOption(ctx, sess.ID, "@cc_project", "agentmux"); err != nil {
+		t.Fatalf("SetOption failed: %v", err)
+	}
+	sessions, err = c.ListSessions(ctx)
+	if err != nil || len(sessions) != 1 || sessions[0].CCProject != "agentmux" {
+		t.Fatalf("after SetOption, ListSessions = (%+v, %v), want @cc_project=agentmux", sessions, err)
+	}
+
+	panes, err := c.ListPanes(ctx)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("ListPanes = (%+v, %v), want 1 pane", panes, err)
+	}
+
+	// Verify SendKeysLiteral / SendKeys work with both session ID ($N) and pane ID (%N)
+	if err := c.SendKeysLiteral(ctx, sess.ID, "echo AGENTMUX_OK"); err != nil {
+		t.Fatalf("SendKeysLiteral(sessionID) failed: %v", err)
+	}
+	if err := c.SendKeys(ctx, sess.ID, "Enter"); err != nil {
+		t.Fatalf("SendKeys(sessionID) failed: %v", err)
+	}
+	if err := c.SendKeysLiteral(ctx, panes[0].PaneID, "echo PANE_OK"); err != nil {
+		t.Fatalf("SendKeysLiteral(paneID) failed: %v", err)
+	}
+	if err := c.SendKeys(ctx, panes[0].PaneID, "Enter"); err != nil {
+		t.Fatalf("SendKeys(paneID) failed: %v", err)
+	}
+
+	var captured string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		captured, err = c.CapturePane(ctx, panes[0].PaneID, 20)
+		if err == nil && strings.Contains(captured, "AGENTMUX_OK") && strings.Contains(captured, "PANE_OK") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil || !strings.Contains(captured, "AGENTMUX_OK") || !strings.Contains(captured, "PANE_OK") {
+		t.Fatalf("CapturePane = (%q, %v), expected AGENTMUX_OK and PANE_OK", captured, err)
+	}
+
+	if err := c.RenameSession(ctx, sess.ID, "autodl-tmp-renamed"); err != nil {
+		t.Fatalf("RenameSession failed: %v", err)
+	}
+	sessions, err = c.ListSessions(ctx)
+	if err != nil || len(sessions) != 1 || sessions[0].Name != "autodl-tmp-renamed" {
+		t.Fatalf("after RenameSession, ListSessions = (%+v, %v)", sessions, err)
+	}
+
+	if err := c.KillSession(ctx, sess.ID); err != nil {
+		t.Fatalf("KillSession failed: %v", err)
+	}
+	sessions, err = c.ListSessions(ctx)
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("after KillSession, ListSessions = (%+v, %v), want empty", sessions, err)
 	}
 }

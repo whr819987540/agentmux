@@ -196,23 +196,27 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext {
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
 	updated, err := st.UpdatePreferences(ctx, map[string]any{
-		"launch_mode": "shell",
-		"font_size":   99,
-		"theme":       "light",
+		"launch_mode":    "shell",
+		"font_size":      99,
+		"theme":          "light",
+		"terminal_theme": "follow",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" {
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" {
 		t.Fatalf("unexpected updated prefs: %+v", updated)
 	}
 
 	if _, err := st.UpdatePreferences(ctx, map[string]any{"launch_mode": "invalid"}); err == nil {
 		t.Errorf("expected error for invalid launch_mode")
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"terminal_theme": "neon"}); err == nil {
+		t.Errorf("expected error for invalid terminal_theme")
 	}
 }

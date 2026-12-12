@@ -280,6 +280,10 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 	fake.mu.Unlock()
 
 	// Simulate tmux attach exit -> expect {"type":"closed","reason":"session_ended"}
+	// and a tree_updated SSE broadcast with reason "session_ended".
+	_, subCh, subCancel := sm.Subscribe()
+	defer subCancel()
+
 	close(fake.readCh)
 	mt3, t3, err := client.Read(ctx)
 	if err != nil || mt3 != websocket.MessageText {
@@ -293,5 +297,58 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 
 	if err := <-bridgeErr; err != nil {
 		t.Fatalf("BridgeWebSocket returned error: %v", err)
+	}
+
+	select {
+	case evt := <-subCh:
+		p, ok := evt.Data.(state.TreeUpdatedPayload)
+		if evt.Event != "tree_updated" || !ok || p.Reason != "session_ended" {
+			t.Fatalf("unexpected SSE event on session end: %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected tree_updated SSE event on PTY session exit")
+	}
+}
+
+func TestBridgeWebSocket_ClientDisconnectDoesNotBroadcastSessionEnded(t *testing.T) {
+	fake := newFakePTYSession()
+	mgr := NewManagerWithStarter(func(_ context.Context, _ string, _, _ uint16) (Session, error) {
+		return fake, nil
+	})
+
+	sm := state.NewMachine(nil)
+	_, subCh, subCancel := sm.Subscribe()
+	defer subCancel()
+
+	bridgeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("accept ws: %v", err)
+			return
+		}
+		bridgeErr <- mgr.BridgeWebSocket(r.Context(), conn, "$118", 80, 24, sm)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + srv.URL[len("http"):]
+	client, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	// Normal client disconnect (e.g. switching sessions or closing tab)
+	_ = client.Close(websocket.StatusNormalClosure, "client_leave")
+
+	if err := <-bridgeErr; err != nil {
+		t.Fatalf("BridgeWebSocket returned error: %v", err)
+	}
+
+	select {
+	case evt := <-subCh:
+		t.Fatalf("client disconnect unexpectedly emitted SSE event: %+v", evt)
+	default:
 	}
 }

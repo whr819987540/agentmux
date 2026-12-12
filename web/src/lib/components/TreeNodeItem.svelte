@@ -140,7 +140,12 @@
       {badgeLabel(node)}
     </span>
 
-    <span class="node-title" title={node.title || node.tmux_session_name || node.node_key}>
+    <span
+      class="node-title"
+      title={node.cwd
+        ? `${node.title || node.tmux_session_name || node.node_key} · ${node.cwd}`
+        : node.title || node.tmux_session_name || node.node_key}
+    >
       {node.title || node.tmux_session_name || node.node_key}
     </span>
 

@@ -4,6 +4,7 @@ import type {
   DeriveResponse,
   FocusRequest,
   FocusResponse,
+  FsDirsResponse,
   JumpNextResponse,
   Preferences,
   PreferencesResponse,
@@ -232,6 +233,14 @@ export function getJumpNext(): Promise<JumpNextResponse> {
 
 export function fetchPreferences(): Promise<PreferencesResponse> {
   return request<PreferencesResponse>('./api/preferences', { method: 'GET' });
+}
+
+export function listDirectories(path = '', showHidden = false): Promise<FsDirsResponse> {
+  const params = new URLSearchParams();
+  if (path.trim()) params.set('path', path.trim());
+  if (showHidden) params.set('show_hidden', '1');
+  const qs = params.toString();
+  return request<FsDirsResponse>(qs ? `./api/fs/dirs?${qs}` : './api/fs/dirs', { method: 'GET' });
 }
 
 export function updatePreferences(partial: Partial<Preferences>): Promise<Preferences> {

@@ -3,7 +3,9 @@
     | 'logo'
     | 'layers'
     | 'folder'
+    | 'folder-open'
     | 'folder-plus'
+    | 'arrow-up'
     | 'plus'
     | 'refresh'
     | 'panel-close'
@@ -66,6 +68,12 @@
     <path d="M3 16.5l9 4.5 9-4.5" />
   {:else if name === 'folder'}
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+  {:else if name === 'folder-open'}
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1H5.5a2 2 0 0 0-1.9 1.4L2 18V7z" />
+    <path d="M3.6 11.4A2 2 0 0 1 5.5 10H20a1.5 1.5 0 0 1 1.45 1.88l-1.5 5.62A2 2 0 0 1 18 19H4a1.5 1.5 0 0 1-1.45-1.88l1.05-5.72z" />
+  {:else if name === 'arrow-up'}
+    <path d="M12 19V5" />
+    <path d="M5 12l7-7 7 7" />
   {:else if name === 'folder-plus'}
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
     <path d="M12 11v6" />

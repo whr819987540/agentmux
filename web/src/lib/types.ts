@@ -101,8 +101,39 @@ export interface Profile {
 export interface ProjectInfo {
   name: string;
   path?: string;
+  expanded_path?: string;
   color?: string;
+  source?: 'registered' | 'discovered';
 }
+
+export interface FsDirEntry {
+  name: string;
+  path: string;
+  display_path: string;
+  is_git: boolean;
+  project_name?: string;
+  project_color?: string;
+  registered?: boolean;
+}
+
+export interface FsDirShortcut {
+  label: string;
+  path: string;
+  display_path: string;
+}
+
+export interface FsDirsResponse {
+  path: string;
+  display_path: string;
+  parent: string;
+  home: string;
+  exists: boolean;
+  truncated?: boolean;
+  entries: FsDirEntry[];
+  shortcuts: FsDirShortcut[];
+}
+
+export type TerminalThemeMode = 'almond' | 'follow' | 'light' | 'dark';
 
 export interface Preferences {
   launch_mode: 'direct' | 'shell';
@@ -111,6 +142,7 @@ export interface Preferences {
   inject_parent_context: boolean;
   context_prompt_template: string;
   theme: 'light' | 'dark';
+  terminal_theme: TerminalThemeMode;
   font_size: number;
   notify_on_waiting: boolean;
   notify_on_done: boolean;

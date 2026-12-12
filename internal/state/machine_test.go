@@ -344,3 +344,120 @@ func TestNonTmuxHookDoesNotPolluteUnreadOrJumpNext(t *testing.T) {
 		t.Fatalf("non-tmux hook polluted JumpNext() = %+v, want nil", jump)
 	}
 }
+
+func TestPollTickBroadcastsTreeUpdatedOnTopologyChange(t *testing.T) {
+	m := NewMachine(nil)
+	ctx := context.Background()
+	ft := &fakeTmux{captures: map[string]string{}}
+
+	_, subCh, cancel := m.Subscribe()
+	defer cancel()
+
+	drainTreeUpdated := func() []TreeUpdatedPayload {
+		var out []TreeUpdatedPayload
+		for {
+			select {
+			case evt := <-subCh:
+				if evt.Event == "tree_updated" {
+					if p, ok := evt.Data.(TreeUpdatedPayload); ok {
+						out = append(out, p)
+					}
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	s1 := LiveSessionInfo{
+		NodeKey:         "tmux:$1:100",
+		TmuxSessionID:   "$1",
+		TmuxCreatedAt:   100,
+		TmuxSessionName: "agentmux-1",
+		AgentType:       "shell",
+		Project:         "agentmux",
+		Title:           "agentmux-1",
+		ActivityAt:      1000,
+	}
+	s2 := LiveSessionInfo{
+		NodeKey:         "tmux:$2:200",
+		TmuxSessionID:   "$2",
+		TmuxCreatedAt:   200,
+		TmuxSessionName: "agentmux-2",
+		AgentType:       "claude",
+		ProfileID:       "claude",
+		Project:         "agentmux",
+		Title:           "⠋ Working...",
+		ActivityAt:      1000,
+	}
+
+	// 1. First PollTick establishes baseline without emitting tree_updated.
+	m.PollTick(ctx, ft, []LiveSessionInfo{s1, s2})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("first PollTick unexpectedly emitted tree_updated: %+v", evts)
+	}
+
+	// 2. ActivityAt and Claude pane spinner title changes must NOT trigger tree_updated.
+	s1Busy := s1
+	s1Busy.ActivityAt = 1005
+	s2Spin := s2
+	s2Spin.ActivityAt = 1005
+	s2Spin.Title = "⠙ Working..."
+	m.PollTick(ctx, ft, []LiveSessionInfo{s1Busy, s2Spin})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("activity/claude-spinner change unexpectedly emitted tree_updated: %+v", evts)
+	}
+
+	// 3. Session $1 exits -> PollTick must emit tree_updated.
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2Spin})
+	evts := drainTreeUpdated()
+	if len(evts) != 1 || evts[0].Reason != "sessions_changed" {
+		t.Fatalf("expected 1 sessions_changed event on session exit, got %+v", evts)
+	}
+
+	// 4. Subsequent identical PollTick emits nothing.
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2Spin})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("repeated PollTick unexpectedly emitted tree_updated: %+v", evts)
+	}
+
+	// 5. External session creation emits tree_updated.
+	s3 := LiveSessionInfo{
+		NodeKey:         "tmux:$3:300",
+		TmuxSessionID:   "$3",
+		TmuxCreatedAt:   300,
+		TmuxSessionName: "agentmux-3",
+		AgentType:       "shell",
+		Project:         "agentmux",
+		Title:           "agentmux-3",
+	}
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2Spin, s3})
+	if evts := drainTreeUpdated(); len(evts) != 1 {
+		t.Fatalf("expected 1 tree_updated on external session creation, got %+v", evts)
+	}
+
+	// 6. Session upgrades from shell -> agy with AVSessionID -> emits tree_updated.
+	s3Upgraded := s3
+	s3Upgraded.NodeKey = "av:antigravity-cli:cid-3"
+	s3Upgraded.AgentType = "agy"
+	s3Upgraded.ProfileID = "agy"
+	s3Upgraded.AVSessionID = "antigravity-cli:cid-3"
+	s3Upgraded.Title = "Fix sync"
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2Spin, s3Upgraded})
+	if evts := drainTreeUpdated(); len(evts) != 1 {
+		t.Fatalf("expected 1 tree_updated on shell->agy upgrade, got %+v", evts)
+	}
+
+	// 7. Direct SyncLiveSessions (e.g. from Builder.Build with duplicate NodeKey normalization)
+	// updates baseline silently so the following PollTick does NOT emit a spurious tree_updated.
+	s3DupNodeKey := s3Upgraded
+	s3DupNodeKey.NodeKey = "tmux:$3:300"
+	m.SyncLiveSessions([]LiveSessionInfo{s2Spin, s3DupNodeKey})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("SyncLiveSessions unexpectedly emitted tree_updated: %+v", evts)
+	}
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2Spin, s3Upgraded})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("NodeKey-only difference unexpectedly emitted tree_updated: %+v", evts)
+	}
+}

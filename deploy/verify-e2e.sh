@@ -18,7 +18,7 @@ TEST_TMUX_ID=""
 
 cleanup() {
   if [[ -n "$TEST_TMUX_ID" ]]; then
-    "$TMUX_BIN" kill-session -t "=$TEST_TMUX_ID" 2>/dev/null || true
+    "$TMUX_BIN" kill-session -t "$TEST_TMUX_ID" 2>/dev/null || true
   fi
   "$TMUX_BIN" kill-session -t "$TEST_SESSION_NAME" 2>/dev/null || true
 }
@@ -406,6 +406,6 @@ PY
 
 # 9. Verify WS close did NOT kill the tmux session
 log "8. Verifying WebSocket disconnect did NOT kill tmux session $TEST_TMUX_ID..."
-"$TMUX_BIN" has-session -t "=$TEST_TMUX_ID" || fail "tmux session $TEST_TMUX_ID was killed on WS disconnect!"
+"$TMUX_BIN" has-session -t "$TEST_TMUX_ID" || fail "tmux session $TEST_TMUX_ID was killed on WS disconnect!"
 
 log "ALL E2E CHECKS PASSED!"

@@ -919,7 +919,7 @@ func countUnreadRecursive(nodes []*TreeNode) int {
 func collectProjects(reg *config.ProjectRegistry, roots, collapsed []*TreeNode) []string {
 	seen := make(map[string]struct{})
 	if reg != nil {
-		for _, p := range reg.Projects {
+		for _, p := range reg.List() {
 			if p.Name != "" {
 				seen[p.Name] = struct{}{}
 			}

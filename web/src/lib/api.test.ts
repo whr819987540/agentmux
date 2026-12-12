@@ -4,6 +4,7 @@ import {
   buildEventsUrl,
   buildWsUrl,
   fetchTree,
+  listDirectories,
   setStoredToken,
   setUnauthorizedHandler,
   uploadClipboardImage,
@@ -72,5 +73,26 @@ describe('api URL builders and auth handling', () => {
     const uploaded = await uploadClipboardImage(blob, 'shot.png');
     expect(uploaded).toBe('/home/u/.local/share/agentmux/uploads/clip-1.png');
     expect(fetchMock.mock.calls[0][0]).toBe('./api/uploads/image');
+  });
+
+  it('queries server directory browser endpoint with optional path and show_hidden', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          path: '/home/u/projects',
+          display_path: '~/projects',
+          parent: '/home/u',
+          home: '/home/u',
+          exists: true,
+          entries: [],
+          shortcuts: [],
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await listDirectories('~/projects', true);
+    expect(fetchMock.mock.calls[0][0]).toBe('./api/fs/dirs?path=%7E%2Fprojects&show_hidden=1');
   });
 });

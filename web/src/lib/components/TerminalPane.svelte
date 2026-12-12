@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Terminal, type ITheme } from '@xterm/xterm';
+  import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { Unicode11Addon } from '@xterm/addon-unicode11';
   import { ClipboardAddon } from '@xterm/addon-clipboard';
@@ -20,6 +20,7 @@
     isShiftEnter,
     isTerminalPassthroughShortcut,
   } from '../utils/terminalKeys';
+  import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
 
   let { tmuxSessionId }: { tmuxSessionId: string } = $props();
 
@@ -39,57 +40,9 @@
 
   const textEncoder = new TextEncoder();
 
-  const DARK_THEME: ITheme = {
-    background: '#121316',
-    foreground: '#eceef2',
-    cursor: '#6e8efb',
-    cursorAccent: '#121316',
-    selectionBackground: 'rgba(110, 142, 251, 0.3)',
-    black: '#3a3f4b',
-    red: '#f06565',
-    green: '#34d399',
-    yellow: '#f5b841',
-    blue: '#6e8efb',
-    magenta: '#c084fc',
-    cyan: '#38bdf8',
-    white: '#cbd1dc',
-    brightBlack: '#666d7e',
-    brightRed: '#ff8787',
-    brightGreen: '#6ee7b7',
-    brightYellow: '#fcd34d',
-    brightBlue: '#93afff',
-    brightMagenta: '#d8b4fe',
-    brightCyan: '#7dd3fc',
-    brightWhite: '#f8fafc',
-  };
-
-  const LIGHT_THEME: ITheme = {
-    background: '#fafaf9',
-    foreground: '#18191d',
-    cursor: '#4361ee',
-    cursorAccent: '#fafaf9',
-    selectionBackground: 'rgba(67, 97, 238, 0.2)',
-    black: '#252830',
-    red: '#dc2626',
-    green: '#059669',
-    yellow: '#b45309',
-    blue: '#4361ee',
-    magenta: '#7c3aed',
-    cyan: '#0284c7',
-    white: '#6b7280',
-    brightBlack: '#525763',
-    brightRed: '#ef4444',
-    brightGreen: '#10b981',
-    brightYellow: '#d97706',
-    brightBlue: '#5b76f7',
-    brightMagenta: '#8b5cf6',
-    brightCyan: '#0ea5e9',
-    brightWhite: '#9ca3af',
-  };
-
-  function getTheme(mode: 'light' | 'dark'): ITheme {
-    return mode === 'light' ? LIGHT_THEME : DARK_THEME;
-  }
+  const activeTheme = $derived(
+    resolveTerminalTheme(appStore.preferences.terminal_theme, appStore.preferences.theme),
+  );
 
   function sendBinaryText(text: string): void {
     if (!ws || ws.readyState !== WebSocket.OPEN || !text) return;
@@ -227,6 +180,7 @@
             sessionEnded = true;
             appStore.wsStatus = 'disconnected';
             term.write(`\r\n\x1b[90m[agentmux] terminal closed (${msg.reason || 'ended'})\x1b[0m\r\n`);
+            void appStore.refreshTree(false);
           }
         } catch {
           // ignore non-json text
@@ -265,9 +219,13 @@
 
     const terminal = new Terminal({
       fontSize: appStore.preferences.font_size || 14,
-      fontFamily:
-        "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'Sarasa Mono SC', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-      theme: getTheme(appStore.preferences.theme || 'dark'),
+      fontFamily: TERMINAL_FONT_FAMILY,
+      lineHeight: 1.0,
+      customGlyphs: true,
+      theme: resolveTerminalTheme(
+        appStore.preferences.terminal_theme,
+        appStore.preferences.theme,
+      ),
       cursorBlink: true,
       allowProposedApi: true,
       scrollback: 5000,
@@ -380,14 +338,14 @@
 
   $effect(() => {
     const fontSize = appStore.preferences.font_size || 14;
-    const themeMode = appStore.preferences.theme || 'dark';
+    const nextTheme = activeTheme;
     if (term) {
       let changed = false;
       if (term.options.fontSize !== fontSize) {
         term.options.fontSize = fontSize;
         changed = true;
       }
-      term.options.theme = getTheme(themeMode);
+      term.options.theme = nextTheme;
       if (changed) {
         scheduleResize();
       }
@@ -420,7 +378,7 @@
   });
 </script>
 
-<div class="terminal-outer">
+<div class="terminal-outer" style="--term-bg: {activeTheme.background || '#faf9de'}">
   <div
     class="terminal-container"
     bind:this={containerEl}
@@ -439,8 +397,8 @@
     flex: 1;
     min-height: 0;
     width: 100%;
-    background: var(--surface-canvas);
-    padding: 8px 12px;
+    background: var(--term-bg, #faf9de);
+    padding: 4px 6px;
     box-sizing: border-box;
     display: flex;
   }
@@ -450,10 +408,13 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
+    background: var(--term-bg, #faf9de);
   }
 
-  .terminal-container :global(.xterm) {
+  .terminal-container :global(.xterm),
+  .terminal-container :global(.xterm-viewport) {
     height: 100%;
+    background-color: var(--term-bg, #faf9de) !important;
   }
 
   .upload-banner {

@@ -109,7 +109,7 @@
         </div>
 
         <div class="field">
-          <label for="pref-theme">界面外观</label>
+          <label for="pref-theme">整体界面外观</label>
           <select id="pref-theme" bind:value={form.theme}>
             <option value="dark">深色石墨 (Dark)</option>
             <option value="light">浅色工作室 (Light)</option>
@@ -117,15 +117,27 @@
         </div>
       </div>
 
-      <div class="field">
-        <label for="pref-font-size">终端字号 ({form.font_size}px)</label>
-        <input
-          id="pref-font-size"
-          type="range"
-          min="10"
-          max="24"
-          bind:value={form.font_size}
-        />
+      <div class="form-grid">
+        <div class="field">
+          <label for="pref-terminal-theme">终端配色主题</label>
+          <select id="pref-terminal-theme" bind:value={form.terminal_theme}>
+            <option value="almond">护眼米黄 · Windows Terminal 同款（默认）</option>
+            <option value="follow">跟随界面外观 (Follow UI)</option>
+            <option value="dark">深色石墨 (Dark)</option>
+            <option value="light">浅色纯白 (Light)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="pref-font-size">终端字号 ({form.font_size}px)</label>
+          <input
+            id="pref-font-size"
+            type="range"
+            min="10"
+            max="24"
+            bind:value={form.font_size}
+          />
+        </div>
       </div>
 
       <div class="field">

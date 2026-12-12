@@ -73,3 +73,84 @@ color = "#4E342E"
 		t.Errorf("non-matching got (%q, %q), want ('', '')", name, color)
 	}
 }
+
+func TestProjectsAutoDiscoveryAndRefresh(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	projectsRoot := filepath.Join(home, "projects")
+	for _, dir := range []string{
+		filepath.Join(projectsRoot, "agentsview"),
+		filepath.Join(projectsRoot, "agentmux"),
+		filepath.Join(projectsRoot, ".hidden-dir"),
+		filepath.Join(home, "Downloads"),
+		filepath.Join(home, "chat"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Plain file inside ~/projects should not be discovered as a project directory
+	if err := os.WriteFile(filepath.Join(projectsRoot, "README.md"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlContent := `
+[agentsview]
+host = "local"
+path = "~/projects/agentsview"
+color = "#6A1B9A"
+
+[chat]
+host = "local"
+path = "~/chat"
+color = "#4E342E"
+`
+	pPath := filepath.Join(home, "projects.toml")
+	if err := os.WriteFile(pPath, []byte(tomlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := LoadProjects(pPath)
+	if err != nil {
+		t.Fatalf("LoadProjects() error = %v", err)
+	}
+
+	// Unregistered ~/projects/agentmux must be auto-discovered
+	am, ok := reg.Lookup("agentmux")
+	if !ok {
+		t.Fatalf("expected unregistered ~/projects/agentmux to be discovered, got list=%+v", reg.List())
+	}
+	if am.ExpandedPath != filepath.Join(projectsRoot, "agentmux") || am.Path != "~/projects/agentmux" || am.Source != "discovered" {
+		t.Errorf("unexpected agentmux info: %+v", am)
+	}
+
+	// Registered agentsview preserves color and registered source
+	av, ok := reg.Lookup("agentsview")
+	if !ok || av.Color != "#6A1B9A" || av.Source != "registered" {
+		t.Errorf("unexpected registered agentsview info: %+v (ok=%v)", av, ok)
+	}
+
+	// Hidden dirs, files, and ~/Downloads (directly under $HOME) must NOT be auto-discovered
+	for _, excluded := range []string{".hidden-dir", "README.md", "Downloads"} {
+		if _, found := reg.Lookup(excluded); found {
+			t.Errorf("did not expect %q to be discovered", excluded)
+		}
+	}
+
+	// InferProject matches discovered ~/projects/agentmux/web
+	inferred, _ := reg.InferProject("", filepath.Join(projectsRoot, "agentmux", "web"), "random")
+	if inferred != "agentmux" {
+		t.Errorf("InferProject for discovered subdir = %q, want agentmux", inferred)
+	}
+
+	// Creating a new project directory at runtime shows up after ForceRefresh
+	newProjDir := filepath.Join(projectsRoot, "brand-new-app")
+	if err := os.MkdirAll(newProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg.ForceRefresh()
+	if _, ok := reg.Lookup("brand-new-app"); !ok {
+		t.Errorf("expected brand-new-app to appear after ForceRefresh")
+	}
+}

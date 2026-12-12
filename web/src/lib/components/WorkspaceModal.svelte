@@ -83,7 +83,7 @@
       }
       if (!q) return true;
       return entry.nodes.some((n) => {
-        const hay = `${n.title || ''} ${n.tmux_session_name || ''} ${n.project || ''} ${n.profile_id || ''}`.toLowerCase();
+        const hay = `${n.title || ''} ${n.tmux_session_name || ''} ${n.project || ''} ${n.profile_id || ''} ${n.cwd || ''}`.toLowerCase();
         return hay.includes(q);
       });
     });
@@ -274,7 +274,7 @@
             <input
               type="text"
               class="search-input"
-              placeholder="搜索任意会话标题、tmux 名称或项目..."
+              placeholder="搜索会话标题、目录路径、tmux 名称或项目..."
               bind:value={searchQuery}
             />
           </div>
@@ -322,7 +322,12 @@
                   </span>
 
                   <div class="picker-tree-meta">
-                    <span class="picker-root-title">
+                    <span
+                      class="picker-root-title"
+                      title={entry.root.cwd
+                        ? `${entry.root.title || entry.root.tmux_session_name || entry.root.node_key} · ${entry.root.cwd}`
+                        : entry.root.title || entry.root.tmux_session_name || entry.root.node_key}
+                    >
                       {entry.root.title || entry.root.tmux_session_name || entry.root.node_key}
                     </span>
                     <div class="picker-badges">

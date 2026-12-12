@@ -609,7 +609,8 @@ func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 
 	var projects []config.ProjectInfo
 	if s.deps.Projects != nil {
-		projects = append([]config.ProjectInfo(nil), s.deps.Projects.Projects...)
+		s.deps.Projects.ForceRefresh()
+		projects = s.deps.Projects.List()
 	}
 	if projects == nil {
 		projects = []config.ProjectInfo{}
@@ -747,7 +748,7 @@ func (s *Server) resolveCWD(reqCWD, project string) string {
 		return config.ExpandPath(cwd)
 	}
 	if project != "" && s.deps.Projects != nil {
-		if p, ok := s.deps.Projects.ByName[project]; ok && p.ExpandedPath != "" {
+		if p, ok := s.deps.Projects.Lookup(project); ok && p.ExpandedPath != "" {
 			return p.ExpandedPath
 		}
 	}
