@@ -1,19 +1,27 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for AgentMux main remote webview, local settings window, and update dialog",
-  "windows": ["main", "settings", "update"],
+  "description": "Local desktop windows (settings and update dialogs) with full local management permissions",
+  "windows": ["settings", "update"],
   "local": true,
-  "remote": {
-    "urls": [
-      "https://av.whrpc/*",
-      "http://127.0.0.1:22180/*",
-      "http://localhost:22180/*"
-    ]
-  },
   "permissions": [
     "core:default",
     "core:event:default",
-    "core:window:default"
+    "core:window:default",
+    "allow-get-desktop-config",
+    "allow-save-desktop-config",
+    "allow-get-notification-status",
+    "allow-send-test-notification",
+    "allow-open-settings-dialog",
+    "allow-open-main-window",
+    "allow-close-settings-window",
+    "allow-get-app-version",
+    "allow-get-update-status",
+    "allow-check-for-updates",
+    "allow-start-desktop-update",
+    "allow-skip-update-version",
+    "allow-dismiss-update-window",
+    "allow-open-update-dialog",
+    "allow-open-release-page"
   ]
 }

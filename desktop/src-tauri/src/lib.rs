@@ -6,7 +6,9 @@ use agentmux_core::{
     build_init_script, normalize_tag, ActiveSession, DesktopConfig, NotificationStatusSnapshot,
     UpdateStatusSnapshot,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
+use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -15,12 +17,71 @@ use tokio::sync::watch;
 const NOTIFICATION_STATUS_EVENT: &str = "agentmux://notification-status";
 const WINDOW_FOCUS_EVENT: &str = "agentmux://window-focus";
 
+const STATIC_REMOTE_ORIGINS: &[&str] = &[
+    "https://av.whrpc/*",
+    "http://127.0.0.1:22180/*",
+    "http://localhost:22180/*",
+];
+
+const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
+    "core:default",
+    "core:event:default",
+    "core:window:default",
+    "allow-set-active-session",
+    "allow-get-update-status",
+    "allow-check-for-updates",
+    "allow-open-update-dialog",
+    "allow-start-desktop-update",
+    "allow-send-test-notification",
+    "allow-open-settings-dialog",
+];
+
 pub(crate) struct AppState {
     pub(crate) config: RwLock<DesktopConfig>,
     pub(crate) config_tx: watch::Sender<DesktopConfig>,
     pub(crate) updater: Arc<updater::DesktopUpdater>,
     pub(crate) active_session: RwLock<Option<ActiveSession>>,
     pub(crate) notif_status: RwLock<NotificationStatusSnapshot>,
+    pub(crate) granted_remote_origins: RwLock<HashSet<String>>,
+}
+
+fn build_remote_main_capability(identifier: String, origin_pattern: String) -> CapabilityBuilder {
+    let mut builder = CapabilityBuilder::new(identifier)
+        .window("main")
+        .local(false)
+        .remote(origin_pattern);
+    for permission in REMOTE_MAIN_PERMISSIONS {
+        builder = builder.permission(*permission);
+    }
+    builder
+}
+
+fn grant_remote_origin_capability(app: &AppHandle, cfg: &DesktopConfig) -> Result<(), String> {
+    let origin = cfg.allowed_origin().map_err(|e| e.to_string())?;
+    let state = app.state::<AppState>();
+    let seq = {
+        let mut guard = state
+            .granted_remote_origins
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.contains(&origin) {
+            return Ok(());
+        }
+        guard.insert(origin.clone());
+        guard.len()
+    };
+
+    let identifier = format!("remote-main-dynamic-{seq}");
+    if let Err(err) = app.add_capability(build_remote_main_capability(identifier, origin.clone())) {
+        let mut guard = state
+            .granted_remote_origins
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&origin);
+        return Err(err.to_string());
+    }
+
+    Ok(())
 }
 
 pub(crate) fn update_notification_status(
@@ -80,6 +141,7 @@ fn notify_main_webview_focus(app: &AppHandle, focused: bool) {
 }
 
 fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> Result<(), String> {
+    grant_remote_origin_capability(app, cfg)?;
     if recreate {
         if let Some(existing) = app.get_webview_window("main") {
             let _ = existing.destroy();
@@ -168,6 +230,7 @@ fn save_desktop_config(
 ) -> Result<DesktopConfig, String> {
     let normalized = config.normalized().map_err(|e| e.to_string())?;
     agentmux_core::config::save(&normalized).map_err(|e| e.to_string())?;
+    grant_remote_origin_capability(&app, &normalized)?;
 
     let (url_or_token_changed, main_exists) = {
         let mut guard = state.config.write().map_err(|e| e.to_string())?;
@@ -471,17 +534,25 @@ pub fn run() {
                 ..Default::default()
             };
 
+            let initial_granted_origins: HashSet<String> = STATIC_REMOTE_ORIGINS
+                .iter()
+                .map(|origin| (*origin).to_string())
+                .collect();
+
             app.manage(AppState {
                 config: RwLock::new(initial_config.clone()),
                 config_tx,
                 updater: desktop_updater,
                 active_session: RwLock::new(None),
                 notif_status: RwLock::new(initial_notif_status),
+                granted_remote_origins: RwLock::new(initial_granted_origins),
             });
 
             setup_tray(app)?;
 
             let handle = app.handle().clone();
+            grant_remote_origin_capability(&handle, &initial_config)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
             updater::spawn_auto_update_checker(handle.clone());
 
@@ -531,4 +602,185 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running AgentMux desktop client");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentmux_core::allowed_remote_origin;
+    use tauri::ipc::Origin;
+    use url::Url;
+
+    const REMOTE_ALLOWED_COMMANDS: &[&str] = &[
+        "set_active_session",
+        "get_update_status",
+        "check_for_updates",
+        "open_update_dialog",
+        "start_desktop_update",
+        "send_test_notification",
+        "open_settings_dialog",
+        "plugin:event|listen",
+    ];
+
+    const REMOTE_DENIED_COMMANDS: &[&str] = &[
+        "get_desktop_config",
+        "save_desktop_config",
+        "open_release_page",
+        "skip_update_version",
+        "dismiss_update_window",
+        "open_main_window",
+        "close_settings_window",
+    ];
+
+    #[test]
+    fn remote_main_static_acl_allows_only_cockpit_bridge_commands() {
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+
+        for raw_url in [
+            "https://av.whrpc/term/",
+            "https://av.whrpc/term/?token=abc#focus=proj:1",
+            "http://127.0.0.1:22180/",
+            "http://localhost:22180/term/",
+        ] {
+            let origin = Origin::Remote {
+                url: Url::parse(raw_url).unwrap(),
+            };
+            for cmd in REMOTE_ALLOWED_COMMANDS {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &origin)
+                        .is_some(),
+                    "expected remote main to allow '{cmd}' for {raw_url}"
+                );
+            }
+            for cmd in REMOTE_DENIED_COMMANDS {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &origin)
+                        .is_none(),
+                    "expected remote main to deny '{cmd}' for {raw_url}"
+                );
+            }
+        }
+
+        let untrusted = Origin::Remote {
+            url: Url::parse("https://evil.example.com/term/").unwrap(),
+        };
+        for cmd in REMOTE_ALLOWED_COMMANDS {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &untrusted)
+                    .is_none(),
+                "expected untrusted remote origin to deny '{cmd}'"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_acl_grants_custom_remote_origin_with_least_privilege() {
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+
+        let custom_url = "https://lan.example.local:8443/term/";
+        let custom_origin = Origin::Remote {
+            url: Url::parse(custom_url).unwrap(),
+        };
+        assert!(
+            authority
+                .resolve_access("check_for_updates", "main", "main", &custom_origin)
+                .is_none(),
+            "custom origin should be denied before dynamic capability is added"
+        );
+
+        let pattern = allowed_remote_origin(custom_url).unwrap();
+        authority
+            .add_capability(build_remote_main_capability(
+                "remote-main-dynamic-test".to_string(),
+                pattern,
+            ))
+            .unwrap();
+
+        for cmd in REMOTE_ALLOWED_COMMANDS {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &custom_origin)
+                    .is_some(),
+                "expected dynamic remote main to allow '{cmd}' for {custom_url}"
+            );
+        }
+        for cmd in REMOTE_DENIED_COMMANDS {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &custom_origin)
+                    .is_none(),
+                "expected dynamic remote main to deny '{cmd}' for {custom_url}"
+            );
+        }
+
+        let other_origin = Origin::Remote {
+            url: Url::parse("https://other.example.local:8443/term/").unwrap(),
+        };
+        assert!(
+            authority
+                .resolve_access("check_for_updates", "main", "main", &other_origin)
+                .is_none(),
+            "unrelated origin should remain denied"
+        );
+    }
+
+    #[test]
+    fn local_settings_and_update_windows_retain_full_management_acl() {
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+
+        let settings_cmds = [
+            "get_desktop_config",
+            "save_desktop_config",
+            "get_notification_status",
+            "send_test_notification",
+            "open_settings_dialog",
+            "open_main_window",
+            "close_settings_window",
+            "get_app_version",
+            "get_update_status",
+            "check_for_updates",
+            "start_desktop_update",
+            "open_update_dialog",
+            "plugin:event|listen",
+        ];
+        for cmd in settings_cmds {
+            assert!(
+                authority
+                    .resolve_access(cmd, "settings", "settings", &Origin::Local)
+                    .is_some(),
+                "expected local settings window to allow '{cmd}'"
+            );
+        }
+
+        let update_cmds = [
+            "get_update_status",
+            "check_for_updates",
+            "start_desktop_update",
+            "skip_update_version",
+            "dismiss_update_window",
+            "open_release_page",
+            "plugin:event|listen",
+        ];
+        for cmd in update_cmds {
+            assert!(
+                authority
+                    .resolve_access(cmd, "update", "update", &Origin::Local)
+                    .is_some(),
+                "expected local update window to allow '{cmd}'"
+            );
+        }
+
+        assert!(
+            authority
+                .resolve_access("get_desktop_config", "main", "main", &Origin::Local)
+                .is_none(),
+            "main window should not receive local settings permissions"
+        );
+    }
 }

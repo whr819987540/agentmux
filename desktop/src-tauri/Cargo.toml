@@ -1,6 +1,6 @@
 [package]
 name = "agentmux-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "Windows Tauri v2 thin client for AgentMux active session terminal cockpit"
 authors = ["whr-pc"]
 edition = "2021"
@@ -18,7 +18,7 @@ futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "charset", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "dynamic-acl"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 url = "2"
 
