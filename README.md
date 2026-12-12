@@ -14,6 +14,28 @@ Active-session tree terminal cockpit integrating `tmux`, `AgentsView`, multi-pro
 - **Windows Thin Client (`desktop/`)**: Cargo workspace (`agentmux-core` pure-Rust logic + `src-tauri` Tauri v2 tray/WebView2/Win32 `FlashWindowEx`/WinRT Toast client) targeting `https://av.whrpc/term/`.
 - **Deployment (`deploy/`)**: `systemd --user` unit, Caddy `https://av.whrpc` reverse-proxy snippet (`/term/*`), fast `<150ms` AGY hook forwarder, and `verify-e2e.sh`.
 
+## Development & Release Workflow
+
+See [AGENTS.md](AGENTS.md) for the full repository rules. Summary:
+
+1. Start every change in an isolated worktree & branch under `.worktrees/`:
+   ```bash
+   ./scripts/wt.sh start feat/my-change
+   cd .worktrees/feat-my-change
+   ```
+2. Develop, run local checks, commit, open a PR, and wait for CI:
+   ```bash
+   ./scripts/wt.sh pr
+   ```
+3. Squash-merge once CI passes and clean up the worktree:
+   ```bash
+   ./scripts/wt.sh merge
+   ```
+4. Cut a release build by pushing a `v*` tag on a green `origin/main` commit (builds Linux `amd64`/`arm64` server binaries with embedded Web UI + Windows Tauri `.exe`/NSIS/MSI installers and publishes a GitHub Release):
+   ```bash
+   ./scripts/wt.sh tag v0.1.0
+   ```
+
 ## Build & Test
 
 ```bash
