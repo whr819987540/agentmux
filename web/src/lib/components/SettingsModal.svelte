@@ -162,6 +162,46 @@
           <input type="checkbox" bind:checked={form.detach_other_clients} />
           <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
         </label>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={form.auto_check_updates} />
+          <span>自动检测 GitHub Releases 新版本（发现新版本后由用户选择是否更新）</span>
+        </label>
+      </div>
+
+      <div class="version-row">
+        <div class="version-info">
+          <span>
+            服务端版本:
+            <strong>{appStore.updateStatus?.current_version || 'v0.1.2'}</strong>
+          </span>
+          {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
+            <span class="version-badge available">可更新至 {appStore.updateStatus.latest_version}</span>
+          {:else if appStore.updateStatus?.state === 'up_to_date'}
+            <span class="version-badge ok">已是最新</span>
+          {/if}
+        </div>
+        <div class="version-actions">
+          {#if appStore.hasAvailableUpdate}
+            <button
+              type="button"
+              class="btn small primary"
+              onclick={() => {
+                appStore.settingsModalOpen = false;
+                appStore.openUpdateModal();
+              }}
+            >
+              查看更新
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn small"
+            disabled={appStore.checkingUpdates}
+            onclick={() => void appStore.checkForUpdates(false)}
+          >
+            {appStore.checkingUpdates ? '检查中...' : '检查更新'}
+          </button>
+        </div>
       </div>
 
       <div class="notif-row">
@@ -326,6 +366,52 @@
     justify-content: space-between;
     font-size: 12px;
     color: var(--ink-secondary);
+  }
+
+  .version-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
+  .version-info {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .version-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+
+  .version-badge.available {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .version-badge.ok {
+    color: var(--signal-done);
+    background: var(--signal-done-bg);
+    border: 1px solid var(--signal-done-border);
+  }
+
+  .version-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .token-row {

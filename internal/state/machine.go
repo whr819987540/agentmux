@@ -1195,6 +1195,13 @@ func (m *Machine) BroadcastTreeUpdated(reason string) {
 	})
 }
 
+func (m *Machine) BroadcastUpdateStatus(payload any) {
+	m.Broadcast(SSEEvent{
+		Event: "update_status",
+		Data:  payload,
+	})
+}
+
 // --- Helpers ---
 
 func countNonControlBytes(b []byte) int {

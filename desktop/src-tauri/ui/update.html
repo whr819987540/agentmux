@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentMux 版本更新</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --surface-canvas: #121316;
+      --surface-panel: #1c1e25;
+      --surface-inset: #13151a;
+      --surface-chip: #232630;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --ink-primary: #eceef2;
+      --ink-secondary: #a4aab8;
+      --ink-muted: #6c7384;
+      --accent: #6e8efb;
+      --accent-hover: #83a0ff;
+      --accent-soft: rgba(110, 142, 251, 0.14);
+      --accent-border: rgba(110, 142, 251, 0.36);
+      --danger: #f06565;
+      --danger-bg: rgba(240, 101, 101, 0.12);
+      --danger-border: rgba(240, 101, 101, 0.34);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(245, 158, 11, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 18px;
+      font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      padding: 20px 22px;
+      max-width: 500px;
+      margin: 0 auto;
+      box-shadow: 0 20px 54px rgba(0, 0, 0, 0.48);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .head-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .ver-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 14px;
+      border-radius: 9px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border-hairline);
+    }
+    .ver-pair {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .ver-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ver-label {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .ver-num {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .ver-num.accent { color: var(--accent); }
+    .ver-num.ok { color: var(--ok); }
+    .ver-arrow { color: var(--ink-muted); font-size: 15px; }
+    .kind-badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--surface-chip);
+      border: 1px solid var(--border-strong);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .notes-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .notes-title {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+    .notes {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border-hairline);
+      font-family: inherit;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 165px;
+      overflow-y: auto;
+    }
+    .box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .box.ok {
+      color: var(--ok);
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+    }
+    .box.warn {
+      color: var(--warn);
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+    }
+    .box.err {
+      color: var(--danger);
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
+    }
+    .box.info {
+      color: var(--ink-secondary);
+      background: var(--surface-inset);
+      border: 1px solid var(--border-hairline);
+    }
+    .progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .progress-label {
+      font-size: 12px;
+      color: var(--ink-primary);
+    }
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-inset);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.16s ease;
+    }
+    .progress-fill.indet {
+      width: 38%;
+      animation: slide-indet 1.2s ease-in-out infinite;
+    }
+    @keyframes slide-indet {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(265%); }
+    }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-hairline);
+      flex-wrap: wrap;
+    }
+    .link-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      padding: 4px 2px;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+    .link-btn:hover { color: var(--accent); }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    button.btn {
+      padding: 7px 13px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-chip);
+      color: var(--ink-primary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.btn:hover:not(:disabled) {
+      border-color: rgba(255, 255, 255, 0.25);
+    }
+    button.btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+    }
+    button.btn.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <div class="head-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+      </div>
+      <div>
+        <h1 id="titleText">AgentMux 客户端版本检测</h1>
+        <p class="subtitle" id="subtitleText">自动检测 GitHub Releases 新版本，由您选择是否更新</p>
+      </div>
+    </div>
+
+    <div class="ver-strip">
+      <div class="ver-pair">
+        <div class="ver-item">
+          <span class="ver-label">当前版本</span>
+          <span class="ver-num" id="currentVer">v0.1.2</span>
+        </div>
+        <span class="ver-arrow hidden" id="verArrow">→</span>
+        <div class="ver-item hidden" id="latestWrap">
+          <span class="ver-label" id="latestLabel">最新版本</span>
+          <span class="ver-num accent" id="latestVer"></span>
+        </div>
+      </div>
+      <span class="kind-badge" id="kindBadge">Windows 客户端</span>
+    </div>
+
+    <div class="meta hidden" id="metaRow"></div>
+
+    <div class="notes-wrap hidden" id="notesWrap">
+      <div class="notes-title">更新说明</div>
+      <pre class="notes" id="notesText"></pre>
+    </div>
+
+    <div class="box ok hidden" id="upToDateBox"></div>
+    <div class="box info hidden" id="installHintBox">
+      点击「立即更新」后将自动下载对应安装包并校验 SHA256SUMS.txt；确认无误后自动安装并重启客户端。
+    </div>
+    <div class="box warn hidden" id="warnBox"></div>
+    <div class="box err hidden" id="errorBox"></div>
+
+    <div class="progress-wrap hidden" id="progressWrap">
+      <div class="progress-label" id="progressLabel">正在检查更新...</div>
+      <div class="progress-track">
+        <div class="progress-fill indet" id="progressFill"></div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <button type="button" class="link-btn" id="openReleaseBtn">在 GitHub 查看</button>
+      <div class="actions">
+        <button type="button" class="btn hidden" id="skipBtn">跳过此版本</button>
+        <button type="button" class="btn hidden" id="laterBtn">稍后提醒</button>
+        <button type="button" class="btn hidden" id="recheckBtn">重新检查</button>
+        <button type="button" class="btn primary hidden" id="updateBtn">立即更新</button>
+        <button type="button" class="btn primary hidden" id="closeBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function tauriInvoke(cmd, args) {
+      if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+        return window.__TAURI__.core.invoke(cmd, args);
+      }
+      if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+        return window.__TAURI_INTERNALS__.invoke(cmd, args);
+      }
+      return Promise.reject(new Error('Tauri IPC bridge unavailable'));
+    }
+
+    function tauriListen(eventName, handler) {
+      if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+        return window.__TAURI__.event.listen(eventName, handler);
+      }
+      return Promise.resolve(() => {});
+    }
+
+    const els = {
+      titleText: document.getElementById('titleText'),
+      subtitleText: document.getElementById('subtitleText'),
+      currentVer: document.getElementById('currentVer'),
+      verArrow: document.getElementById('verArrow'),
+      latestWrap: document.getElementById('latestWrap'),
+      latestLabel: document.getElementById('latestLabel'),
+      latestVer: document.getElementById('latestVer'),
+      kindBadge: document.getElementById('kindBadge'),
+      metaRow: document.getElementById('metaRow'),
+      notesWrap: document.getElementById('notesWrap'),
+      notesText: document.getElementById('notesText'),
+      upToDateBox: document.getElementById('upToDateBox'),
+      installHintBox: document.getElementById('installHintBox'),
+      warnBox: document.getElementById('warnBox'),
+      errorBox: document.getElementById('errorBox'),
+      progressWrap: document.getElementById('progressWrap'),
+      progressLabel: document.getElementById('progressLabel'),
+      progressFill: document.getElementById('progressFill'),
+      openReleaseBtn: document.getElementById('openReleaseBtn'),
+      skipBtn: document.getElementById('skipBtn'),
+      laterBtn: document.getElementById('laterBtn'),
+      recheckBtn: document.getElementById('recheckBtn'),
+      updateBtn: document.getElementById('updateBtn'),
+      closeBtn: document.getElementById('closeBtn'),
+    };
+
+    const DEFAULT_RELEASE_URL = 'https://github.com/whr819987540/agentmux/releases';
+    let currentSnapshot = null;
+
+    function formatBytes(n) {
+      if (!n || n <= 0) return '0 B';
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function kindLabel(kind) {
+      if (kind === 'nsis') return 'NSIS 安装版';
+      if (kind === 'msi') return 'MSI 安装版';
+      return '绿色便携版';
+    }
+
+    function setHidden(el, hide) {
+      if (hide) el.classList.add('hidden');
+      else el.classList.remove('hidden');
+    }
+
+    function render(snap) {
+      currentSnapshot = snap;
+      const phase = snap.phase || 'idle';
+      const busy = phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+
+      els.currentVer.textContent = snap.current_version || 'v0.1.2';
+      els.kindBadge.textContent = kindLabel(snap.install_kind);
+
+      if (snap.latest_version) {
+        setHidden(els.verArrow, false);
+        setHidden(els.latestWrap, false);
+        els.verArrow.textContent = snap.update_available ? '→' : '·';
+        els.latestLabel.textContent = snap.update_available ? '发现新版本' : '远端最新';
+        els.latestVer.textContent = snap.latest_version;
+        els.latestVer.className = 'ver-num ' + (snap.update_available ? 'accent' : 'ok');
+      } else {
+        setHidden(els.verArrow, true);
+        setHidden(els.latestWrap, true);
+      }
+
+      if (snap.update_available) {
+        els.titleText.textContent = '发现 AgentMux 新版本';
+        els.subtitleText.textContent = '是否立即下载并更新客户端？您也可以稍后提醒或跳过此版本。';
+      } else if (phase === 'checking') {
+        els.titleText.textContent = '正在检查版本更新';
+        els.subtitleText.textContent = '正在连接 GitHub Releases 获取最新发布信息...';
+      } else {
+        els.titleText.textContent = 'AgentMux 客户端版本检测';
+        els.subtitleText.textContent = '当前已是最新稳定版本';
+      }
+
+      // Metadata line
+      const metaParts = [];
+      if (snap.release_name) metaParts.push(snap.release_name);
+      if (snap.asset_name) metaParts.push(snap.asset_name);
+      if (snap.asset_size) metaParts.push(formatBytes(snap.asset_size));
+      if (snap.published_at) {
+        const dt = new Date(snap.published_at);
+        if (!Number.isNaN(dt.getTime())) {
+          metaParts.push('发布于 ' + dt.toLocaleString('zh-CN'));
+        }
+      }
+      if (snap.update_available && metaParts.length > 0) {
+        els.metaRow.textContent = metaParts.join(' · ');
+        setHidden(els.metaRow, false);
+      } else {
+        setHidden(els.metaRow, true);
+      }
+
+      // Release notes
+      if (snap.update_available && snap.release_notes) {
+        els.notesText.textContent = snap.release_notes;
+        setHidden(els.notesWrap, false);
+      } else {
+        setHidden(els.notesWrap, true);
+      }
+
+      // Status boxes
+      setHidden(els.upToDateBox, !(phase === 'up_to_date' && !snap.update_available));
+      if (phase === 'up_to_date' && !snap.update_available) {
+        els.upToDateBox.textContent = '当前客户端已是最新版本（' + snap.current_version + '），无需更新。';
+      }
+
+      setHidden(els.installHintBox, !(snap.update_available && snap.can_auto_install && !busy));
+
+      if (snap.update_available && !snap.can_auto_install) {
+        els.warnBox.textContent = snap.auto_install_reason || '当前无法自动安装，请前往 GitHub 发布页手动下载。';
+        setHidden(els.warnBox, false);
+      } else {
+        setHidden(els.warnBox, true);
+      }
+
+      if (snap.last_error) {
+        els.errorBox.textContent = snap.last_error;
+        setHidden(els.errorBox, false);
+      } else {
+        setHidden(els.errorBox, true);
+      }
+
+      // Progress indicator
+      setHidden(els.progressWrap, !busy);
+      if (busy) {
+        if (phase === 'checking') {
+          els.progressLabel.textContent = '正在检查 GitHub Releases 最新版本...';
+          els.progressFill.className = 'progress-fill indet';
+          els.progressFill.style.width = '';
+        } else if (phase === 'downloading') {
+          const total = snap.total_bytes || snap.asset_size || 0;
+          const done = snap.downloaded_bytes || 0;
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((done / total) * 100));
+            els.progressLabel.textContent = '正在下载更新包 (' + formatBytes(done) + ' / ' + formatBytes(total) + ', ' + pct + '%)...';
+            els.progressFill.className = 'progress-fill';
+            els.progressFill.style.width = pct + '%';
+          } else {
+            els.progressLabel.textContent = '正在下载更新包 (' + formatBytes(done) + ')...';
+            els.progressFill.className = 'progress-fill indet';
+            els.progressFill.style.width = '';
+          }
+        } else if (phase === 'verifying') {
+          els.progressLabel.textContent = '正在校验 SHA256SUMS.txt 完整性...';
+          els.progressFill.className = 'progress-fill indet';
+          els.progressFill.style.width = '';
+        } else if (phase === 'installing') {
+          els.progressLabel.textContent = '校验通过，正在启动安装/替换并重启客户端...';
+          els.progressFill.className = 'progress-fill';
+          els.progressFill.style.width = '100%';
+        }
+      }
+
+      // Action buttons
+      if (snap.update_available) {
+        setHidden(els.skipBtn, busy);
+        setHidden(els.laterBtn, busy);
+        setHidden(els.recheckBtn, true);
+        setHidden(els.closeBtn, true);
+        setHidden(els.updateBtn, false);
+        els.updateBtn.disabled = busy;
+        if (!snap.can_auto_install) {
+          els.updateBtn.textContent = '前往 GitHub 下载';
+        } else {
+          els.updateBtn.textContent = busy ? '更新中...' : '立即更新';
+        }
+      } else {
+        setHidden(els.skipBtn, true);
+        setHidden(els.laterBtn, true);
+        setHidden(els.updateBtn, true);
+        setHidden(els.recheckBtn, false);
+        setHidden(els.closeBtn, false);
+        els.recheckBtn.disabled = busy;
+        els.closeBtn.disabled = busy;
+        els.recheckBtn.textContent = phase === 'checking' ? '检查中...' : '重新检查';
+      }
+    }
+
+    els.openReleaseBtn.addEventListener('click', () => {
+      const target = (currentSnapshot && currentSnapshot.release_url) || DEFAULT_RELEASE_URL;
+      tauriInvoke('open_release_page', { url: target }).catch((err) => {
+        els.errorBox.textContent = String(err);
+        setHidden(els.errorBox, false);
+      });
+    });
+
+    els.skipBtn.addEventListener('click', () => {
+      const ver = currentSnapshot && currentSnapshot.latest_version;
+      if (!ver) return;
+      tauriInvoke('skip_update_version', { version: ver }).catch((err) => {
+        els.errorBox.textContent = String(err);
+        setHidden(els.errorBox, false);
+      });
+    });
+
+    els.laterBtn.addEventListener('click', () => {
+      tauriInvoke('dismiss_update_window').catch(() => window.close());
+    });
+
+    els.closeBtn.addEventListener('click', () => {
+      tauriInvoke('dismiss_update_window').catch(() => window.close());
+    });
+
+    els.recheckBtn.addEventListener('click', () => {
+      tauriInvoke('check_for_updates', { openDialogIfAvailable: false }).catch((err) => {
+        els.errorBox.textContent = String(err);
+        setHidden(els.errorBox, false);
+      });
+    });
+
+    els.updateBtn.addEventListener('click', () => {
+      if (!currentSnapshot) return;
+      if (!currentSnapshot.can_auto_install) {
+        const target = currentSnapshot.release_url || DEFAULT_RELEASE_URL;
+        tauriInvoke('open_release_page', { url: target }).catch((err) => {
+          els.errorBox.textContent = String(err);
+          setHidden(els.errorBox, false);
+        });
+        return;
+      }
+      tauriInvoke('start_desktop_update').catch((err) => {
+        els.errorBox.textContent = String(err);
+        setHidden(els.errorBox, false);
+      });
+    });
+
+    async function init() {
+      await tauriListen('agentmux://update-status', (ev) => {
+        if (ev && ev.payload) {
+          render(ev.payload);
+        }
+      });
+
+      try {
+        const snap = await tauriInvoke('get_update_status');
+        render(snap);
+        if (snap.phase === 'idle') {
+          await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
+        }
+      } catch (err) {
+        els.errorBox.textContent = '获取版本状态失败: ' + err;
+        setHidden(els.errorBox, false);
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>

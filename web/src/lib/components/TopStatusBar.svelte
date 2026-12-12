@@ -90,6 +90,18 @@
       {/if}
     {/if}
 
+    {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
+      <button
+        type="button"
+        class="update-pill-btn"
+        onclick={() => appStore.openUpdateModal()}
+        title="发现新版本 {appStore.updateStatus.latest_version}，点击查看更新"
+      >
+        <Icon name="download" size={12} />
+        <span>{appStore.updateStatus.latest_version}</span>
+      </button>
+    {/if}
+
     <button
       type="button"
       class="jump-btn"
@@ -357,6 +369,28 @@
     background: var(--signal-waiting-bg);
     color: var(--signal-waiting);
     font-weight: 600;
+  }
+
+  .update-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease;
+  }
+
+  .update-pill-btn:hover {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border-color: var(--accent);
   }
 
   .unread-count {

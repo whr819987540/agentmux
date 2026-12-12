@@ -5,6 +5,7 @@ import type {
   FocusRequest,
   FocusResponse,
   FsDirsResponse,
+  HealthResponse,
   JumpNextResponse,
   Preferences,
   PreferencesResponse,
@@ -12,6 +13,7 @@ import type {
   ReviveRequest,
   ReviveResponse,
   TreeResponse,
+  UpdateStatus,
   UpdateWorkspaceRequest,
   Workspace,
   WorkspaceMember,
@@ -299,4 +301,34 @@ export async function uploadClipboardImage(blob: Blob, filename = 'clipboard.png
     body: form,
   });
   return res.path;
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return request<HealthResponse>(
+    './api/health',
+    { method: 'GET', cache: 'no-store' },
+    { skipUnauthorizedHook: true },
+  );
+}
+
+export function fetchUpdateStatus(): Promise<UpdateStatus> {
+  return request<UpdateStatus>('./api/update/status', { method: 'GET' });
+}
+
+export function checkForUpdates(): Promise<UpdateStatus> {
+  return request<UpdateStatus>('./api/update/check', { method: 'POST' });
+}
+
+export function applyServerUpdate(version?: string): Promise<UpdateStatus> {
+  return request<UpdateStatus>('./api/update/apply', {
+    method: 'POST',
+    body: JSON.stringify(version ? { version } : {}),
+  });
+}
+
+export function skipUpdateVersion(version: string): Promise<UpdateStatus> {
+  return request<UpdateStatus>('./api/update/skip', {
+    method: 'POST',
+    body: JSON.stringify({ version }),
+  });
 }

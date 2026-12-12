@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for AgentMux main remote webview and local settings window",
-  "windows": ["main", "settings"],
+  "description": "Default capability for AgentMux main remote webview, local settings window, and update dialog",
+  "windows": ["main", "settings", "update"],
   "local": true,
   "remote": {
     "urls": [

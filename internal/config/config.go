@@ -26,6 +26,7 @@ type Config struct {
 	AGYMainDir           string `toml:"agy_main_dir"`
 	AGYProfilesDir       string `toml:"agy_profiles_dir"`
 	TmuxSocket           string `toml:"tmux_socket"`
+	UpdateRepo           string `toml:"update_repo"`
 
 	// Runtime-only fields (never serialized to agentmux config.toml)
 	AVAuthToken string `toml:"-"`
@@ -147,6 +148,9 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("AGENTMUX_TMUX_SOCKET"); v != "" {
 		cfg.TmuxSocket = v
+	}
+	if v := os.Getenv("AGENTMUX_UPDATE_REPO"); v != "" {
+		cfg.UpdateRepo = v
 	}
 	if v := os.Getenv("AGENTMUX_AV_TOKEN"); v != "" {
 		cfg.AVAuthToken = v

@@ -1,16 +1,18 @@
 mod sse_client;
+mod updater;
 mod win32;
 
-use agentmux_core::{build_init_script, DesktopConfig};
-use std::sync::RwLock;
+use agentmux_core::{build_init_script, normalize_tag, DesktopConfig, UpdateStatusSnapshot};
+use std::sync::{Arc, RwLock};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::watch;
 
-struct AppState {
-    config: RwLock<DesktopConfig>,
-    config_tx: watch::Sender<DesktopConfig>,
+pub(crate) struct AppState {
+    pub(crate) config: RwLock<DesktopConfig>,
+    pub(crate) config_tx: watch::Sender<DesktopConfig>,
+    pub(crate) updater: Arc<updater::DesktopUpdater>,
 }
 
 pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
@@ -68,8 +70,29 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
 
     let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AgentMux 设置")
-        .inner_size(580.0, 580.0)
-        .min_inner_size(460.0, 480.0)
+        .inner_size(580.0, 660.0)
+        .min_inner_size(460.0, 520.0)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+pub(crate) fn open_update_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("update") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(app, "update", WebviewUrl::App("update.html".into()))
+        .title("AgentMux 版本更新")
+        .inner_size(540.0, 500.0)
+        .min_inner_size(440.0, 380.0)
         .center()
         .build()
         .map_err(|e| e.to_string())?;
@@ -105,6 +128,9 @@ fn save_desktop_config(
         (changed, app.get_webview_window("main").is_some())
     };
 
+    state
+        .updater
+        .set_skipped_version(normalized.skipped_update_version.clone());
     let _ = state.config_tx.send(normalized.clone());
 
     if main_exists && url_or_token_changed {
@@ -145,12 +171,86 @@ fn close_settings_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    updater::current_app_version(&app)
+}
+
+#[tauri::command]
+fn get_update_status(state: State<'_, AppState>) -> UpdateStatusSnapshot {
+    state.updater.snapshot()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    open_dialog_if_available: Option<bool>,
+) -> Result<UpdateStatusSnapshot, String> {
+    updater::check_for_updates_impl(&app, open_dialog_if_available.unwrap_or(false)).await
+}
+
+#[tauri::command]
+fn start_desktop_update(app: AppHandle) -> Result<(), String> {
+    updater::start_install_impl(app)
+}
+
+#[tauri::command]
+fn skip_update_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+) -> Result<DesktopConfig, String> {
+    let normalized_ver = normalize_tag(&version);
+    let skipped = if normalized_ver.is_empty() {
+        None
+    } else {
+        Some(normalized_ver)
+    };
+
+    let updated = {
+        let mut guard = state.config.write().map_err(|e| e.to_string())?;
+        guard.skipped_update_version = skipped.clone();
+        guard.clone()
+    };
+
+    agentmux_core::config::save(&updated).map_err(|e| e.to_string())?;
+    state.updater.set_skipped_version(skipped);
+    state.updater.mark_session_dismissed();
+    let _ = state.config_tx.send(updated.clone());
+
+    if let Some(win) = app.get_webview_window("update") {
+        let _ = win.close();
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+fn dismiss_update_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.updater.mark_session_dismissed();
+    if let Some(win) = app.get_webview_window("update") {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_update_dialog(app: AppHandle) -> Result<(), String> {
+    open_update_window(&app)
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    updater::open_release_page_url(&url)
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "设置...", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "check_update", "检查更新...", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &settings_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&open_item, &settings_item, &update_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("agentmux-tray")
         .menu(&menu)
@@ -170,6 +270,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "settings" => {
                 let _ = open_settings_window(app);
+            }
+            "check_update" => {
+                let _ = open_update_window(app);
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = updater::check_for_updates_impl(&handle, false).await;
+                });
             }
             "quit" => {
                 app.exit(0);
@@ -211,21 +318,38 @@ pub fn run() {
     let (config_tx, config_rx) = watch::channel(initial_config.clone());
 
     tauri::Builder::default()
-        .manage(AppState {
-            config: RwLock::new(initial_config.clone()),
-            config_tx,
-        })
         .invoke_handler(tauri::generate_handler![
             get_desktop_config,
             save_desktop_config,
             open_main_window,
-            close_settings_window
+            close_settings_window,
+            get_app_version,
+            get_update_status,
+            check_for_updates,
+            start_desktop_update,
+            skip_update_version,
+            dismiss_update_window,
+            open_update_dialog,
+            open_release_page
         ])
         .setup(move |app| {
+            let current_ver = updater::current_app_version(app.handle());
+            let desktop_updater = Arc::new(updater::DesktopUpdater::new(
+                &current_ver,
+                initial_config.skipped_update_version.clone(),
+            ));
+
+            app.manage(AppState {
+                config: RwLock::new(initial_config.clone()),
+                config_tx,
+                updater: desktop_updater,
+            });
+
             setup_tray(app)?;
 
             let handle = app.handle().clone();
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
+            updater::spawn_auto_update_checker(handle.clone());
 
             if initial_config.auth_token.trim().is_empty() {
                 open_settings_window(&handle)
@@ -255,6 +379,12 @@ pub fn run() {
                 } else if label == "settings" {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if label == "update" {
+                    window
+                        .app_handle()
+                        .state::<AppState>()
+                        .updater
+                        .mark_session_dismissed();
                 }
             }
         })

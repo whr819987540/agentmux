@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setStoredToken } from '../api';
-import type { TreeNode, TreeResponse, Workspace } from '../types';
+import type { TreeNode, TreeResponse, UpdateStatus, Workspace } from '../types';
 import {
   AppStore,
   DEFAULT_PREFERENCES,
@@ -14,9 +14,11 @@ import {
   countWorkspaceUnread,
   filterRootsByWorkspace,
   filterTreeNodes,
+  formatByteSize,
   interpolateContextPrompt,
   pickNextUrgentNode,
   resolveSelectedNode,
+  shouldShowUpdateBanner,
 } from './app.svelte';
 
 function makeNode(overrides: Partial<TreeNode>): TreeNode {
@@ -540,5 +542,34 @@ describe('cross-project workspaces with whole-tree inclusion and hierarchy prese
       workspaceId: 'ws_1',
     });
     expect(payload.workspace_id).toBe('ws_1');
+  });
+});
+
+describe('auto-update prompt helpers', () => {
+  const baseStatus: UpdateStatus = {
+    current_version: 'v0.1.2',
+    latest_version: 'v0.1.3',
+    update_available: true,
+    state: 'available',
+    can_self_update: true,
+  };
+
+  it('shows update prompt banner only when update is available and neither skipped nor dismissed', () => {
+    expect(shouldShowUpdateBanner(baseStatus, '', false)).toBe(true);
+    expect(shouldShowUpdateBanner(baseStatus, '', true)).toBe(false);
+    expect(shouldShowUpdateBanner(baseStatus, 'v0.1.3', false)).toBe(false);
+    expect(shouldShowUpdateBanner({ ...baseStatus, skipped_version: 'v0.1.3' }, '', false)).toBe(false);
+    expect(shouldShowUpdateBanner(baseStatus, 'v0.1.2', false)).toBe(true);
+    expect(shouldShowUpdateBanner({ ...baseStatus, update_available: false }, '', false)).toBe(false);
+    expect(shouldShowUpdateBanner({ ...baseStatus, state: 'downloading' }, '', false)).toBe(false);
+    expect(shouldShowUpdateBanner({ ...baseStatus, state: 'restarting' }, '', false)).toBe(false);
+    expect(shouldShowUpdateBanner(null, '', false)).toBe(false);
+  });
+
+  it('formats byte sizes cleanly', () => {
+    expect(formatByteSize(0)).toBe('0 B');
+    expect(formatByteSize(512)).toBe('512 B');
+    expect(formatByteSize(2048)).toBe('2.0 KB');
+    expect(formatByteSize(5 * 1024 * 1024)).toBe('5.00 MB');
   });
 });
