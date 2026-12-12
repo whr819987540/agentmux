@@ -1,0 +1,789 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use url::Url;
+
+pub const DEFAULT_UPDATE_REPO: &str = "whr819987540/agentmux";
+pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    let min_len = a_parts.len().min(b_parts.len());
+
+    for i in 0..min_len {
+        let ap = a_parts[i];
+        let bp = b_parts[i];
+        if ap == bp {
+            continue;
+        }
+        match (ap.parse::<u64>(), bp.parse::<u64>()) {
+            (Ok(an), Ok(bn)) => return an.cmp(&bn),
+            (Ok(_), Err(_)) => return Ordering::Less,
+            (Err(_), Ok(_)) => return Ordering::Greater,
+            (Err(_), Err(_)) => return ap.cmp(bp),
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
+pub fn normalize_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')) {
+        if rest.is_empty() {
+            String::new()
+        } else {
+            format!("v{rest}")
+        }
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (c, Some(pre.to_string()))
+        }
+        None => (without_build, None),
+    };
+
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = if parts.len() == 3 {
+        parts[2].parse::<u64>().ok()?
+    } else {
+        0
+    };
+
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let (Some(cur), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
+        return false;
+    };
+    lat > cur
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallKind {
+    Portable,
+    Nsis,
+    Msi,
+}
+
+impl InstallKind {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            InstallKind::Portable => "绿色便携版",
+            InstallKind::Nsis => "NSIS 安装版",
+            InstallKind::Msi => "MSI 安装版",
+        }
+    }
+}
+
+pub fn detect_install_kind(exe_path: &Path, has_uninstaller: bool) -> InstallKind {
+    if has_uninstaller {
+        return InstallKind::Nsis;
+    }
+    let file_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_name.contains("portable") {
+        return InstallKind::Portable;
+    }
+    let full_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    if full_lower.contains("\\program files\\")
+        || full_lower.contains("\\program files (x86)\\")
+        || full_lower.contains("/program files/")
+    {
+        return InstallKind::Msi;
+    }
+    InstallKind::Portable
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubAsset {
+    pub name: String,
+    pub size: u64,
+    pub browser_download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Available,
+    UpToDate,
+    Downloading,
+    Verifying,
+    Installing,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusSnapshot {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub phase: UpdatePhase,
+    pub install_kind: InstallKind,
+    pub release_name: Option<String>,
+    pub release_notes: Option<String>,
+    pub release_url: Option<String>,
+    pub published_at: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub can_auto_install: bool,
+    pub auto_install_reason: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub skipped_version: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl UpdateStatusSnapshot {
+    pub fn idle(
+        current_version: &str,
+        install_kind: InstallKind,
+        skipped_version: Option<String>,
+    ) -> Self {
+        Self {
+            current_version: normalize_tag(current_version),
+            latest_version: None,
+            update_available: false,
+            phase: UpdatePhase::Idle,
+            install_kind,
+            release_name: None,
+            release_notes: None,
+            release_url: None,
+            published_at: None,
+            asset_name: None,
+            asset_size: None,
+            can_auto_install: true,
+            auto_install_reason: None,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            skipped_version,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedWindowsAssets {
+    pub asset: GitHubAsset,
+    pub checksums: GitHubAsset,
+    pub effective_kind: InstallKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedRelease {
+    pub snapshot: UpdateStatusSnapshot,
+    pub selected: Option<SelectedWindowsAssets>,
+}
+
+pub fn select_windows_assets(
+    assets: &[GitHubAsset],
+    tag: &str,
+    preferred_kind: InstallKind,
+) -> Option<SelectedWindowsAssets> {
+    let checksums = assets.iter().find(|a| a.name == "SHA256SUMS.txt")?.clone();
+    let ver = normalize_tag(tag);
+    let ver_no_v = ver.strip_prefix('v').unwrap_or(&ver);
+
+    let find_portable = || {
+        let exact = format!("AgentMux_{ver_no_v}_x64_portable.exe");
+        assets
+            .iter()
+            .find(|a| a.name == exact)
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("_portable.exe"))
+            })
+            .cloned()
+    };
+
+    let find_nsis = || {
+        let exact = format!("AgentMux_{ver_no_v}_x64-setup.exe");
+        assets
+            .iter()
+            .find(|a| a.name == exact)
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            })
+            .cloned()
+    };
+
+    let find_msi = || {
+        let exact = format!("AgentMux_{ver_no_v}_x64_en-US.msi");
+        assets
+            .iter()
+            .find(|a| a.name == exact)
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
+            })
+            .cloned()
+    };
+
+    let (asset, effective_kind) = match preferred_kind {
+        InstallKind::Portable => find_portable()
+            .map(|a| (a, InstallKind::Portable))
+            .or_else(|| find_nsis().map(|a| (a, InstallKind::Nsis)))?,
+        InstallKind::Nsis => find_nsis()
+            .map(|a| (a, InstallKind::Nsis))
+            .or_else(|| find_msi().map(|a| (a, InstallKind::Msi)))?,
+        InstallKind::Msi => find_msi()
+            .map(|a| (a, InstallKind::Msi))
+            .or_else(|| find_nsis().map(|a| (a, InstallKind::Nsis)))?,
+    };
+
+    Some(SelectedWindowsAssets {
+        asset,
+        checksums,
+        effective_kind,
+    })
+}
+
+pub fn is_allowed_download_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com")
+}
+
+pub fn is_allowed_release_page_url(raw: &str, repo: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    if url.host_str().map(str::to_ascii_lowercase).as_deref() != Some("github.com") {
+        return false;
+    }
+    let prefix = format!("/{}/", repo.trim_matches('/'));
+    url.path().starts_with(&prefix)
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub fn evaluate_release(
+    current_version: &str,
+    release: &GitHubRelease,
+    install_kind: InstallKind,
+    skipped_version: Option<String>,
+) -> EvaluatedRelease {
+    let cur = normalize_tag(current_version);
+    let latest = normalize_tag(&release.tag_name);
+    let update_available =
+        !release.draft && !release.prerelease && !latest.is_empty() && is_newer_version(&cur, &latest);
+
+    let mut selected = if update_available {
+        select_windows_assets(&release.assets, &latest, install_kind)
+    } else {
+        None
+    };
+
+    let mut can_auto_install = true;
+    let mut auto_install_reason = None;
+
+    if update_available {
+        match &selected {
+            None => {
+                can_auto_install = false;
+                auto_install_reason = Some(format!(
+                    "发布版本 {latest} 缺少匹配的 Windows 安装包或 SHA256SUMS.txt"
+                ));
+            }
+            Some(sel) => {
+                if !is_allowed_download_url(&sel.asset.browser_download_url)
+                    || !is_allowed_download_url(&sel.checksums.browser_download_url)
+                {
+                    can_auto_install = false;
+                    auto_install_reason = Some("下载地址不在受信任的 GitHub 域名白名单内".to_string());
+                    selected = None;
+                }
+            }
+        }
+    }
+
+    let phase = if update_available {
+        UpdatePhase::Available
+    } else {
+        UpdatePhase::UpToDate
+    };
+
+    let (asset_name, asset_size, effective_kind) = match &selected {
+        Some(sel) => (Some(sel.asset.name.clone()), Some(sel.asset.size), sel.effective_kind),
+        None => (None, None, install_kind),
+    };
+
+    let snapshot = UpdateStatusSnapshot {
+        current_version: cur,
+        latest_version: if latest.is_empty() { None } else { Some(latest) },
+        update_available,
+        phase,
+        install_kind: effective_kind,
+        release_name: release
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        release_notes: release
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        release_url: release
+            .html_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        published_at: release
+            .published_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        asset_name,
+        asset_size,
+        can_auto_install,
+        auto_install_reason,
+        downloaded_bytes: 0,
+        total_bytes: asset_size.unwrap_or(0),
+        skipped_version,
+        last_error: None,
+    };
+
+    EvaluatedRelease { snapshot, selected }
+}
+
+pub fn should_prompt_user(
+    snapshot: &UpdateStatusSnapshot,
+    skipped_version: Option<&str>,
+    session_dismissed_version: Option<&str>,
+) -> bool {
+    if !snapshot.update_available {
+        return false;
+    }
+    let Some(latest) = snapshot.latest_version.as_deref() else {
+        return false;
+    };
+    if let Some(skip) = skipped_version {
+        if normalize_tag(skip) == normalize_tag(latest) {
+            return false;
+        }
+    }
+    if let Some(dismissed) = session_dismissed_version {
+        if normalize_tag(dismissed) == normalize_tag(latest) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn parse_sha256_sums(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash_raw) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let hash = hash_raw.to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let cleaned = name_raw.trim_start_matches('*');
+        let file_name = cleaned
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(cleaned)
+            .trim();
+        if !file_name.is_empty() {
+            map.insert(file_name.to_string(), hash);
+        }
+    }
+    map
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn ps_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+/// Builds a Unicode-safe Windows PowerShell script (intended to be written with UTF-8 BOM)
+/// that waits for the current process to exit, atomically swaps the staged portable exe
+/// with rollback protection, relaunches the updated binary, and cleans up temporary files.
+pub fn build_portable_replace_ps1(pid: u32, current_exe: &Path, staged_exe: &Path) -> String {
+    let target_str = current_exe.to_string_lossy();
+    let staged_str = staged_exe.to_string_lossy();
+    let backup_str = format!("{target_str}.old");
+
+    let target_q = ps_single_quote(&target_str);
+    let staged_q = ps_single_quote(&staged_str);
+    let backup_q = ps_single_quote(&backup_str);
+
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$targetPid = {pid}
+$targetExe = {target_q}
+$stagedExe = {staged_q}
+$backupExe = {backup_q}
+$selfScript = $MyInvocation.MyCommand.Path
+
+for ($i = 0; $i -lt 60; $i++) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
+        break
+    }}
+    Start-Sleep -Milliseconds 500
+}}
+
+$replaced = $false
+for ($attempt = 0; $attempt -lt 10; $attempt++) {{
+    try {{
+        if (Test-Path -LiteralPath $backupExe) {{
+            Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
+        }}
+        if (Test-Path -LiteralPath $targetExe) {{
+            Move-Item -LiteralPath $targetExe -Destination $backupExe -Force
+        }}
+        Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
+        $replaced = $true
+        break
+    }} catch {{
+        if ((-not (Test-Path -LiteralPath $targetExe)) -and (Test-Path -LiteralPath $backupExe)) {{
+            Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+        }}
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+if ($replaced) {{
+    if (Test-Path -LiteralPath $backupExe) {{
+        Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
+    }}
+    Start-Process -FilePath $targetExe
+}}
+
+if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {{
+    Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+}}
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    #[test]
+    fn semver_ordering_and_validation() {
+        assert!(is_newer_version("v0.1.2", "v0.1.3"));
+        assert!(is_newer_version("0.1.2", "v0.1.10"));
+        assert!(is_newer_version("v0.1.2-rc.1", "v0.1.2"));
+        assert!(is_newer_version("v0.1.2-rc.1", "v0.1.2-rc.2"));
+        assert!(!is_newer_version("v0.1.2", "v0.1.2"));
+        assert!(!is_newer_version("v0.1.2", "v0.1.2-rc.1"));
+        assert!(!is_newer_version("v0.1.3", "v0.1.2"));
+        assert!(!is_newer_version("v0.1.2", "bad"));
+        assert!(!is_newer_version("bad", "v0.1.3"));
+    }
+
+    #[test]
+    fn detect_install_kind_distinguishes_nsis_msi_and_portable() {
+        assert_eq!(
+            detect_install_kind(Path::new(r"C:\Users\me\AppData\Local\AgentMux\agentmux-desktop.exe"), true),
+            InstallKind::Nsis
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(r"C:\Program Files\AgentMux\agentmux-desktop.exe"), false),
+            InstallKind::Msi
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(r"D:\Tools\AgentMux_0.1.2_x64_portable.exe"), false),
+            InstallKind::Portable
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(r"C:\Users\me\Desktop\AgentMux.exe"), false),
+            InstallKind::Portable
+        );
+    }
+
+    #[test]
+    fn evaluate_release_selects_matching_windows_asset_and_validates_urls() {
+        let rel = GitHubRelease {
+            tag_name: "v0.1.3".to_string(),
+            name: Some("AgentMux v0.1.3".to_string()),
+            body: Some("New features".to_string()),
+            html_url: Some("https://github.com/whr819987540/agentmux/releases/tag/v0.1.3".to_string()),
+            draft: false,
+            prerelease: false,
+            published_at: Some("2026-12-12T15:00:00Z".to_string()),
+            assets: vec![
+                GitHubAsset {
+                    name: "AgentMux_0.1.3_x64_portable.exe".to_string(),
+                    size: 15_000_000,
+                    browser_download_url: "https://github.com/whr819987540/agentmux/releases/download/v0.1.3/AgentMux_0.1.3_x64_portable.exe".to_string(),
+                },
+                GitHubAsset {
+                    name: "AgentMux_0.1.3_x64-setup.exe".to_string(),
+                    size: 3_200_000,
+                    browser_download_url: "https://github.com/whr819987540/agentmux/releases/download/v0.1.3/AgentMux_0.1.3_x64-setup.exe".to_string(),
+                },
+                GitHubAsset {
+                    name: "AgentMux_0.1.3_x64_en-US.msi".to_string(),
+                    size: 4_800_000,
+                    browser_download_url: "https://github.com/whr819987540/agentmux/releases/download/v0.1.3/AgentMux_0.1.3_x64_en-US.msi".to_string(),
+                },
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: 488,
+                    browser_download_url: "https://github.com/whr819987540/agentmux/releases/download/v0.1.3/SHA256SUMS.txt".to_string(),
+                },
+            ],
+        };
+
+        let eval_portable = evaluate_release("v0.1.2", &rel, InstallKind::Portable, None);
+        assert!(eval_portable.snapshot.update_available);
+        assert!(eval_portable.snapshot.can_auto_install);
+        assert_eq!(
+            eval_portable.snapshot.asset_name.as_deref(),
+            Some("AgentMux_0.1.3_x64_portable.exe")
+        );
+
+        let eval_nsis = evaluate_release("v0.1.2", &rel, InstallKind::Nsis, None);
+        assert_eq!(
+            eval_nsis.snapshot.asset_name.as_deref(),
+            Some("AgentMux_0.1.3_x64-setup.exe")
+        );
+
+        let eval_msi = evaluate_release("v0.1.2", &rel, InstallKind::Msi, None);
+        assert_eq!(
+            eval_msi.snapshot.asset_name.as_deref(),
+            Some("AgentMux_0.1.3_x64_en-US.msi")
+        );
+
+        // Same version is up_to_date
+        let eval_same = evaluate_release("v0.1.3", &rel, InstallKind::Portable, None);
+        assert!(!eval_same.snapshot.update_available);
+        assert_eq!(eval_same.snapshot.phase, UpdatePhase::UpToDate);
+        assert!(eval_same.selected.is_none());
+    }
+
+    #[test]
+    fn evaluate_release_rejects_untrusted_download_host() {
+        let rel = GitHubRelease {
+            tag_name: "v0.1.3".to_string(),
+            name: None,
+            body: None,
+            html_url: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GitHubAsset {
+                    name: "AgentMux_0.1.3_x64_portable.exe".to_string(),
+                    size: 100,
+                    browser_download_url: "https://evil.example.com/payload.exe".to_string(),
+                },
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: 100,
+                    browser_download_url: "https://github.com/whr819987540/agentmux/releases/download/v0.1.3/SHA256SUMS.txt".to_string(),
+                },
+            ],
+        };
+
+        let eval = evaluate_release("v0.1.2", &rel, InstallKind::Portable, None);
+        assert!(eval.snapshot.update_available);
+        assert!(!eval.snapshot.can_auto_install);
+        assert!(eval.selected.is_none());
+    }
+
+    #[test]
+    fn should_prompt_respects_skip_and_session_dismissal() {
+        let mut snap = UpdateStatusSnapshot::idle("v0.1.2", InstallKind::Portable, None);
+        snap.update_available = true;
+        snap.latest_version = Some("v0.1.3".to_string());
+        snap.phase = UpdatePhase::Available;
+
+        assert!(should_prompt_user(&snap, None, None));
+        assert!(!should_prompt_user(&snap, Some("v0.1.3"), None));
+        assert!(!should_prompt_user(&snap, Some("0.1.3"), None));
+        assert!(!should_prompt_user(&snap, None, Some("v0.1.3")));
+        assert!(should_prompt_user(&snap, Some("v0.1.2"), None));
+    }
+
+    #[test]
+    fn parse_and_hash_sha256_sums() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("test.bin");
+        std::fs::write(&file_path, b"agentmux-update-test").unwrap();
+
+        let digest = sha256_file_hex(&file_path).unwrap();
+        assert_eq!(digest, sha256_hex(b"agentmux-update-test"));
+
+        let sums_text = format!(
+            "{}  AgentMux_0.1.3_x64_portable.exe\n# comment\ninvalid line\n",
+            digest.to_uppercase()
+        );
+        let parsed = parse_sha256_sums(&sums_text);
+        assert_eq!(
+            parsed.get("AgentMux_0.1.3_x64_portable.exe").map(String::as_str),
+            Some(digest.as_str())
+        );
+    }
+
+    #[test]
+    fn portable_replace_script_quotes_spaces_unicode_and_apostrophes() {
+        let current = PathBuf::from(r"C:\Users\O'Brien\测试 目录\AgentMux.exe");
+        let staged = PathBuf::from(r"C:\Users\O'Brien\测试 目录\AgentMux.exe.new");
+        let script = build_portable_replace_ps1(4242, &current, &staged);
+        assert!(script.contains("$targetPid = 4242"));
+        assert!(script.contains(r"'C:\Users\O''Brien\测试 目录\AgentMux.exe'"));
+        assert!(script.contains(r"'C:\Users\O''Brien\测试 目录\AgentMux.exe.new'"));
+        assert!(script.contains("Move-Item -LiteralPath"));
+        assert!(script.contains("Start-Process -FilePath $targetExe"));
+    }
+
+    #[test]
+    fn release_page_url_allowlist_checks_repo() {
+        assert!(is_allowed_release_page_url(
+            "https://github.com/whr819987540/agentmux/releases/tag/v0.1.3",
+            DEFAULT_UPDATE_REPO
+        ));
+        assert!(!is_allowed_release_page_url(
+            "https://github.com/other/repo/releases/tag/v0.1.3",
+            DEFAULT_UPDATE_REPO
+        ));
+        assert!(!is_allowed_release_page_url(
+            "javascript:alert(1)",
+            DEFAULT_UPDATE_REPO
+        ));
+    }
+}

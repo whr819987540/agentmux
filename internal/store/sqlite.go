@@ -73,6 +73,8 @@ type Preferences struct {
 	NotifyOnWaiting       bool   `json:"notify_on_waiting"`
 	NotifyOnDone          bool   `json:"notify_on_done"`
 	DetachOtherClients    bool   `json:"detach_other_clients"`
+	AutoCheckUpdates      bool   `json:"auto_check_updates"`
+	SkippedUpdateVersion  string `json:"skipped_update_version"`
 }
 
 func DefaultPreferences() Preferences {
@@ -88,6 +90,8 @@ func DefaultPreferences() Preferences {
 		NotifyOnWaiting:       true,
 		NotifyOnDone:          true,
 		DetachOtherClients:    false,
+		AutoCheckUpdates:      true,
+		SkippedUpdateVersion:  "",
 	}
 }
 
@@ -590,7 +594,7 @@ func isAllowedPreferenceKey(k string) bool {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
 		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
-		"detach_other_clients":
+		"detach_other_clients", "auto_check_updates", "skipped_update_version":
 		return true
 	default:
 		return false
@@ -687,6 +691,18 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte) error {
 			return fmt.Errorf("invalid detach_other_clients: %w", err)
 		}
 		p.DetachOtherClients = v
+	case "auto_check_updates":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid auto_check_updates: %w", err)
+		}
+		p.AutoCheckUpdates = v
+	case "skipped_update_version":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid skipped_update_version: %w", err)
+		}
+		p.SkippedUpdateVersion = strings.TrimSpace(v)
 	}
 	return nil
 }
@@ -715,6 +731,10 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.NotifyOnDone)
 	case "detach_other_clients":
 		return json.Marshal(p.DetachOtherClients)
+	case "auto_check_updates":
+		return json.Marshal(p.AutoCheckUpdates)
+	case "skipped_update_version":
+		return json.Marshal(p.SkippedUpdateVersion)
 	default:
 		return nil, fmt.Errorf("unknown preference key %q", key)
 	}

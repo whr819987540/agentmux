@@ -1,13 +1,17 @@
 import {
   addWorkspaceMembers,
+  applyServerUpdate,
   buildEventsUrl,
+  checkForUpdates,
   collapseSession,
   createWorkspace,
   deleteContinuation,
   deleteWorkspace,
   deriveSession,
+  fetchHealth,
   fetchPreferences,
   fetchTree,
+  fetchUpdateStatus,
   fetchWorkspaces,
   getJumpNext,
   getStoredToken,
@@ -18,6 +22,7 @@ import {
   restoreSession,
   reviveSession,
   setContinuation,
+  skipUpdateVersion,
   updatePreferences,
   updateWorkspace,
 } from '../api';
@@ -36,6 +41,7 @@ import type {
   SseStateChangedEvent,
   TreeNode,
   TreeResponse,
+  UpdateStatus,
   UpdateWorkspaceRequest,
   Workspace,
   WorkspaceMember,
@@ -65,7 +71,37 @@ export const DEFAULT_PREFERENCES: Preferences = {
   notify_on_waiting: true,
   notify_on_done: true,
   detach_other_clients: false,
+  auto_check_updates: true,
+  skipped_update_version: '',
 };
+
+export function shouldShowUpdateBanner(
+  status: UpdateStatus | null,
+  skippedVersion: string,
+  dismissed: boolean,
+): boolean {
+  if (!status || !status.update_available || !status.latest_version) {
+    return false;
+  }
+  if (dismissed) {
+    return false;
+  }
+  const effectiveSkip = (status.skipped_version || skippedVersion || '').trim();
+  if (effectiveSkip && effectiveSkip === status.latest_version.trim()) {
+    return false;
+  }
+  if (status.state === 'downloading' || status.state === 'installing' || status.state === 'restarting') {
+    return false;
+  }
+  return true;
+}
+
+export function formatByteSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export const DEFAULT_PROFILES: Profile[] = [
   { id: 'agy', label: 'agy', color: '#4f86f7' },
@@ -570,8 +606,17 @@ export class AppStore {
   deriveModalOpen = $state<boolean>(false);
   deriveParentNode = $state<TreeNode | null>(null);
   settingsModalOpen = $state<boolean>(false);
+  updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
+
+  // Update state
+  updateStatus = $state<UpdateStatus | null>(null);
+  updateBannerDismissed = $state<boolean>(false);
+  checkingUpdates = $state<boolean>(false);
+  applyingUpdate = $state<boolean>(false);
+  restartingAfterUpdate = $state<boolean>(false);
+  updateActionError = $state<string>('');
 
   // Pending focus target from URL (?focus= / #focus=) or Tauri notification click
   pendingFocusTarget = $state<string>('');
@@ -580,6 +625,8 @@ export class AppStore {
   private eventSource: EventSource | null = null;
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private updatePollTimer: ReturnType<typeof setInterval> | null = null;
+  private restartPollTimer: ReturnType<typeof setInterval> | null = null;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
   private activeTreeRefreshes = 0;
@@ -654,6 +701,18 @@ export class AppStore {
     return Array.from(names).sort((a, b) => a.localeCompare(b));
   });
 
+  hasAvailableUpdate = $derived.by(() =>
+    Boolean(this.updateStatus?.update_available && this.updateStatus?.latest_version),
+  );
+
+  showUpdatePromptBanner = $derived.by(() =>
+    shouldShowUpdateBanner(
+      this.updateStatus,
+      this.preferences.skipped_update_version,
+      this.updateBannerDismissed,
+    ),
+  );
+
   showToast(msg: string, durationMs = 3500): void {
     this.toastMessage = msg;
     if (this.toastTimer) clearTimeout(this.toastTimer);
@@ -670,6 +729,175 @@ export class AppStore {
   async bootstrap(): Promise<void> {
     await Promise.all([this.loadPreferences(), this.loadWorkspaces(), this.refreshTree(false)]);
     this.connectSSE();
+    void this.loadUpdateStatus();
+  }
+
+  async loadUpdateStatus(): Promise<void> {
+    try {
+      const status = await fetchUpdateStatus();
+      this.handleUpdateStatusEvent(status);
+      if (status.state === 'idle' && this.preferences.auto_check_updates) {
+        void this.checkForUpdates(true);
+      }
+    } catch {
+      // ignore if server doesn't expose update endpoint yet
+    }
+  }
+
+  async checkForUpdates(silent = false): Promise<UpdateStatus | null> {
+    if (this.checkingUpdates) return this.updateStatus;
+    this.checkingUpdates = true;
+    this.updateActionError = '';
+    try {
+      const status = await checkForUpdates();
+      this.handleUpdateStatusEvent(status);
+      if (!silent) {
+        if (status.update_available && status.latest_version) {
+          this.updateBannerDismissed = false;
+          this.updateModalOpen = true;
+        } else {
+          this.showToast(`当前已是最新版本 (${status.current_version})`);
+        }
+      }
+      return status;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '检查更新失败';
+      this.updateActionError = msg;
+      if (!silent) {
+        this.showToast(`检查更新失败: ${msg}`);
+      }
+      return null;
+    } finally {
+      this.checkingUpdates = false;
+    }
+  }
+
+  async applyUpdate(): Promise<void> {
+    if (!this.updateStatus?.update_available || !this.updateStatus?.latest_version) return;
+    if (this.applyingUpdate || this.restartingAfterUpdate) return;
+    this.applyingUpdate = true;
+    this.updateActionError = '';
+    try {
+      const status = await applyServerUpdate(this.updateStatus.latest_version);
+      this.handleUpdateStatusEvent(status);
+      this.startUpdateProgressPolling();
+    } catch (err) {
+      this.applyingUpdate = false;
+      const msg = err instanceof Error ? err.message : '触发更新失败';
+      this.updateActionError = msg;
+      this.showToast(`更新失败: ${msg}`);
+    }
+  }
+
+  async skipLatestUpdate(): Promise<void> {
+    const target = this.updateStatus?.latest_version?.trim();
+    if (!target) return;
+    try {
+      const status = await skipUpdateVersion(target);
+      this.preferences = { ...this.preferences, skipped_update_version: target };
+      this.handleUpdateStatusEvent(status);
+      this.updateModalOpen = false;
+      this.showToast(`已跳过版本 ${target}`);
+    } catch (err) {
+      this.reportActionError('跳过版本失败', err);
+    }
+  }
+
+  dismissUpdateBanner(): void {
+    this.updateBannerDismissed = true;
+  }
+
+  openUpdateModal(): void {
+    this.updateActionError = '';
+    this.updateModalOpen = true;
+  }
+
+  closeUpdateModal(): void {
+    if (this.restartingAfterUpdate) return;
+    this.updateModalOpen = false;
+  }
+
+  handleUpdateStatusEvent(status: UpdateStatus): void {
+    const prevLatest = this.updateStatus?.latest_version;
+    this.updateStatus = status;
+    if (status.latest_version && status.latest_version !== prevLatest) {
+      this.updateBannerDismissed = false;
+    }
+    if (status.state === 'downloading' || status.state === 'installing') {
+      this.applyingUpdate = true;
+      this.startUpdateProgressPolling();
+    } else if (status.state === 'restarting') {
+      this.applyingUpdate = true;
+      this.restartingAfterUpdate = true;
+      this.updateModalOpen = true;
+      this.stopUpdateProgressPolling();
+      this.startRestartHealthPolling(status.current_version, status.latest_version || '');
+    } else if (status.state === 'error' || status.state === 'available' || status.state === 'up_to_date') {
+      this.applyingUpdate = false;
+      this.stopUpdateProgressPolling();
+      if (status.state === 'error' && status.last_error) {
+        this.updateActionError = status.last_error;
+      }
+    }
+  }
+
+  private startUpdateProgressPolling(): void {
+    if (this.updatePollTimer || typeof setInterval === 'undefined') return;
+    this.updatePollTimer = setInterval(() => {
+      void fetchUpdateStatus()
+        .then((st) => this.handleUpdateStatusEvent(st))
+        .catch(() => {
+          // If server already closed to restart, transition to health polling
+          if (this.applyingUpdate && !this.restartingAfterUpdate) {
+            this.restartingAfterUpdate = true;
+            this.stopUpdateProgressPolling();
+            this.startRestartHealthPolling(
+              this.updateStatus?.current_version || '',
+              this.updateStatus?.latest_version || '',
+            );
+          }
+        });
+    }, 1000);
+  }
+
+  private stopUpdateProgressPolling(): void {
+    if (this.updatePollTimer) {
+      clearInterval(this.updatePollTimer);
+      this.updatePollTimer = null;
+    }
+  }
+
+  private startRestartHealthPolling(oldVersion: string, targetVersion: string): void {
+    if (this.restartPollTimer || typeof setInterval === 'undefined') return;
+    let sawOffline = false;
+    const startedAt = Date.now();
+    this.restartPollTimer = setInterval(() => {
+      if (Date.now() - startedAt < 1200) return;
+      void fetchHealth()
+        .then((res) => {
+          if (res?.status !== 'ok') return;
+          const versionUpdated =
+            Boolean(res.version) &&
+            ((Boolean(targetVersion) && res.version === targetVersion) ||
+              (Boolean(oldVersion) && res.version !== oldVersion));
+          if (versionUpdated || sawOffline || Date.now() - startedAt > 12000) {
+            this.stopRestartHealthPolling();
+            if (typeof window !== 'undefined') {
+              window.location.reload();
+            }
+          }
+        })
+        .catch(() => {
+          sawOffline = true;
+        });
+    }, 1200);
+  }
+
+  private stopRestartHealthPolling(): void {
+    if (this.restartPollTimer) {
+      clearInterval(this.restartPollTimer);
+      this.restartPollTimer = null;
+    }
   }
 
   async loadWorkspaces(): Promise<void> {
@@ -1028,6 +1256,17 @@ export class AppStore {
       this.sseConnected = true;
     });
 
+    es.addEventListener('update_status', (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(ev.data) as UpdateStatus;
+        if (payload && payload.current_version) {
+          this.handleUpdateStatusEvent(payload);
+        }
+      } catch {
+        // ignore malformed update status frame
+      }
+    });
+
     es.onerror = () => {
       this.sseConnected = false;
       es.close();
@@ -1042,6 +1281,8 @@ export class AppStore {
   }
 
   disconnectSSE(): void {
+    this.stopUpdateProgressPolling();
+    this.stopRestartHealthPolling();
     if (this.sseReconnectTimer) {
       clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;

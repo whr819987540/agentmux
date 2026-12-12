@@ -17,6 +17,8 @@ import (
 	"github.com/whr-pc/agentmux/internal/store"
 	"github.com/whr-pc/agentmux/internal/tmux"
 	"github.com/whr-pc/agentmux/internal/tree"
+	"github.com/whr-pc/agentmux/internal/updater"
+	"github.com/whr-pc/agentmux/internal/version"
 )
 
 type Deps struct {
@@ -32,6 +34,7 @@ type Deps struct {
 	Syncer              *tree.ContinuationSyncer
 	StateMachine        *state.Machine
 	PTYManager          *pty.Manager
+	Updater             *updater.Manager
 	WebUI               http.Handler
 }
 
@@ -72,6 +75,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/preferences", s.handleUpdatePreferences)
 	s.mux.HandleFunc("GET /api/fs/dirs", s.handleListDirs)
 
+	s.mux.HandleFunc("GET /api/update/status", s.handleGetUpdateStatus)
+	s.mux.HandleFunc("POST /api/update/check", s.handleCheckUpdate)
+	s.mux.HandleFunc("POST /api/update/apply", s.handleApplyUpdate)
+	s.mux.HandleFunc("POST /api/update/skip", s.handleSkipUpdate)
+
 	s.mux.HandleFunc("GET /api/workspaces", s.handleListWorkspaces)
 	s.mux.HandleFunc("POST /api/workspaces", s.handleCreateWorkspace)
 	s.mux.HandleFunc("PATCH /api/workspaces/{id}", s.handleUpdateWorkspace)
@@ -91,7 +99,16 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	ver := version.Normalized()
+	if s.deps.Updater != nil {
+		if st := s.deps.Updater.Status(); st.CurrentVersion != "" {
+			ver = st.CurrentVersion
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"version": ver,
+	})
 }
 
 func (s *Server) handleAuthCheck(w http.ResponseWriter, _ *http.Request) {

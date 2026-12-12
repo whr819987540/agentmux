@@ -10,6 +10,7 @@
   import TerminalPane from './lib/components/TerminalPane.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
+  import UpdateModal from './lib/components/UpdateModal.svelte';
   import WorkspaceModal from './lib/components/WorkspaceModal.svelte';
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
   import { appStore } from './lib/stores/app.svelte';
@@ -68,6 +69,43 @@
 
     <main class="main-pane">
       <TopStatusBar onRequestKill={(node) => (killConfirmNode = node)} />
+
+      {#if appStore.showUpdatePromptBanner && appStore.updateStatus}
+        <div class="update-strip" role="status">
+          <div class="update-strip-text">
+            <Icon name="download" size={14} />
+            <span>
+              发现新版本 <strong>{appStore.updateStatus.latest_version}</strong>（当前
+              {appStore.updateStatus.current_version}），是否立即更新？
+            </span>
+          </div>
+          <div class="update-strip-actions">
+            <button
+              type="button"
+              class="update-strip-btn primary"
+              onclick={() => appStore.openUpdateModal()}
+            >
+              查看并更新
+            </button>
+            <button
+              type="button"
+              class="update-strip-btn"
+              onclick={() => void appStore.skipLatestUpdate()}
+            >
+              跳过此版本
+            </button>
+            <button
+              type="button"
+              class="update-strip-close"
+              aria-label="稍后提醒"
+              title="稍后提醒"
+              onclick={() => appStore.dismissUpdateBanner()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        </div>
+      {/if}
 
       {#if appStore.actionError}
         <div class="error-strip">
@@ -166,6 +204,10 @@
     <SettingsModal />
   {/if}
 
+  {#if appStore.updateModalOpen}
+    <UpdateModal />
+  {/if}
+
   {#if appStore.reparentTargetNode}
     <ReparentModal childNode={appStore.reparentTargetNode} />
   {/if}
@@ -257,6 +299,65 @@
     cursor: pointer;
     display: inline-flex;
     padding: 2px;
+  }
+
+  .update-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+  }
+
+  .update-strip-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .update-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .update-strip-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-panel);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .update-strip-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .update-strip-close {
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 4px;
+  }
+
+  .update-strip-close:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
   }
 
   .empty-focus {

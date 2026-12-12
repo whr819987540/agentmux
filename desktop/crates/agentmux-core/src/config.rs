@@ -30,6 +30,8 @@ pub struct DesktopConfig {
     pub notify_on_done: bool,
     pub flash_taskbar: bool,
     pub close_to_tray: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -42,6 +44,8 @@ impl Default for DesktopConfig {
             notify_on_done: true,
             flash_taskbar: true,
             close_to_tray: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -54,6 +58,10 @@ impl DesktopConfig {
             .ca_cert_path
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
+        self.skipped_update_version = self
+            .skipped_update_version
+            .map(|v| crate::update::normalize_tag(&v))
+            .filter(|v| !v.is_empty());
         Ok(self)
     }
 
@@ -312,6 +320,8 @@ mod tests {
             notify_on_done: false,
             flash_taskbar: true,
             close_to_tray: false,
+            auto_check_updates: false,
+            skipped_update_version: Some("  0.1.3 ".to_string()),
         };
         save_to_path(&path, &cfg).unwrap();
 
@@ -321,6 +331,30 @@ mod tests {
         assert_eq!(loaded.ca_cert_path.as_deref(), Some("/etc/ssl/lan.crt"));
         assert!(!loaded.notify_on_done);
         assert!(!loaded.close_to_tray);
+        assert!(!loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version.as_deref(), Some("v0.1.3"));
+    }
+
+    #[test]
+    fn legacy_config_without_update_fields_defaults_auto_check_true() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("desktop.toml");
+        fs::write(
+            &path,
+            r#"
+remote_url = "https://av.whrpc/term/"
+auth_token = "tok"
+notify_on_waiting = true
+notify_on_done = true
+flash_taskbar = true
+close_to_tray = true
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_from_path(&path).unwrap();
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
     }
 
     #[test]

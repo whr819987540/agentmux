@@ -182,7 +182,9 @@ func isNoServerError(err error) bool {
 	return strings.Contains(msg, "no server running") ||
 		strings.Contains(msg, "no current client") ||
 		strings.Contains(msg, "error connecting to") ||
-		strings.Contains(msg, "no sessions")
+		strings.Contains(msg, "no sessions") ||
+		strings.Contains(msg, "server exited unexpectedly") ||
+		strings.Contains(msg, "lost server")
 }
 
 func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {

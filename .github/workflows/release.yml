@@ -124,6 +124,7 @@ jobs:
       - name: Build Linux release archives
         shell: bash
         env:
+          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
@@ -135,7 +136,7 @@ jobs:
             mkdir -p "${stage}/deploy"
 
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
-              go build -trimpath -ldflags="-s -w" \
+              go build -trimpath -ldflags="-s -w -X github.com/whr-pc/agentmux/internal/version.Version=${TAG}" \
               -o "${stage}/agentmux" ./cmd/agentmux
             chmod 0755 "${stage}/agentmux"
 

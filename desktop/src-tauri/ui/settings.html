@@ -166,6 +166,35 @@
     }
     .status.err { color: var(--danger); }
     .status.ok { color: var(--ok); }
+    .version-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+      padding: 10px 12px;
+      background: var(--surface-inset);
+      border: 1px solid var(--border-hairline);
+      border-radius: 9px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .version-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ver-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      color: var(--accent);
+      background: rgba(110, 142, 251, 0.14);
+      border: 1px solid rgba(110, 142, 251, 0.36);
+    }
+    .ver-pill.hidden { display: none; }
   </style>
 </head>
 <body>
@@ -224,6 +253,18 @@
           <input id="close_to_tray" type="checkbox" />
           <span>点击窗口关闭按钮时最小化到系统托盘</span>
         </label>
+        <label class="check">
+          <input id="auto_check_updates" type="checkbox" />
+          <span>启动时自动检测客户端新版本（发现后由用户选择是否更新）</span>
+        </label>
+      </div>
+
+      <div class="version-bar">
+        <div class="version-meta">
+          <span>客户端版本 <strong id="appVersionText">v0.1.2</strong></span>
+          <span class="ver-pill hidden" id="updateAvailPill"></span>
+        </div>
+        <button type="button" id="checkUpdateBtn">检查更新</button>
       </div>
 
       <div class="status" id="statusText"></div>
@@ -256,11 +297,17 @@
       notify_on_done: document.getElementById('notify_on_done'),
       flash_taskbar: document.getElementById('flash_taskbar'),
       close_to_tray: document.getElementById('close_to_tray'),
+      auto_check_updates: document.getElementById('auto_check_updates'),
+      appVersionText: document.getElementById('appVersionText'),
+      updateAvailPill: document.getElementById('updateAvailPill'),
+      checkUpdateBtn: document.getElementById('checkUpdateBtn'),
       toggleTokenBtn: document.getElementById('toggleTokenBtn'),
       saveOnlyBtn: document.getElementById('saveOnlyBtn'),
       cancelBtn: document.getElementById('cancelBtn'),
       status: document.getElementById('statusText'),
     };
+
+    let preservedSkippedVersion = null;
 
     function setStatus(msg, isErr) {
       els.status.textContent = msg;
@@ -277,7 +324,22 @@
         notify_on_done: els.notify_on_done.checked,
         flash_taskbar: els.flash_taskbar.checked,
         close_to_tray: els.close_to_tray.checked,
+        auto_check_updates: els.auto_check_updates.checked,
+        skipped_update_version: preservedSkippedVersion,
       };
+    }
+
+    function applyUpdatePill(snap) {
+      if (!snap) return;
+      if (snap.current_version) {
+        els.appVersionText.textContent = snap.current_version;
+      }
+      if (snap.update_available && snap.latest_version) {
+        els.updateAvailPill.textContent = '可更新至 ' + snap.latest_version;
+        els.updateAvailPill.classList.remove('hidden');
+      } else {
+        els.updateAvailPill.classList.add('hidden');
+      }
     }
 
     async function loadConfig() {
@@ -290,8 +352,19 @@
         els.notify_on_done.checked = Boolean(cfg.notify_on_done);
         els.flash_taskbar.checked = Boolean(cfg.flash_taskbar);
         els.close_to_tray.checked = Boolean(cfg.close_to_tray);
+        els.auto_check_updates.checked = cfg.auto_check_updates !== false;
+        preservedSkippedVersion = cfg.skipped_update_version || null;
       } catch (err) {
         setStatus('读取配置失败: ' + err, true);
+      }
+
+      try {
+        const ver = await tauriInvoke('get_app_version');
+        if (ver) els.appVersionText.textContent = ver;
+        const snap = await tauriInvoke('get_update_status');
+        applyUpdatePill(snap);
+      } catch (_) {
+        // ignore if version status unavailable
       }
     }
 
@@ -326,6 +399,22 @@
         window.close();
       }
     });
+
+    els.checkUpdateBtn.addEventListener('click', async () => {
+      try {
+        await tauriInvoke('open_update_dialog');
+        const snap = await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
+        applyUpdatePill(snap);
+      } catch (err) {
+        setStatus('检查更新失败: ' + err, true);
+      }
+    });
+
+    if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+      window.__TAURI__.event.listen('agentmux://update-status', (ev) => {
+        if (ev && ev.payload) applyUpdatePill(ev.payload);
+      });
+    }
 
     loadConfig();
   </script>

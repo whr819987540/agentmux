@@ -147,6 +147,8 @@ export interface Preferences {
   notify_on_waiting: boolean;
   notify_on_done: boolean;
   detach_other_clients: boolean;
+  auto_check_updates: boolean;
+  skipped_update_version: string;
 }
 
 export interface PreferencesResponse {
@@ -237,3 +239,38 @@ export interface SseTreeUpdatedEvent {
 }
 
 export type WsConnectionStatus = 'connected' | 'reconnecting' | 'disconnected';
+
+export type UpdateState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up_to_date'
+  | 'downloading'
+  | 'installing'
+  | 'restarting'
+  | 'error';
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  state: UpdateState;
+  release_name?: string;
+  release_notes?: string;
+  release_url?: string;
+  published_at?: string;
+  asset_name?: string;
+  asset_size?: number;
+  can_self_update: boolean;
+  self_update_reason?: string;
+  download_bytes?: number;
+  total_bytes?: number;
+  checked_at?: string;
+  last_error?: string;
+  skipped_version?: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  version?: string;
+}
