@@ -283,8 +283,10 @@ fn set_active_session(
 }
 
 #[tauri::command]
-fn get_notification_status(app: AppHandle) -> NotificationStatusSnapshot {
-    let win_setting = win32::query_notification_setting();
+async fn get_notification_status(app: AppHandle) -> NotificationStatusSnapshot {
+    let win_setting = tauri::async_runtime::spawn_blocking(win32::query_notification_setting)
+        .await
+        .unwrap_or_else(|e| format!("error: 查询系统通知状态任务异常: {e}"));
     update_notification_status(&app, |st| {
         st.aumid = win32::AUMID.to_string();
         st.windows_setting = win_setting;
@@ -316,7 +318,10 @@ async fn send_test_notification(app: AppHandle) -> Result<NotificationStatusSnap
             Ok(snap)
         }
         Err(err) => {
-            let win_setting = win32::query_notification_setting();
+            let win_setting =
+                tauri::async_runtime::spawn_blocking(win32::query_notification_setting)
+                    .await
+                    .unwrap_or_else(|e| format!("error: 查询系统通知状态任务异常: {e}"));
             let _ = update_notification_status(&app, |st| {
                 st.aumid = win32::AUMID.to_string();
                 st.windows_setting = win_setting;
@@ -530,7 +535,6 @@ pub fn run() {
 
             let initial_notif_status = NotificationStatusSnapshot {
                 aumid: win32::AUMID.to_string(),
-                windows_setting: win32::query_notification_setting(),
                 ..Default::default()
             };
 
@@ -555,6 +559,16 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
             updater::spawn_auto_update_checker(handle.clone());
+            {
+                let notif_handle = handle.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let win_setting = win32::query_notification_setting();
+                    let _ = update_notification_status(&notif_handle, |st| {
+                        st.aumid = win32::AUMID.to_string();
+                        st.windows_setting = win_setting;
+                    });
+                });
+            }
 
             if initial_config.auth_token.trim().is_empty() {
                 open_settings_window(&handle)
