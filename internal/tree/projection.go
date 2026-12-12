@@ -3,6 +3,7 @@ package tree
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -375,7 +376,6 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
-		title := resolveLiveTitle(pbTitle, avSess, it.tmuxSess.Name)
 		project := it.project
 		projectColor := it.projectColor
 		cwd := it.selectedPane.CWD
@@ -393,6 +393,9 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				projectColor = b.projects.ColorFor(project)
 			}
 		}
+
+		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
+		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, avSess)
 
 		nodeState := defaultFallbackState(agentType)
 		stateDetail := ""
@@ -460,13 +463,6 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			profileColor = collapsedItem.detected.Profile.Color
 		}
 
-		title := avID
-		if hasAV {
-			title = resolveGhostTitle(s, avID)
-		} else if isCollapsedAncestor {
-			title = resolveLiveTitle(collapsedItem.detected.Title, nil, collapsedItem.tmuxSess.Name)
-		}
-
 		proj := ""
 		cwd := ""
 		var startedAt, endedAt string
@@ -486,6 +482,19 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 		if proj == "" && cwd != "" && b.projects != nil {
 			proj, _ = b.projects.InferProject("", cwd, "")
+		}
+
+		title := avID
+		if isCollapsedAncestor && isManualTmuxSessionName(collapsedItem.tmuxSess, proj, cwd, agentType, profileID) {
+			title = strings.TrimSpace(collapsedItem.tmuxSess.Name)
+		} else if hasAV {
+			title = resolveGhostTitle(s, avID)
+		} else if isCollapsedAncestor {
+			pbTitle := ""
+			if collapsedItem.detected != nil {
+				pbTitle = collapsedItem.detected.Title
+			}
+			title = resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, nil)
 		}
 
 		return &TreeNode{
@@ -779,18 +788,18 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 		profileID := ""
 		avID := ""
 		rawCID := ""
-		title := it.tmuxSess.Name
+		pbTitle := ""
 		if it.detected != nil {
 			agentType = it.detected.AgentType
 			avID = it.detected.AVSessionID
 			rawCID = it.detected.RawCID
+			pbTitle = it.detected.Title
 			if it.detected.Profile != nil {
 				profileID = it.detected.Profile.ID
 			}
-			if it.detected.Title != "" {
-				title = it.detected.Title
-			}
 		}
+		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, it.project, it.selectedPane.CWD, agentType, profileID)
+		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, nil)
 		out = append(out, state.LiveSessionInfo{
 			NodeKey:         it.nodeKey,
 			TmuxSessionID:   it.tmuxSess.ID,
@@ -811,7 +820,15 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 	return out
 }
 
-func resolveLiveTitle(pbTitle string, avSess *agentsview.Session, tmuxName string) string {
+// resolveLiveTitle resolves the display title of a live session in priority order:
+// 1. Manually provided / user-renamed tmux session name
+// 2. Agent-detected live title (AGY pbtxt/summaries db, Claude pane title)
+// 3. AgentsView metadata (DisplayName, then truncated FirstMessage)
+// 4. Auto-incremented default tmux session name
+func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle string, avSess *agentsview.Session) string {
+	if manualTmuxName && strings.TrimSpace(tmuxName) != "" {
+		return strings.TrimSpace(tmuxName)
+	}
 	if strings.TrimSpace(pbTitle) != "" {
 		return strings.TrimSpace(pbTitle)
 	}
@@ -824,6 +841,82 @@ func resolveLiveTitle(pbTitle string, avSess *agentsview.Session, tmuxName strin
 		}
 	}
 	return tmuxName
+}
+
+// isManualTmuxSessionName determines whether a tmux session name was manually provided
+// by the user rather than auto-incremented by default naming rules.
+func isManualTmuxSessionName(sess tmux.Session, project, cwd, agentType, profileID string) bool {
+	name := strings.TrimSpace(sess.Name)
+	if name == "" {
+		return false
+	}
+
+	origin := strings.TrimSpace(sess.NameOrigin)
+	if strings.HasPrefix(origin, "manual:") {
+		return true
+	}
+	if strings.HasPrefix(origin, "auto:") {
+		recorded := strings.TrimSpace(strings.TrimPrefix(origin, "auto:"))
+		// If the user later renamed an auto-named session directly via tmux CLI,
+		// its current name diverges from the recorded auto name -> treat as manual.
+		return recorded != "" && name != recorded
+	}
+
+	// Fallback heuristic when @agentmux_name_origin is unset (external sessions or
+	// sessions created prior to tracking @agentmux_name_origin):
+	// 1. Pure numeric names ("0", "1", ...) are tmux's own default session names.
+	if isAllDigits(name) {
+		return false
+	}
+	// 2. "<prefix>-<digits>" matching a known auto-naming prefix is treated as default.
+	if prefix, ok := splitAutoNumericSuffix(name); ok {
+		for _, cand := range autoNameCandidatePrefixes(project, sess.CCProject, cwd, agentType, profileID) {
+			if cand != "" && strings.EqualFold(prefix, cand) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func autoNameCandidatePrefixes(project, ccProject, cwd, agentType, profileID string) []string {
+	raw := []string{project, ccProject, agentType, profileID, "agentmux"}
+	if cleanCWD := strings.TrimSpace(cwd); cleanCWD != "" {
+		base := filepath.Base(filepath.Clean(cleanCWD))
+		if base != "" && base != "/" && base != "." && base != "~" {
+			raw = append(raw, base)
+		}
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if sanitized := tmux.SanitizeSessionName(item); sanitized != "" {
+			out = append(out, sanitized)
+		}
+	}
+	return out
+}
+
+func splitAutoNumericSuffix(name string) (string, bool) {
+	idx := strings.LastIndexByte(name, '-')
+	if idx <= 0 || idx >= len(name)-1 {
+		return "", false
+	}
+	if !isAllDigits(name[idx+1:]) {
+		return "", false
+	}
+	return name[:idx], true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveGhostTitle(s agentsview.Session, fallback string) string {

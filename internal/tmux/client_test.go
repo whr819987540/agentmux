@@ -49,7 +49,7 @@ func TestListSessionsAndPanes(t *testing.T) {
 		fn: func(args []string) (string, error) {
 			switch args[0] {
 			case "list-sessions":
-				return "$117\tautodl-tmp-10\t1796960006\t1797008683\t1\tautodl-tmp\n$81\tagentsview-1\t1796782461\t1796789119\t0\t\n", nil
+				return "$117\tautodl-tmp-10\t1796960006\t1797008683\t1\tautodl-tmp\tauto:autodl-tmp-10\n$81\tagentsview-1\t1796782461\t1796789119\t0\t\n", nil
 			case "list-panes":
 				return "$117\t@1\t1\t0\t%175\t1\tagy\t12345\tagy title\t/home/user/proj\n$117\t@2\t0\t1\t%176\t1\tzsh\t12346\tzsh\t/home/user/proj\n", nil
 			default:
@@ -66,10 +66,10 @@ func TestListSessionsAndPanes(t *testing.T) {
 	if len(sessions) != 2 {
 		t.Fatalf("len(sessions) = %d, want 2", len(sessions))
 	}
-	if sessions[0].ID != "$117" || !sessions[0].Attached || sessions[0].CCProject != "autodl-tmp" {
+	if sessions[0].ID != "$117" || !sessions[0].Attached || sessions[0].CCProject != "autodl-tmp" || sessions[0].NameOrigin != "auto:autodl-tmp-10" {
 		t.Fatalf("unexpected session[0]: %+v", sessions[0])
 	}
-	if sessions[1].Attached || sessions[1].CCProject != "" {
+	if sessions[1].Attached || sessions[1].CCProject != "" || sessions[1].NameOrigin != "" {
 		t.Fatalf("unexpected session[1]: %+v", sessions[1])
 	}
 
@@ -225,6 +225,67 @@ func TestNewSessionRollsBackOnSetOptionError(t *testing.T) {
 	}
 }
 
+func TestNewSessionSetsNameOriginAndRollsBackOnError(t *testing.T) {
+	ctx := context.Background()
+	r := &fakeRunner{
+		fn: func(args []string) (string, error) {
+			switch args[0] {
+			case "new-session":
+				return "$205\tmy-feature\t1797009005\t1797009005\t0\n", nil
+			default:
+				return "", nil
+			}
+		},
+	}
+	c := NewClientWithRunner(r, "tmux", "")
+
+	sess, err := c.NewSession(ctx, NewSessionOpts{
+		Name:       "my-feature",
+		CWD:        "/tmp",
+		CCProject:  "agentmux",
+		NameOrigin: ManualNameOrigin("my-feature"),
+	})
+	if err != nil {
+		t.Fatalf("NewSession unexpected error: %v", err)
+	}
+	if sess.NameOrigin != "manual:my-feature" {
+		t.Fatalf("sess.NameOrigin = %q, want manual:my-feature", sess.NameOrigin)
+	}
+	wantOriginOpt := []string{"set-option", "-t", "$205", OptionNameOrigin, "manual:my-feature"}
+	if len(r.calls) != 3 || !reflect.DeepEqual(r.calls[2].args, wantOriginOpt) {
+		t.Fatalf("expected 3 calls ending with %v, got %+v", wantOriginOpt, r.calls)
+	}
+
+	// Failure setting @agentmux_name_origin rolls back session via kill-session.
+	rFail := &fakeRunner{
+		fn: func(args []string) (string, error) {
+			switch args[0] {
+			case "new-session":
+				return "$206\tauto-1\t1797009006\t1797009006\t0\n", nil
+			case "set-option":
+				if len(args) >= 4 && args[3] == OptionNameOrigin {
+					return "", errors.New("origin option failed")
+				}
+				return "", nil
+			default:
+				return "", nil
+			}
+		},
+	}
+	cFail := NewClientWithRunner(rFail, "tmux", "")
+	if _, err := cFail.NewSession(ctx, NewSessionOpts{
+		Name:       "auto-1",
+		CCProject:  "agentmux",
+		NameOrigin: AutoNameOrigin("auto-1"),
+	}); err == nil {
+		t.Fatalf("expected error when setting %s fails", OptionNameOrigin)
+	}
+	wantKill := []string{"kill-session", "-t", "$206"}
+	if len(rFail.calls) != 4 || !reflect.DeepEqual(rFail.calls[3].args, wantKill) {
+		t.Fatalf("expected rollback kill-session %v, got %+v", wantKill, rFail.calls)
+	}
+}
+
 func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 	bin := ResolveTmuxBinary()
 	if _, err := exec.LookPath(bin); err != nil {
@@ -241,10 +302,11 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	sess, err := c.NewSession(ctx, NewSessionOpts{
-		Name:      "autodl-tmp-1",
-		CWD:       tmpDir,
-		CCProject: "autodl-tmp",
-		Command:   "/bin/sh",
+		Name:       "autodl-tmp-1",
+		CWD:        tmpDir,
+		CCProject:  "autodl-tmp",
+		NameOrigin: AutoNameOrigin("autodl-tmp-1"),
+		Command:    "/bin/sh",
 	})
 	if err != nil {
 		t.Fatalf("NewSession failed: %v", err)
@@ -252,7 +314,7 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 	if err := ValidateTmuxID(sess.ID); err != nil {
 		t.Fatalf("unexpected session id %q: %v", sess.ID, err)
 	}
-	if sess.Name != "autodl-tmp-1" || sess.CCProject != "autodl-tmp" {
+	if sess.Name != "autodl-tmp-1" || sess.CCProject != "autodl-tmp" || sess.NameOrigin != "auto:autodl-tmp-1" {
 		t.Fatalf("unexpected session metadata: %+v", sess)
 	}
 
@@ -260,8 +322,8 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSessions failed: %v", err)
 	}
-	if len(sessions) != 1 || sessions[0].ID != sess.ID || sessions[0].CCProject != "autodl-tmp" {
-		t.Fatalf("ListSessions = %+v, want session %s with @cc_project=autodl-tmp", sessions, sess.ID)
+	if len(sessions) != 1 || sessions[0].ID != sess.ID || sessions[0].CCProject != "autodl-tmp" || sessions[0].NameOrigin != "auto:autodl-tmp-1" {
+		t.Fatalf("ListSessions = %+v, want session %s with @cc_project=autodl-tmp and @agentmux_name_origin=auto:autodl-tmp-1", sessions, sess.ID)
 	}
 
 	if err := c.SetOption(ctx, sess.ID, "@cc_project", "agentmux"); err != nil {

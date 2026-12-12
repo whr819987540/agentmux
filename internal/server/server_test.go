@@ -77,6 +77,7 @@ func (m *mockTmux) NewSession(_ context.Context, opts tmux.NewSessionOpts) (tmux
 		CreatedAt:  1700000000 + int64(m.nextID),
 		ActivityAt: 1700000000 + int64(m.nextID),
 		CCProject:  opts.CCProject,
+		NameOrigin: opts.NameOrigin,
 	}
 	m.sessions = append(m.sessions, s)
 	m.panes = append(m.panes, tmux.Pane{
@@ -135,7 +136,21 @@ func (m *mockTmux) CapturePane(_ context.Context, paneID string, _ int) (string,
 	return m.captures[paneID], nil
 }
 
-func (m *mockTmux) SetOption(_ context.Context, _, _, _ string) error { return nil }
+func (m *mockTmux) SetOption(_ context.Context, tmuxID, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.sessions {
+		if m.sessions[i].ID == tmuxID {
+			switch key {
+			case tmux.OptionCCProject:
+				m.sessions[i].CCProject = value
+			case tmux.OptionNameOrigin:
+				m.sessions[i].NameOrigin = value
+			}
+		}
+	}
+	return nil
+}
 
 type mockAV struct {
 	mu            sync.Mutex
@@ -961,5 +976,105 @@ func TestSecurity_UploadLimits_TmuxInjection_ConcurrentHooksBurst(t *testing.T) 
 	close(errs)
 	for e := range errs {
 		t.Fatal(e)
+	}
+}
+
+func TestTitlePriority_DeriveCustomName_AutoName_And_Rename(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// 1. Derive with explicit custom name (even one shaped like "<project>-99") -> manual origin wins over AV/Agent title.
+	recManual := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/derive", env.token, map[string]any{
+		"project":    "agentmux",
+		"cwd":        "/tmp/proj",
+		"agent_type": "agy",
+		"name":       "agentmux-99",
+	})
+	if recManual.Code != http.StatusOK {
+		t.Fatalf("derive manual status = %d body=%s", recManual.Code, recManual.Body.String())
+	}
+	var manualResp deriveResponse
+	if err := json.Unmarshal(recManual.Body.Bytes(), &manualResp); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Derive without custom name -> auto origin lets Agent/AV title take precedence.
+	recAuto := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/derive", env.token, map[string]any{
+		"project":    "agentmux",
+		"cwd":        "/tmp/proj",
+		"agent_type": "agy",
+	})
+	if recAuto.Code != http.StatusOK {
+		t.Fatalf("derive auto status = %d body=%s", recAuto.Code, recAuto.Body.String())
+	}
+	var autoResp deriveResponse
+	if err := json.Unmarshal(recAuto.Body.Bytes(), &autoResp); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach AGY conversation IDs + AgentsView titles to both derived sessions.
+	const manualCID = "11111111-1111-1111-1111-111111111111"
+	const autoCID = "22222222-2222-2222-2222-222222222222"
+	env.tmux.mu.Lock()
+	for i := range env.tmux.panes {
+		switch env.tmux.panes[i].SessionID {
+		case manualResp.TmuxSessionID:
+			env.tmux.panes[i].Command = "agy"
+			env.tmux.panes[i].Title = "--conversation=" + manualCID
+		case autoResp.TmuxSessionID:
+			env.tmux.panes[i].Command = "agy"
+			env.tmux.panes[i].Title = "--conversation=" + autoCID
+		}
+	}
+	env.tmux.mu.Unlock()
+
+	env.av.mu.Lock()
+	env.av.sessions["antigravity-cli:"+manualCID] = agentsview.Session{
+		ID:          "antigravity-cli:" + manualCID,
+		Agent:       "antigravity-cli",
+		DisplayName: "AV Manual Should Lose",
+	}
+	env.av.sessions["antigravity-cli:"+autoCID] = agentsview.Session{
+		ID:          "antigravity-cli:" + autoCID,
+		Agent:       "antigravity-cli",
+		DisplayName: "AV Auto Should Win",
+	}
+	env.av.mu.Unlock()
+
+	getTitles := func() map[string]string {
+		rec := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/tree = %d %s", rec.Code, rec.Body.String())
+		}
+		var tr tree.TreeResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &tr); err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]string)
+		for _, n := range tr.Roots {
+			out[n.TmuxSessionID] = n.Title
+		}
+		return out
+	}
+
+	titles := getTitles()
+	if got := titles[manualResp.TmuxSessionID]; got != "agentmux-99" {
+		t.Fatalf("manual derived session title = %q, want %q", got, "agentmux-99")
+	}
+	if got := titles[autoResp.TmuxSessionID]; got != "AV Auto Should Win" {
+		t.Fatalf("auto derived session title = %q, want %q", got, "AV Auto Should Win")
+	}
+
+	// 3. Rename the auto-named session -> sets manual origin and overrides AV title immediately.
+	recRename := doAuthReq(t, env.handler, http.MethodPatch, "/api/sessions/"+autoResp.TmuxSessionID+"/rename", env.token, map[string]any{
+		"name": "my-priority-task",
+		"full": true,
+	})
+	if recRename.Code != http.StatusNoContent {
+		t.Fatalf("rename status = %d body=%s", recRename.Code, recRename.Body.String())
+	}
+
+	titlesAfterRename := getTitles()
+	if got := titlesAfterRename[autoResp.TmuxSessionID]; got != "my-priority-task" {
+		t.Fatalf("renamed session title = %q, want %q", got, "my-priority-task")
 	}
 }

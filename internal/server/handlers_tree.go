@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +16,6 @@ import (
 	"github.com/whr-pc/agentmux/internal/tmux"
 	"github.com/whr-pc/agentmux/internal/tree"
 )
-
-var tmuxInvalidNameCharsRe = regexp.MustCompile(`[.:\s]+`)
 
 func (s *Server) handleGetTree(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Builder == nil {
@@ -137,17 +134,22 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sessionName, err := s.resolveNewSessionName(ctx, req.Name, project, agentType)
+	sessionName, isManualName, err := s.resolveNewSessionName(ctx, req.Name, project, agentType)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	nameOrigin := tmux.AutoNameOrigin(sessionName)
+	if isManualName {
+		nameOrigin = tmux.ManualNameOrigin(sessionName)
+	}
 
 	sess, err := s.deps.Tmux.NewSession(ctx, tmux.NewSessionOpts{
-		Name:      sessionName,
-		CWD:       cwd,
-		CCProject: project,
-		Command:   plan.ShellCommand,
+		Name:       sessionName,
+		CWD:        cwd,
+		CCProject:  project,
+		NameOrigin: nameOrigin,
+		Command:    plan.ShellCommand,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create tmux session: %v", err))
@@ -275,17 +277,22 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 
 	project := strings.TrimSpace(req.Project)
 	cwd := s.resolveCWD(req.CWD, project)
-	sessionName, err := s.resolveNewSessionName(ctx, req.Name, project, agentType)
+	sessionName, isManualName, err := s.resolveNewSessionName(ctx, req.Name, project, agentType)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	nameOrigin := tmux.AutoNameOrigin(sessionName)
+	if isManualName {
+		nameOrigin = tmux.ManualNameOrigin(sessionName)
+	}
 
 	sess, err := s.deps.Tmux.NewSession(ctx, tmux.NewSessionOpts{
-		Name:      sessionName,
-		CWD:       cwd,
-		CCProject: project,
-		Command:   plan.ShellCommand,
+		Name:       sessionName,
+		CWD:        cwd,
+		CCProject:  project,
+		NameOrigin: nameOrigin,
+		Command:    plan.ShellCommand,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("revive tmux session: %v", err))
@@ -353,6 +360,10 @@ func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.deps.Tmux.RenameSession(ctx, tmuxID, newName); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.deps.Tmux.SetOption(ctx, tmuxID, tmux.OptionNameOrigin, tmux.ManualNameOrigin(newName)); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -758,9 +769,9 @@ func (s *Server) resolveCWD(reqCWD, project string) string {
 	return "/"
 }
 
-func (s *Server) resolveNewSessionName(ctx context.Context, rawName, project, agentType string) (string, error) {
+func (s *Server) resolveNewSessionName(ctx context.Context, rawName, project, agentType string) (string, bool, error) {
 	if clean := sanitizeTmuxName(rawName); clean != "" {
-		return clean, nil
+		return clean, true, nil
 	}
 
 	prefix := project
@@ -782,10 +793,10 @@ func (s *Server) resolveNewSessionName(ctx context.Context, rawName, project, ag
 	for i := 1; i < 10000; i++ {
 		cand := fmt.Sprintf("%s-%d", prefix, i)
 		if _, taken := existing[cand]; !taken {
-			return cand, nil
+			return cand, false, nil
 		}
 	}
-	return fmt.Sprintf("%s-%d", prefix, time.Now().Unix()), nil
+	return fmt.Sprintf("%s-%d", prefix, time.Now().Unix()), false, nil
 }
 
 func (s *Server) findSessionPaneID(ctx context.Context, tmuxID string) string {
@@ -852,12 +863,7 @@ func (s *Server) prefillWhenReady(tmuxID, paneID, agentType, launchMode, prefill
 }
 
 func sanitizeTmuxName(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
-	name = tmuxInvalidNameCharsRe.ReplaceAllString(name, "-")
-	return strings.Trim(name, "-")
+	return tmux.SanitizeSessionName(name)
 }
 
 func normalizeAVID(id string) string {
