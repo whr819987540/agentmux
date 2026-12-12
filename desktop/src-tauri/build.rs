@@ -17,6 +17,7 @@ fn main() {
                 "skip_update_version",
                 "dismiss_update_window",
                 "open_update_dialog",
+                "open_external_url",
                 "open_release_page",
             ]),
         ),

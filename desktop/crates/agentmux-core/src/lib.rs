@@ -4,8 +4,8 @@ pub mod sse;
 pub mod update;
 
 pub use config::{
-    allowed_remote_origin, build_init_script, normalize_remote_url, sse_events_url, webview_url,
-    ConfigError, DesktopConfig, DEFAULT_REMOTE_URL,
+    allowed_remote_origin, build_init_script, normalize_external_http_url, normalize_remote_url,
+    sse_events_url, webview_url, ConfigError, DesktopConfig, DEFAULT_REMOTE_URL,
 };
 pub use notify::{
     ActiveSession, NotificationAction, NotificationRouter, NotificationStatusSnapshot,

@@ -21,14 +21,17 @@ mod imp {
         NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
     };
     use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        COINIT_MULTITHREADED,
+    };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
         REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
-    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
+        FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, SW_SHOWNORMAL,
     };
 
     const MAX_RETAINED_TOASTS: usize = 32;
@@ -51,6 +54,31 @@ mod imp {
     }
 
     impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        fn init() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
         fn drop(&mut self) {
             if self.should_uninit {
                 unsafe {
@@ -392,6 +420,43 @@ mod imp {
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "等待 Windows Toast 响应超时".to_string())?
     }
+
+    pub fn open_external_url(url: &str) -> Result<(), String> {
+        let target = url.to_string();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("agentmux-open-url".to_string())
+            .spawn(move || {
+                // Run ShellExecuteW on a dedicated STA thread so it never blocks the UI pump
+                // or pollutes COM apartment state on shared tokio/worker threads.
+                let _com = ComStaGuard::init();
+                let operation = wide_null("open");
+                let file = wide_null(&target);
+                let result = unsafe {
+                    ShellExecuteW(
+                        None,
+                        PCWSTR(operation.as_ptr()),
+                        PCWSTR(file.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                let code = result.0 as isize;
+                let res = if code <= 32 {
+                    Err(format!("打开系统默认浏览器失败 (ShellExecuteW 返回 {code})"))
+                } else {
+                    Ok(())
+                };
+                let _ = reply_tx.send(res);
+            })
+            .map_err(|e| format!("启动浏览器打开线程失败: {e}"))?;
+
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(res) => res,
+            Err(_) => Ok(()),
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -409,6 +474,18 @@ mod imp {
 
     pub fn flash_window(_window: &tauri::WebviewWindow) {}
 
+    pub fn open_external_url(url: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let mut cmd = std::process::Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = std::process::Command::new("xdg-open");
+
+        cmd.arg(url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        Ok(())
+    }
+
     pub fn show_toast_with_click(
         _app: AppHandle,
         _title: String,
@@ -422,8 +499,8 @@ mod imp {
 }
 
 pub use imp::{
-    configure_webview2, flash_window, init_process_aumid, query_notification_setting,
-    show_toast_with_click,
+    configure_webview2, flash_window, init_process_aumid, open_external_url,
+    query_notification_setting, show_toast_with_click,
 };
 
 #[cfg(all(test, windows))]
