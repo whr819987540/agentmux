@@ -199,6 +199,10 @@
                 <span class="shortcut-sep">·</span>
                 <span><kbd>{appStore.getShortcutLabel('toggle_sidebar')}</kbd> 折叠侧边栏</span>
               {/if}
+              {#if appStore.shortcuts.toggle_project_tags}
+                <span class="shortcut-sep">·</span>
+                <span><kbd>{appStore.getShortcutLabel('toggle_project_tags')}</kbd> 显隐项目名</span>
+              {/if}
               {#if appStore.shortcuts.font_zoom_in || appStore.shortcuts.font_zoom_out}
                 <span class="shortcut-sep">·</span>
                 <span>

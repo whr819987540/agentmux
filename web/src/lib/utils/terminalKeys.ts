@@ -7,6 +7,7 @@ export interface KeyLikeEvent {
   altKey: boolean;
   metaKey: boolean;
   isComposing?: boolean;
+  repeat?: boolean;
 }
 
 export const CSI_U_SHIFT_ENTER = '\x1b[13;2u';

@@ -57,6 +57,7 @@ import {
 } from '../utils/shortcuts';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
+const SHOW_PROJECT_TAGS_STORAGE_KEY = 'agentmux_show_project_tags';
 
 export const WORKSPACE_COLORS = [
   '#6e8efb',
@@ -98,6 +99,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   theme: 'dark',
   terminal_theme: 'almond',
   font_size: DEFAULT_FONT_SIZE,
+  show_project_tags: true,
   notify_on_waiting: true,
   notify_on_done: true,
   detach_other_clients: false,
@@ -791,6 +793,29 @@ function writeStoredActiveWorkspace(id: string): void {
   }
 }
 
+function readStoredShowProjectTags(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const raw = localStorage.getItem(SHOW_PROJECT_TAGS_STORAGE_KEY);
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_PREFERENCES.show_project_tags;
+}
+
+function writeStoredShowProjectTags(show: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(SHOW_PROJECT_TAGS_STORAGE_KEY, show ? '1' : '0');
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export class AppStore {
   tree = $state<TreeResponse>({
     roots: [],
@@ -799,7 +824,10 @@ export class AppStore {
     projects: [],
     synced_at: '',
   });
-  preferences = $state<Preferences>({ ...DEFAULT_PREFERENCES });
+  preferences = $state<Preferences>({
+    ...DEFAULT_PREFERENCES,
+    show_project_tags: readStoredShowProjectTags(),
+  });
   profiles = $state<Profile[]>([...DEFAULT_PROFILES]);
   configuredProjects = $state<ProjectInfo[]>([]);
   agentsviewPublicUrl = $state<string>('https://av.whrpc');
@@ -1006,6 +1034,9 @@ export class AppStore {
       case 'toggle_sidebar':
         this.toggleSidebar();
         break;
+      case 'toggle_project_tags':
+        void this.toggleProjectTags(true);
+        break;
       case 'nav_back':
         void this.navigateBack();
         break;
@@ -1026,6 +1057,7 @@ export class AppStore {
       font_zoom_in: () => this.executeShortcutAction('font_zoom_in'),
       font_zoom_out: () => this.executeShortcutAction('font_zoom_out'),
       toggle_sidebar: () => this.executeShortcutAction('toggle_sidebar'),
+      toggle_project_tags: () => this.executeShortcutAction('toggle_project_tags'),
       nav_back: () => this.executeShortcutAction('nav_back'),
       nav_forward: () => this.executeShortcutAction('nav_forward'),
       new_project_terminal: () => this.executeShortcutAction('new_project_terminal'),
@@ -1397,11 +1429,17 @@ export class AppStore {
     try {
       const res = await fetchPreferences();
       if (res.preferences) {
+        const showProjectTags =
+          typeof res.preferences.show_project_tags === 'boolean'
+            ? res.preferences.show_project_tags
+            : this.preferences.show_project_tags;
         this.preferences = {
           ...DEFAULT_PREFERENCES,
           ...res.preferences,
+          show_project_tags: showProjectTags,
           shortcuts: mergeShortcuts(res.preferences.shortcuts),
         };
+        writeStoredShowProjectTags(showProjectTags);
       }
       if (res.profiles?.length) {
         this.profiles = res.profiles;
@@ -2059,12 +2097,36 @@ export class AppStore {
       this.fontSizeSaveTimer = null;
     }
     const updated = await updatePreferences(partial);
+    const showProjectTags =
+      typeof updated.show_project_tags === 'boolean'
+        ? updated.show_project_tags
+        : this.preferences.show_project_tags;
     this.preferences = {
       ...this.preferences,
       ...updated,
+      show_project_tags: showProjectTags,
       shortcuts: mergeShortcuts(updated.shortcuts ?? this.preferences.shortcuts),
     };
+    writeStoredShowProjectTags(showProjectTags);
     this.applyThemeToDocument();
+  }
+
+  async toggleProjectTags(showFeedback = false): Promise<boolean> {
+    const next = !this.preferences.show_project_tags;
+    this.preferences = { ...this.preferences, show_project_tags: next };
+    writeStoredShowProjectTags(next);
+    if (showFeedback) {
+      this.showToast(
+        next ? '已显示终端末尾项目名' : '已隐藏终端末尾项目名（扩大标题空间）',
+        1400,
+      );
+    }
+    try {
+      await updatePreferences({ show_project_tags: next });
+    } catch {
+      // keep optimistic UI & localStorage preference
+    }
+    return next;
   }
 
   async toggleTheme(): Promise<void> {

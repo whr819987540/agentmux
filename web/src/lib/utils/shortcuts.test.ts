@@ -153,6 +153,32 @@ describe('shortcuts engine', () => {
     ).toBe('toggle_sidebar');
     expect(
       findMatchingShortcutAction(
+        { key: 'p', code: 'KeyP', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
+        DEFAULT_SHORTCUTS,
+      ),
+    ).toBe('toggle_project_tags');
+    expect(
+      findMatchingShortcutAction(
+        {
+          key: 'Process',
+          code: 'KeyP',
+          ctrlKey: true,
+          shiftKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        DEFAULT_SHORTCUTS,
+      ),
+    ).toBe('toggle_project_tags');
+    expect(
+      findMatchingShortcutAction(
+        { key: 'P', code: 'KeyP', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false },
+        DEFAULT_SHORTCUTS,
+      ),
+    ).toBeNull();
+    expect(
+      findMatchingShortcutAction(
         { key: 'ArrowLeft', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
         DEFAULT_SHORTCUTS,
       ),
@@ -267,6 +293,7 @@ describe('shortcuts engine', () => {
 
     // Reserved terminal/browser soft warnings
     expect(getReservedShortcutWarning('Ctrl+B')?.severity).toBe('info');
+    expect(getReservedShortcutWarning('Ctrl+P')?.severity).toBe('info');
     expect(getReservedShortcutWarning('Ctrl+C')?.severity).toBe('warning');
     expect(getReservedShortcutWarning('Ctrl+W')?.severity).toBe('warning');
     expect(getReservedShortcutWarning('Alt+ArrowLeft')).toBeNull();
@@ -339,5 +366,52 @@ describe('shortcuts engine', () => {
     expect(handleGlobalShortcut(evOutside, DEFAULT_SHORTCUTS, handlers)).toBe('nav_back');
     expect(onBack).toHaveBeenCalledTimes(1);
     expect(evOutside.preventDefault).toHaveBeenCalledTimes(1);
+
+    // Held-down key repeat on Ctrl+P prevents browser print & xterm forwarding without flickering toggle
+    const onToggleProjectTags = vi.fn();
+    const projectHandlers = { toggle_project_tags: onToggleProjectTags };
+    const evRepeatTerm = new KeyboardEvent('keydown', {
+      key: 'p',
+      code: 'KeyP',
+      ctrlKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(handleTerminalShortcut(evRepeatTerm, DEFAULT_SHORTCUTS, projectHandlers)).toBe(true);
+    expect(evRepeatTerm.defaultPrevented).toBe(true);
+    expect(onToggleProjectTags).not.toHaveBeenCalled();
+
+    const evRepeatGlobal = {
+      key: 'p',
+      code: 'KeyP',
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: true,
+      target: document.createElement('div'),
+      preventDefault: vi.fn(),
+    };
+    expect(handleGlobalShortcut(evRepeatGlobal, DEFAULT_SHORTCUTS, projectHandlers)).toBeNull();
+    expect(evRepeatGlobal.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onToggleProjectTags).not.toHaveBeenCalled();
+
+    const evFreshCtrlP = {
+      key: 'p',
+      code: 'KeyP',
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      target: document.createElement('div'),
+      preventDefault: vi.fn(),
+    };
+    expect(handleGlobalShortcut(evFreshCtrlP, DEFAULT_SHORTCUTS, projectHandlers)).toBe(
+      'toggle_project_tags',
+    );
+    expect(evFreshCtrlP.preventDefault).toHaveBeenCalledTimes(1);
+    expect(onToggleProjectTags).toHaveBeenCalledTimes(1);
   });
 });

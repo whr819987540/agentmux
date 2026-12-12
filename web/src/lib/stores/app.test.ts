@@ -1042,3 +1042,65 @@ describe('window focus lifecycle and desktop active session sync', () => {
     expect(store.tree.roots[0].state).toBe('done');
   });
 });
+
+describe('sidebar project tag toggle preference and Ctrl+P shortcut', () => {
+  let storageMap: Map<string, string>;
+
+  beforeEach(() => {
+    storageMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+    });
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('toggles show_project_tags optimistically, syncs localStorage, and persists via preferences API', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      return new Response(
+        JSON.stringify({
+          ...DEFAULT_PREFERENCES,
+          ...body,
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    expect(store.preferences.show_project_tags).toBe(true);
+    expect(store.shortcuts.toggle_project_tags).toBe('Ctrl+P');
+    expect(store.getShortcutLabel('toggle_project_tags')).toBe('Ctrl+P');
+
+    const nextAfterHide = await store.toggleProjectTags(true);
+    expect(nextAfterHide).toBe(false);
+    expect(store.preferences.show_project_tags).toBe(false);
+    expect(storageMap.get('agentmux_show_project_tags')).toBe('0');
+    expect(store.toastMessage).toContain('已隐藏终端末尾项目名');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, hideInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(hideInit.body))).toEqual({ show_project_tags: false });
+
+    // A freshly initialized store hydrates from localStorage immediately before server load
+    const rehydrated = new AppStore();
+    expect(rehydrated.preferences.show_project_tags).toBe(false);
+
+    // Shortcut execution toggles it back on
+    rehydrated.executeShortcutAction('toggle_project_tags');
+    expect(rehydrated.preferences.show_project_tags).toBe(true);
+    expect(storageMap.get('agentmux_show_project_tags')).toBe('1');
+    expect(rehydrated.toastMessage).toContain('已显示终端末尾项目名');
+  });
+});

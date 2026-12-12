@@ -139,6 +139,7 @@ export type ShortcutActionId =
   | 'font_zoom_in'
   | 'font_zoom_out'
   | 'toggle_sidebar'
+  | 'toggle_project_tags'
   | 'nav_back'
   | 'nav_forward'
   | 'new_project_terminal'
@@ -155,6 +156,7 @@ export interface Preferences {
   theme: 'light' | 'dark';
   terminal_theme: TerminalThemeMode;
   font_size: number;
+  show_project_tags: boolean;
   notify_on_waiting: boolean;
   notify_on_done: boolean;
   detach_other_clients: boolean;

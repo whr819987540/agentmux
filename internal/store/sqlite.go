@@ -70,6 +70,7 @@ type Preferences struct {
 	Theme                 string            `json:"theme"`
 	TerminalTheme         string            `json:"terminal_theme"`
 	FontSize              int               `json:"font_size"`
+	ShowProjectTags       bool              `json:"show_project_tags"`
 	NotifyOnWaiting       bool              `json:"notify_on_waiting"`
 	NotifyOnDone          bool              `json:"notify_on_done"`
 	DetachOtherClients    bool              `json:"detach_other_clients"`
@@ -82,6 +83,7 @@ var shortcutActionOrder = []string{
 	"font_zoom_in",
 	"font_zoom_out",
 	"toggle_sidebar",
+	"toggle_project_tags",
 	"nav_back",
 	"nav_forward",
 	"new_project_terminal",
@@ -93,6 +95,7 @@ func DefaultShortcuts() map[string]string {
 		"font_zoom_in":         "Ctrl++",
 		"font_zoom_out":        "Ctrl+-",
 		"toggle_sidebar":       "Ctrl+B",
+		"toggle_project_tags":  "Ctrl+P",
 		"nav_back":             "Alt+ArrowLeft",
 		"nav_forward":          "Alt+ArrowRight",
 		"new_project_terminal": "Alt+ArrowDown",
@@ -119,6 +122,7 @@ func DefaultPreferences() Preferences {
 		Theme:                 "dark",
 		TerminalTheme:         "almond",
 		FontSize:              14,
+		ShowProjectTags:       true,
 		NotifyOnWaiting:       true,
 		NotifyOnDone:          true,
 		DetachOtherClients:    false,
@@ -626,7 +630,7 @@ func isAllowedPreferenceKey(k string) bool {
 	switch k {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
-		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
+		"theme", "terminal_theme", "font_size", "show_project_tags", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients", "auto_check_updates", "skipped_update_version",
 		"shortcuts":
 		return true
@@ -855,6 +859,12 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 			v = 24
 		}
 		p.FontSize = v
+	case "show_project_tags":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid show_project_tags: %w", err)
+		}
+		p.ShowProjectTags = v
 	case "notify_on_waiting":
 		var v bool
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -948,6 +958,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.TerminalTheme)
 	case "font_size":
 		return json.Marshal(p.FontSize)
+	case "show_project_tags":
+		return json.Marshal(p.ShowProjectTags)
 	case "notify_on_waiting":
 		return json.Marshal(p.NotifyOnWaiting)
 	case "notify_on_done":

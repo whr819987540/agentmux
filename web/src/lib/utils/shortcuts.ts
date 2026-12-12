@@ -60,6 +60,13 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     defaultBinding: 'Ctrl+B',
   },
   {
+    id: 'toggle_project_tags',
+    category: 'layout',
+    label: '显隐侧边栏项目名',
+    description: '切换每个终端条目末尾是否显示项目名，隐藏后可扩大标题显示空间',
+    defaultBinding: 'Ctrl+P',
+  },
+  {
     id: 'nav_back',
     category: 'navigation',
     label: '返回上一个终端',
@@ -102,6 +109,7 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   font_zoom_in: 'Ctrl++',
   font_zoom_out: 'Ctrl+-',
   toggle_sidebar: 'Ctrl+B',
+  toggle_project_tags: 'Ctrl+P',
   nav_back: 'Alt+ArrowLeft',
   nav_forward: 'Alt+ArrowRight',
   new_project_terminal: 'Alt+ArrowDown',
@@ -561,6 +569,10 @@ const RESERVED_SHORTCUT_WARNINGS: Record<string, ShortcutWarning> = {
     severity: 'info',
     message: '与 tmux 默认前缀键重叠，终端聚焦时将优先触发本功能（如需给 tmux 使用可修改此键）',
   },
+  'Ctrl+P': {
+    severity: 'info',
+    message: '与终端上一条历史命令 / 浏览器打印快捷键重叠，已由本功能接管（如需透传可修改此键）',
+  },
   'Ctrl+D': {
     severity: 'warning',
     message: '与终端 EOF / 退出 Shell 快捷键重叠，终端聚焦时将优先触发本功能',
@@ -658,6 +670,11 @@ export type ShortcutDispatchHandlers = Partial<Record<ShortcutActionId, () => vo
 
 export const handledShortcutEvents = new WeakSet<object>();
 
+const NON_REPEATABLE_ACTIONS = new Set<ShortcutActionId>([
+  'toggle_sidebar',
+  'toggle_project_tags',
+]);
+
 /**
  * Dispatches configured cockpit shortcuts inside TerminalPane's custom key event handler.
  * Handles keydown/keypress/keyup so xterm suppresses matched shortcuts and never forwards them to PTY.
@@ -675,7 +692,9 @@ export function handleTerminalShortcut(
   if (ev.type === 'keydown') {
     if (!handledShortcutEvents.has(ev)) {
       handledShortcutEvents.add(ev);
-      handlers[action]?.();
+      if (!(ev.repeat && NON_REPEATABLE_ACTIONS.has(action))) {
+        handlers[action]?.();
+      }
     }
     ev.preventDefault();
     ev.stopPropagation?.();
@@ -709,6 +728,9 @@ export function handleGlobalShortcut(
     return null;
   }
   handledShortcutEvents.add(ev);
+  if (ev.repeat && NON_REPEATABLE_ACTIONS.has(action)) {
+    return null;
+  }
   handlers[action]?.();
   return action;
 }

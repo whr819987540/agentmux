@@ -48,6 +48,7 @@
     shortcuts: mergeShortcuts(appStore.preferences.shortcuts),
   });
   let syncedFontSize = appStore.preferences.font_size;
+  let syncedShowProjectTags = appStore.preferences.show_project_tags;
   let localToken = $state(getStoredToken());
 
   // Shortcut recording state
@@ -61,6 +62,14 @@
     if (latest !== syncedFontSize) {
       syncedFontSize = latest;
       form.font_size = latest;
+    }
+  });
+
+  $effect(() => {
+    const latest = appStore.preferences.show_project_tags;
+    if (latest !== syncedShowProjectTags) {
+      syncedShowProjectTags = latest;
+      form.show_project_tags = latest;
     }
   });
 
@@ -101,6 +110,13 @@
     if (inc) return `（放大 ${inc}）`;
     if (dec) return `（缩小 ${dec}）`;
     return '';
+  });
+
+  const projectTagShortcutHint = $derived.by(() => {
+    const binding = form.shortcuts.toggle_project_tags
+      ? formatShortcutLabel(form.shortcuts.toggle_project_tags)
+      : '';
+    return binding ? `（快捷键 ${binding}）` : '';
   });
 
   function stopRecording(): void {
@@ -284,7 +300,7 @@
       if (snap?.update_available && snap?.latest_version) {
         appStore.showToast(`发现桌面客户端新版本 ${snap.latest_version}`);
       } else {
-        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.1'})`);
+        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.2'})`);
       }
     } catch (err) {
       appStore.showToast(
@@ -453,7 +469,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.1'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.2'}</code>
                     {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
                       <span class="version-badge available"
                         >可更新至 {appStore.updateStatus.latest_version}</span
@@ -498,7 +514,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.1'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.2'}</code>
                       {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
                         <span class="version-badge available"
                           >可更新至 {desktopUpdate.latest_version}</span
@@ -581,6 +597,11 @@
                     bind:value={form.font_size}
                   />
                 </div>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" bind:checked={form.show_project_tags} />
+                  <span>侧边栏终端条目末尾显示项目名{projectTagShortcutHint}</span>
+                </label>
 
                 <label class="checkbox-row">
                   <input type="checkbox" bind:checked={form.detach_other_clients} />
