@@ -316,11 +316,11 @@ func (m *Machine) enqueueDeleteLocked(sessionKey string) {
 	}
 }
 
-func (m *Machine) execPersistOp(ctx context.Context, op persistOp) {
+func (m *Machine) execPersistOp(op persistOp) {
 	if m.store == nil {
 		return
 	}
-	saveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if op.upsert != nil {
 		_ = m.store.UpsertRuntimeState(saveCtx, *op.upsert)
@@ -355,13 +355,13 @@ func (m *Machine) persistLoop(ctx context.Context) {
 			for {
 				select {
 				case op := <-m.persistCh:
-					m.execPersistOp(context.Background(), op)
+					m.execPersistOp(op)
 				default:
 					return
 				}
 			}
 		case op := <-m.persistCh:
-			m.execPersistOp(ctx, op)
+			m.execPersistOp(op)
 		}
 	}
 }
