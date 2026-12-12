@@ -461,3 +461,93 @@ func TestPollTickBroadcastsTreeUpdatedOnTopologyChange(t *testing.T) {
 		t.Fatalf("NodeKey-only difference unexpectedly emitted tree_updated: %+v", evts)
 	}
 }
+
+func TestClearFocusAndLeaseExpiryAllowDoneNotification(t *testing.T) {
+	now := time.Unix(1700001000, 0).UTC()
+	m := NewMachine(nil)
+	m.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	_, subCh, cancel := m.Subscribe()
+	defer cancel()
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:c1",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:c1",
+			AgentType:     "agy",
+		},
+	})
+
+	// 1. Focus c1, then clear focus (window blurred/minimized/hidden to tray) -> Stop must emit done + should_notify.
+	m.SetFocus(ctx, "desktop-1", "av:antigravity-cli:c1", "$1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_invocation",
+	})
+	m.ClearFocus("desktop-1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+
+	got := m.GetNodeState("av:antigravity-cli:c1", "$1", "antigravity-cli:c1", "agy")
+	if got.State != StateDone || !got.UnreadDone {
+		t.Fatalf("after ClearFocus, stop state = %+v, want done (unread_done=true)", got)
+	}
+
+	var sawDoneNotify bool
+	for {
+		select {
+		case evt := <-subCh:
+			if p, ok := evt.Data.(StateChangedPayload); ok && p.State == StateDone && p.ShouldNotify {
+				sawDoneNotify = true
+			}
+		default:
+			goto checked1
+		}
+	}
+checked1:
+	if !sawDoneNotify {
+		t.Fatal("expected SSE state_changed with state=done and should_notify=true after ClearFocus")
+	}
+
+	// 2. Focusing clears done -> idle; refreshing focus before TTL keeps it active.
+	m.SetFocus(ctx, "desktop-1", "av:antigravity-cli:c1", "$1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_invocation",
+	})
+	now = now.Add(60 * time.Second)
+	m.SetFocus(ctx, "desktop-1", "av:antigravity-cli:c1", "$1")
+	now = now.Add(60 * time.Second)
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+	if st := m.GetNodeState("av:antigravity-cli:c1", "$1", "antigravity-cli:c1", "agy"); st.State != StateIdle {
+		t.Fatalf("refreshed foreground focus should still suppress done, got %+v", st)
+	}
+
+	// 3. Abandoned client focus expires after focusLeaseTTL -> Stop emits done + should_notify.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_invocation",
+	})
+	now = now.Add(focusLeaseTTL + time.Second)
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+	if st := m.GetNodeState("av:antigravity-cli:c1", "$1", "antigravity-cli:c1", "agy"); st.State != StateDone || !st.UnreadDone {
+		t.Fatalf("expired focus lease should emit done, got %+v", st)
+	}
+}

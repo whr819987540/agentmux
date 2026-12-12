@@ -638,6 +638,7 @@ describe('live terminal navigation history and same-project quick terminal creat
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('tracks live terminal navigation history, branches cleanly, skips closed sessions, and ignores ghosts', async () => {
@@ -924,5 +925,120 @@ describe('live terminal navigation history and same-project quick terminal creat
     expect(store.sidebarCollapsed).toBe(true);
     store.executeShortcutAction('toggle_sidebar');
     expect(store.sidebarCollapsed).toBe(false);
+  });
+});
+
+describe('window focus lifecycle and desktop active session sync', () => {
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('clears server focus on window blur and re-claims + clears done on window focus', async () => {
+    const store = new AppStore();
+    const invokeMock = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('window', {
+      __TAURI__: { core: { invoke: invokeMock } },
+    });
+
+    const node = makeNode({
+      node_key: 'av:antigravity-cli:c1',
+      av_session_id: 'antigravity-cli:c1',
+      tmux_session_id: '$10',
+      state: 'working',
+    });
+    store.tree = {
+      roots: [node],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi
+      .fn()
+      // selectNode -> POST /api/focus
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'working' }), { status: 200 }),
+      )
+      // blur -> POST /api/focus { clear: true }
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: '' }), { status: 200 }),
+      )
+      // refocus -> POST /api/focus
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await store.selectNode(node);
+    expect(invokeMock).toHaveBeenCalledWith('set_active_session', {
+      nodeKey: 'av:antigravity-cli:c1',
+      tmuxSessionId: '$10',
+      avSessionId: 'antigravity-cli:c1',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Window loses focus -> clears server focus
+    await store.handleWindowFocusChange(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, blurInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(JSON.parse(String(blurInit.body))).toEqual({
+      client_id: store.clientId,
+      clear: true,
+    });
+
+    // While unfocused, session becomes done via SSE
+    store.tree = {
+      ...store.tree,
+      roots: [{ ...node, state: 'done', unread_done: true }],
+      unread_count: 1,
+    };
+
+    // Window regains focus -> re-claims server focus and clears done -> idle
+    await store.handleWindowFocusChange(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const [, focusInit] = fetchMock.mock.calls[2] as [string, RequestInit];
+    expect(JSON.parse(String(focusInit.body))).toEqual({
+      client_id: store.clientId,
+      node_key: 'av:antigravity-cli:c1',
+      tmux_session_id: '$10',
+    });
+    expect(store.tree.roots[0].state).toBe('idle');
+    expect(store.tree.unread_count).toBe(0);
+  });
+
+  it('does not claim server focus when selecting a node while window is unfocused', async () => {
+    const store = new AppStore();
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ unread_count: 1, state: '' }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await store.handleWindowFocusChange(false);
+    fetchMock.mockClear();
+
+    const node = makeNode({
+      node_key: 'av:antigravity-cli:c2',
+      tmux_session_id: '$20',
+      state: 'done',
+      unread_done: true,
+    });
+    store.tree = {
+      roots: [node],
+      collapsed: [],
+      unread_count: 1,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    await store.selectNode(node);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(store.selectedNodeKey).toBe('av:antigravity-cli:c2');
+    expect(store.tree.roots[0].state).toBe('done');
   });
 });

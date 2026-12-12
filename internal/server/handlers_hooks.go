@@ -19,15 +19,45 @@ func (s *Server) handlePostFocus(w http.ResponseWriter, r *http.Request) {
 		ClientID      string `json:"client_id"`
 		NodeKey       string `json:"node_key"`
 		TmuxSessionID string `json:"tmux_session_id"`
+		Clear         bool   `json:"clear"`
 	}
 	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if req.Clear || (strings.TrimSpace(req.NodeKey) == "" && strings.TrimSpace(req.TmuxSessionID) == "") {
+		s.deps.StateMachine.ClearFocus(req.ClientID)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"unread_count": s.deps.StateMachine.UnreadCount(),
+			"state":        "",
+		})
 		return
 	}
 	unread, curState := s.deps.StateMachine.SetFocus(r.Context(), req.ClientID, req.NodeKey, req.TmuxSessionID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"unread_count": unread,
 		"state":        curState,
+	})
+}
+
+func (s *Server) handleDeleteFocus(w http.ResponseWriter, r *http.Request) {
+	if s.deps.StateMachine == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "state machine unavailable")
+		return
+	}
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	if clientID == "" && r.Body != nil {
+		var req struct {
+			ClientID string `json:"client_id"`
+		}
+		if err := decodeJSONBody(r, &req, 64<<10); err == nil {
+			clientID = strings.TrimSpace(req.ClientID)
+		}
+	}
+	s.deps.StateMachine.ClearFocus(clientID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"unread_count": s.deps.StateMachine.UnreadCount(),
+		"state":        "",
 	})
 }
 

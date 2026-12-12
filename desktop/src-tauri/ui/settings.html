@@ -188,7 +188,57 @@
       background: var(--ok-soft);
       border-color: var(--ok-border);
     }
+    .ver-pill.err {
+      color: var(--danger);
+      background: rgba(240, 101, 101, 0.12);
+      border-color: rgba(240, 101, 101, 0.36);
+    }
+    .ver-pill.warn {
+      color: #f59e0b;
+      background: rgba(245, 158, 11, 0.12);
+      border-color: rgba(245, 158, 11, 0.36);
+    }
     .ver-pill.hidden { display: none; }
+    .notif-diag {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px 11px;
+      border-radius: 7px;
+      background: var(--surface-panel);
+      border: 1px solid var(--border-hairline);
+    }
+    .notif-diag-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .notif-diag-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .notif-diag-meta {
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .notif-diag-err {
+      font-size: 11.5px;
+      color: var(--danger);
+      background: rgba(240, 101, 101, 0.1);
+      border: 1px solid rgba(240, 101, 101, 0.28);
+      border-radius: 6px;
+      padding: 6px 8px;
+      line-height: 1.45;
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .notif-diag-err.hidden { display: none; }
     .version-actions {
       display: flex;
       align-items: center;
@@ -328,6 +378,21 @@
             <input id="close_to_tray" type="checkbox" />
             <span>点击窗口关闭按钮时最小化到系统托盘</span>
           </label>
+          <div class="divider"></div>
+          <div class="notif-diag">
+            <div class="notif-diag-head">
+              <div class="notif-diag-pills">
+                <span class="ver-pill warn" id="sseStatePill">SSE: 未连接</span>
+                <span class="ver-pill" id="winNotifPill">系统通知: 检测中</span>
+              </div>
+              <div class="version-actions">
+                <button type="button" class="small" id="refreshNotifStatusBtn">刷新状态</button>
+                <button type="button" class="small primary" id="sendTestNotifBtn">发送测试通知</button>
+              </div>
+            </div>
+            <div class="notif-diag-meta" id="notifDiagMeta">正在读取后台状态流与通知状态...</div>
+            <div class="notif-diag-err hidden" id="notifDiagErr" role="alert"></div>
+          </div>
         </div>
       </div>
 
@@ -366,6 +431,12 @@
       updateAvailPill: document.getElementById('updateAvailPill'),
       checkUpdateBtn: document.getElementById('checkUpdateBtn'),
       autoUpdateBtn: document.getElementById('autoUpdateBtn'),
+      sseStatePill: document.getElementById('sseStatePill'),
+      winNotifPill: document.getElementById('winNotifPill'),
+      notifDiagMeta: document.getElementById('notifDiagMeta'),
+      notifDiagErr: document.getElementById('notifDiagErr'),
+      refreshNotifStatusBtn: document.getElementById('refreshNotifStatusBtn'),
+      sendTestNotifBtn: document.getElementById('sendTestNotifBtn'),
       toggleTokenBtn: document.getElementById('toggleTokenBtn'),
       saveOnlyBtn: document.getElementById('saveOnlyBtn'),
       cancelBtn: document.getElementById('cancelBtn'),
@@ -415,6 +486,88 @@
       }
     }
 
+    function formatWinSettingLabel(setting) {
+      switch (setting) {
+        case 'enabled':
+          return { text: '系统通知: 已启用', cls: 'ver-pill ok' };
+        case 'disabled_for_app':
+          return { text: '系统通知: 应用被禁用', cls: 'ver-pill err' };
+        case 'disabled_for_user':
+          return { text: '系统通知: 全局已关闭', cls: 'ver-pill err' };
+        case 'disabled_by_group_policy':
+          return { text: '系统通知: 组策略禁用', cls: 'ver-pill err' };
+        case 'disabled_by_manifest':
+          return { text: '系统通知: AUMID 未识别', cls: 'ver-pill err' };
+        case 'non_windows':
+          return { text: '系统通知: 非 Windows', cls: 'ver-pill warn' };
+        default:
+          return {
+            text: setting && setting.startsWith('error:') ? '系统通知: 异常' : '系统通知: 未知',
+            cls: 'ver-pill warn',
+          };
+      }
+    }
+
+    function applyNotifStatus(snap) {
+      if (!snap) return;
+
+      const sseState = snap.sse_state || 'idle';
+      if (sseState === 'connected') {
+        els.sseStatePill.textContent = 'SSE: 已连接';
+        els.sseStatePill.className = 'ver-pill ok';
+      } else if (sseState === 'connecting') {
+        els.sseStatePill.textContent = 'SSE: 连接中...';
+        els.sseStatePill.className = 'ver-pill';
+      } else if (sseState === 'error') {
+        els.sseStatePill.textContent = 'SSE: 连接异常';
+        els.sseStatePill.className = 'ver-pill err';
+      } else {
+        els.sseStatePill.textContent = 'SSE: 未连接';
+        els.sseStatePill.className = 'ver-pill warn';
+      }
+
+      const winPill = formatWinSettingLabel(snap.windows_setting);
+      els.winNotifPill.textContent = winPill.text;
+      els.winNotifPill.className = winPill.cls;
+
+      const parts = [
+        'AUMID: ' + (snap.aumid || 'com.whrpc.agentmux'),
+        '已收状态事件: ' + (snap.events_received || 0),
+        '已发送 Toast: ' + (snap.toasts_sent || 0),
+      ];
+      if (snap.last_event_summary) {
+        parts.push('最近事件: ' + snap.last_event_summary);
+      }
+      if (snap.last_toast_summary) {
+        parts.push('最近通知: ' + snap.last_toast_summary);
+      }
+      els.notifDiagMeta.textContent = parts.join(' · ');
+
+      const errs = [];
+      if (snap.sse_error) errs.push('SSE: ' + snap.sse_error);
+      if (snap.last_toast_error) errs.push('Toast: ' + snap.last_toast_error);
+      if (snap.windows_setting && snap.windows_setting.startsWith('error:')) {
+        errs.push('系统通道: ' + snap.windows_setting);
+      }
+      if (errs.length > 0) {
+        els.notifDiagErr.textContent = errs.join('\n');
+        els.notifDiagErr.className = 'notif-diag-err';
+      } else {
+        els.notifDiagErr.textContent = '';
+        els.notifDiagErr.className = 'notif-diag-err hidden';
+      }
+    }
+
+    async function refreshNotifStatus() {
+      try {
+        const snap = await tauriInvoke('get_notification_status');
+        applyNotifStatus(snap);
+      } catch (err) {
+        els.notifDiagErr.textContent = '读取通知状态失败: ' + err;
+        els.notifDiagErr.className = 'notif-diag-err';
+      }
+    }
+
     async function loadConfig() {
       try {
         const cfg = await tauriInvoke('get_desktop_config');
@@ -439,6 +592,8 @@
       } catch (_) {
         // ignore if version status unavailable
       }
+
+      await refreshNotifStatus();
     }
 
     async function saveConfig(andOpenMain) {
@@ -506,9 +661,32 @@
       }
     });
 
+    els.refreshNotifStatusBtn.addEventListener('click', () => {
+      void refreshNotifStatus();
+    });
+
+    els.sendTestNotifBtn.addEventListener('click', async () => {
+      els.sendTestNotifBtn.disabled = true;
+      els.sendTestNotifBtn.textContent = '发送中...';
+      try {
+        const snap = await tauriInvoke('send_test_notification');
+        applyNotifStatus(snap);
+        setStatus('已发送测试通知，请查看 Windows 右下角或通知中心（若开启勿扰/专注助手可能会收纳在通知中心）', false);
+      } catch (err) {
+        setStatus('发送测试通知失败: ' + err, true);
+        await refreshNotifStatus();
+      } finally {
+        els.sendTestNotifBtn.disabled = false;
+        els.sendTestNotifBtn.textContent = '发送测试通知';
+      }
+    });
+
     if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
       window.__TAURI__.event.listen('agentmux://update-status', (ev) => {
         if (ev && ev.payload) applyUpdatePill(ev.payload);
+      });
+      window.__TAURI__.event.listen('agentmux://notification-status', (ev) => {
+        if (ev && ev.payload) applyNotifStatus(ev.payload);
       });
     }
 

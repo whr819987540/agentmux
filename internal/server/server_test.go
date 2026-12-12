@@ -726,6 +726,51 @@ func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
 		t.Fatalf("focus = %d %s", recFocus.Code, recFocus.Body.String())
 	}
 
+	// Clearing focus via POST /api/focus { clear: true } allows subsequent Stop hook to emit done
+	recClear := doAuthReq(t, env.handler, http.MethodPost, "/api/focus", env.token, map[string]any{
+		"client_id": "web-1",
+		"clear":     true,
+	})
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("clear focus = %d %s", recClear.Code, recClear.Body.String())
+	}
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_invocation",
+	})
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+	if st := env.sm.GetNodeState("av:antigravity-cli:c1", "$10", "antigravity-cli:c1", "agy"); st.State != state.StateDone {
+		t.Fatalf("expected done after clearing focus via POST /api/focus, got %+v", st)
+	}
+
+	// Refocus then clear via DELETE /api/focus
+	_ = doAuthReq(t, env.handler, http.MethodPost, "/api/focus", env.token, map[string]any{
+		"client_id":       "web-1",
+		"tmux_session_id": "$10",
+	})
+	recDelFocus := doAuthReq(t, env.handler, http.MethodDelete, "/api/focus?client_id=web-1", env.token, nil)
+	if recDelFocus.Code != http.StatusOK {
+		t.Fatalf("delete focus = %d %s", recDelFocus.Code, recDelFocus.Body.String())
+	}
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "pre_invocation",
+	})
+	_ = env.sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:c1",
+		EventName:   "stop",
+	})
+	if st := env.sm.GetNodeState("av:antigravity-cli:c1", "$10", "antigravity-cli:c1", "agy"); st.State != state.StateDone {
+		t.Fatalf("expected done after DELETE /api/focus, got %+v", st)
+	}
+
 	// Multipart image upload (PNG magic bytes)
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
