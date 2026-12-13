@@ -378,6 +378,152 @@ func (p *AGYProvider) matchProfileByPath(rawPath string) *Profile {
 	return nil
 }
 
+func isSafeCIDComponent(rawCID string) bool {
+	if rawCID == "" || rawCID == "." || rawCID == ".." {
+		return false
+	}
+	if strings.ContainsAny(rawCID, "/\\\x00") || strings.Contains(rawCID, "..") {
+		return false
+	}
+	return filepath.Base(rawCID) == rawCID
+}
+
+func (p *AGYProvider) candidateProfilesForCIDScan() []Profile {
+	candidates := make([]Profile, 0, len(p.profiles)+4)
+	seenDirs := make(map[string]struct{}, len(p.profiles)+4)
+	seenIDs := make(map[string]struct{}, len(p.profiles)+4)
+
+	for _, prof := range p.profiles {
+		dir := cleanOrEmpty(prof.DataDir)
+		if dir == "" {
+			continue
+		}
+		cp := prof
+		cp.DataDir = dir
+		candidates = append(candidates, cp)
+		seenDirs[dir] = struct{}{}
+		seenIDs[cp.ID] = struct{}{}
+	}
+
+	if p.profilesDir == "" {
+		return candidates
+	}
+	entries, err := os.ReadDir(p.profilesDir)
+	if err != nil {
+		return candidates
+	}
+	type extraAcc struct {
+		num int
+		dir string
+	}
+	var extras []extraAcc
+	for _, entry := range entries {
+		entryPath := filepath.Join(p.profilesDir, entry.Name())
+		isDir := entry.IsDir()
+		if !isDir && entry.Type()&os.ModeSymlink != 0 {
+			if st, err := os.Stat(entryPath); err == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		if !isDir {
+			continue
+		}
+		m := accDirRe.FindStringSubmatch(entry.Name())
+		if len(m) != 2 {
+			continue
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n < 1 {
+			continue
+		}
+		cleanDir := filepath.Clean(entryPath)
+		if _, exists := seenDirs[cleanDir]; exists {
+			continue
+		}
+		extras = append(extras, extraAcc{num: n, dir: cleanDir})
+	}
+	sort.Slice(extras, func(i, j int) bool { return extras[i].num < extras[j].num })
+	for _, item := range extras {
+		id := accNumToProfileID(item.num)
+		if id == "" {
+			continue
+		}
+		if _, exists := seenIDs[id]; exists && item.num > 1 {
+			continue
+		}
+		prof := p.profileForAccNumber(item.num, item.dir)
+		if prof == nil {
+			continue
+		}
+		seenDirs[item.dir] = struct{}{}
+		seenIDs[prof.ID] = struct{}{}
+		candidates = append(candidates, *prof)
+	}
+	return candidates
+}
+
+// ResolveProfileByCID locates the AGY profile that owns rawCID on local disk.
+// Tier 1 checks <profileDir>/conversations/<rawCID>.db (authoritative SQLite store).
+// Tier 2 falls back to <profileDir>/annotations/<rawCID>.pbtxt or <profileDir>/brain/<rawCID>.
+// When multiple profiles match in the same tier, the most recently modified file wins.
+func (p *AGYProvider) ResolveProfileByCID(rawCID string) *Profile {
+	cid := strings.TrimSpace(rawCID)
+	if !isSafeCIDComponent(cid) {
+		return nil
+	}
+
+	candidates := p.candidateProfilesForCIDScan()
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	// Tier 1: authoritative conversations/<cid>.db
+	var bestDB *Profile
+	var bestDBMod time.Time
+	for i := range candidates {
+		dbPath := filepath.Join(candidates[i].DataDir, "conversations", cid+".db")
+		st, err := os.Stat(dbPath)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if bestDB == nil || st.ModTime().After(bestDBMod) {
+			cp := candidates[i]
+			bestDB = &cp
+			bestDBMod = st.ModTime()
+		}
+	}
+	if bestDB != nil {
+		return bestDB
+	}
+
+	// Tier 2 fallback: annotations/<cid>.pbtxt or brain/<cid>
+	var bestFallback *Profile
+	var bestFallbackMod time.Time
+	for i := range candidates {
+		var matched bool
+		var mod time.Time
+
+		pbtxtPath := filepath.Join(candidates[i].DataDir, "annotations", cid+".pbtxt")
+		if st, err := os.Stat(pbtxtPath); err == nil && !st.IsDir() {
+			matched = true
+			mod = st.ModTime()
+		}
+		brainPath := filepath.Join(candidates[i].DataDir, "brain", cid)
+		if st, err := os.Stat(brainPath); err == nil && st.IsDir() {
+			if !matched || st.ModTime().After(mod) {
+				matched = true
+				mod = st.ModTime()
+			}
+		}
+		if matched && (bestFallback == nil || mod.After(bestFallbackMod)) {
+			cp := candidates[i]
+			bestFallback = &cp
+			bestFallbackMod = mod
+		}
+	}
+	return bestFallback
+}
+
 func (p *AGYProvider) profileForAccNumber(n int, accDir string) *Profile {
 	id := accNumToProfileID(n)
 	if id == "" {
@@ -615,7 +761,16 @@ func unescapePbtxtString(s string) string {
 }
 
 func (p *AGYProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) {
-	prof := p.profileByID(req.ProfileID)
+	reqProfileID := strings.TrimSpace(req.ProfileID)
+	prof := p.profileByID(reqProfileID)
+	if prof == nil && reqProfileID != "" {
+		if m := agyCmdRe.FindStringSubmatch(reqProfileID); len(m) == 2 && m[1] != "" && m[1] != "1" {
+			binPath := filepath.Join(p.binDir, reqProfileID)
+			if st, err := os.Stat(binPath); err == nil && !st.IsDir() {
+				prof = &Profile{ID: reqProfileID, Label: reqProfileID, AgentType: "agy", Binary: binPath}
+			}
+		}
+	}
 	if prof == nil {
 		prof = p.profileByID("agy")
 	}
@@ -626,8 +781,14 @@ func (p *AGYProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) {
 
 	if req.ResumeCID != "" {
 		inner := tmux.ShellQuote(bin) + " --resume " + tmux.ShellQuote(req.ResumeCID)
+		if req.Mode == "shell" {
+			return LaunchPlan{
+				ShellCommand: "",
+				PrefillText:  inner,
+			}, nil
+		}
 		return LaunchPlan{
-			ShellCommand: wrapResilientShell(inner),
+			ShellCommand: WrapResilientShell(inner),
 		}, nil
 	}
 
@@ -649,20 +810,12 @@ func (p *AGYProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) {
 		inner = tmux.ShellQuote(bin) + " -i " + tmux.ShellQuote(req.InitialPrompt)
 	}
 	plan := LaunchPlan{
-		ShellCommand: wrapResilientShell(inner),
+		ShellCommand: WrapResilientShell(inner),
 	}
 	if req.InitialPrompt == "" && req.PrefillText != "" {
 		plan.PrefillText = req.PrefillText
 	}
 	return plan, nil
-}
-
-func wrapResilientShell(innerCmd string) string {
-	script := fmt.Sprintf(
-		`%s; ret=$?; if [ $ret -ne 0 ]; then printf "\r\n[agentmux] exited with status %%d\r\n" "$ret"; exec "${SHELL:-/bin/zsh}"; fi`,
-		innerCmd,
-	)
-	return "sh -lc " + tmux.ShellQuote(script)
 }
 
 func (p *AGYProvider) ParseHook(payload []byte) (*HookSignal, error) {

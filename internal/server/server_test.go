@@ -2061,3 +2061,179 @@ func TestMarkUnreadSessionEndpoint_AndJumpNextFlow(t *testing.T) {
 		t.Fatalf("focus resp = %+v, want unread_count=0 state=shell", focusResp)
 	}
 }
+
+func TestReviveSession_AutoDetectAGYProfile_CustomCommand_AndShellMode(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Re-configure Registry with multi-account AGY directories under a clean temp root.
+	agyRoot := t.TempDir()
+	mainDir := filepath.Join(agyRoot, "main")
+	profilesDir := filepath.Join(agyRoot, "agy-profiles")
+	binDir := filepath.Join(agyRoot, "bin")
+	for _, dir := range []string{
+		filepath.Join(mainDir, "conversations"),
+		filepath.Join(profilesDir, "acc2", "conversations"),
+		filepath.Join(profilesDir, "acc4", "conversations"),
+		binDir,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bin := range []string{"agy", "agy2", "agy4"} {
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cidAcc4 := "da5e2417-9a71-403e-9b0b-95fffd087fd4"
+	if err := os.WriteFile(filepath.Join(profilesDir, "acc4", "conversations", cidAcc4+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := provider.NewRegistry(
+		provider.NewAGYProvider(provider.AGYOptions{
+			MainDir:     mainDir,
+			ProfilesDir: profilesDir,
+			BinDir:      binDir,
+			ProcRoot:    filepath.Join(agyRoot, "proc"),
+		}),
+		provider.NewClaudeProvider(filepath.Join(agyRoot, "proc")),
+	)
+	env.srv.deps.Registry = reg
+
+	// 1. Revive WITHOUT profile_id -> auto-detects acc4 -> agy4 --resume <cidAcc4>
+	recAuto := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:" + cidAcc4,
+		"raw_cid":       cidAcc4,
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recAuto.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (auto) = %d %s", recAuto.Code, recAuto.Body.String())
+	}
+	env.tmux.mu.Lock()
+	autoCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(autoCmd, filepath.Join(binDir, "agy4")) || !strings.Contains(autoCmd, "--resume") || !strings.Contains(autoCmd, cidAcc4) {
+		t.Fatalf("auto-detected revive command = %q, want agy4 --resume %s", autoCmd, cidAcc4)
+	}
+
+	// 2. Revive with explicit profile_id="agy2" overrides auto-detection
+	recExplicit := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:" + cidAcc4,
+		"raw_cid":       cidAcc4,
+		"profile_id":    "agy2",
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recExplicit.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (explicit) = %d %s", recExplicit.Code, recExplicit.Body.String())
+	}
+	env.tmux.mu.Lock()
+	explicitCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(explicitCmd, filepath.Join(binDir, "agy2")) || !strings.Contains(explicitCmd, cidAcc4) {
+		t.Fatalf("explicit profile revive command = %q, want agy2 --resume %s", explicitCmd, cidAcc4)
+	}
+
+	// 3. Revive with custom command in direct mode
+	customCmd := "AGY4_PROXY_PROFILE=none agy4 --resume " + cidAcc4 + " --model pro"
+	recCustom := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:" + cidAcc4,
+		"raw_cid":       cidAcc4,
+		"profile_id":    "agy4",
+		"command":       customCmd,
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recCustom.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (custom) = %d %s", recCustom.Code, recCustom.Body.String())
+	}
+	env.tmux.mu.Lock()
+	gotCustomCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(gotCustomCmd, customCmd) || !strings.Contains(gotCustomCmd, "[agentmux] exited with status") {
+		t.Fatalf("custom direct revive command = %q, want resilient wrapper around %q", gotCustomCmd, customCmd)
+	}
+
+	// 4. Revive in shell mode with workspace_id -> opens plain shell, returns tmux nodeKey, adds workspace member, and prefills command
+	ws, err := env.st.CreateWorkspace(context.Background(), store.Workspace{Name: "ReviveWS", Color: "#00838F"})
+	if err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+
+	recShell := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:" + cidAcc4,
+		"raw_cid":       cidAcc4,
+		"profile_id":    "agy4",
+		"launch_mode":   "shell",
+		"command":       customCmd,
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+		"workspace_id":  ws.ID,
+	})
+	if recShell.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (shell) = %d %s", recShell.Code, recShell.Body.String())
+	}
+	var shellResp reviveResponse
+	if err := json.Unmarshal(recShell.Body.Bytes(), &shellResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(shellResp.NodeKey, "tmux:"+shellResp.TmuxSessionID+":") {
+		t.Fatalf("shell revive NodeKey = %q, want tmux:%s:...", shellResp.NodeKey, shellResp.TmuxSessionID)
+	}
+	env.tmux.mu.Lock()
+	shellCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if shellCmd != "" {
+		t.Fatalf("shell mode revive Command = %q, want empty string", shellCmd)
+	}
+
+	// Verify workspace membership was recorded
+	gotWS, err := env.st.GetWorkspace(context.Background(), ws.ID)
+	if err != nil {
+		t.Fatalf("get workspace: %v", err)
+	}
+	foundMember := false
+	for _, m := range gotWS.Members {
+		if m.TmuxSessionID == shellResp.TmuxSessionID && m.AVSessionID == "antigravity-cli:"+cidAcc4 {
+			foundMember = true
+			break
+		}
+	}
+	if !foundMember {
+		t.Fatalf("expected revived session %s in workspace members, got %+v", shellResp.TmuxSessionID, gotWS.Members)
+	}
+
+	// Wait briefly for prefillWhenReady goroutine to send keys in shell mode
+	deadline := time.Now().Add(2 * time.Second)
+	var prefilled string
+	for time.Now().Before(deadline) {
+		env.tmux.mu.Lock()
+		for _, call := range env.tmux.sendLiteral {
+			if strings.Contains(call[1], customCmd) {
+				prefilled = call[1]
+				break
+			}
+		}
+		env.tmux.mu.Unlock()
+		if prefilled != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if prefilled != customCmd {
+		t.Fatalf("expected shell mode prefill %q, got %q", customCmd, prefilled)
+	}
+
+	// 5. Reject command containing NUL byte
+	recBad := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "antigravity-cli:" + cidAcc4,
+		"raw_cid":       cidAcc4,
+		"command":       "agy4 --resume \x00bad",
+	})
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for NUL command, got %d %s", recBad.Code, recBad.Body.String())
+	}
+}

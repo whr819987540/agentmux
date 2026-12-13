@@ -59,6 +59,11 @@ import {
   mergeShortcuts,
   type ShortcutDispatchHandlers,
 } from '../utils/shortcuts';
+import {
+  buildRevivePayload,
+  resolveInitialReviveSelection,
+  type ReviveFormValues,
+} from '../utils/reviveHelpers';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 const SHOW_PROJECT_TAGS_STORAGE_KEY = 'agentmux_show_project_tags';
@@ -1080,6 +1085,7 @@ export class AppStore {
   updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
+  reviveTargetNode = $state<TreeNode | null>(null);
   killConfirmOpen = $state<boolean>(false);
   shortcutRecordingActive = $state<boolean>(false);
   creatingQuickTerminal = $state<boolean>(false);
@@ -1224,6 +1230,7 @@ export class AppStore {
       this.updateModalOpen ||
       Boolean(this.reparentTargetNode) ||
       Boolean(this.renameTargetNode) ||
+      Boolean(this.reviveTargetNode) ||
       this.killConfirmOpen ||
       this.shortcutRecordingActive,
   );
@@ -2469,48 +2476,77 @@ export class AppStore {
     return msg;
   }
 
+  openReviveModal(node: TreeNode): void {
+    if (!node.av_session_id || !node.raw_cid) {
+      this.showToast('缺少会话 CID，无法复活');
+      return;
+    }
+    this.reviveTargetNode = node;
+  }
+
+  closeReviveModal(): void {
+    this.reviveTargetNode = null;
+  }
+
+  private async executeRevive(node: TreeNode, payload: ReviveRequest): Promise<ReviveResponse> {
+    const res = await reviveSession(payload);
+    this.actionError = '';
+    this.reviveTargetNode = null;
+    this.clearManualUnreadSelectionGuard();
+    this.selectedTmuxSessionID = res.tmux_session_id;
+    this.selectedNodeKey = res.node_key;
+    this.hasAutoSelectedInitial = true;
+    this.recordLiveHistoryEntry({
+      tmuxSessionId: res.tmux_session_id,
+      nodeKey: res.node_key,
+      title: node.title || res.tmux_session_name || res.node_key,
+      project: node.project || '',
+    });
+    await Promise.all([
+      this.refreshTree(true),
+      payload.workspace_id ? this.loadWorkspaces() : Promise.resolve(),
+    ]);
+    if (this.selectedNode?.kind === 'live') {
+      this.syncDesktopActiveSession(this.selectedNode);
+      if (this.isWindowForegroundFocused()) {
+        if (this.focusLifecycleActive) {
+          this.startFocusHeartbeat();
+        }
+        void this.syncServerFocusForSelected();
+      }
+    }
+    this.showToast(
+      payload.launch_mode === 'shell'
+        ? `已打开终端 ${res.tmux_session_name}（恢复命令已预填）`
+        : `已复活终端 ${res.tmux_session_name}`,
+    );
+    return res;
+  }
+
+  async submitRevive(values: ReviveFormValues): Promise<ReviveResponse> {
+    if (!values.node.av_session_id || !values.node.raw_cid) {
+      throw new Error('缺少会话 CID，无法复活');
+    }
+    const payload = buildRevivePayload(values);
+    return this.executeRevive(values.node, payload);
+  }
+
   async reviveGhostNode(node: TreeNode): Promise<ReviveResponse | null> {
     if (!node.av_session_id || !node.raw_cid) {
       this.showToast('缺少会话 CID，无法复活');
       return null;
     }
-    const resolvedProfileId =
-      node.agent_type === 'claude'
-        ? node.profile_id || 'claude'
-        : node.profile_id && node.profile_id !== 'claude'
-          ? node.profile_id
-          : chooseDefaultProfile(node, this.preferences, this.agyProfiles);
+    const initial = resolveInitialReviveSelection(node, this.preferences, this.agyProfiles);
+    const payload = buildRevivePayload({
+      node,
+      agentType: initial.agentType,
+      profileId: initial.profileId,
+      launchMode: 'direct',
+      command: initial.defaultCommand,
+      workspaceId: this.activeWorkspace?.id,
+    });
     try {
-      const res = await reviveSession({
-        av_session_id: node.av_session_id,
-        raw_cid: node.raw_cid,
-        profile_id: resolvedProfileId,
-        cwd: node.cwd,
-        project: node.project,
-      });
-      this.actionError = '';
-      this.clearManualUnreadSelectionGuard();
-      this.selectedTmuxSessionID = res.tmux_session_id;
-      this.selectedNodeKey = res.node_key;
-      this.hasAutoSelectedInitial = true;
-      this.recordLiveHistoryEntry({
-        tmuxSessionId: res.tmux_session_id,
-        nodeKey: res.node_key,
-        title: node.title || res.tmux_session_name || res.node_key,
-        project: node.project || '',
-      });
-      await this.refreshTree(true);
-      if (this.selectedNode?.kind === 'live') {
-        this.syncDesktopActiveSession(this.selectedNode);
-        if (this.isWindowForegroundFocused()) {
-          if (this.focusLifecycleActive) {
-            this.startFocusHeartbeat();
-          }
-          void this.syncServerFocusForSelected();
-        }
-      }
-      this.showToast(`已复活终端 ${res.tmux_session_name}`);
-      return res;
+      return await this.executeRevive(node, payload);
     } catch (err) {
       this.reportActionError('复活终端失败', err);
       return null;

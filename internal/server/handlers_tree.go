@@ -213,9 +213,12 @@ type reviveRequest struct {
 	RawCID      string `json:"raw_cid"`
 	AgentType   string `json:"agent_type,omitempty"`
 	ProfileID   string `json:"profile_id"`
+	LaunchMode  string `json:"launch_mode,omitempty"` // "direct" (default) | "shell"
+	Command     string `json:"command,omitempty"`     // optional custom launch command override
 	CWD         string `json:"cwd"`
 	Project     string `json:"project"`
 	Name        string `json:"name"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 type reviveResponse struct {
@@ -246,6 +249,17 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	customCmd := strings.TrimSpace(req.Command)
+	if strings.ContainsRune(customCmd, '\x00') {
+		writeJSONError(w, http.StatusBadRequest, "invalid command")
+		return
+	}
+
+	launchMode := strings.ToLower(strings.TrimSpace(req.LaunchMode))
+	if launchMode != "shell" {
+		launchMode = "direct"
+	}
+
 	profileID := strings.TrimSpace(req.ProfileID)
 	agentType := s.resolveReviveAgentType(ctx, req.AgentType, profileID, avID)
 	if agentType == "claude" {
@@ -262,17 +276,35 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 		if agentType == "claude" {
 			profileID = "claude"
 		} else {
-			profileID = "agy"
+			if s.deps.Registry != nil {
+				if prof, ok := s.deps.Registry.ResolveProfileByCID("agy", rawCID); ok && prof != nil && prof.ID != "" {
+					profileID = prof.ID
+				}
+			}
+			if profileID == "" {
+				profileID = "agy"
+			}
 		}
 	}
 
 	var plan provider.LaunchPlan
-	if s.deps.Registry != nil {
+	if customCmd != "" {
+		if launchMode == "shell" {
+			plan = provider.LaunchPlan{
+				ShellCommand: "",
+				PrefillText:  customCmd,
+			}
+		} else {
+			plan = provider.LaunchPlan{
+				ShellCommand: provider.WrapResilientShell(customCmd),
+			}
+		}
+	} else if s.deps.Registry != nil {
 		if prov, ok := s.deps.Registry.Get(agentType); ok {
 			var err error
 			plan, err = prov.BuildLaunchPlan(provider.LaunchRequest{
 				ProfileID: profileID,
-				Mode:      "direct",
+				Mode:      launchMode,
 				ResumeCID: rawCID,
 			})
 			if err != nil {
@@ -306,9 +338,26 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodeKey := fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
-	if avID != "" {
+	tmuxNodeKey := fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
+	nodeKey := tmuxNodeKey
+	if avID != "" && launchMode != "shell" {
 		nodeKey = "av:" + avID
+	}
+
+	if wsID := strings.TrimSpace(req.WorkspaceID); wsID != "" && s.deps.Store != nil {
+		_, _ = s.deps.Store.AddWorkspaceMembers(ctx, wsID, []store.WorkspaceMember{
+			{
+				MemberKey:     tmuxNodeKey,
+				AVSessionID:   avID,
+				TmuxSessionID: sess.ID,
+				TmuxCreatedAt: sess.CreatedAt,
+			},
+		})
+	}
+
+	if plan.PrefillText != "" {
+		paneID := s.findSessionPaneID(ctx, sess.ID)
+		go s.prefillWhenReady(sess.ID, paneID, agentType, launchMode, plan.PrefillText)
 	}
 
 	if s.deps.StateMachine != nil {

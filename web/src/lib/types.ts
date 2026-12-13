@@ -17,6 +17,7 @@ export interface TreeNode {
   agent_type: string;
   profile_id: string;
   profile_color: string;
+  profile_detected?: boolean;
   title: string;
   project: string;
   project_color: string;
@@ -198,10 +199,14 @@ export interface DeriveResponse {
 export interface ReviveRequest {
   av_session_id: string;
   raw_cid: string;
+  agent_type?: string;
   profile_id: string;
+  launch_mode?: 'direct' | 'shell';
+  command?: string;
   cwd: string;
   project: string;
   name?: string;
+  workspace_id?: string;
 }
 
 export interface ReviveResponse {
