@@ -17,6 +17,21 @@ import (
 	"github.com/whr-pc/agentmux/internal/state"
 )
 
+// waitForNodeState polls until the node reaches the wanted state and detail, or a deadline passes,
+// and returns the last state seen. The bridge writes the OSC frame to the WebSocket before it hands
+// the signal to the state machine, so reading the state right after the frame arrives can race.
+func waitForNodeState(t *testing.T, sm *state.Machine, nodeKey, tmuxID, avID, agentType, wantState, wantDetail string) state.SessionState {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := sm.GetNodeState(nodeKey, tmuxID, avID, agentType)
+		if (st.State == wantState && st.Detail == wantDetail) || time.Now().After(deadline) {
+			return st
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestOSCScanner_BELAndOSCVariants(t *testing.T) {
 	scanner := NewOSCScanner()
 
@@ -267,7 +282,7 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 	}
 
 	// Verify state machine transitioned to waiting_input via OSC
-	st := sm.GetNodeState("", "$117", "", "agy")
+	st := waitForNodeState(t, sm, "", "$117", "", "agy", state.StateWaitingInput, "Approve?")
 	if st.State != state.StateWaitingInput || st.Detail != "Approve?" {
 		t.Fatalf("expected waiting_input with detail 'Approve?', got %+v", st)
 	}
@@ -536,7 +551,7 @@ func TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC(
 		t.Fatalf("unexpected osc frame: %+v", oscMsg)
 	}
 
-	st := sm.GetNodeState("av:antigravity-cli:m02", "$130", "antigravity-cli:m02", "agy")
+	st := waitForNodeState(t, sm, "av:antigravity-cli:m02", "$130", "antigravity-cli:m02", "agy", state.StateWaitingInput, "Need approval")
 	if st.State != state.StateWaitingInput || st.Detail != "Need approval" {
 		t.Fatalf("expected waiting_input with real OSC detail, got %+v", st)
 	}
