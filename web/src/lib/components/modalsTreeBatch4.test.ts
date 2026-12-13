@@ -761,14 +761,13 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
 
     mountComponent(ReparentModal, { childNode: targetNode });
 
-    const select = target.querySelector<HTMLSelectElement>('#reparent-select')!;
-    const candidateValues = Array.from(select.options)
-      .map((o) => o.value)
-      .filter(Boolean);
+    const candidateValues = Array.from(target.querySelectorAll('.result-item .result-id')).map(
+      (el) => el.textContent?.trim(),
+    );
     expect(candidateValues).toEqual(['antigravity-cli:anc', 'antigravity-cli:other']);
 
     // Manual entry of descendant AV session ID is blocked client-side
-    const customInput = target.querySelector<HTMLInputElement>('#reparent-custom')!;
+    const customInput = target.querySelector<HTMLInputElement>('#reparent-search')!;
     customInput.value = 'antigravity-cli:gc';
     customInput.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();
