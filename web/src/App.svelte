@@ -5,6 +5,7 @@
   import GhostCard from './lib/components/GhostCard.svelte';
   import Icon from './lib/components/Icon.svelte';
   import RenameModal from './lib/components/RenameModal.svelte';
+  import RelationDropModal from './lib/components/RelationDropModal.svelte';
   import ReparentModal from './lib/components/ReparentModal.svelte';
   import ReviveModal from './lib/components/ReviveModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
@@ -52,12 +53,25 @@
     }
   }
 
+  // Dropping a file anywhere outside a handler would navigate the page (or the desktop
+  // webview, whose native drop handler is disabled to allow tree drag & drop) away.
+  function blockStrayFileDrop(ev: DragEvent): void {
+    const types = ev.dataTransfer?.types;
+    if (types && Array.from(types).includes('Files')) {
+      ev.preventDefault();
+    }
+  }
+
   onMount(() => {
     window.addEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('dragover', blockStrayFileDrop);
+    window.addEventListener('drop', blockStrayFileDrop);
   });
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleGlobalKeyDown);
+    window.removeEventListener('dragover', blockStrayFileDrop);
+    window.removeEventListener('drop', blockStrayFileDrop);
     appStore.disconnectSSE();
   });
 </script>
@@ -245,6 +259,10 @@
 
   {#if appStore.reparentTargetNode}
     <ReparentModal childNode={appStore.reparentTargetNode} />
+  {/if}
+
+  {#if appStore.relationDrop}
+    <RelationDropModal source={appStore.relationDrop.source} target={appStore.relationDrop.target} />
   {/if}
 
   {#if appStore.renameTargetNode}

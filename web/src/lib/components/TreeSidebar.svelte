@@ -245,7 +245,14 @@
       {/if}
 
       <div class="filter-toolbar-row">
-        <div class="segmented-filter" role="tablist" aria-label="Agent 类型筛选">
+        <div
+          class="segmented-filter"
+          role="tablist"
+          aria-label={activeWs ? `Agent 类型筛选（工作区「${activeWs.name}」）` : 'Agent 类型筛选（全部视图）'}
+          title={activeWs
+            ? `筛选只作用于工作区「${activeWs.name}」，每个工作区单独记忆`
+            : '筛选只作用于「全部」视图，每个工作区单独记忆'}
+        >
           {#each filterChips as chip (chip.id)}
             <button
               type="button"
@@ -275,6 +282,12 @@
     </div>
 
     <div class="tree-scroll" role="tree" aria-label="活跃投影树">
+      {#if appStore.dragSourceNode}
+        <div class="drag-hint" role="status">
+          <Icon name="git-branch" size={12} />
+          <span>拖到另一个终端上，选择父子 / 同级关系</span>
+        </div>
+      {/if}
       {#if appStore.filteredRoots.length === 0}
         <div class="empty-tree">
           {#if activeWs && appStore.workspaceScopedRoots.length === 0}
@@ -873,5 +886,22 @@
   .resize-handle.active {
     background: var(--accent);
     opacity: 0.45;
+  }
+
+  .drag-hint {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 4px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px dashed var(--accent-border);
+    pointer-events: none;
   }
 </style>

@@ -64,6 +64,16 @@ import {
   resolveInitialReviveSelection,
   type ReviveFormValues,
 } from '../utils/reviveHelpers';
+import {
+  getScopedTypeFilter,
+  pruneTypeFilterMap,
+  readStoredTypeFilters,
+  sameTypeFilterMap,
+  withScopedTypeFilter,
+  writeStoredTypeFilters,
+  type TypeFilterMap,
+} from '../utils/typeFilterScope';
+import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 const SHOW_PROJECT_TAGS_STORAGE_KEY = 'agentmux_show_project_tags';
@@ -1067,7 +1077,8 @@ export class AppStore {
   editingWorkspaceId = $state<string>('');
   workspacePreselectNode = $state<TreeNode | null>(null);
 
-  typeFilter = $state<AgentTypeFilter>('all');
+  /** Agent type filter per sidebar scope (workspace id, or the "全部" scope). */
+  typeFilterByScope = $state<TypeFilterMap>(readStoredTypeFilters());
   projectFilter = $state<string>('');
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
@@ -1084,6 +1095,10 @@ export class AppStore {
   settingsModalOpen = $state<boolean>(false);
   updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
+  /** Tree node currently being dragged onto another node to change their relation. */
+  dragSourceNode = $state<TreeNode | null>(null);
+  dropTargetNodeKey = $state<string>('');
+  relationDrop = $state<{ source: TreeNode; target: TreeNode } | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
   reviveTargetNode = $state<TreeNode | null>(null);
   killConfirmOpen = $state<boolean>(false);
@@ -1129,11 +1144,41 @@ export class AppStore {
   private desktopHasActiveSession = false;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
+  private dropCheckCache = new Map<string, boolean>();
   private activeTreeRefreshes = 0;
 
   activeWorkspace = $derived.by(
     () => this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? null,
   );
+
+  /** The agent type filter of the active scope: each workspace remembers its own. */
+  get typeFilter(): AgentTypeFilter {
+    return getScopedTypeFilter(this.typeFilterByScope, this.activeWorkspace?.id);
+  }
+
+  set typeFilter(filter: AgentTypeFilter) {
+    this.setTypeFilter(filter);
+  }
+
+  setTypeFilter(
+    filter: AgentTypeFilter,
+    workspaceId: string | null = this.activeWorkspace?.id ?? null,
+  ): void {
+    const next = withScopedTypeFilter(this.typeFilterByScope, workspaceId, filter);
+    if (sameTypeFilterMap(next, this.typeFilterByScope)) return;
+    this.typeFilterByScope = next;
+    writeStoredTypeFilters(next);
+  }
+
+  private pruneTypeFilters(): void {
+    const next = pruneTypeFilterMap(
+      this.typeFilterByScope,
+      this.workspaces.map((w) => w.id),
+    );
+    if (sameTypeFilterMap(next, this.typeFilterByScope)) return;
+    this.typeFilterByScope = next;
+    writeStoredTypeFilters(next);
+  }
 
   get agyProfiles(): Profile[] {
     return filterAgyProfiles(this.profiles);
@@ -1229,6 +1274,7 @@ export class AppStore {
       this.workspaceModalOpen ||
       this.updateModalOpen ||
       Boolean(this.reparentTargetNode) ||
+      Boolean(this.relationDrop) ||
       Boolean(this.renameTargetNode) ||
       Boolean(this.reviveTargetNode) ||
       this.killConfirmOpen ||
@@ -1669,6 +1715,7 @@ export class AppStore {
         this.activeWorkspaceId = '';
         writeStoredActiveWorkspace('');
       }
+      this.pruneTypeFilters();
     } catch {
       // keep existing workspaces if endpoint transiently fails
     }
@@ -1729,6 +1776,7 @@ export class AppStore {
       if (this.activeWorkspaceId === id) {
         this.selectAllScope('');
       }
+      this.pruneTypeFilters();
       this.closeWorkspaceModal();
       this.showToast(`已删除工作区${target ? `「${target.name}」` : ''}`);
       return true;
@@ -2718,6 +2766,59 @@ export class AppStore {
     this.reparentTargetNode = null;
     await this.refreshTree(true);
     this.showToast('已更新父子关系');
+  }
+
+  beginNodeDrag(node: TreeNode): void {
+    this.dropCheckCache.clear();
+    this.dropTargetNodeKey = '';
+    this.dragSourceNode = node;
+  }
+
+  endNodeDrag(): void {
+    this.dropCheckCache.clear();
+    this.dropTargetNodeKey = '';
+    this.dragSourceNode = null;
+  }
+
+  /** Whether the node being dragged can be dropped on `target` (cached per drag). */
+  canDropOn(target: TreeNode): boolean {
+    const source = this.dragSourceNode;
+    if (!source || source.node_key === target.node_key) return false;
+    const cached = this.dropCheckCache.get(target.node_key);
+    if (cached !== undefined) return cached;
+    const ok = canDropRelation(this.tree.roots, source, target);
+    this.dropCheckCache.set(target.node_key, ok);
+    return ok;
+  }
+
+  openRelationDrop(target: TreeNode): void {
+    const source = this.dragSourceNode;
+    const ok = this.canDropOn(target);
+    this.endNodeDrag();
+    if (!source || !ok) return;
+    this.relationDrop = { source, target };
+  }
+
+  closeRelationDrop(): void {
+    this.relationDrop = null;
+  }
+
+  /** Applies a choice from the drag & drop relation dialog; throws on API failure. */
+  async applyRelationDrop(option: RelationDropOption): Promise<void> {
+    if (!option.enabled) {
+      throw new Error(option.reason || '该操作不可用');
+    }
+    const child = option.childNode;
+    const childKey = child.av_session_id || child.node_key;
+    if (option.parentAvId) {
+      await setContinuation(childKey, option.parentAvId);
+    } else {
+      await deleteContinuation(childKey);
+    }
+    this.relationDrop = null;
+    this.actionError = '';
+    await this.refreshTree(true);
+    this.showToast(option.parentAvId ? '已更新父子关系' : '已解除父子关系');
   }
 
   async unparentNode(node: TreeNode): Promise<boolean> {

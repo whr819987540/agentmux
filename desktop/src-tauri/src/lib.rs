@@ -503,6 +503,10 @@ fn build_main_window_blocking(
         .focused(visible && focus && !minimized)
         .initialization_script(&init_script)
         .on_new_window(|url, _features| handle_new_window_request(url))
+        // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them);
+        // Tauri's native drop handler replaces WebView2's and swallows those events on Windows.
+        // The app consumes no Tauri file-drop events, so nothing else depends on it.
+        .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?;
 

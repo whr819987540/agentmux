@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
@@ -6,13 +7,21 @@
     collectExcludedReparentSets,
     filterReparentCandidates,
   } from '../utils/modalsTreeHelpers';
+  import {
+    buildReparentSearchItems,
+    resolveReparentQuery,
+    type ReparentSearchItem,
+  } from '../utils/reparentSearch';
 
   let { childNode }: { childNode: TreeNode } = $props();
 
-  let selectedParentAvId = $state('');
-  let customParentAvId = $state('');
+  let query = $state('');
+  let activeIndex = $state(0);
+  let selectedItem = $state<ReparentSearchItem | null>(null);
   let submitting = $state(false);
   let errorText = $state('');
+  let inputEl = $state<HTMLInputElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
 
   const excludedSets = $derived.by(() =>
     collectExcludedReparentSets(appStore.tree.roots, childNode),
@@ -22,12 +31,75 @@
     filterReparentCandidates(appStore.tree.roots, childNode),
   );
 
-  async function handleSubmit(e: Event): Promise<void> {
-    e.preventDefault();
-    const targetId = (customParentAvId.trim() || selectedParentAvId).trim();
-    if (!targetId) {
-      errorText = '请选择或输入目标父节点 AgentsView 会话 ID';
+  const search = $derived.by(() =>
+    buildReparentSearchItems(candidateParents, query, {
+      childNode,
+      excluded: excludedSets,
+    }),
+  );
+
+  const currentParentKey = $derived(childNode.parent_node_key ?? '');
+
+  function onQueryInput(): void {
+    selectedItem = null;
+    activeIndex = 0;
+    errorText = '';
+  }
+
+  function chooseItem(item: ReparentSearchItem): void {
+    if (item.disabledReason) {
+      errorText = item.disabledReason;
       return;
+    }
+    selectedItem = item;
+    errorText = '';
+  }
+
+  async function scrollActiveIntoView(): Promise<void> {
+    await tick();
+    const el = listEl?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`);
+    el?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function handleInputKeydown(e: KeyboardEvent): void {
+    const count = search.items.length;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (count > 0) activeIndex = (activeIndex + 1) % count;
+      void scrollActiveIntoView();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (count > 0) activeIndex = (activeIndex - 1 + count) % count;
+      void scrollActiveIntoView();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.isComposing) return;
+      const item = search.items[activeIndex];
+      if (!selectedItem && item) {
+        if (item.disabledReason) {
+          errorText = item.disabledReason;
+          return;
+        }
+        selectedItem = item;
+      }
+      void submit();
+    }
+  }
+
+  async function submit(): Promise<void> {
+    let targetId = '';
+    if (selectedItem) {
+      targetId = selectedItem.avId;
+    } else {
+      const resolved = resolveReparentQuery(candidateParents, query, {
+        childNode,
+        excluded: excludedSets,
+      });
+      if (!resolved.ok) {
+        errorText = resolved.error;
+        return;
+      }
+      targetId = resolved.avId;
     }
     if (excludedSets.avIds.has(targetId)) {
       errorText = '不能将当前会话或其子孙会话设为父节点';
@@ -43,6 +115,15 @@
       submitting = false;
     }
   }
+
+  function handleSubmit(e: Event): void {
+    e.preventDefault();
+    void submit();
+  }
+
+  onMount(() => {
+    inputEl?.focus();
+  });
 </script>
 
 <svelte:window
@@ -83,24 +164,91 @@
       </div>
 
       <div class="field">
-        <label for="reparent-select">从当前树中选择父节点</label>
-        <select id="reparent-select" bind:value={selectedParentAvId}>
-          <option value="">-- 请选择 --</option>
-          {#each candidateParents as cand (cand.node_key)}
-            <option value={cand.av_session_id}>
-              [{cand.kind === 'live' ? '活跃' : '骨架'}] {cand.title || cand.av_session_id} ({cand.av_session_id})
-            </option>
-          {/each}
-        </select>
-      </div>
+        <label for="reparent-search">搜索父节点，或输入 AV Session ID</label>
+        <div class="search-box">
+          <span class="search-icon"><Icon name="search" size={13} /></span>
+          <input
+            id="reparent-search"
+            bind:this={inputEl}
+            bind:value={query}
+            oninput={onQueryInput}
+            onkeydown={handleInputKeydown}
+            placeholder="标题 / 会话名 / 项目 / ID 片段，空格分隔多个关键词"
+            autocomplete="off"
+            spellcheck="false"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="reparent-results"
+            aria-autocomplete="list"
+            aria-activedescendant={search.items[activeIndex]
+              ? `reparent-opt-${activeIndex}`
+              : undefined}
+          />
+        </div>
 
-      <div class="field">
-        <label for="reparent-custom">或手动输入父节点 AV Session ID</label>
-        <input
-          id="reparent-custom"
-          bind:value={customParentAvId}
-          placeholder="antigravity-cli:<uuid>"
-        />
+        <div
+          class="results"
+          id="reparent-results"
+          role="listbox"
+          aria-label="候选父节点"
+          bind:this={listEl}
+        >
+          {#if search.items.length === 0}
+            <div class="results-empty">
+              {query.trim()
+                ? '没有匹配的节点。可输入完整 AV Session ID（如 antigravity-cli:<uuid>）'
+                : '当前树中没有可作为父节点的会话'}
+            </div>
+          {:else}
+            {#each search.items as item, i (item.key)}
+              <div
+                id="reparent-opt-{i}"
+                class="result-item"
+                class:active={i === activeIndex}
+                class:selected={selectedItem?.key === item.key}
+                class:disabled={Boolean(item.disabledReason)}
+                class:manual={item.source === 'manual'}
+                role="option"
+                aria-selected={selectedItem?.key === item.key}
+                aria-disabled={Boolean(item.disabledReason)}
+                tabindex="-1"
+                data-index={i}
+                title={item.disabledReason || item.avId}
+                onmousedown={(e) => e.preventDefault()}
+                onmouseenter={() => (activeIndex = i)}
+                onclick={() => chooseItem(item)}
+                onkeydown={() => {}}
+              >
+                <span
+                  class="kind-badge"
+                  class:live={item.node?.kind === 'live'}
+                  class:manual-badge={item.source === 'manual'}
+                >
+                  {item.source === 'manual' ? '手动' : item.node?.kind === 'live' ? '活跃' : '骨架'}
+                </span>
+                <span class="result-text">
+                  <span class="result-label">
+                    {item.label}
+                    {#if item.node && item.node.node_key === currentParentKey}
+                      <span class="current-tag">当前父节点</span>
+                    {/if}
+                  </span>
+                  {#if item.meta && item.source === 'tree'}
+                    <span class="result-meta">{item.meta}</span>
+                  {/if}
+                  <span class="result-id">{item.disabledReason || item.avId}</span>
+                </span>
+                {#if selectedItem?.key === item.key}
+                  <span class="check"><Icon name="check" size={13} strokeWidth={2.2} /></span>
+                {/if}
+              </div>
+            {/each}
+            {#if search.hiddenCount > 0}
+              <div class="results-more">还有 {search.hiddenCount} 个匹配，继续输入以缩小范围</div>
+            {/if}
+          {/if}
+        </div>
+        <div class="hint">↑ ↓ 选择 · Enter 确认 · 也可以把终端直接拖到另一个终端上</div>
       </div>
 
       {#if errorText}
@@ -138,7 +286,7 @@
 
   .modal-card {
     width: 100%;
-    max-width: 460px;
+    max-width: 520px;
     background: var(--surface-panel);
     border-radius: var(--radius-lg);
     padding: 22px;
@@ -203,8 +351,7 @@
     color: var(--ink-secondary);
   }
 
-  .field input,
-  .field select {
+  .field input {
     padding: 8px 10px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-strong);
@@ -213,10 +360,149 @@
     font-size: 13px;
   }
 
-  .field input:focus,
-  .field select:focus {
+  .field input:focus {
     outline: none;
     border-color: var(--accent);
+  }
+
+  .search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    left: 9px;
+    display: inline-flex;
+    color: var(--ink-muted);
+    pointer-events: none;
+  }
+
+  .search-box input {
+    width: 100%;
+    box-sizing: border-box;
+    padding-left: 29px;
+  }
+
+  .results {
+    max-height: 264px;
+    overflow-y: auto;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    padding: 3px;
+  }
+
+  .results-empty,
+  .results-more {
+    font-size: 12px;
+    color: var(--ink-muted);
+    padding: 10px 9px;
+  }
+
+  .results-more {
+    padding: 6px 9px;
+    text-align: center;
+  }
+
+  .result-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+
+  .result-item.active {
+    background: var(--surface-hover);
+  }
+
+  .result-item.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .result-item.disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .kind-badge {
+    flex: none;
+    margin-top: 1px;
+    font-size: 10.5px;
+    line-height: 16px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-muted);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .kind-badge.live {
+    color: var(--signal-working);
+    border-color: currentColor;
+  }
+
+  .kind-badge.manual-badge {
+    color: var(--accent);
+    border-color: var(--accent-border);
+  }
+
+  .result-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .result-label {
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .result-meta {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .result-id {
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    color: var(--ink-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .current-tag {
+    margin-left: 6px;
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    border: 1px solid var(--border-hairline);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+
+  .check {
+    flex: none;
+    color: var(--accent);
+    margin-top: 2px;
+  }
+
+  .hint {
+    font-size: 11px;
+    color: var(--ink-muted);
   }
 
   .error-box {

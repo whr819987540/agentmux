@@ -4,6 +4,7 @@
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { canReparentNode } from '../utils/modalsTreeHelpers';
+  import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
 
   let {
     node,
@@ -111,6 +112,58 @@
     onToggleMenu('');
     fn();
   }
+
+  // Drag a row onto another row to change their parent/child relation.
+  const isDraggable = $derived(isRelationDragSource(node));
+  const isDragging = $derived(appStore.dragSourceNode?.node_key === node.node_key);
+  const isDropTarget = $derived(
+    Boolean(appStore.dragSourceNode) && appStore.dropTargetNodeKey === node.node_key,
+  );
+
+  function isNodeDrag(e: DragEvent): boolean {
+    if (!appStore.dragSourceNode) return false;
+    const types = e.dataTransfer?.types;
+    return !types || Array.from(types).includes(NODE_DRAG_MIME);
+  }
+
+  function handleDragStart(e: DragEvent): void {
+    if (!isDraggable) {
+      e.preventDefault();
+      return;
+    }
+    if (e.dataTransfer) {
+      e.dataTransfer.setData(NODE_DRAG_MIME, node.node_key);
+      e.dataTransfer.effectAllowed = 'move';
+    }
+    if (openMenuKey) onToggleMenu('');
+    appStore.beginNodeDrag(node);
+  }
+
+  function handleDragOver(e: DragEvent): void {
+    if (!isNodeDrag(e)) return;
+    if (appStore.dropTargetNodeKey === node.node_key || appStore.canDropOn(node)) {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      appStore.dropTargetNodeKey = node.node_key;
+    } else if (appStore.dropTargetNodeKey === node.node_key) {
+      appStore.dropTargetNodeKey = '';
+    }
+  }
+
+  function handleDragLeave(e: DragEvent): void {
+    if (appStore.dropTargetNodeKey !== node.node_key) return;
+    const row = e.currentTarget as HTMLElement | null;
+    const next = e.relatedTarget as Node | null;
+    if (row && next && row.contains(next)) return;
+    appStore.dropTargetNodeKey = '';
+  }
+
+  function handleDrop(e: DragEvent): void {
+    if (!isNodeDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    appStore.openRelationDrop(node);
+  }
 </script>
 
 <div class="tree-branch">
@@ -121,7 +174,16 @@
     class:ghost={node.kind === 'ghost'}
     class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
     class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
+    class:dragging={isDragging}
+    class:drop-target={isDropTarget}
     style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
+    draggable={isDraggable ? 'true' : 'false'}
+    ondragstart={handleDragStart}
+    ondragend={() => appStore.endNodeDrag()}
+    ondragenter={handleDragOver}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
     onclick={handleSelect}
     oncontextmenu={handleContextMenu}
     role="treeitem"
@@ -521,6 +583,16 @@
 
   .tree-row.ghost:hover {
     color: var(--ink-secondary);
+  }
+
+  .tree-row.dragging {
+    opacity: 0.45;
+  }
+
+  .tree-row.drop-target,
+  .tree-row.drop-target:hover {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1.5px var(--accent);
   }
 
   .chevron-btn {
