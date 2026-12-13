@@ -524,6 +524,7 @@ fn apply_verified_package(
             Command::new(downloaded_path)
                 .spawn()
                 .map_err(|e| format!("启动 NSIS 安装程序失败: {e}"))?;
+            crate::release_single_instance(app);
             app.exit(0);
             Ok(())
         }
@@ -533,6 +534,7 @@ fn apply_verified_package(
                 .arg(downloaded_path)
                 .spawn()
                 .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
+            crate::release_single_instance(app);
             app.exit(0);
             Ok(())
         }
@@ -566,6 +568,7 @@ fn apply_verified_package(
                 .spawn()
                 .map_err(|e| format!("启动便携版替换脚本失败: {e}"))?;
 
+            crate::release_single_instance(app);
             app.exit(0);
             Ok(())
         }

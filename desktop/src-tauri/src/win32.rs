@@ -1,4 +1,7 @@
 pub const AUMID: &str = "com.whrpc.agentmux";
+pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\com.whrpc.agentmux.single-instance.mutex";
+pub const SINGLE_INSTANCE_ACTIVATE_EVENT: &str =
+    "Local\\com.whrpc.agentmux.single-instance.activate";
 
 #[derive(Debug, Clone)]
 pub struct ToastDispatchReport {
@@ -8,19 +11,25 @@ pub struct ToastDispatchReport {
 
 #[cfg(windows)]
 mod imp {
-    use super::{ToastDispatchReport, AUMID};
+    use super::{
+        ToastDispatchReport, AUMID, SINGLE_INSTANCE_ACTIVATE_EVENT, SINGLE_INSTANCE_MUTEX,
+    };
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{mpsc, Once, OnceLock};
+    use std::time::Duration;
     use tauri::AppHandle;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-    use windows::core::{Interface, HSTRING, PCWSTR};
+    use windows::core::{Interface, HRESULT, HSTRING, PCWSTR};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
         NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
     };
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS,
+        HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
+    };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         COINIT_MULTITHREADED,
@@ -29,16 +38,189 @@ mod imp {
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
         REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects,
+        EVENT_MODIFY_STATE, INFINITE,
+    };
     use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, SW_SHOWNORMAL,
+        AllowSetForegroundWindow, FlashWindowEx, ASFW_ANY, FLASHWINFO, FLASHW_ALL,
+        FLASHW_TIMERNOFG, SW_SHOWNORMAL,
     };
 
     const MAX_RETAINED_TOASTS: usize = 32;
     const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+    const ACTIVATE_EVENT_RETRY_COUNT: usize = 20;
+    const ACTIVATE_EVENT_RETRY_DELAY_MS: u64 = 25;
 
     static AUMID_INIT: Once = Once::new();
     static TOAST_WORKER: OnceLock<mpsc::Sender<ToastWorkerRequest>> = OnceLock::new();
+
+    struct OwnedHandle(HANDLE);
+
+    // Win32 kernel synchronization handles (mutexes, events) are process-wide kernel object
+    // references that may be signaled/waited/closed across threads with proper synchronization.
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+
+        fn as_usize(&self) -> usize {
+            self.0 .0 as usize
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Holds the process-wide Win32 single-instance mutex and optional activation event watcher.
+    ///
+    /// Dropping or calling `release()` signals the watcher thread to stop, joins it, and then
+    /// closes the underlying kernel handles in a safe order.
+    pub struct SingleInstanceGuard {
+        mutex: Option<OwnedHandle>,
+        activate_event: Option<OwnedHandle>,
+        shutdown_event: Option<OwnedHandle>,
+        watcher: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn start_watcher(&mut self, on_activate: impl Fn() + Send + 'static) {
+            if self.watcher.is_some() {
+                return;
+            }
+            let Some(activate) = self.activate_event.as_ref() else {
+                return;
+            };
+            let Ok(shutdown_handle) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) })
+            else {
+                return;
+            };
+            let shutdown = OwnedHandle(shutdown_handle);
+            let shutdown_raw = shutdown.as_usize();
+            let activate_raw = activate.as_usize();
+
+            let Ok(join_handle) = std::thread::Builder::new()
+                .name("agentmux-single-instance".to_string())
+                .spawn(move || loop {
+                    let handles = [
+                        HANDLE(shutdown_raw as *mut std::ffi::c_void),
+                        HANDLE(activate_raw as *mut std::ffi::c_void),
+                    ];
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                        on_activate();
+                        continue;
+                    }
+                    break;
+                })
+            else {
+                return;
+            };
+
+            self.shutdown_event = Some(shutdown);
+            self.watcher = Some(join_handle);
+        }
+
+        pub fn release(&mut self) {
+            if let Some(shutdown) = self.shutdown_event.as_ref() {
+                unsafe {
+                    let _ = SetEvent(shutdown.raw());
+                }
+            }
+            if let Some(handle) = self.watcher.take() {
+                let _ = handle.join();
+            }
+            self.shutdown_event = None;
+            self.activate_event = None;
+            self.mutex = None;
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    fn signal_existing_instance(event_name: &str) {
+        let event_w = wide_null(event_name);
+        for attempt in 0..ACTIVATE_EVENT_RETRY_COUNT {
+            if let Ok(ev) =
+                unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_w.as_ptr())) }
+            {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+                return;
+            }
+            if attempt + 1 < ACTIVATE_EVENT_RETRY_COUNT {
+                std::thread::sleep(Duration::from_millis(ACTIVATE_EVENT_RETRY_DELAY_MS));
+            }
+        }
+    }
+
+    pub(crate) fn acquire_single_instance_named(
+        mutex_name: &str,
+        event_name: &str,
+    ) -> Option<SingleInstanceGuard> {
+        let mutex_w = wide_null(mutex_name);
+        match unsafe { CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())) } {
+            Ok(handle) => {
+                let last_err = unsafe { GetLastError() };
+                if last_err == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    signal_existing_instance(event_name);
+                    return None;
+                }
+                let event_w = wide_null(event_name);
+                let activate_event =
+                    unsafe { CreateEventW(None, false, false, PCWSTR(event_w.as_ptr())) }
+                        .ok()
+                        .map(OwnedHandle);
+                Some(SingleInstanceGuard {
+                    mutex: Some(OwnedHandle(handle)),
+                    activate_event,
+                    shutdown_event: None,
+                    watcher: None,
+                })
+            }
+            Err(err) => {
+                if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+                    signal_existing_instance(event_name);
+                    return None;
+                }
+                // Fail open on unexpected OS mutex errors so the primary launch is never bricked.
+                Some(SingleInstanceGuard {
+                    mutex: None,
+                    activate_event: None,
+                    shutdown_event: None,
+                    watcher: None,
+                })
+            }
+        }
+    }
+
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        acquire_single_instance_named(SINGLE_INSTANCE_MUTEX, SINGLE_INSTANCE_ACTIVATE_EVENT)
+    }
 
     struct ComMtaGuard {
         should_uninit: bool,
@@ -464,6 +646,18 @@ mod imp {
     use super::{ToastDispatchReport, AUMID};
     use tauri::AppHandle;
 
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub fn start_watcher(&mut self, _on_activate: impl Fn() + Send + 'static) {}
+
+        pub fn release(&mut self) {}
+    }
+
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+
     pub fn init_process_aumid() {}
 
     pub fn query_notification_setting() -> String {
@@ -499,8 +693,8 @@ mod imp {
 }
 
 pub use imp::{
-    configure_webview2, flash_window, init_process_aumid, open_external_url,
-    query_notification_setting, show_toast_with_click,
+    acquire_single_instance, configure_webview2, flash_window, init_process_aumid,
+    open_external_url, query_notification_setting, show_toast_with_click, SingleInstanceGuard,
 };
 
 #[cfg(all(test, windows))]
@@ -543,5 +737,44 @@ mod tests {
             .expect("failed to spawn STA regression test thread");
 
         handle.join().expect("STA regression test thread panicked");
+    }
+
+    #[test]
+    fn single_instance_blocks_second_acquire_and_signals_primary() {
+        use std::sync::mpsc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let mutex_name = format!("Local\\com.whrpc.agentmux.test.mutex.{pid}.{nonce}");
+        let event_name = format!("Local\\com.whrpc.agentmux.test.event.{pid}.{nonce}");
+
+        let mut primary = imp::acquire_single_instance_named(&mutex_name, &event_name)
+            .expect("first instance must acquire single-instance mutex");
+
+        let (tx, rx) = mpsc::channel();
+        primary.start_watcher(move || {
+            let _ = tx.send(());
+        });
+
+        let second = imp::acquire_single_instance_named(&mutex_name, &event_name);
+        assert!(
+            second.is_none(),
+            "second instance must be rejected while primary holds the mutex"
+        );
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("primary watcher must receive activation signal from second launch");
+
+        primary.release();
+
+        let reacquired = imp::acquire_single_instance_named(&mutex_name, &event_name);
+        assert!(
+            reacquired.is_some(),
+            "after primary releases the mutex, a subsequent launch must acquire it cleanly"
+        );
     }
 }
