@@ -291,10 +291,7 @@ mod imp {
         let dir = base.join("agentmux");
         std::fs::create_dir_all(&dir).ok()?;
         let icon_path = dir.join("toast-icon.png");
-        let needs_write = match std::fs::metadata(&icon_path) {
-            Ok(meta) => meta.len() != TOAST_ICON_PNG.len() as u64,
-            Err(_) => true,
-        };
+        let needs_write = std::fs::read(&icon_path).ok().as_deref() != Some(TOAST_ICON_PNG);
         if needs_write {
             agentmux_core::atomic_write_file(&icon_path, TOAST_ICON_PNG, false).ok()?;
         }
@@ -797,6 +794,13 @@ mod tests {
         assert!(icon_path.exists());
         let written = std::fs::read(&icon_path).expect("icon file should be readable");
         assert!(!written.is_empty());
+
+        // Overwrite with same-length corrupted bytes and verify atomic repair.
+        let corrupted = vec![0xFFu8; written.len()];
+        std::fs::write(&icon_path, &corrupted).unwrap();
+        let repaired_path = imp::ensure_toast_icon_in_dir(&base)
+            .expect("ensure_toast_icon_in_dir should repair same-size corrupted icon");
+        assert_eq!(std::fs::read(&repaired_path).unwrap(), written);
 
         let entries: Vec<_> = std::fs::read_dir(icon_path.parent().unwrap())
             .unwrap()

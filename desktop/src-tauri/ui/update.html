@@ -463,15 +463,20 @@
       const installingActive =
         phase === 'downloading' || phase === 'verifying' || phase === 'installing';
 
-      if (snap.update_available) {
-        els.titleText.textContent = '发现 AgentMux 新版本';
-        els.subtitleText.textContent = '是否立即下载并更新客户端？您也可以稍后提醒或跳过此版本。';
-      } else if (phase === 'checking') {
+      if (phase === 'checking') {
         els.titleText.textContent = '正在检查版本更新';
         els.subtitleText.textContent = '正在连接 GitHub Releases 获取最新发布信息...';
+      } else if (installingActive) {
+        els.titleText.textContent = '正在更新 AgentMux 客户端';
+        els.subtitleText.textContent = '正在下载、校验并安装新版本，请勿关闭窗口...';
       } else if (phase === 'error') {
-        els.titleText.textContent = '检查更新失败';
-        els.subtitleText.textContent = '无法获取最新版本信息，请查看下方错误提示后重试';
+        els.titleText.textContent = snap.update_available ? '更新操作失败' : '检查更新失败';
+        els.subtitleText.textContent = snap.update_available
+          ? '请查看下方错误详情后重试更新或重新检查'
+          : '无法获取最新版本信息，请查看下方错误提示后重试';
+      } else if (snap.update_available) {
+        els.titleText.textContent = '发现 AgentMux 新版本';
+        els.subtitleText.textContent = '是否立即下载并更新客户端？您也可以稍后提醒或跳过此版本。';
       } else if (phase === 'up_to_date') {
         els.titleText.textContent = 'AgentMux 客户端版本检测';
         els.subtitleText.textContent = '当前已是最新稳定版本';
@@ -560,17 +565,36 @@
       }
 
       // Action buttons
-      if (snap.update_available) {
-        setHidden(els.skipBtn, busy);
-        setHidden(els.laterBtn, busy);
+      if (phase === 'checking') {
+        setHidden(els.skipBtn, true);
+        setHidden(els.laterBtn, true);
+        setHidden(els.updateBtn, true);
+        setHidden(els.recheckBtn, false);
+        setHidden(els.closeBtn, false);
+        els.recheckBtn.disabled = true;
+        els.recheckBtn.textContent = '检查中...';
+        els.closeBtn.disabled = false;
+      } else if (installingActive) {
+        setHidden(els.skipBtn, true);
+        setHidden(els.laterBtn, true);
         setHidden(els.recheckBtn, true);
         setHidden(els.closeBtn, true);
         setHidden(els.updateBtn, false);
-        els.updateBtn.disabled = busy;
+        els.updateBtn.disabled = true;
+        els.updateBtn.textContent = '更新中...';
+      } else if (snap.update_available) {
+        setHidden(els.skipBtn, false);
+        setHidden(els.laterBtn, false);
+        setHidden(els.recheckBtn, phase !== 'error');
+        setHidden(els.closeBtn, true);
+        setHidden(els.updateBtn, false);
+        els.recheckBtn.disabled = false;
+        els.recheckBtn.textContent = '重新检查';
+        els.updateBtn.disabled = false;
         if (!snap.can_auto_install) {
           els.updateBtn.textContent = '前往 GitHub 下载';
         } else {
-          els.updateBtn.textContent = busy ? '更新中...' : '立即更新';
+          els.updateBtn.textContent = '立即更新';
         }
       } else {
         setHidden(els.skipBtn, true);
@@ -578,9 +602,9 @@
         setHidden(els.updateBtn, true);
         setHidden(els.recheckBtn, false);
         setHidden(els.closeBtn, false);
-        els.recheckBtn.disabled = busy;
-        els.closeBtn.disabled = installingActive;
-        els.recheckBtn.textContent = phase === 'checking' ? '检查中...' : '重新检查';
+        els.recheckBtn.disabled = false;
+        els.closeBtn.disabled = false;
+        els.recheckBtn.textContent = '重新检查';
       }
     }
 
@@ -610,16 +634,20 @@
     });
 
     els.recheckBtn.addEventListener('click', () => {
-      tauriInvoke('check_for_updates', { openDialogIfAvailable: false }).catch(async (err) => {
-        try {
-          const snap = await tauriInvoke('get_update_status');
+      tauriInvoke('check_for_updates', { openDialogIfAvailable: false })
+        .then((snap) => {
           if (snap) render(snap);
-        } catch (_) {
-          // ignore secondary status fetch failure
-        }
-        els.errorBox.textContent = String(err);
-        setHidden(els.errorBox, false);
-      });
+        })
+        .catch(async (err) => {
+          try {
+            const snap = await tauriInvoke('get_update_status');
+            if (snap) render(snap);
+          } catch (_) {
+            // ignore secondary status fetch failure
+          }
+          els.errorBox.textContent = String(err);
+          setHidden(els.errorBox, false);
+        });
     });
 
     els.updateBtn.addEventListener('click', () => {

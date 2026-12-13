@@ -40,20 +40,59 @@ enum UpdaterOp {
 #[derive(Debug)]
 struct OpGuard {
     op: Arc<Mutex<UpdaterOp>>,
+    status: Arc<RwLock<UpdateStatusSnapshot>>,
+    app: Option<AppHandle>,
+    completed: bool,
+}
+
+impl OpGuard {
+    fn attach_app(&mut self, app: AppHandle) {
+        self.app = Some(app);
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for OpGuard {
     fn drop(&mut self) {
-        let mut guard = self
+        let mut op_guard = self
             .op
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = UpdaterOp::Idle;
+        let aborted_snap = if !self.completed {
+            let mut status_guard = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(
+                status_guard.phase,
+                UpdatePhase::Checking
+                    | UpdatePhase::Downloading
+                    | UpdatePhase::Verifying
+                    | UpdatePhase::Installing
+            ) {
+                status_guard.phase = UpdatePhase::Error;
+                status_guard.last_error = Some("更新操作意外中断，请重试".to_string());
+                Some(status_guard.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        *op_guard = UpdaterOp::Idle;
+        drop(op_guard);
+
+        if let (Some(app), Some(snap)) = (self.app.as_ref(), aborted_snap) {
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+        }
     }
 }
 
 pub struct DesktopUpdater {
-    status: RwLock<UpdateStatusSnapshot>,
+    status: Arc<RwLock<UpdateStatusSnapshot>>,
     selected: RwLock<Option<SelectedWindowsAssets>>,
     session_dismissed: RwLock<Option<String>>,
     op: Arc<Mutex<UpdaterOp>>,
@@ -63,11 +102,11 @@ impl DesktopUpdater {
     pub fn new(current_version: &str, skipped_version: Option<String>) -> Self {
         let install_kind = detect_current_install_kind();
         Self {
-            status: RwLock::new(UpdateStatusSnapshot::idle(
+            status: Arc::new(RwLock::new(UpdateStatusSnapshot::idle(
                 current_version,
                 install_kind,
                 skipped_version,
-            )),
+            ))),
             selected: RwLock::new(None),
             session_dismissed: RwLock::new(None),
             op: Arc::new(Mutex::new(UpdaterOp::Idle)),
@@ -152,14 +191,18 @@ impl DesktopUpdater {
         Ok((
             OpGuard {
                 op: self.op.clone(),
+                status: self.status.clone(),
+                app: None,
+                completed: false,
             },
             prev,
             checking,
         ))
     }
 
-    fn record_check_success(
+    fn finish_check_success(
         &self,
+        mut op_guard: OpGuard,
         selected: Option<SelectedWindowsAssets>,
         snapshot: UpdateStatusSnapshot,
     ) -> UpdateStatusSnapshot {
@@ -177,11 +220,14 @@ impl DesktopUpdater {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *status_guard = snapshot.clone();
         }
+        op_guard.mark_completed();
+        drop(op_guard);
         snapshot
     }
 
-    fn record_check_error(
+    fn finish_check_error(
         &self,
+        mut op_guard: OpGuard,
         mut prev: UpdateStatusSnapshot,
         current_version: String,
         install_kind: InstallKind,
@@ -200,6 +246,8 @@ impl DesktopUpdater {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *status_guard = prev.clone();
         }
+        op_guard.mark_completed();
+        drop(op_guard);
         prev
     }
 
@@ -254,6 +302,9 @@ impl DesktopUpdater {
         Ok((
             OpGuard {
                 op: self.op.clone(),
+                status: self.status.clone(),
+                app: None,
+                completed: false,
             },
             selected,
             dl_snap,
@@ -404,17 +455,32 @@ pub async fn check_for_updates_impl(
         .ok()
         .and_then(|c| c.skipped_update_version.clone());
 
-    let (_op_guard, prev, checking_snap) =
+    let (mut op_guard, prev, checking_snap) =
         match updater.try_begin_check(&current_version, install_kind, skipped.clone()) {
             Ok(started) => started,
             Err(active_snap) => return Ok(active_snap),
         };
+    op_guard.attach_app(app.clone());
     let _ = app.emit(UPDATE_EVENT_NAME, &checking_snap);
 
-    match fetch_latest_release(&current_version).await {
+    let fetch_res = fetch_latest_release(&current_version).await;
+    // Re-read skipped_update_version after the network call so concurrent skip actions
+    // taken while the check was in flight are never overwritten by a stale snapshot.
+    let latest_skipped = app
+        .state::<AppState>()
+        .config
+        .read()
+        .ok()
+        .and_then(|c| c.skipped_update_version.clone());
+
+    match fetch_res {
         Ok(release) => {
-            let evaluated = evaluate_release(&current_version, &release, install_kind, skipped);
-            let snapshot = updater.record_check_success(evaluated.selected, evaluated.snapshot);
+            let evaluated =
+                evaluate_release(&current_version, &release, install_kind, latest_skipped);
+            // Consumes and drops `op_guard` (releasing `UpdaterOp::Checking` -> `Idle`)
+            // before opening the update dialog so an immediate "Install" click is never rejected.
+            let snapshot =
+                updater.finish_check_success(op_guard, evaluated.selected, evaluated.snapshot);
             let _ = app.emit(UPDATE_EVENT_NAME, &snapshot);
 
             if open_dialog_if_available && snapshot.update_available {
@@ -423,11 +489,12 @@ pub async fn check_for_updates_impl(
             Ok(snapshot)
         }
         Err(msg) => {
-            let err_snap = updater.record_check_error(
+            let err_snap = updater.finish_check_error(
+                op_guard,
                 prev,
                 current_version,
                 install_kind,
-                skipped,
+                latest_skipped,
                 msg.clone(),
             );
             let _ = app.emit(UPDATE_EVENT_NAME, &err_snap);
@@ -438,16 +505,23 @@ pub async fn check_for_updates_impl(
 
 pub fn start_install_impl(app: AppHandle) -> Result<(), String> {
     let updater = app.state::<AppState>().updater.clone();
-    let (op_guard, selected, dl_snap) = updater.try_begin_install()?;
+    let (mut op_guard, selected, dl_snap) = updater.try_begin_install()?;
+    op_guard.attach_app(app.clone());
     let _ = app.emit(UPDATE_EVENT_NAME, &dl_snap);
 
     tauri::async_runtime::spawn(async move {
-        let _guard = op_guard;
-        if let Err(err) = run_install_task(&app, &updater, selected).await {
-            let mut fail_snap = updater.snapshot();
-            fail_snap.phase = UpdatePhase::Error;
-            fail_snap.last_error = Some(err);
-            updater.set_status_and_emit(&app, fail_snap);
+        let mut guard = op_guard;
+        match run_install_task(&app, &updater, selected).await {
+            Ok(()) => {
+                guard.mark_completed();
+            }
+            Err(err) => {
+                let mut fail_snap = updater.snapshot();
+                fail_snap.phase = UpdatePhase::Error;
+                fail_snap.last_error = Some(err);
+                updater.set_status_and_emit(&app, fail_snap);
+                guard.mark_completed();
+            }
         }
     });
 
@@ -474,7 +548,9 @@ where
 
     let mut stream = std::pin::pin!(stream);
     let mut downloaded: u64 = 0;
-    let total_deadline = tokio::time::Instant::now() + total_timeout;
+    let start = tokio::time::Instant::now();
+    let total_deadline = start + total_timeout;
+    let mut idle_deadline = start + chunk_idle_timeout;
 
     let res: Result<(), String> = loop {
         let now = tokio::time::Instant::now();
@@ -484,10 +560,15 @@ where
                 total_timeout.as_secs()
             ));
         }
-        let remaining_total = total_deadline.saturating_duration_since(now);
-        let step_timeout = chunk_idle_timeout.min(remaining_total);
+        if now >= idle_deadline {
+            break Err(format!(
+                "下载更新包超时（{} 秒未收到数据），请检查网络后重试",
+                chunk_idle_timeout.as_secs()
+            ));
+        }
+        let step_deadline = idle_deadline.min(total_deadline);
 
-        let next_item = match tokio::time::timeout(step_timeout, stream.next()).await {
+        let next_item = match tokio::time::timeout_at(step_deadline, stream.next()).await {
             Ok(item) => item,
             Err(_) => {
                 if tokio::time::Instant::now() >= total_deadline {
@@ -515,6 +596,7 @@ where
         if bytes.is_empty() {
             continue;
         }
+        idle_deadline = tokio::time::Instant::now() + chunk_idle_timeout;
         downloaded = downloaded.saturating_add(bytes.len() as u64);
         if downloaded > max_bytes {
             break Err("更新包体积超出安全上限".to_string());
@@ -665,10 +747,17 @@ async fn run_install_task(
     verifying.total_bytes = total_bytes.max(downloaded);
     updater.set_status_and_emit(app, verifying);
 
-    let actual_sha = sha256_file_hex(&dest_path).map_err(|e| {
-        let _ = fs::remove_file(&dest_path);
-        format!("计算更新包 SHA-256 失败: {e}")
-    })?;
+    let hash_path = dest_path.clone();
+    let actual_sha = tauri::async_runtime::spawn_blocking(move || sha256_file_hex(&hash_path))
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(&dest_path);
+            format!("校验更新包 SHA-256 任务异常: {e}")
+        })?
+        .map_err(|e| {
+            let _ = fs::remove_file(&dest_path);
+            format!("计算更新包 SHA-256 失败: {e}")
+        })?;
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
         let _ = fs::remove_file(&dest_path);
         return Err(format!(
@@ -681,12 +770,15 @@ async fn run_install_task(
     installing.phase = UpdatePhase::Installing;
     updater.set_status_and_emit(app, installing);
 
-    apply_verified_package(
+    if let Err(err) = apply_verified_package(
         app,
         selected.effective_kind,
         &dest_path,
         current_exe_opt.as_deref(),
-    )?;
+    ) {
+        let _ = fs::remove_file(&dest_path);
+        return Err(err);
+    }
 
     Ok(())
 }
@@ -868,7 +960,10 @@ mod tests {
     fn updater_prevents_check_and_install_toctou_overlap() {
         let updater = DesktopUpdater::new("v0.2.8", None);
         let (selected, avail_snap) = sample_selected_and_available();
-        updater.record_check_success(Some(selected), avail_snap);
+        let (init_guard, _, _) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect("initial check must acquire op lock");
+        updater.finish_check_success(init_guard, Some(selected), avail_snap);
 
         // Start a check: concurrent check and concurrent install must both be blocked.
         let (check_guard, prev, checking_snap) = updater
@@ -886,8 +981,10 @@ mod tests {
             .expect_err("install must be rejected while check is in flight");
         assert!(install_during_check.contains("检查更新"));
 
-        // Simulating a check error must transition phase out of Checking into Error.
-        let err_snap = updater.record_check_error(
+        // Simulating a check error must transition phase out of Checking into Error
+        // and immediately release the operation lock.
+        let err_snap = updater.finish_check_error(
+            check_guard,
             prev,
             "v0.2.8".to_string(),
             InstallKind::Portable,
@@ -896,12 +993,11 @@ mod tests {
         );
         assert_eq!(err_snap.phase, UpdatePhase::Error);
         assert_eq!(err_snap.last_error.as_deref(), Some("network timeout"));
-        drop(check_guard);
 
         // Now start install: concurrent check must see Downloading and must not mutate state.
-        let (install_guard, _sel, dl_snap) = updater
+        let (mut install_guard, _sel, dl_snap) = updater
             .try_begin_install()
-            .expect("install must succeed once check guard drops");
+            .expect("install must succeed once check guard is consumed");
         assert_eq!(dl_snap.phase, UpdatePhase::Downloading);
 
         let check_during_install = updater
@@ -914,14 +1010,42 @@ mod tests {
             .expect_err("duplicate install must be rejected");
         assert!(double_install.contains("进行中"));
 
+        install_guard.mark_completed();
         drop(install_guard);
 
         // After install finishes/drops, a subsequent check can acquire cleanly.
-        let (next_check, _, next_snap) = updater
+        let (mut next_check, _, next_snap) = updater
             .try_begin_check("v0.2.8", InstallKind::Portable, None)
             .expect("check must succeed after install guard drops");
         assert_eq!(next_snap.phase, UpdatePhase::Checking);
+        next_check.mark_completed();
         drop(next_check);
+    }
+
+    #[test]
+    fn updater_op_guard_abnormal_drop_recovers_from_checking_to_error() {
+        let updater = DesktopUpdater::new("v0.2.8", None);
+        let (check_guard, _, checking_snap) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect("check must acquire op lock");
+        assert_eq!(checking_snap.phase, UpdatePhase::Checking);
+
+        // Dropping without finish/mark_completed simulates task cancellation or panic.
+        drop(check_guard);
+
+        let recovered = updater.snapshot();
+        assert_eq!(recovered.phase, UpdatePhase::Error);
+        assert!(
+            recovered.last_error.as_deref().is_some_and(|e| !e.is_empty()),
+            "abnormal drop must record an error message"
+        );
+
+        // Lock must be released so subsequent checks can proceed.
+        let (mut retry_guard, _, retry_snap) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect("check must be re-acquirable after abnormal drop");
+        assert_eq!(retry_snap.phase, UpdatePhase::Checking);
+        retry_guard.mark_completed();
     }
 
     #[tokio::test]
@@ -976,6 +1100,32 @@ mod tests {
 
         assert!(err.contains("未收到数据"), "unexpected error: {err}");
         assert!(!dest.exists(), "partial file must be cleaned up on idle timeout");
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_does_not_reset_idle_timeout_on_empty_chunks() {
+        let dest = unique_temp_file("empty-chunks-idle");
+        let s = stream::unfold(0u8, |step| async move {
+            if step == 0 {
+                return Some((Ok::<Vec<u8>, &'static str>(b"hdr".to_vec()), 1));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some((Ok::<Vec<u8>, &'static str>(Vec::new()), step.saturating_add(1)))
+        });
+
+        let err = download_stream_to_file(
+            s,
+            &dest,
+            1024,
+            Duration::from_millis(65),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .expect_err("empty chunks must not prevent chunk idle timeout");
+
+        assert!(err.contains("未收到数据"), "unexpected error: {err}");
+        assert!(!dest.exists(), "partial file must be cleaned up on empty-chunk idle timeout");
     }
 
     #[tokio::test]

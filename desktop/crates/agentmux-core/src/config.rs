@@ -74,6 +74,10 @@ impl DesktopConfig {
         webview_url(&self.remote_url)
     }
 
+    pub fn webview_url_with_focus(&self, focus_node_key: Option<&str>) -> Result<Url, ConfigError> {
+        webview_url_with_focus(&self.remote_url, focus_node_key)
+    }
+
     pub fn sse_events_url(&self, include_token_query: bool) -> Result<Url, ConfigError> {
         let token = if include_token_query {
             Some(self.auth_token.as_str())
@@ -119,6 +123,17 @@ pub fn load_from_path(path: &Path) -> Result<DesktopConfig, ConfigError> {
     let raw = fs::read_to_string(path)?;
     let parsed: DesktopConfig = toml::from_str(&raw)?;
     parsed.normalized()
+}
+
+/// Returns `true` when `err` represents a transient Windows file-sharing or lock
+/// contention error during atomic rename (e.g. antivirus or Shell Notification Host
+/// briefly holding the destination file open).
+///
+/// Win32 codes: `5` (`ERROR_ACCESS_DENIED`), `32` (`ERROR_SHARING_VIOLATION`),
+/// `33` (`ERROR_LOCK_VIOLATION`).
+pub(crate) fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Atomically writes `data` to `path` by creating a unique temporary file in the
@@ -198,7 +213,7 @@ pub fn atomic_write_file(
 
     let rename_res = {
         let mut last_err = None;
-        let max_attempts = if cfg!(windows) { 4 } else { 1 };
+        let max_attempts = if cfg!(windows) { 6 } else { 1 };
         for attempt in 0..max_attempts {
             match fs::rename(&tmp_path, path) {
                 Ok(()) => {
@@ -207,11 +222,12 @@ pub fn atomic_write_file(
                 }
                 Err(err)
                     if cfg!(windows)
-                        && err.kind() == std::io::ErrorKind::PermissionDenied
+                        && is_transient_windows_rename_error(&err)
                         && attempt + 1 < max_attempts =>
                 {
                     last_err = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    let backoff_ms = 15u64 * (attempt as u64 + 1);
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 }
                 Err(err) => {
                     last_err = Some(err);
@@ -283,6 +299,38 @@ pub fn normalize_remote_url(raw: &str) -> Result<String, ConfigError> {
 pub fn webview_url(remote_url: &str) -> Result<Url, ConfigError> {
     let norm = normalize_remote_url(remote_url)?;
     Url::parse(&norm).map_err(|e| ConfigError::InvalidUrl(e.to_string()))
+}
+
+/// Percent-encodes a UTF-8 string using JavaScript `encodeURIComponent` semantics
+/// so the Web frontend's `decodeURIComponent(hash.slice('focus='.length))` decodes
+/// spaces (`%20`), colons (`%3A`), non-ASCII characters, and `#`/`&` identically.
+fn percent_encode_uri_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn webview_url_with_focus(
+    remote_url: &str,
+    focus_node_key: Option<&str>,
+) -> Result<Url, ConfigError> {
+    let mut url = webview_url(remote_url)?;
+    if let Some(key) = focus_node_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let frag = format!("focus={}", percent_encode_uri_component(key));
+        url.set_fragment(Some(&frag));
+    }
+    Ok(url)
 }
 
 pub fn sse_events_url(remote_url: &str, token: Option<&str>) -> Result<Url, ConfigError> {
@@ -681,6 +729,56 @@ close_to_tray = true
             merged.skipped_update_version.as_deref(),
             Some("v0.3.0"),
             "backend-managed skipped_update_version must not be clobbered by settings save"
+        );
+    }
+
+    #[test]
+    fn transient_windows_rename_error_classifies_sharing_and_lock_violations() {
+        assert!(is_transient_windows_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        )));
+        assert!(is_transient_windows_rename_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_transient_windows_rename_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(is_transient_windows_rename_error(
+            &std::io::Error::from_raw_os_error(33)
+        ));
+        assert!(!is_transient_windows_rename_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )));
+    }
+
+    #[test]
+    fn webview_url_with_focus_encodes_fragment_for_decode_uri_component() {
+        let plain = webview_url_with_focus("https://av.whrpc/term", None).unwrap();
+        assert_eq!(plain.as_str(), "https://av.whrpc/term/");
+
+        let empty = webview_url_with_focus("https://av.whrpc/term/", Some("   ")).unwrap();
+        assert_eq!(empty.as_str(), "https://av.whrpc/term/");
+
+        let focused = webview_url_with_focus(
+            "https://av.whrpc/term",
+            Some("tmux:$12:1700000000"),
+        )
+        .unwrap();
+        assert_eq!(
+            focused.as_str(),
+            "https://av.whrpc/term/#focus=tmux%3A%2412%3A1700000000"
+        );
+
+        let special = webview_url_with_focus(
+            "https://av.whrpc/term/",
+            Some("a b#c&d%20中"),
+        )
+        .unwrap();
+        assert_eq!(
+            special.as_str(),
+            "https://av.whrpc/term/#focus=a%20b%23c%26d%2520%E4%B8%AD"
         );
     }
 }

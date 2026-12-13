@@ -2,7 +2,7 @@ use agentmux_core::{
     parse_state_changed, DesktopConfig, NotificationRouter, ReconnectBackoff, SseParser,
 };
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use std::pin::Pin;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -184,6 +184,14 @@ fn is_window_focused_and_active(app: &AppHandle) -> bool {
     visible && !minimized && focused
 }
 
+fn is_event_stream_content_type(header_val: Option<&str>) -> bool {
+    let Some(raw) = header_val else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/event-stream")
+}
+
 fn format_reqwest_error(err: &reqwest::Error) -> String {
     let base = err.to_string();
     let lower = base.to_ascii_lowercase();
@@ -224,7 +232,12 @@ async fn run_single_connection(
         st.sse_error = None;
     });
 
-    let client = match build_http_client(cfg) {
+    let cfg_for_client = cfg.clone();
+    let client = match tauri::async_runtime::spawn_blocking(move || build_http_client(&cfg_for_client))
+        .await
+        .map_err(|e| format!("创建 HTTP 客户端任务异常: {e}"))
+        .and_then(|res| res)
+    {
         Ok(c) => c,
         Err(e) => {
             update_notification_status(app, |st| {
@@ -276,6 +289,21 @@ async fn run_single_connection(
         update_notification_status(app, |st| {
             st.sse_state = "error".to_string();
             st.sse_error = Some(msg);
+        });
+        return;
+    }
+
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    if !is_event_stream_content_type(content_type) {
+        let actual = content_type.unwrap_or("<missing>");
+        update_notification_status(app, |st| {
+            st.sse_state = "error".to_string();
+            st.sse_error = Some(format!(
+                "SSE 响应类型异常（期望 text/event-stream，实际 {actual}），请检查远端地址配置"
+            ));
         });
         return;
     }
@@ -418,6 +446,22 @@ mod tests {
     fn build_http_client_succeeds_with_timeouts_and_keepalive() {
         let cfg = DesktopConfig::default();
         assert!(build_http_client(&cfg).is_ok());
+    }
+
+    #[test]
+    fn content_type_validator_requires_text_event_stream() {
+        assert!(is_event_stream_content_type(Some("text/event-stream")));
+        assert!(is_event_stream_content_type(Some(
+            "text/event-stream; charset=utf-8"
+        )));
+        assert!(is_event_stream_content_type(Some(
+            "  TEXT/EVENT-STREAM ; charset=UTF-8 "
+        )));
+        assert!(!is_event_stream_content_type(Some("text/html; charset=utf-8")));
+        assert!(!is_event_stream_content_type(Some("application/json")));
+        assert!(!is_event_stream_content_type(Some("text/event-stream-extra")));
+        assert!(!is_event_stream_content_type(Some("")));
+        assert!(!is_event_stream_content_type(None));
     }
 
     #[tokio::test]
