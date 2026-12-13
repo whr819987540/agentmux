@@ -15,6 +15,16 @@ import (
 
 const DefaultConfigRelPath = ".config/agentmux/config.toml"
 
+// Environment variables carrying secrets. They are scrubbed from the
+// environment of every tmux process AgentMux spawns (tmux.SanitizedEnviron).
+const (
+	EnvAuthToken   = "AGENTMUX_AUTH_TOKEN"
+	EnvAVAuthToken = "AGENTMUX_AV_TOKEN"
+)
+
+// SecretEnvVars lists every secret-bearing environment variable read by Load.
+var SecretEnvVars = []string{EnvAuthToken, EnvAVAuthToken}
+
 type Config struct {
 	ListenAddr           string `toml:"listen_addr"`
 	AuthToken            string `toml:"auth_token"`
@@ -27,6 +37,11 @@ type Config struct {
 	AGYProfilesDir       string `toml:"agy_profiles_dir"`
 	TmuxSocket           string `toml:"tmux_socket"`
 	UpdateRepo           string `toml:"update_repo"`
+	// WSAllowedOrigins lists extra browser origins allowed to open the PTY
+	// WebSocket besides AgentMux's own origin, e.g. ["https://agentmux.example"]
+	// or bare hosts ["agentmux.example:8443"]. Leave empty when AgentMux is
+	// served on its own origin (recommended).
+	WSAllowedOrigins []string `toml:"ws_allowed_origins,omitempty"`
 
 	// Runtime-only fields (never serialized to agentmux config.toml)
 	AVAuthToken string `toml:"-"`
@@ -122,7 +137,7 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("AGENTMUX_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
 	}
-	if v := os.Getenv("AGENTMUX_AUTH_TOKEN"); v != "" {
+	if v := os.Getenv(EnvAuthToken); v != "" {
 		cfg.AuthToken = v
 	}
 	if v := os.Getenv("AGENTMUX_DATA_DIR"); v != "" {
@@ -152,9 +167,26 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("AGENTMUX_UPDATE_REPO"); v != "" {
 		cfg.UpdateRepo = v
 	}
-	if v := os.Getenv("AGENTMUX_AV_TOKEN"); v != "" {
+	if v := os.Getenv(EnvAVAuthToken); v != "" {
 		cfg.AVAuthToken = v
 	}
+	if v := os.Getenv("AGENTMUX_WS_ALLOWED_ORIGINS"); v != "" {
+		cfg.WSAllowedOrigins = splitList(v)
+	}
+}
+
+// splitList parses a comma- or whitespace-separated list, dropping empty items.
+func splitList(v string) []string {
+	fields := strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func expandConfigPaths(cfg *Config) {

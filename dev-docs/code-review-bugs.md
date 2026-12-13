@@ -37,7 +37,7 @@
 
 ## 一、High 严重度（1 项）
 
-### - [ ] `R2-H-01` [Batch 1] [Ops + Go] systemd 服务未设置 `KillMode`：agentmux 一重启，就会杀掉它拉起的 tmux server 及全部 Agent 会话
+### - [x] `R2-H-01` [Batch 1] [Ops + Go] systemd 服务未设置 `KillMode`：agentmux 一重启，就会杀掉它拉起的 tmux server 及全部 Agent 会话 — PR #42
 - **位置**：
   - `deploy/agentmux.service:5-9`：未设置 `KillMode`，默认 `control-group`
   - `internal/tmux/client.go:166`：`exec.CommandContext` 执行 `tmux new-session -d`
@@ -54,12 +54,13 @@
   - service 增加 `KillMode=process`（或 `mixed`）；也可以通过 `systemd-run --user --scope` 或独立的 tmux unit 启动 tmux server。
   - spawn tmux 时清除上述环境变量。
   - tmux server 本身意外退出（崩溃、OOM、主机重启）的场景，由 `R2-F-01` 兜底。
+- **修复说明（PR #42）**：仓库内的 `deploy/agentmux.service` 已加 `KillMode=process`；agentmux 启动的所有 tmux 进程都会清除 systemd 上下文变量和 `AGENTMUX_AUTH_TOKEN` / `AGENTMUX_AV_TOKEN`。自更新只替换二进制，**已安装的 unit 需手动更新一次**（见 README）。
 
 ---
 
 ## 二、Medium 严重度（10 项）
 
-### - [ ] `R2-M-01` [Batch 1] [Go + Desktop] SSE 先完整 `Build` 才写首帧；与桌面端 20s 响应头超时冲突，AgentsView 卡顿时桌面端无限重连并丢失全部通知
+### - [x] `R2-M-01` [Batch 1] [Go + Desktop] SSE 先完整 `Build` 才写首帧；与桌面端 20s 响应头超时冲突，AgentsView 卡顿时桌面端无限重连并丢失全部通知 — PR #42
 - **位置**：
   - 服务端：`internal/server/handlers_hooks.go:217-238`，依次 `Subscribe` → `Builder.Build(r.Context())` → 写出首帧，在此之前没有任何 flush
   - 桌面端：`desktop/src-tauri/src/sse_client.rs:17, 251-279`，`SSE_RESPONSE_HEADER_TIMEOUT = 20s`
@@ -68,6 +69,7 @@
 - **修复方向**：
   - 服务端：先 `WriteHeader` + flush（或先写一行 `: ok` 注释，或先发只含 states 的 snapshot），再 `Build` 并补发 tree；同时给 `Build` 加总超时。
   - 桌面端（Batch 3，可选）：放宽响应头超时，交给首包 / 心跳 watchdog 处理。
+- **修复说明（PR #42）**：服务端已修复：先写响应头和 `: connected` 注释行并 flush，`Build` 最多 10s，超时或失败时退化为只含 states 的 snapshot。桌面端放宽超时仍是 Batch 3 的可选项。
 
 ### - [ ] `R2-M-02` [Batch 1] [Ops + Go + Web] AgentMux 与 AgentsView 同源部署，且 token 存在 `localStorage`、WS 不校验 Origin：AgentsView 的任何 XSS 都可升级为交互式 shell
 - **位置**：
@@ -77,6 +79,9 @@
 - **根因**：AgentsView 会渲染不可信的 Agent 对话内容。一旦出现 XSS，同源脚本就能读到 `agentmux_token`，再通过 `/ws/pty/{id}?token=` 拿到交互式 shell。
 - **触发与影响**：前提是 AgentsView 存在 XSS；一旦成立，即为主机级 RCE。
 - **修复方向**：AgentMux 改用独立子域名；WS 改用一次性短期 ticket 或 HttpOnly + SameSite cookie；`websocket.Accept` 开启 Origin 白名单校验。
+- **进展（PR #42，部分修复，保持未勾选）**：
+  - 已完成：服务端校验 WS Origin（同源 Host / X-Forwarded-Host、`ws_allowed_origins` 白名单、loopback 开发代理）。`deploy/caddy-av-whrpc.snippet`、README 和 `verify-e2e.sh` 已改为独立子域名 `https://agentmux.whrpc`，旧的 `/term/*` 会跳转过去。
+  - 仍需：用户实际部署（DNS、Caddyfile、桌面端 URL、轮换 `auth_token`）；token 不再存 `localStorage`、WS 改用一次性 ticket，需要 Web 端改动。
 
 ### - [ ] `R2-M-03` [Batch 2] [Go] `Build()` 吞掉拓扑变化：其他客户端收不到 `tree_updated`，旧快照还可能覆盖新状态
 - **位置**：
@@ -169,38 +174,39 @@
 ## 三、Low / 边界隐患（26 项）
 
 ### Batch 1：运维、服务端边缘、CI 与脚本
-- [ ] **`R2-L-01` [Batch 1] [Go] 手动检查更新无超时，请求取消会污染全局状态；卡住期间无法安装**
+- [x] **`R2-L-01` [Batch 1] [Go] 手动检查更新无超时，请求取消会污染全局状态；卡住期间无法安装** — PR #42
   - `internal/updater/updater.go:334`：`http.Client` 未设 `Timeout` / `ResponseHeaderTimeout`。
   - `internal/server/handlers_update.go:43`：直接使用 `r.Context()`，用户关页面会向所有客户端广播 `error: context canceled`。
   - M-09 引入的 `checking` 标志使检查卡住期间 `StartApply` 一律返回 409，定时检查也被静默跳过，直到客户端断开。
   - 修复：给 client 加超时，改用 `context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)`。
-- [ ] **`R2-L-02` [Batch 1] [Go] `/api/hooks/*` 可被本机浏览器跨站简单请求伪造，新增的提示参数使其可精确指定目标会话**
+- [x] **`R2-L-02` [Batch 1] [Go] `/api/hooks/*` 可被本机浏览器跨站简单请求伪造，新增的提示参数使其可精确指定目标会话** — PR #42
   - `internal/server/server.go:143-150` 只校验 loopback。
   - `internal/server/handlers_hooks.go:168-187` 新增的 `?tmux_session_id=` / `?tmux_pane=` 提示参数，让 `text/plain` 简单 POST（无需预检）就能对指定会话伪造 waiting/done 事件。
   - 修复：要求 `Content-Type: application/json`，拒绝带 `Origin` 头的请求，或为 Hook 单独配置本地 secret。
-- [ ] **`R2-L-03` [Batch 1] [Go] 鉴权中间件与 ServeMux 使用不同的路径表示（加固项）**
+- [x] **`R2-L-03` [Batch 1] [Go] 鉴权中间件与 ServeMux 使用不同的路径表示（加固项）** — PR #42
   - `internal/server/server.go:137-150` 用解码后再 `path.Clean` 的 `r.URL.Path` 判断是否属于 `/api/hooks/`，而 ServeMux 按转义路径逐段匹配。
   - 例如 `DELETE /api/continuations/x%2F..%2F..%2Fhooks%2Fy` 会被当作 Hook 放行（只查 loopback、不查 token），然后路由到 `handleDeleteContinuation`。
   - 现有 handler 匹配不到真实资源，暂不可利用；但以后若新增会规范化 ID 的通配路由，就会变成真正的鉴权绕过。
   - 修复：改用 `r.URL.EscapedPath()` 判断，或直接拒绝含 `%2F` 或非规范形式的路径。
-- [ ] **`R2-L-04` [Batch 1] [Go] tmux `detach-on-destroy` 非 `on` 时，会话结束后 Web 终端静默切到另一个会话**
+- [x] **`R2-L-04` [Batch 1] [Go] tmux `detach-on-destroy` 非 `on` 时，会话结束后 Web 终端静默切到另一个会话** — PR #42
   - `internal/pty/manager.go:206-240, 372-392`：默认使用用户自己的 tmux server 和配置。若 `detach-on-destroy` 为 off / previous / next / no-detached，会话结束时 attach 客户端不会退出，而是切到其他会话。
   - 此时节点 A 的终端显示的是会话 B，输入也进入 B，`closed` 事件永远不会发出。已用独立 socket 实验确认；用户当前配置未设此项。
   - 修复：bridge 开始前执行 `set-option -t <id> detach-on-destroy on`，或定期核对 `#{client_session}`。
-- [ ] **`R2-L-05` [Batch 1] [Go / Test] `TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC` 在 `-race` 下偶发失败**
+- [x] **`R2-L-05` [Batch 1] [Go / Test] `TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC` 在 `-race` 下偶发失败** — PR #42
   - 单独重跑 5 次均通过，属于测试时序问题。需要消除对固定等待时间的依赖，避免 CI 随机变红。
-- [ ] **`R2-L-06` [Batch 1] [CI] Linux release Go 缓存预热的探测永不命中**
+- [x] **`R2-L-06` [Batch 1] [CI] Linux release Go 缓存预热的探测永不命中** — PR #42
   - `.github/workflows/ci.yml:130-137`：探测 path（`/tmp/linux-release-go-cache-probe`）与实际保存的 path 不同，而 actions/cache 的版本号由 path 计算，所以 lookup 必然 miss。
   - 结果是每次 main push 都会重新交叉编译，保存时报 `Unable to reserve cache`（见 run 49125347740）。
   - 修复：探测使用与保存相同的 path。
-- [ ] **`R2-L-07` [Batch 1] [CI] `release.yml` 用 `workflow_dispatch` 指定尚不存在的 tag 时 checkout 失败**
+  - PR #42 只有在合并后 main 的 push CI 中才能验证；首次运行写入缓存后，后续 run 的探测应当命中。
+- [x] **`R2-L-07` [Batch 1] [CI] `release.yml` 用 `workflow_dispatch` 指定尚不存在的 tag 时 checkout 失败** — PR #42
   - `.github/workflows/release.yml:97, 200, 293` 写死 `ref: <tag>`，与 `:374` 的 `target_commitish: github.sha`（意图是在当前 sha 上新建 tag）相互矛盾。
   - 修复：tag 不存在时回退到 `github.sha`；或者明确要求 tag 已存在，并删除 `target_commitish`。
-- [ ] **`R2-L-08` [Batch 1] [CI] docs-only 判定忽略重命名的原路径，可能跳过必需检查**
+- [x] **`R2-L-08` [Batch 1] [CI] docs-only 判定忽略重命名的原路径，可能跳过必需检查** — PR #42
   - `.github/workflows/ci.yml:61, 81` 只取 `filename`，不看 `previous_filename`。
   - 把代码 `git mv` 进 `dev-docs/` 或改名为 `.md` 时，三个必需检查都会被跳过，但代码实际已被删除，main 可能直接构建失败。
   - 修复：同时检查 `previous_filename`。
-- [ ] **`R2-L-09` [Batch 1] [Scripts] `wt.sh pr` / `wt.sh merge` 在分支名复用时命中已合并的旧 PR**
+- [x] **`R2-L-09` [Batch 1] [Scripts] `wt.sh pr` / `wt.sh merge` 在分支名复用时命中已合并的旧 PR** — PR #42
   - `scripts/wt.sh:79-80` 与 `:116` 使用 `gh pr view "${branch}"`：没有 open PR 时会返回已 merged/closed 的旧 PR，于是不建新 PR，转而 watch 旧 PR 的 checks（merge 未传 PR 号时同理）。
   - 修复：改用 `gh pr list --head "$branch" --state open`。
 

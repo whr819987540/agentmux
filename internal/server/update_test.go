@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,5 +345,69 @@ func TestUpdateConflictReturnsStandardErrorPayload(t *testing.T) {
 	case <-restartCh:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for restart hook")
+	}
+}
+
+// R2-L-01: closing the page while a manual check is in flight must not turn
+// the shared update status into "context canceled" for every client.
+func TestCheckUpdate_ClientDisconnectDoesNotPoisonSharedStatus(t *testing.T) {
+	gotRequest := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(gotRequest) })
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v0.1.2", "name": "AgentMux v0.1.2"})
+	}))
+	defer mockGH.Close()
+	defer close(release)
+
+	statuses := make(chan updater.Status, 16)
+	upd := updater.NewManager(updater.Options{
+		CurrentVersion: "v0.1.2",
+		Repo:           "whr819987540/agentmux",
+		APIBaseURL:     mockGH.URL,
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		ExecutablePath: filepath.Join(t.TempDir(), "agentmux"),
+		OnStatusChange: func(st updater.Status) { statuses <- st },
+	})
+	srv := httptest.NewServer(New(Deps{AuthToken: "tok-test", Updater: upd}).Handler())
+	defer srv.Close()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/api/update/check", nil)
+	req.Header.Set("Authorization", "Bearer tok-test")
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		if resp, err := srv.Client().Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-gotRequest:
+	case <-time.After(10 * time.Second):
+		t.Fatal("update check never reached the GitHub mock")
+	}
+	cancelReq() // user closes the page
+	<-reqDone
+	release <- struct{}{}
+
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case st := <-statuses:
+			if st.State == updater.StateChecking {
+				continue
+			}
+			if st.State != updater.StateUpToDate || st.LastError != "" {
+				t.Fatalf("check finished with %+v, want up_to_date (request cancellation must not leak into shared status)", st)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("check never completed after client disconnect; status=%+v", upd.Status())
+		}
 	}
 }

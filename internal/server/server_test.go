@@ -156,6 +156,9 @@ type mockAV struct {
 	mu            sync.Mutex
 	sessions      map[string]agentsview.Session
 	continuations []agentsview.Continuation
+	// contBlock, when non-nil, makes GetContinuations block until it is closed
+	// or the request context ends (simulates a slow AgentsView).
+	contBlock chan struct{}
 	putErr        error
 	putCalls      [][2]string
 	delCalls      []string
@@ -191,7 +194,17 @@ func (m *mockAV) GetSession(_ context.Context, id string) (*agentsview.Session, 
 	return nil, &agentsview.APIError{StatusCode: 404, Message: "not found"}
 }
 
-func (m *mockAV) GetContinuations(_ context.Context) ([]agentsview.Continuation, error) {
+func (m *mockAV) GetContinuations(ctx context.Context) ([]agentsview.Continuation, error) {
+	m.mu.Lock()
+	block := m.contBlock
+	m.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]agentsview.Continuation(nil), m.continuations...), nil
@@ -388,6 +401,7 @@ func TestAuthMiddleware_And_LoopbackHooks(t *testing.T) {
 	// Hooks loopback guard: non-loopback -> 403
 	hookBody := `{"hookEventName":"PreInvocation","conversationId":"cid-1"}`
 	reqRemote := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+	reqRemote.Header.Set("Content-Type", "application/json")
 	reqRemote.RemoteAddr = "100.64.0.5:54321"
 	recRemote := httptest.NewRecorder()
 	env.handler.ServeHTTP(recRemote, reqRemote)
@@ -398,6 +412,7 @@ func TestAuthMiddleware_And_LoopbackHooks(t *testing.T) {
 	// Hooks loopback guard: X-Forwarded-For / X-Real-IP / Forwarded -> 403 even from 127.0.0.1
 	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
 		reqFwd := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+		reqFwd.Header.Set("Content-Type", "application/json")
 		reqFwd.RemoteAddr = "127.0.0.1:54321"
 		reqFwd.Header.Set(hdr, "100.64.0.5")
 		recFwd := httptest.NewRecorder()
@@ -410,6 +425,7 @@ func TestAuthMiddleware_And_LoopbackHooks(t *testing.T) {
 	// Hooks from 127.0.0.1 or ::1 without forwarding headers -> 200 in <50ms
 	for _, raddr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
 		reqOK := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(hookBody))
+		reqOK.Header.Set("Content-Type", "application/json")
 		reqOK.RemoteAddr = raddr
 		recOK := httptest.NewRecorder()
 		start := time.Now()
@@ -493,6 +509,7 @@ func TestHooksToSSEStream(t *testing.T) {
 		"conversationId": "cid-sse-1",
 		"toolCall": {"name": "ask_question", "args": {"question": "Deploy now?"}}
 	}`))
+	hookReq.Header.Set("Content-Type", "application/json")
 	hookResp, err := httpSrv.Client().Do(hookReq)
 	if err != nil {
 		t.Fatalf("post hook: %v", err)
@@ -519,6 +536,7 @@ func TestHooksToSSEStream(t *testing.T) {
 		"hookEventName": "Stop",
 		"conversationId": "cid-external-subagent"
 	}`))
+	extReq.Header.Set("Content-Type", "application/json")
 	extResp, err := httpSrv.Client().Do(extReq)
 	if err != nil {
 		t.Fatalf("post external hook: %v", err)
@@ -534,6 +552,7 @@ func TestHooksToSSEStream(t *testing.T) {
 		"hookEventName": "Stop",
 		"conversationId": "cid-sse-1"
 	}`))
+	liveStopReq.Header.Set("Content-Type", "application/json")
 	liveStopResp, err := httpSrv.Client().Do(liveStopReq)
 	if err != nil {
 		t.Fatalf("post live stop hook: %v", err)
@@ -1080,6 +1099,7 @@ func TestSecurity_UploadLimits_TmuxInjection_ConcurrentHooksBurst(t *testing.T) 
 			defer wg.Done()
 			body := fmt.Sprintf(`{"hookEventName":"PreInvocation","conversationId":"burst-%d"}`, idx)
 			req := httptest.NewRequest(http.MethodPost, "/api/hooks/agy", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 			req.RemoteAddr = "127.0.0.1:40000"
 			rec := httptest.NewRecorder()
 			start := time.Now()
@@ -1680,6 +1700,7 @@ func TestClaudeE2E_ChainA_HookToSSENotifyAndPaneFallback(t *testing.T) {
 
 	postHook := func(body string, headers map[string]string) {
 		req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/claude", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}

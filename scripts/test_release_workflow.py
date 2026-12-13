@@ -26,6 +26,8 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
     in_with = False
     in_outputs = False
     block_indent: int | None = None
+    # (dict, key) receiving the lines of a `with:` block scalar (e.g. `path: |`).
+    block_target: tuple[dict, str] | None = None
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -33,8 +35,13 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
 
         if block_indent is not None:
             if stripped == "" or indent > block_indent:
+                if block_target is not None and stripped:
+                    target, key = block_target
+                    prev = target[key]
+                    target[key] = stripped if prev in ("|", ">") else prev + "\n" + stripped
                 continue
             block_indent = None
+            block_target = None
 
         if not stripped or stripped.startswith("#"):
             continue
@@ -119,6 +126,7 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
             cur_step["with"][k.strip()] = val
             if val in ("|", ">"):
                 block_indent = indent
+                block_target = (cur_step["with"], k.strip())
 
     return jobs
 
@@ -171,6 +179,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for job_name, job_cfg in parsed["jobs"].items():
             if job_name == "prepare":
                 self.assertIn("tag", job_cfg.get("outputs", {}))
+                self.assertIn("checkout_ref", job_cfg.get("outputs", {}))
                 continue
             checkouts = [
                 s
@@ -181,13 +190,15 @@ class ReleaseWorkflowTest(unittest.TestCase):
             for step in checkouts:
                 self.assertEqual(
                     step.get("with", {}).get("ref"),
-                    "${{ needs.prepare.outputs.tag }}",
-                    f"job {job_name!r} checkout step must check out resolved tag",
+                    "${{ needs.prepare.outputs.checkout_ref }}",
+                    f"job {job_name!r} checkout step must check out the resolved ref (tag, or github.sha for a new dispatch tag)",
                 )
 
-    def test_all_post_prepare_checkout_steps_use_resolved_tag_ref(self):
+    def test_all_post_prepare_checkout_steps_use_resolved_checkout_ref(self):
         self.assertIn("prepare", self.jobs)
         self.assertIn("tag", self.jobs["prepare"]["outputs"])
+        self.assertIn("checkout_ref", self.jobs["prepare"]["outputs"])
+        self.assertIn("tag_exists", self.jobs["prepare"]["outputs"])
 
         post_prepare_jobs = [name for name in self.jobs if name != "prepare"]
         self.assertEqual(
@@ -216,8 +227,25 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 with self.subTest(job=job_name, step=step.get("name")):
                     self.assertEqual(
                         step.get("with", {}).get("ref"),
-                        "${{ needs.prepare.outputs.tag }}",
+                        "${{ needs.prepare.outputs.checkout_ref }}",
                     )
+
+    def test_dispatch_with_new_tag_builds_and_tags_dispatched_commit(self):
+        # R2-L-07: a workflow_dispatch tag that does not exist yet must not be
+        # checked out by name; prepare falls back to github.sha and the publish
+        # step creates the tag on that same commit.
+        self.assertIn('CHECKOUT_REF="refs/tags/${RESOLVED_TAG}"', self.raw_text)
+        self.assertIn('CHECKOUT_REF="${GITHUB_SHA}"', self.raw_text)
+        publish = [
+            step
+            for step in self.jobs["release"]["steps"]
+            if str(step.get("uses", "")).startswith("softprops/action-gh-release@")
+        ]
+        self.assertEqual(len(publish), 1)
+        self.assertEqual(
+            publish[0].get("with", {}).get("target_commitish"),
+            "${{ needs.prepare.outputs.tag_exists != 'true' && github.sha || '' }}",
+        )
 
     def test_windows_rust_cache_save_if_allows_tag_and_manual_releases(self):
         win_job = self.jobs["build-windows"]
@@ -319,6 +347,33 @@ class ReleaseWorkflowTest(unittest.TestCase):
             parsed_ci = yaml.safe_load(self.ci_raw_text)
             self.assertIsInstance(parsed_ci, dict)
             self.assertIn("warm-linux-release-cache", parsed_ci.get("jobs", {}))
+
+    def test_warm_cache_probe_uses_same_paths_as_save_and_release_restore(self):
+        # R2-L-06: actions/cache derives the cache version from the exact path
+        # strings, so a probe with a different path can never hit.
+        warm_steps = self.ci_jobs["warm-linux-release-cache"]["steps"]
+        names = [step.get("name", "") for step in warm_steps]
+        probe_idx = names.index("Check if Linux release Go cache is already warm")
+        setup_idx = names.index("Setup Go")
+        self.assertLess(setup_idx, probe_idx, "setup-go must run before the probe to provide GOMODCACHE/GOCACHE")
+        self.assertEqual(warm_steps[setup_idx].get("if", ""), "", "setup-go must run unconditionally")
+
+        probe = warm_steps[probe_idx]
+        self.assertEqual(probe.get("with", {}).get("lookup-only"), "true")
+        probe_path = probe.get("with", {}).get("path", "")
+        self.assertIn("steps.setup-go.outputs.GOMODCACHE", probe_path)
+
+        save_steps = [s for s in warm_steps if str(s.get("uses", "")).startswith("actions/cache/save@")]
+        self.assertEqual(len(save_steps), 1)
+        self.assertEqual(probe_path, save_steps[0].get("with", {}).get("path"))
+
+        release_restore = [
+            s
+            for s in self.jobs["build-linux"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/cache/restore@")
+        ]
+        self.assertEqual(len(release_restore), 1)
+        self.assertEqual(probe_path, release_restore[0].get("with", {}).get("path"))
 
 
 if __name__ == "__main__":

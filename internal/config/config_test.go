@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
+	"github.com/whr-pc/agentmux/internal/tmux"
 )
 
 func TestLoadDefaultsAndEnvOverrides(t *testing.T) {
@@ -276,5 +277,57 @@ func TestEnsureAuthTokenMissingFileDoesNotPersistOverrides(t *testing.T) {
 	}
 	if persisted.AgentsViewURL != def.AgentsViewURL {
 		t.Errorf("persisted AgentsViewURL = %q, want default %q", persisted.AgentsViewURL, def.AgentsViewURL)
+	}
+}
+
+func TestSecretEnvVarsAreScrubbedFromTmuxEnvironment(t *testing.T) {
+	if len(SecretEnvVars) == 0 {
+		t.Fatal("SecretEnvVars must list the secret-bearing environment variables")
+	}
+	for _, key := range SecretEnvVars {
+		if got := tmux.SanitizedEnviron([]string{key + "=secret"}); len(got) != 0 {
+			t.Fatalf("tmux.SanitizedEnviron keeps secret %s: %v", key, got)
+		}
+	}
+}
+
+func TestLoadWSAllowedOriginsFromFileAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(`ws_allowed_origins = ["https://agentmux.example"]`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTMUX_AGENTSVIEW_CONFIG_PATH", filepath.Join(tmp, "missing-av.toml"))
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.WSAllowedOrigins) != 1 || cfg.WSAllowedOrigins[0] != "https://agentmux.example" {
+		t.Fatalf("WSAllowedOrigins from file = %v", cfg.WSAllowedOrigins)
+	}
+
+	t.Setenv("AGENTMUX_WS_ALLOWED_ORIGINS", " https://a.example, b.example:8443 ,,http://localhost:5173 ")
+	cfg, err = Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"https://a.example", "b.example:8443", "http://localhost:5173"}
+	if strings.Join(cfg.WSAllowedOrigins, "|") != strings.Join(want, "|") {
+		t.Fatalf("WSAllowedOrigins from env = %v, want %v", cfg.WSAllowedOrigins, want)
+	}
+
+	// An unset list is not persisted when the token is generated into a new file.
+	fresh := filepath.Join(tmp, "fresh.toml")
+	c := &Config{ConfigPath: fresh}
+	if _, err := c.EnsureAuthToken(); err != nil {
+		t.Fatalf("EnsureAuthToken: %v", err)
+	}
+	data, err := os.ReadFile(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "ws_allowed_origins") {
+		t.Fatalf("empty ws_allowed_origins must be omitted from persisted config:\n%s", data)
 	}
 }

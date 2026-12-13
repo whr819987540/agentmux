@@ -123,6 +123,7 @@ func main() {
 
 	srv := server.New(server.Deps{
 		AuthToken:           cfg.AuthToken,
+		AllowedOrigins:      cfg.WSAllowedOrigins,
 		DataDir:             cfg.DataDir,
 		AgentsViewPublicURL: cfg.AgentsViewPublicURL,
 		Store:               st,

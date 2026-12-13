@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/whr-pc/agentmux/internal/updater"
 	"github.com/whr-pc/agentmux/internal/version"
 )
+
+const updateCheckRequestTimeout = 20 * time.Second
 
 func (s *Server) enrichedUpdateStatus(ctx context.Context, st updater.Status) updater.Status {
 	if s.deps.Store != nil {
@@ -40,8 +43,14 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "updater unavailable")
 		return
 	}
-	st, err := s.deps.Updater.Check(r.Context())
-	st = s.enrichedUpdateStatus(r.Context(), st)
+	// Detach the check from the request: the result is shared state broadcast
+	// to every client over SSE, so a user closing the page must not turn it into
+	// a global "context canceled" error. The updater bounds the check itself;
+	// the timeout here is a second, explicit guard.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), updateCheckRequestTimeout)
+	defer cancel()
+	st, err := s.deps.Updater.Check(ctx)
+	st = s.enrichedUpdateStatus(ctx, st)
 	if err != nil {
 		if errors.Is(err, updater.ErrUpdateInProgress) {
 			writeJSON(w, http.StatusConflict, map[string]any{

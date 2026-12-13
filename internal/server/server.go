@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"strings"
 
@@ -22,7 +23,11 @@ import (
 )
 
 type Deps struct {
-	AuthToken           string
+	AuthToken string
+	// AllowedOrigins lists extra browser origins (e.g. "https://agentmux.example"
+	// or a bare host "agentmux.example:8443") allowed to open /ws/pty/*, in
+	// addition to the request's own origin. See checkWebSocketOrigin.
+	AllowedOrigins      []string
 	DataDir             string
 	AgentsViewPublicURL string
 	Store               *store.Store
@@ -120,7 +125,7 @@ func (s *Server) handleAuthCheck(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
-	p := path.Clean("/" + r.URL.Path)
+	p, _ := routingPath(r)
 	if strings.HasPrefix(p, "/api/") || p == "/api" ||
 		strings.HasPrefix(p, "/ws/") || p == "/ws" {
 		writeJSONError(w, http.StatusNotFound, "not found")
@@ -135,7 +140,11 @@ func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := path.Clean("/" + r.URL.Path)
+		p, ok := routingPath(r)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "invalid request path: encoded path separators and dot segments are not allowed")
+			return
+		}
 
 		if p == "/api/health" {
 			next.ServeHTTP(w, r)
@@ -145,6 +154,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		if strings.HasPrefix(p, "/api/hooks/") || p == "/api/hooks" {
 			if !isLoopbackRequest(r) {
 				writeJSONError(w, http.StatusForbidden, "forbidden: hooks accept loopback requests only")
+				return
+			}
+			// Hooks carry no token, so loopback alone must not let a web page in a
+			// local browser forge events: browsers always attach Origin to POSTs
+			// (and Sec-Fetch-Site), whereas hook forwarders never do.
+			if isBrowserRequest(r) {
+				writeJSONError(w, http.StatusForbidden, "forbidden: hooks do not accept browser requests")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -182,8 +198,46 @@ func allowsQueryToken(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	p := path.Clean("/" + r.URL.Path)
+	p, ok := routingPath(r)
+	if !ok {
+		return false
+	}
 	return p == "/api/events" || strings.HasPrefix(p, "/ws/pty/") || p == "/api/auth/check"
+}
+
+// routingPath returns the cleaned request path used for auth decisions, with
+// the same segment structure http.ServeMux routes on. ServeMux splits the
+// ESCAPED path on '/' and unescapes each segment individually, while r.URL.Path
+// is fully decoded; when a segment encodes '/' or a dot segment the two views
+// disagree, e.g. /api/continuations/x%2F..%2F..%2Fhooks%2Fy decodes and cleans
+// to the token-free /api/hooks/y although ServeMux dispatches it to the
+// token-protected DELETE /api/continuations/{avID}. Such paths (encoded '/',
+// '\', "." or "..") make ok false and must be rejected; for every other path
+// both views have identical segments.
+func routingPath(r *http.Request) (string, bool) {
+	for _, seg := range strings.Split(r.URL.EscapedPath(), "/") {
+		if !strings.Contains(seg, "%") {
+			continue
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil || strings.ContainsAny(dec, "/\\") || dec == "." || dec == ".." {
+			return "", false
+		}
+	}
+	return path.Clean("/" + r.URL.Path), true
+}
+
+// isBrowserRequest reports whether r carries headers that only browsers send:
+// Origin (attached to every non-GET request) or Sec-Fetch-Site (sent on every
+// request by current browsers). Sec-Fetch-Mode is deliberately not used: Node's
+// built-in fetch (undici) sends it too, e.g. from a Node-based hook forwarder.
+func isBrowserRequest(r *http.Request) bool {
+	for _, h := range []string{"Origin", "Sec-Fetch-Site"} {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func extractBearerToken(header string) string {

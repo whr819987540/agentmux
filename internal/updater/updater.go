@@ -42,6 +42,15 @@ const (
 	maxChecksumsBytes    = 256 << 10 // 256 KiB
 	maxArchiveBytes      = 128 << 20 // 128 MiB
 	maxBinaryBytes       = 128 << 20 // 128 MiB
+
+	// defaultCheckTimeout bounds a whole version check (Check), whatever the
+	// caller's context, so a stalled GitHub API can never keep m.checking set
+	// (which blocks StartApply with 409 and skips periodic checks).
+	defaultCheckTimeout = 20 * time.Second
+	// responseHeaderTimeout bounds the wait for response headers of every
+	// GitHub request (API, checksums, archive). Body transfer of the archive is
+	// bounded by runApply's own deadline instead of a client-wide Timeout.
+	responseHeaderTimeout = 30 * time.Second
 )
 
 var (
@@ -279,6 +288,7 @@ type Options struct {
 	ExecutablePath        string
 	AllowInsecureDownload bool
 	CheckInterval         time.Duration
+	CheckTimeout          time.Duration
 	OnStatusChange        func(Status)
 	OnRestart             func(exePath string)
 	NowFunc               func() time.Time
@@ -319,6 +329,9 @@ func NewManager(opts Options) *Manager {
 	if opts.CheckInterval <= 0 {
 		opts.CheckInterval = defaultCheckInterval
 	}
+	if opts.CheckTimeout <= 0 {
+		opts.CheckTimeout = defaultCheckTimeout
+	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = func() time.Time { return time.Now().UTC() }
 	}
@@ -331,7 +344,10 @@ func NewManager(opts Options) *Manager {
 		},
 	}
 	if opts.HTTPClient == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = responseHeaderTimeout
 		m.opts.HTTPClient = &http.Client{
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("stopped after 10 redirects")
@@ -397,7 +413,11 @@ func (m *Manager) RunPeriodic(ctx context.Context, isAutoEnabled func(context.Co
 }
 
 // Check queries GitHub Releases for the latest release and updates Manager state.
+// It never runs longer than Options.CheckTimeout, even if ctx has no deadline.
 func (m *Manager) Check(ctx context.Context) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, m.opts.CheckTimeout)
+	defer cancel()
+
 	m.mu.Lock()
 	if m.active || m.checking {
 		st := m.status

@@ -7,6 +7,12 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/agentmux
 Restart=always
 RestartSec=3
+# When no tmux server is running yet, AgentMux itself forks it (derive / revive /
+# new session from the Web UI), so the tmux server and every agent session live
+# in this unit's cgroup. The default KillMode=control-group would kill them all on
+# every agentmux restart (self-update, crash restart, `systemctl --user restart`).
+# Only signal the agentmux main process; tmux must outlive the service.
+KillMode=process
 
 [Install]
 WantedBy=default.target

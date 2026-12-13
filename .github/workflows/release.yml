@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      tag_exists: ${{ steps.meta.outputs.tag_exists }}
       version: ${{ steps.meta.outputs.version }}
       tauri_version: ${{ steps.meta.outputs.tauri_version }}
       msi_version: ${{ steps.meta.outputs.msi_version }}
@@ -70,6 +72,24 @@ jobs:
             --releases-json /tmp/releases.json \
             --github-output "${GITHUB_OUTPUT}" | tee /tmp/meta_check.txt
 
+          # Build from the tag when it already exists on origin. A workflow_dispatch
+          # may name a tag that does not exist yet: then build the dispatched commit
+          # (github.sha) and let the publish step create the tag there
+          # (target_commitish), instead of failing every checkout on a missing ref.
+          RESOLVED_TAG="$(awk -F= '$1=="tag"{sub(/^tag=/,""); print; exit}' /tmp/meta_check.txt)"
+          if awk -v ref="refs/tags/${RESOLVED_TAG}" '$2 == ref { found = 1 } END { exit !found }' /tmp/remote_tags.txt; then
+            CHECKOUT_REF="refs/tags/${RESOLVED_TAG}"
+            TAG_EXISTS=true
+          else
+            CHECKOUT_REF="${GITHUB_SHA}"
+            TAG_EXISTS=false
+            echo "::notice::Tag ${RESOLVED_TAG} does not exist on origin yet; building ${GITHUB_SHA} and creating the tag there on publish."
+          fi
+          {
+            echo "checkout_ref=${CHECKOUT_REF}"
+            echo "tag_exists=${TAG_EXISTS}"
+          } >> "${GITHUB_OUTPUT}"
+
           SHOULD_BUILD="$(awk -F= '$1=="should_build"{print $2}' /tmp/meta_check.txt)"
           HIGHEST_TAG="$(awk -F= '$1=="highest_tag"{print $2}' /tmp/meta_check.txt)"
           REASON="$(awk -F= '$1=="reason"{sub(/^reason=/,""); print}' /tmp/meta_check.txt)"
@@ -94,7 +114,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           fetch-depth: 1
 
       - name: Setup Node.js
@@ -197,7 +217,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -290,7 +310,7 @@ jobs:
       - name: Checkout release helper
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           fetch-depth: 1
 
       - name: Re-evaluate SemVer Latest before publish
@@ -371,7 +391,9 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          # Only used by GitHub when the tag does not exist yet (workflow_dispatch
+          # with a new tag); it must be the commit the assets were built from.
+          target_commitish: ${{ needs.prepare.outputs.tag_exists != 'true' && github.sha || '' }}
           name: AgentMux ${{ needs.prepare.outputs.tag }}
           body_path: release-body.md
           generate_release_notes: true

@@ -53,15 +53,32 @@ jobs:
               p = path.strip()
               return p.lower().endswith(".md") or p.startswith("dev-docs/")
 
+          def changed_paths(entries) -> list:
+              # A rename/move reports the new path in `filename` and the old one in
+              # `previous_filename`; both count, otherwise `git mv cmd/x.go dev-docs/`
+              # or renaming code to *.md would look docs-only and skip required checks.
+              paths = []
+              for f in entries:
+                  if not isinstance(f, dict):
+                      continue
+                  for key in ("filename", "previous_filename"):
+                      val = f.get(key)
+                      if isinstance(val, str) and val.strip():
+                          paths.append(val.strip())
+              return paths
+
           files = []
           try:
               if event == "pull_request":
                   pr = os.environ["PR_NUMBER"]
                   out = subprocess.check_output(
-                      ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
+                      ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr}/files"],
                       text=True,
                   )
-                  files = [line.strip() for line in out.splitlines() if line.strip()]
+                  entries = []
+                  for page in json.loads(out) or []:
+                      entries.extend(page if isinstance(page, list) else [page])
+                  files = changed_paths(entries)
               elif event == "push":
                   before = os.environ.get("BEFORE_SHA", "")
                   after = os.environ.get("AFTER_SHA", "")
@@ -78,7 +95,7 @@ jobs:
                   if len(raw_files) >= 300:
                       print("docs_only=false")
                       sys.exit(0)
-                  files = [f["filename"] for f in raw_files if isinstance(f, dict) and f.get("filename")]
+                  files = changed_paths(raw_files)
               else:
                   print("docs_only=false")
                   sys.exit(0)
@@ -127,21 +144,26 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Check if Linux release Go cache is already warm
-        id: probe-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: /tmp/linux-release-go-cache-probe
-          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
-          lookup-only: true
-
+      # setup-go runs first because it provides GOMODCACHE/GOCACHE: actions/cache
+      # derives the cache *version* from the exact `path` strings, so the probe
+      # must use the same paths as the save step below and the restore step in
+      # release.yml, otherwise the lookup can never hit.
       - name: Setup Go
         id: setup-go
-        if: steps.probe-cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Check if Linux release Go cache is already warm
+        id: probe-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.setup-go.outputs.GOMODCACHE }}
+            ${{ steps.setup-go.outputs.GOCACHE }}
+          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          lookup-only: true
 
       - name: Restore fallback Linux release Go cache
         if: steps.probe-cache.outputs.cache-hit != 'true'
