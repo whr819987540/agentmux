@@ -433,6 +433,19 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		if agentType == "agy" {
 			profileID = "agy"
 			profileColor = provider.AGYColors[0]
+		} else if agentType == "claude" {
+			profileID = "claude"
+			profileColor = "#D97706"
+			if b.registry != nil {
+				if prof, ok := b.registry.FindProfile("claude"); ok && prof != nil {
+					if prof.ID != "" {
+						profileID = prof.ID
+					}
+					if prof.Color != "" {
+						profileColor = prof.Color
+					}
+				}
+			}
 		}
 		if isCollapsedAncestor && collapsedItem.detected != nil && collapsedItem.detected.Profile != nil {
 			profileID = collapsedItem.detected.Profile.ID

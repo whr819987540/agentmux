@@ -1492,3 +1492,459 @@ func TestWorkspaceRemoveMembers_PreservesRecycledTmuxCreatedAt(t *testing.T) {
 		t.Fatalf("expected 0 members remaining after removing $10@100, got %+v", after2.Members)
 	}
 }
+
+type claudeE2EEnv struct {
+	*testEnv
+	procRoot  string
+	configDir string
+	builder   *tree.Builder
+	syncer    *tree.ContinuationSyncer
+}
+
+func setupClaudeE2EEnv(t *testing.T) *claudeE2EEnv {
+	t.Helper()
+	tmpDir := t.TempDir()
+	procRoot := filepath.Join(tmpDir, "proc")
+	configDir := filepath.Join(tmpDir, ".claude")
+	if err := os.MkdirAll(filepath.Join(configDir, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(procRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(tmpDir, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mt := newMockTmux()
+	av := newMockAV()
+	reg := provider.NewRegistry(
+		provider.NewAGYProvider(provider.AGYOptions{MainDir: tmpDir, ProfilesDir: tmpDir, BinDir: tmpDir, ProcRoot: procRoot}),
+		provider.NewClaudeProviderWithOptions(provider.ClaudeOptions{ProcRoot: procRoot, ConfigDir: configDir}),
+	)
+	proj := &config.ProjectRegistry{
+		Projects: []config.ProjectInfo{
+			{Name: "agentmux", Path: "/tmp/proj", ExpandedPath: "/tmp/proj", Color: "#1565C0"},
+		},
+		ByName: map[string]config.ProjectInfo{
+			"agentmux": {Name: "agentmux", Path: "/tmp/proj", ExpandedPath: "/tmp/proj", Color: "#1565C0"},
+		},
+	}
+
+	sm := state.NewMachine(st)
+	builder := tree.NewBuilder(mt, av, st, reg, proj, sm)
+	syncer := tree.NewContinuationSyncer(st, av, mt, reg, func(reason string) {
+		sm.BroadcastTreeUpdated(reason)
+	})
+	builder.SetOnPendingCIDCallback(syncer.Trigger)
+
+	const tok = "claude-e2e-token"
+	srv := New(Deps{
+		AuthToken:           tok,
+		DataDir:             tmpDir,
+		AgentsViewPublicURL: "https://av.whrpc",
+		Store:               st,
+		Tmux:                mt,
+		AV:                  av,
+		Registry:            reg,
+		Projects:            proj,
+		Builder:             builder,
+		Syncer:              syncer,
+		StateMachine:        sm,
+		WebUI:               webui.Handler(),
+	})
+
+	return &claudeE2EEnv{
+		testEnv: &testEnv{
+			srv:     srv,
+			handler: srv.Handler(),
+			st:      st,
+			tmux:    mt,
+			av:      av,
+			sm:      sm,
+			dataDir: tmpDir,
+			token:   tok,
+		},
+		procRoot:  procRoot,
+		configDir: configDir,
+		builder:   builder,
+		syncer:    syncer,
+	}
+}
+
+func (e *claudeE2EEnv) writeFakeClaudePID(t *testing.T, pid int, sessionID, cwd string, args []string) {
+	t.Helper()
+	pidDir := filepath.Join(e.procRoot, fmt.Sprintf("%d", pid))
+	if err := os.MkdirAll(filepath.Join(pidDir, "task", fmt.Sprintf("%d", pid)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("2.1.336\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(pidDir, "exe"))
+	if err := os.Symlink("/home/u/.local/share/claude/versions/2.1.336", filepath.Join(pidDir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) == 0 {
+		args = []string{"/home/u/.local/share/claude/versions/2.1.336"}
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte(strings.Join(args, "\x00")+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte("CLAUDE_CONFIG_DIR="+e.configDir+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if sessionID != "" {
+		if err := os.WriteFile(
+			filepath.Join(e.configDir, "sessions", fmt.Sprintf("%d.json", pid)),
+			[]byte(fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":%q}`, pid, sessionID, cwd)),
+			0o644,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestClaudeE2E_ChainA_HookToSSENotifyAndPaneFallback(t *testing.T) {
+	env := setupClaudeE2EEnv(t)
+	ctx := context.Background()
+
+	const (
+		cidLive    = "11111111-aaaa-4aaa-8aaa-111111111111"
+		cidPrePoll = "22222222-bbbb-4bbb-8bbb-222222222222"
+	)
+
+	// Session $10: already detected with bare UUID cidLive via sessions/<pid>.json.
+	// Session $11: freshly spawned Claude pane without session file yet (pre-poll pane fallback test).
+	env.writeFakeClaudePID(t, 1001, cidLive, "/tmp/proj", nil)
+	env.writeFakeClaudePID(t, 1002, "", "/tmp/proj", nil)
+
+	env.tmux.mu.Lock()
+	env.tmux.sessions = []tmux.Session{
+		{ID: "$10", Name: "agentmux-1", CreatedAt: 1700000010, CCProject: "agentmux"},
+		{ID: "$11", Name: "agentmux-2", CreatedAt: 1700000011, CCProject: "agentmux"},
+	}
+	env.tmux.panes = []tmux.Pane{
+		{SessionID: "$10", WindowID: "@10", WindowActive: true, PaneID: "%10", PaneActive: true, Command: "2.1.336", PID: 1001, CWD: "/tmp/proj"},
+		{SessionID: "$11", WindowID: "@11", WindowActive: true, PaneID: "%11", PaneActive: true, Command: "2.1.336", PID: 1002, CWD: "/tmp/proj"},
+	}
+	env.tmux.mu.Unlock()
+
+	live, err := env.builder.ScanLiveSessions(ctx)
+	if err != nil {
+		t.Fatalf("ScanLiveSessions: %v", err)
+	}
+	env.sm.SyncLiveSessions(live)
+
+	httpSrv := httptest.NewServer(env.handler)
+	defer httpSrv.Close()
+
+	sseCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, httpSrv.URL+"/api/events?token="+env.token, nil)
+	sseResp, err := httpSrv.Client().Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect sse: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	reader := bufio.NewReader(sseResp.Body)
+	readEvent := func() (string, string) {
+		var evName, evData string
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read sse: %v", err)
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				if evName != "" || evData != "" {
+					return evName, evData
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "event: ") {
+				evName = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				evData = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}
+
+	evSnap, _ := readEvent()
+	if evSnap != "snapshot" {
+		t.Fatalf("first SSE event = %q, want snapshot", evSnap)
+	}
+
+	postHook := func(body string, headers map[string]string) {
+		req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/claude", strings.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := httpSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("post claude hook: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("claude hook status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	readStateChanged := func() state.StateChangedPayload {
+		ev, data := readEvent()
+		if ev != "state_changed" {
+			t.Fatalf("expected state_changed, got %q (%s)", ev, data)
+		}
+		var p state.StateChangedPayload
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			t.Fatalf("unmarshal state_changed: %v", err)
+		}
+		return p
+	}
+
+	// 1. UserPromptSubmit -> working
+	postHook(fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q}`, cidLive), nil)
+	if p := readStateChanged(); p.State != state.StateWorking || p.AVSessionID != cidLive || p.ShouldNotify {
+		t.Fatalf("UserPromptSubmit payload = %+v, want working (no notify)", p)
+	}
+
+	// 2. Ignored informational Notification (auth_success) -> NO SSE event, NO state change!
+	postHook(fmt.Sprintf(`{"hook_event_name":"Notification","session_id":%q,"notification_type":"auth_success","message":"ok"}`, cidLive), nil)
+
+	// 3. PreToolUse AskUserQuestion -> waiting_input with ShouldNotify=true (must be the very next SSE event!)
+	postHook(fmt.Sprintf(`{
+		"hook_event_name":"PreToolUse",
+		"session_id":%q,
+		"tool_name":"AskUserQuestion",
+		"tool_input":{"questions":[{"question":"Ship v0.3.0?"}]}
+	}`, cidLive), nil)
+	if p := readStateChanged(); p.State != state.StateWaitingInput || !p.ShouldNotify || p.Detail != "Ship v0.3.0?" {
+		t.Fatalf("PreToolUse AskUserQuestion payload = %+v, want waiting_input ShouldNotify=true", p)
+	}
+
+	// 4. Stop -> done with ShouldNotify=true
+	postHook(fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q}`, cidLive), nil)
+	if p := readStateChanged(); p.State != state.StateDone || !p.ShouldNotify || !p.UnreadDone {
+		t.Fatalf("Stop payload = %+v, want done ShouldNotify=true", p)
+	}
+
+	// 5. SessionEnd -> idle with ShouldNotify=false
+	postHook(fmt.Sprintf(`{"hook_event_name":"SessionEnd","session_id":%q}`, cidLive), nil)
+	if p := readStateChanged(); p.State != state.StateIdle || p.ShouldNotify || p.UnreadDone {
+		t.Fatalf("SessionEnd payload = %+v, want idle ShouldNotify=false", p)
+	}
+
+	// 6. Pre-poll X-Tmux-Pane fallback on $11 (%11) before InspectPane discovered cidPrePoll
+	postHook(fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q}`, cidPrePoll), map[string]string{
+		"X-Tmux-Pane": "%11",
+	})
+	if p := readStateChanged(); p.TmuxSessionID != "$11" || p.AVSessionID != cidPrePoll || p.State != state.StateDone || !p.ShouldNotify {
+		t.Fatalf("pre-poll X-Tmux-Pane Stop payload = %+v, want $11 done ShouldNotify=true", p)
+	}
+}
+
+func TestClaudeE2E_ChainB_DeriveAndContinuationSyncer(t *testing.T) {
+	env := setupClaudeE2EEnv(t)
+	ctx := context.Background()
+
+	const (
+		parentUUID = "33333333-cccc-4ccc-8ccc-333333333333"
+		childUUID  = "44444444-dddd-4ddd-8ddd-444444444444"
+	)
+
+	// 1. POST /api/sessions/derive with agent_type="claude" and bare parent UUID
+	rec := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/derive", env.token, map[string]any{
+		"parent_av_session_id": parentUUID,
+		"project":              "agentmux",
+		"cwd":                  "/tmp/proj",
+		"agent_type":           "claude",
+		"launch_mode":          "direct",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("derive claude status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var dResp deriveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dResp); err != nil {
+		t.Fatalf("decode derive response: %v", err)
+	}
+	if dResp.PendingContinuationID == 0 {
+		t.Fatalf("expected non-zero pending_continuation_id for derived Claude session")
+	}
+
+	// Verify pending_continuations row created with bare parent UUID
+	pending, err := env.st.ListPendingContinuations(ctx, "pending")
+	if err != nil || len(pending) != 1 || pending[0].ParentAVSessionID != parentUUID || pending[0].AgentType != "claude" {
+		t.Fatalf("unexpected pending continuations after derive: %+v (err=%v)", pending, err)
+	}
+
+	// 2. Simulate Claude process starting in the derived tmux pane and writing sessions/<pid>.json
+	env.writeFakeClaudePID(t, 2001, childUUID, "/tmp/proj", nil)
+	env.tmux.mu.Lock()
+	for i := range env.tmux.panes {
+		if env.tmux.panes[i].SessionID == dResp.TmuxSessionID {
+			env.tmux.panes[i].Command = "2.1.336"
+			env.tmux.panes[i].PID = 2001
+		}
+	}
+	env.tmux.mu.Unlock()
+
+	// 3. Run ContinuationSyncer.SyncOnce -> detects bare childUUID via InspectPane -> calls PutContinuation -> synced
+	if err := env.syncer.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce error = %v", err)
+	}
+
+	env.av.mu.Lock()
+	putCalls := append([][2]string(nil), env.av.putCalls...)
+	env.av.mu.Unlock()
+	if len(putCalls) != 1 || putCalls[0][0] != childUUID || putCalls[0][1] != parentUUID {
+		t.Fatalf("PutContinuation calls = %+v, want [[%q %q]]", putCalls, childUUID, parentUUID)
+	}
+
+	synced, err := env.st.ListPendingContinuations(ctx, "synced")
+	if err != nil || len(synced) != 1 || synced[0].ID != dResp.PendingContinuationID || synced[0].ChildAVSessionID != childUUID {
+		t.Fatalf("expected pending row %d marked synced with bare child UUID %q, got %+v (err=%v)",
+			dResp.PendingContinuationID, childUUID, synced, err)
+	}
+}
+
+func TestClaudeE2E_ChainC_GhostRevivalMergeAndLegacyNormalization(t *testing.T) {
+	env := setupClaudeE2EEnv(t)
+
+	const (
+		parentUUID = "55555555-eeee-4eee-8eee-555555555555"
+		childUUID  = "66666666-ffff-4fff-8fff-666666666666"
+		legacyUUID = "77777777-1111-4111-8111-777777777777"
+	)
+
+	// Setup AgentsView: Claude ghost parent -> live Claude child.
+	env.av.mu.Lock()
+	env.av.sessions[parentUUID] = agentsview.Session{
+		ID:          parentUUID,
+		Agent:       "claude",
+		DisplayName: "Claude Ghost Root",
+		Project:     "agentmux",
+		CWD:         "/tmp/proj",
+		StartedAt:   "2026-12-01T00:00:00Z",
+	}
+	env.av.sessions[childUUID] = agentsview.Session{
+		ID:          childUUID,
+		Agent:       "claude",
+		DisplayName: "Claude Live Child",
+		Project:     "agentmux",
+		CWD:         "/tmp/proj",
+		StartedAt:   "2026-12-02T00:00:00Z",
+	}
+	env.av.continuations = []agentsview.Continuation{
+		{SessionID: childUUID, PreviousSessionID: parentUUID},
+	}
+	env.av.mu.Unlock()
+
+	env.writeFakeClaudePID(t, 3001, childUUID, "/tmp/proj", nil)
+	env.tmux.mu.Lock()
+	env.tmux.sessions = []tmux.Session{
+		{ID: "$30", Name: "agentmux-child", CreatedAt: 1700000030, CCProject: "agentmux"},
+	}
+	env.tmux.panes = []tmux.Pane{
+		{SessionID: "$30", WindowID: "@30", WindowActive: true, PaneID: "%30", PaneActive: true, Command: "2.1.336", PID: 3001, CWD: "/tmp/proj"},
+	}
+	env.tmux.mu.Unlock()
+
+	// 1. GET /api/tree -> Claude ghost root has profile_id="claude", profile_color="#D97706", node_key="av:<parentUUID>".
+	recBefore := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+	if recBefore.Code != http.StatusOK {
+		t.Fatalf("GET /api/tree (before) = %d %s", recBefore.Code, recBefore.Body.String())
+	}
+	var treeBefore tree.TreeResponse
+	if err := json.Unmarshal(recBefore.Body.Bytes(), &treeBefore); err != nil {
+		t.Fatal(err)
+	}
+	if len(treeBefore.Roots) != 1 {
+		t.Fatalf("expected 1 root before revive, got %+v", treeBefore.Roots)
+	}
+	ghost := treeBefore.Roots[0]
+	if ghost.Kind != "ghost" || ghost.AgentType != "claude" || ghost.ProfileID != "claude" ||
+		ghost.ProfileColor != "#D97706" || ghost.NodeKey != "av:"+parentUUID || len(ghost.Children) != 1 {
+		t.Fatalf("unexpected Claude ghost before revive: %+v", ghost)
+	}
+
+	// 2. POST /api/sessions/revive WITHOUT profile_id or agent_type -> probes AgentsView -> launches `claude --resume <parentUUID>`!
+	recRev := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": parentUUID,
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (probed) = %d %s", recRev.Code, recRev.Body.String())
+	}
+	var revResp reviveResponse
+	if err := json.Unmarshal(recRev.Body.Bytes(), &revResp); err != nil {
+		t.Fatal(err)
+	}
+	if revResp.NodeKey != "av:"+parentUUID {
+		t.Fatalf("revive NodeKey = %q, want %q", revResp.NodeKey, "av:"+parentUUID)
+	}
+	env.tmux.mu.Lock()
+	revCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(revCmd, "claude --resume ") || !strings.Contains(revCmd, parentUUID) || strings.Contains(revCmd, "claude-code:") {
+		t.Fatalf("revive command = %q, want claude --resume with bare %s", revCmd, parentUUID)
+	}
+
+	// 3. Simulate the revived tmux pane actually running `claude --resume <parentUUID>` -> GET /api/tree merges cleanly!
+	env.writeFakeClaudePID(t, 3002, parentUUID, "/tmp/proj", []string{"claude", "--resume", parentUUID})
+	env.tmux.mu.Lock()
+	for i := range env.tmux.panes {
+		if env.tmux.panes[i].SessionID == revResp.TmuxSessionID {
+			env.tmux.panes[i].Command = "2.1.336"
+			env.tmux.panes[i].PID = 3002
+		}
+	}
+	env.tmux.mu.Unlock()
+
+	recAfter := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+	if recAfter.Code != http.StatusOK {
+		t.Fatalf("GET /api/tree (after) = %d %s", recAfter.Code, recAfter.Body.String())
+	}
+	var treeAfter tree.TreeResponse
+	if err := json.Unmarshal(recAfter.Body.Bytes(), &treeAfter); err != nil {
+		t.Fatal(err)
+	}
+	if len(treeAfter.Roots) != 1 {
+		t.Fatalf("expected 1 merged live root after revive (zero split), got %d: %+v", len(treeAfter.Roots), treeAfter.Roots)
+	}
+	merged := treeAfter.Roots[0]
+	if merged.Kind != "live" || merged.NodeKey != "av:"+parentUUID || merged.TmuxSessionID != revResp.TmuxSessionID ||
+		merged.ProfileID != "claude" || len(merged.Children) != 1 || merged.Children[0].NodeKey != "av:"+childUUID {
+		t.Fatalf("unexpected merged live root after revive: %+v", merged)
+	}
+
+	// 4. Revive with explicit profile_id="claude" and legacy "claude-code:" prefix (on both av_session_id and raw_cid)
+	// normalizes NodeKey and --resume argument to bare UUID.
+	recLegacy := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/revive", env.token, map[string]any{
+		"av_session_id": "claude-code:" + legacyUUID,
+		"raw_cid":       "claude-code:" + legacyUUID,
+		"profile_id":    "claude",
+		"cwd":           "/tmp/proj",
+		"project":       "agentmux",
+	})
+	if recLegacy.Code != http.StatusOK {
+		t.Fatalf("POST /api/sessions/revive (legacy) = %d %s", recLegacy.Code, recLegacy.Body.String())
+	}
+	var legacyResp reviveResponse
+	if err := json.Unmarshal(recLegacy.Body.Bytes(), &legacyResp); err != nil {
+		t.Fatal(err)
+	}
+	if legacyResp.NodeKey != "av:"+legacyUUID {
+		t.Fatalf("legacy claude-code revive NodeKey = %q, want bare %q", legacyResp.NodeKey, "av:"+legacyUUID)
+	}
+	env.tmux.mu.Lock()
+	legacyCmd := env.tmux.newCalls[len(env.tmux.newCalls)-1].Command
+	env.tmux.mu.Unlock()
+	if !strings.Contains(legacyCmd, "claude --resume ") || !strings.Contains(legacyCmd, legacyUUID) || strings.Contains(legacyCmd, "claude-code:") {
+		t.Fatalf("legacy revive command = %q, want claude --resume with bare %s", legacyCmd, legacyUUID)
+	}
+}

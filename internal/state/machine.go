@@ -219,6 +219,7 @@ type sessionRecord struct {
 	detail         string
 	unreadDone     bool
 	hasHooks       bool
+	avBoundByHook  bool
 	updatedAt      time.Time
 	lastOutputAt   time.Time
 	lastBellAt     time.Time
@@ -959,13 +960,15 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 	oldAV := rec.avSessionID
 	oldNodeKey := rec.nodeKey
 	oldAgentType := rec.agentType
+	tmuxRecycled := rec.tmuxCreatedAt != 0 && info.TmuxCreatedAt != 0 && rec.tmuxCreatedAt != info.TmuxCreatedAt
 
 	// If tmux session was recycled (same $id? rare, or created_at changed), reset stale state
-	if rec.tmuxCreatedAt != 0 && info.TmuxCreatedAt != 0 && rec.tmuxCreatedAt != info.TmuxCreatedAt {
+	if tmuxRecycled {
 		rec.state = defaultStateForAgent(info.AgentType)
 		rec.detail = ""
 		rec.unreadDone = false
 		rec.hasHooks = false
+		rec.avBoundByHook = false
 		rec.lastStopAt = time.Time{}
 		rec.lastBellAt = time.Time{}
 		rec.bellFlagActive = false
@@ -973,15 +976,28 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		shouldPersist = true
 	}
 
+	// Preserve a hook-bound avSessionID across transient polls that momentarily return
+	// info.AVSessionID == "" while the agent is still running (and no other live tmux
+	// session has claimed oldAV). Legitimate conversation switches (non-empty new
+	// info.AVSessionID) or returning to shell/other still reset normally.
+	preserveHookAV := recTmux != nil &&
+		!tmuxRecycled &&
+		oldAV != "" &&
+		info.AVSessionID == "" &&
+		rec.avBoundByHook &&
+		(info.AgentType == "" || info.AgentType == "agy" || info.AgentType == "claude") &&
+		m.byAV[oldAV] == rec
+
 	// If an active tmux session switched to a different conversation (without adopting a fresh
 	// hook record — including when the target AVSessionID is owned by another live tmux session)
 	// or closed its agent conversation (e.g. returned to shell / started /new), reset stale state.
 	if recTmux != nil && !adoptedAVState {
-		if oldAV != "" && oldAV != info.AVSessionID {
+		if oldAV != "" && oldAV != info.AVSessionID && !preserveHookAV {
 			rec.state = defaultStateForAgent(info.AgentType)
 			rec.detail = ""
 			rec.unreadDone = false
 			rec.hasHooks = false
+			rec.avBoundByHook = false
 			rec.lastStopAt = time.Time{}
 			rec.lastBellAt = time.Time{}
 			rec.bellFlagActive = false
@@ -991,6 +1007,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.detail = ""
 			rec.unreadDone = false
 			rec.hasHooks = false
+			rec.avBoundByHook = false
 			rec.lastStopAt = time.Time{}
 			rec.lastBellAt = time.Time{}
 			rec.bellFlagActive = false
@@ -1003,7 +1020,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.state = StateIdle
 	}
 
-	if oldAV != "" && oldAV != info.AVSessionID {
+	if oldAV != "" && oldAV != info.AVSessionID && !preserveHookAV {
 		if m.byAV[oldAV] == rec {
 			delete(m.byAV, oldAV)
 		}
@@ -1043,6 +1060,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 
 	if info.AVSessionID != "" {
 		rec.avSessionID = info.AVSessionID
+		rec.avBoundByHook = false
 		if canClaimAV {
 			if prevOwner := m.byAV[info.AVSessionID]; prevOwner != nil && prevOwner != rec &&
 				prevOwner.tmuxSessionID != "" && m.tmuxToAV[prevOwner.tmuxSessionID] == info.AVSessionID {
@@ -1054,8 +1072,9 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				m.tmuxToAV[rec.tmuxSessionID] = rec.avSessionID
 			}
 		}
-	} else if oldAV != "" {
+	} else if oldAV != "" && !preserveHookAV {
 		rec.avSessionID = ""
+		rec.avBoundByHook = false
 	}
 	if info.AgentType != "" {
 		rec.agentType = info.AgentType
@@ -1286,15 +1305,69 @@ func (m *Machine) isFocusedLocked(rec *sessionRecord) bool {
 	return false
 }
 
+func (m *Machine) resolveRecordByPaneLocked(paneID string) *sessionRecord {
+	if paneID == "" {
+		return nil
+	}
+	var fallback *sessionRecord
+	for _, r := range m.records {
+		if r.tmuxSessionID == "" || r.agentPaneID != paneID {
+			continue
+		}
+		if m.byTmux[r.tmuxSessionID] != r {
+			continue
+		}
+		if !r.hidden {
+			return r
+		}
+		if fallback == nil {
+			fallback = r
+		}
+	}
+	return fallback
+}
+
 // HandleHook ingests a normalized HookSignal (Layer 1) in <1ms without blocking on SQLite.
 func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error {
-	if sig == nil {
+	if sig == nil || strings.TrimSpace(sig.EventName) == "" {
 		return nil
 	}
 
 	var evt *SSEEvent
 	m.mu.Lock()
 	rec := m.resolveRecordLocked("", "", sig.AVSessionID)
+	if rec == nil || rec.tmuxSessionID == "" {
+		var hinted *sessionRecord
+		if sig.TmuxSessionID != "" {
+			hinted = m.resolveRecordLocked("", sig.TmuxSessionID, "")
+		}
+		if hinted == nil && sig.TmuxPaneID != "" {
+			hinted = m.resolveRecordByPaneLocked(sig.TmuxPaneID)
+		}
+		if hinted != nil && (sig.AVSessionID == "" || hinted.avSessionID == "" || hinted.avSessionID == sig.AVSessionID) {
+			if rec != nil && rec != hinted && rec.tmuxSessionID == "" {
+				m.cleanupRecordAliasesLocked(rec)
+				m.removeRecordLocked(rec)
+			}
+			rec = hinted
+		}
+	}
+	if rec != nil && rec.tmuxSessionID != "" && rec.avSessionID == "" && sig.AVSessionID != "" {
+		existingAV := m.byAV[sig.AVSessionID]
+		avClaimedByOtherLive := existingAV != nil && existingAV != rec &&
+			existingAV.tmuxSessionID != "" && m.byTmux[existingAV.tmuxSessionID] == existingAV
+		if !avClaimedByOtherLive {
+			if existingAV != nil && existingAV != rec && existingAV.tmuxSessionID == "" {
+				m.cleanupRecordAliasesLocked(existingAV)
+				m.removeRecordLocked(existingAV)
+			}
+			rec.avSessionID = sig.AVSessionID
+			rec.avBoundByHook = true
+			m.byAV[sig.AVSessionID] = rec
+			m.avToTmux[sig.AVSessionID] = rec.tmuxSessionID
+			m.tmuxToAV[rec.tmuxSessionID] = sig.AVSessionID
+		}
+	}
 	if rec == nil {
 		now := m.now()
 		nodeKey := ""
@@ -1302,8 +1375,13 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			nodeKey = "av:" + sig.AVSessionID
 		}
 		profileID := sig.ProfileID
-		if profileID == "" && sig.AgentType == "agy" {
-			profileID = "agy"
+		if profileID == "" {
+			switch sig.AgentType {
+			case "agy":
+				profileID = "agy"
+			case "claude":
+				profileID = "claude"
+			}
 		}
 		rec = &sessionRecord{
 			nodeKey:      nodeKey,
@@ -1324,15 +1402,20 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	}
 	if sig.ProfileID != "" {
 		rec.profileID = sig.ProfileID
-	} else if rec.profileID == "" && sig.AgentType == "agy" {
-		rec.profileID = "agy"
+	} else if rec.profileID == "" {
+		switch sig.AgentType {
+		case "agy":
+			rec.profileID = "agy"
+		case "claude":
+			rec.profileID = "claude"
+		}
 	}
 	rec.hasHooks = true
 
 	var newState, newDetail string
 	var newUnread bool
 	switch sig.EventName {
-	case "session_start":
+	case "session_start", "session_end":
 		newState = StateIdle
 		newDetail = ""
 		newUnread = false
