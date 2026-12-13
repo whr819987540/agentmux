@@ -231,21 +231,20 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" || !prefs.ShowProjectTags {
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
 	updated, err := st.UpdatePreferences(ctx, map[string]any{
-		"launch_mode":       "shell",
-		"font_size":         99,
-		"theme":             "light",
-		"terminal_theme":    "follow",
-		"show_project_tags": false,
+		"launch_mode":    "shell",
+		"font_size":      99,
+		"theme":          "light",
+		"terminal_theme": "follow",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" || updated.ShowProjectTags {
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" {
 		t.Fatalf("unexpected updated prefs: %+v", updated)
 	}
 
@@ -255,8 +254,9 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if _, err := st.UpdatePreferences(ctx, map[string]any{"terminal_theme": "neon"}); err == nil {
 		t.Errorf("expected error for invalid terminal_theme")
 	}
-	if _, err := st.UpdatePreferences(ctx, map[string]any{"show_project_tags": "yes"}); err == nil {
-		t.Errorf("expected error for invalid show_project_tags")
+	// show_project_tags moved to the Web UI (remembered per workspace): no longer a server preference.
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"show_project_tags": false}); err == nil {
+		t.Errorf("expected error for retired show_project_tags")
 	}
 }
 

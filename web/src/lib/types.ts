@@ -158,7 +158,6 @@ export interface Preferences {
   theme: 'light' | 'dark';
   terminal_theme: TerminalThemeMode;
   font_size: number;
-  show_project_tags: boolean;
   notify_on_waiting: boolean;
   notify_on_done: boolean;
   detach_other_clients: boolean;

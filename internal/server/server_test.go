@@ -783,17 +783,16 @@ func TestPreferences_Focus_JumpNext_UploadImage_And_WSAuth(t *testing.T) {
 		t.Fatalf("preferences response missing fields: %s", recPref.Body.String())
 	}
 
-	// PUT preferences (including show_project_tags and custom shortcuts)
+	// PUT preferences (including custom shortcuts)
 	recPut := doAuthReq(t, env.handler, http.MethodPut, "/api/preferences", env.token, map[string]any{
-		"theme":             "light",
-		"font_size":         16,
-		"show_project_tags": false,
+		"theme":     "light",
+		"font_size": 16,
 		"shortcuts": map[string]string{
 			"toggle_sidebar":      "Ctrl+Shift+B",
 			"toggle_project_tags": "Ctrl+P",
 		},
 	})
-	if recPut.Code != http.StatusOK || !strings.Contains(recPut.Body.String(), `"light"`) || !strings.Contains(recPut.Body.String(), `"Ctrl+Shift+B"`) || !strings.Contains(recPut.Body.String(), `"show_project_tags":false`) || !strings.Contains(recPut.Body.String(), `"toggle_project_tags":"Ctrl+P"`) {
+	if recPut.Code != http.StatusOK || !strings.Contains(recPut.Body.String(), `"light"`) || !strings.Contains(recPut.Body.String(), `"Ctrl+Shift+B"`) || strings.Contains(recPut.Body.String(), `show_project_tags`) || !strings.Contains(recPut.Body.String(), `"toggle_project_tags":"Ctrl+P"`) {
 		t.Fatalf("PUT preferences = %d %s", recPut.Code, recPut.Body.String())
 	}
 

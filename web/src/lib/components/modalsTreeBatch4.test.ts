@@ -563,13 +563,12 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(savePrefsSpy).toHaveBeenCalledWith({ default_profile: 'agy' });
   });
 
-  it('L-14: SettingsModal keeps stored token intact on checkAuth network failure and tracks externally synced font_size / show_project_tags in baseline', async () => {
+  it('L-14: SettingsModal keeps stored token intact on checkAuth network failure and tracks externally synced font_size in baseline', async () => {
     setStoredToken('stable-token');
     appStore.preferences = {
       ...DEFAULT_PREFERENCES,
       default_profile: 'agy',
       font_size: 14,
-      show_project_tags: true,
       notify_on_done: true,
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
@@ -578,11 +577,10 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     const savePrefsSpy = vi.spyOn(appStore, 'savePreferences').mockResolvedValue();
     mountComponent(SettingsModal);
 
-    // Externally update font_size and show_project_tags while modal is open
+    // Externally update font_size while modal is open
     appStore.preferences = {
       ...appStore.preferences,
       font_size: 18,
-      show_project_tags: false,
     };
     flushSync();
 
@@ -604,7 +602,7 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(savePrefsSpy).not.toHaveBeenCalled();
 
     // Revert token to original and save without changing any form field manually:
-    // externally synced font_size / show_project_tags must NOT cause a spurious diff patch!
+    // externally synced font_size must NOT cause a spurious diff patch!
     tokenInput.value = 'stable-token';
     tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
     flushSync();

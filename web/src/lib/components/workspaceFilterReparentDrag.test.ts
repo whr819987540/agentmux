@@ -213,6 +213,7 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     appStore.workspaces = [];
     appStore.activeWorkspaceId = '';
     appStore.typeFilterByScope = {};
+    appStore.hiddenProjectTagScopes = [];
     appStore.projectFilter = '';
     appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
     appStore.reparentTargetNode = null;
@@ -269,6 +270,50 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     appStore.selectWorkspace('ws-1');
     flushSync();
     expect(activeChip()).toBe('AGY');
+  });
+
+  it('TreeSidebar project tag toggle hides project names only in the active workspace', () => {
+    const members = [
+      { member_key: agyA.node_key, av_session_id: 'antigravity-cli:a' },
+      { member_key: claudeB.node_key, av_session_id: 'claude-code:b' },
+    ];
+    appStore.workspaces = [
+      makeWorkspace({ id: 'ws-1', name: 'Alpha', members }),
+      makeWorkspace({ id: 'ws-2', name: 'Beta', members }),
+    ];
+    appStore.tree = makeTree([agyA, claudeB, shellC]);
+    appStore.selectWorkspace('ws-1');
+
+    mountComponent(TreeSidebar, {
+      onToggleCollapse: () => {},
+      onResizeWidth: () => {},
+      onRequestKill: () => {},
+    });
+
+    const toggle = () => target.querySelector<HTMLButtonElement>('.project-tag-toggle')!;
+    const tagCount = () => target.querySelectorAll('.project-tag').length;
+
+    expect(tagCount()).toBe(2);
+    expect(toggle().getAttribute('aria-pressed')).toBe('true');
+    expect(toggle().title).toContain('Alpha');
+
+    toggle().click();
+    flushSync();
+    expect(tagCount()).toBe(0);
+    expect(toggle().getAttribute('aria-pressed')).toBe('false');
+
+    appStore.selectWorkspace('ws-2');
+    flushSync();
+    expect(tagCount()).toBe(2);
+    expect(toggle().getAttribute('aria-pressed')).toBe('true');
+
+    appStore.selectAllScope('');
+    flushSync();
+    expect(tagCount()).toBe(3);
+
+    appStore.selectWorkspace('ws-1');
+    flushSync();
+    expect(tagCount()).toBe(0);
   });
 
   it('ReparentModal filters by typed keywords and submits the highlighted match with Enter', async () => {

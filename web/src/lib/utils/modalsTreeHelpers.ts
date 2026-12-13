@@ -230,7 +230,6 @@ const SCALAR_PREFERENCE_KEYS: readonly ScalarPreferenceKey[] = [
   'theme',
   'terminal_theme',
   'font_size',
-  'show_project_tags',
   'notify_on_waiting',
   'notify_on_done',
   'detach_other_clients',

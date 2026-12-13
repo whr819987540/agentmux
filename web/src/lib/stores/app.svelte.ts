@@ -73,10 +73,19 @@ import {
   writeStoredTypeFilters,
   type TypeFilterMap,
 } from '../utils/typeFilterScope';
+import {
+  areProjectTagsShown,
+  hideProjectTagsIn,
+  pruneHiddenProjectTagScopes,
+  readLegacyProjectTagsHidden,
+  readStoredHiddenProjectTagScopes,
+  sameScopeList,
+  withScopedProjectTags,
+  writeStoredHiddenProjectTagScopes,
+} from '../utils/projectTagScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
-const SHOW_PROJECT_TAGS_STORAGE_KEY = 'agentmux_show_project_tags';
 
 export const WORKSPACE_COLORS = [
   '#6e8efb',
@@ -143,7 +152,6 @@ export const DEFAULT_PREFERENCES: Preferences = {
   theme: 'dark',
   terminal_theme: 'almond',
   font_size: DEFAULT_FONT_SIZE,
-  show_project_tags: true,
   notify_on_waiting: true,
   notify_on_done: true,
   detach_other_clients: false,
@@ -1031,29 +1039,6 @@ function writeStoredActiveWorkspace(id: string): void {
   }
 }
 
-function readStoredShowProjectTags(): boolean {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
-      const raw = localStorage.getItem(SHOW_PROJECT_TAGS_STORAGE_KEY);
-      if (raw === '0' || raw === 'false') return false;
-      if (raw === '1' || raw === 'true') return true;
-    }
-  } catch {
-    // ignore
-  }
-  return DEFAULT_PREFERENCES.show_project_tags;
-}
-
-function writeStoredShowProjectTags(show: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem(SHOW_PROJECT_TAGS_STORAGE_KEY, show ? '1' : '0');
-    }
-  } catch {
-    // ignore
-  }
-}
-
 export class AppStore {
   tree = $state<TreeResponse>({
     roots: [],
@@ -1062,10 +1047,7 @@ export class AppStore {
     projects: [],
     synced_at: '',
   });
-  preferences = $state<Preferences>({
-    ...DEFAULT_PREFERENCES,
-    show_project_tags: readStoredShowProjectTags(),
-  });
+  preferences = $state<Preferences>({ ...DEFAULT_PREFERENCES });
   profiles = $state<Profile[]>([...DEFAULT_PROFILES]);
   configuredProjects = $state<ProjectInfo[]>([]);
   agentsviewPublicUrl = $state<string>('https://av.whrpc');
@@ -1079,6 +1061,14 @@ export class AppStore {
 
   /** Agent type filter per sidebar scope (workspace id, or the "全部" scope). */
   typeFilterByScope = $state<TypeFilterMap>(readStoredTypeFilters());
+  /**
+   * Sidebar scopes (workspace id, or the "全部" scope) whose terminal rows hide the trailing
+   * project name. Until the first per-scope choice is stored, the former global switch decides.
+   */
+  hiddenProjectTagScopes = $state<string[]>(
+    readStoredHiddenProjectTagScopes() ??
+      (readLegacyProjectTagsHidden() ? hideProjectTagsIn([], [null]) : []),
+  );
   projectFilter = $state<string>('');
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
@@ -1146,6 +1136,9 @@ export class AppStore {
   private treeRefreshSeq = 0;
   private dropCheckCache = new Map<string, boolean>();
   private activeTreeRefreshes = 0;
+  /** The former global switch hid project names: hide them in every workspace once known. */
+  private legacyProjectTagsHidden =
+    readStoredHiddenProjectTagScopes() === null && readLegacyProjectTagsHidden();
 
   activeWorkspace = $derived.by(
     () => this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? null,
@@ -1178,6 +1171,34 @@ export class AppStore {
     if (sameTypeFilterMap(next, this.typeFilterByScope)) return;
     this.typeFilterByScope = next;
     writeStoredTypeFilters(next);
+  }
+
+  /** Whether terminal rows of the active scope end with their project name: each workspace remembers its own. */
+  get showProjectTags(): boolean {
+    return areProjectTagsShown(this.hiddenProjectTagScopes, this.activeWorkspace?.id);
+  }
+
+  setShowProjectTags(
+    show: boolean,
+    workspaceId: string | null = this.activeWorkspace?.id ?? null,
+  ): void {
+    const next = withScopedProjectTags(this.hiddenProjectTagScopes, workspaceId, show);
+    if (sameScopeList(next, this.hiddenProjectTagScopes)) return;
+    this.hiddenProjectTagScopes = next;
+    writeStoredHiddenProjectTagScopes(next);
+  }
+
+  private pruneProjectTagScopes(): void {
+    const ids = this.workspaces.map((w) => w.id);
+    let next = this.hiddenProjectTagScopes;
+    if (this.legacyProjectTagsHidden) {
+      this.legacyProjectTagsHidden = false;
+      next = hideProjectTagsIn(next, ids);
+    }
+    next = pruneHiddenProjectTagScopes(next, ids);
+    if (sameScopeList(next, this.hiddenProjectTagScopes)) return;
+    this.hiddenProjectTagScopes = next;
+    writeStoredHiddenProjectTagScopes(next);
   }
 
   get agyProfiles(): Profile[] {
@@ -1347,7 +1368,7 @@ export class AppStore {
         this.toggleSidebar();
         break;
       case 'toggle_project_tags':
-        void this.toggleProjectTags(true);
+        this.toggleProjectTags(true);
         break;
       case 'nav_back':
         void this.navigateBack();
@@ -1716,6 +1737,7 @@ export class AppStore {
         writeStoredActiveWorkspace('');
       }
       this.pruneTypeFilters();
+      this.pruneProjectTagScopes();
     } catch {
       // keep existing workspaces if endpoint transiently fails
     }
@@ -1777,6 +1799,7 @@ export class AppStore {
         this.selectAllScope('');
       }
       this.pruneTypeFilters();
+      this.pruneProjectTagScopes();
       this.closeWorkspaceModal();
       this.showToast(`已删除工作区${target ? `「${target.name}」` : ''}`);
       return true;
@@ -1823,17 +1846,11 @@ export class AppStore {
     try {
       const res = await fetchPreferences();
       if (res.preferences) {
-        const showProjectTags =
-          typeof res.preferences.show_project_tags === 'boolean'
-            ? res.preferences.show_project_tags
-            : this.preferences.show_project_tags;
         this.preferences = {
           ...DEFAULT_PREFERENCES,
           ...res.preferences,
-          show_project_tags: showProjectTags,
           shortcuts: mergeShortcuts(res.preferences.shortcuts),
         };
-        writeStoredShowProjectTags(showProjectTags);
       }
       if (res.profiles?.length) {
         this.profiles = res.profiles;
@@ -2841,34 +2858,27 @@ export class AppStore {
       this.fontSizeSaveTimer = null;
     }
     const updated = await updatePreferences(partial);
-    const showProjectTags =
-      typeof updated.show_project_tags === 'boolean'
-        ? updated.show_project_tags
-        : this.preferences.show_project_tags;
     this.preferences = {
       ...this.preferences,
       ...updated,
-      show_project_tags: showProjectTags,
       shortcuts: mergeShortcuts(updated.shortcuts ?? this.preferences.shortcuts),
     };
-    writeStoredShowProjectTags(showProjectTags);
     this.applyThemeToDocument();
   }
 
-  async toggleProjectTags(showFeedback = false): Promise<boolean> {
-    const next = !this.preferences.show_project_tags;
-    this.preferences = { ...this.preferences, show_project_tags: next };
-    writeStoredShowProjectTags(next);
+  /** Toggles the trailing project name for the active scope only (each workspace remembers its own). */
+  toggleProjectTags(showFeedback = false): boolean {
+    const next = !this.showProjectTags;
+    this.setShowProjectTags(next);
     if (showFeedback) {
+      const ws = this.activeWorkspace;
+      const scope = ws ? `工作区「${ws.name}」` : '「全部」视图';
       this.showToast(
-        next ? '已显示终端末尾项目名' : '已隐藏终端末尾项目名（扩大标题空间）',
+        next
+          ? `${scope}已显示终端末尾项目名`
+          : `${scope}已隐藏终端末尾项目名（扩大标题空间）`,
         1400,
       );
-    }
-    try {
-      await updatePreferences({ show_project_tags: next });
-    } catch {
-      // keep optimistic UI & localStorage preference
     }
     return next;
   }
