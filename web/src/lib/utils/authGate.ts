@@ -56,8 +56,14 @@ export function extractAuthUrlParams(href: string): ExtractedUrlParams {
     changed = true;
   }
 
-  if (!focusKey && url.hash) {
-    focusKey = parseFocusFromHash(url.hash);
+  // R2-L-23: a `#focus=` hash is consumed here, so strip it as well; otherwise every
+  // reload would jump back to that (possibly long gone) target.
+  if (isFocusHash(url.hash)) {
+    if (!focusKey) {
+      focusKey = parseFocusFromHash(url.hash);
+    }
+    url.hash = '';
+    changed = true;
   }
 
   return {
@@ -65,4 +71,46 @@ export function extractAuthUrlParams(href: string): ExtractedUrlParams {
     focusKey,
     sanitizedHref: changed ? url.toString() : null,
   };
+}
+
+function isFocusHash(rawHash: string): boolean {
+  return Boolean(rawHash) && rawHash.replace(/^#/, '').startsWith('focus=');
+}
+
+/**
+ * R2-L-23: Returns `href` without its `#focus=...` fragment, or null when the URL has
+ * no focus hash (nothing to clean up) or cannot be parsed.
+ */
+export function hrefWithoutFocusHash(href: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (!isFocusHash(url.hash)) return null;
+  url.hash = '';
+  return url.toString();
+}
+
+export interface StartupTokenCandidate {
+  source: 'url' | 'stored';
+  token: string;
+}
+
+/**
+ * R2-L-26: Tokens to verify at startup, in order: the `?token=` from the URL, then the
+ * locally stored one (skipped when identical). Callers persist a token only after it
+ * passed verification.
+ */
+export function resolveStartupTokenCandidates(
+  urlToken: string | null | undefined,
+  storedToken: string | null | undefined,
+): StartupTokenCandidate[] {
+  const out: StartupTokenCandidate[] = [];
+  const fromUrl = (urlToken ?? '').trim();
+  const stored = (storedToken ?? '').trim();
+  if (fromUrl) out.push({ source: 'url', token: fromUrl });
+  if (stored && stored !== fromUrl) out.push({ source: 'stored', token: stored });
+  return out;
 }

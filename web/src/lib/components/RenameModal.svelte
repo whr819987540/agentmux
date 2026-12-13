@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
+  import { isModalEscapeKey } from '../utils/modalKeys';
   import type { TreeNode } from '../types';
 
   let { node }: { node: TreeNode } = $props();
@@ -39,7 +40,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (appStore.authLocked) return;
-    if (e.key === 'Escape') appStore.renameTargetNode = null;
+    if (isModalEscapeKey(e)) appStore.renameTargetNode = null;
   }}
 />
 

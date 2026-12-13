@@ -8,7 +8,13 @@
     setUnauthorizedHandler,
   } from '../api';
   import { appStore } from '../stores/app.svelte';
-  import { extractAuthUrlParams, parseFocusFromHash } from '../utils/authGate';
+  import {
+    extractAuthUrlParams,
+    hrefWithoutFocusHash,
+    parseFocusFromHash,
+    resolveStartupTokenCandidates,
+    type StartupTokenCandidate,
+  } from '../utils/authGate';
 
   let { children }: { children: Snippet } = $props();
 
@@ -30,11 +36,21 @@
     return { urlToken, focusKey };
   }
 
+  // R2-L-23: drop a handled `#focus=` hash so a reload does not jump to the old target
+  // again. replaceState does not fire another hashchange.
+  function clearFocusHash(): void {
+    const next = hrefWithoutFocusHash(window.location.href);
+    if (next) {
+      window.history.replaceState(window.history.state, document.title, next);
+    }
+  }
+
   function handleHashChange(): void {
     const key = parseFocusFromHash(window.location.hash);
+    clearFocusHash();
     if (!key) return;
     if (!authenticated) {
-      appStore.pendingFocusTarget = key;
+      appStore.setPendingFocusTarget(key);
       return;
     }
     void appStore.focusNodeByKey(key);
@@ -45,7 +61,7 @@
     const key = typeof detail === 'string' ? detail : detail?.node_key;
     if (!key) return;
     if (!authenticated) {
-      appStore.pendingFocusTarget = key;
+      appStore.setPendingFocusTarget(key);
       return;
     }
     void appStore.focusNodeByKey(key);
@@ -56,10 +72,12 @@
     if (!trimmed) return false;
     const ok = await checkAuth(trimmed);
     if (ok) {
+      // Only a verified token is ever persisted.
       setStoredToken(trimmed);
       authenticated = true;
       hasMountedApp = true;
       errorText = '';
+      appStore.renewPendingFocusTarget();
       appStore.setAuthState({ authenticated: true, bumpGeneration: true });
       await appStore.bootstrap();
       return true;
@@ -122,7 +140,7 @@
     (window as unknown as Record<string, unknown>).__agentmuxFocusNode = (nodeKey: string) => {
       if (!nodeKey) return;
       if (!authenticated) {
-        appStore.pendingFocusTarget = nodeKey;
+        appStore.setPendingFocusTarget(nodeKey);
         return;
       }
       void appStore.focusNodeByKey(nodeKey);
@@ -161,7 +179,7 @@
           const key = typeof payload === 'string' ? payload : payload?.node_key;
           if (!key) return;
           if (!authenticated) {
-            appStore.pendingFocusTarget = key;
+            appStore.setPendingFocusTarget(key);
             return;
           }
           void appStore.focusNodeByKey(key);
@@ -180,23 +198,42 @@
     try {
       const { urlToken, focusKey } = extractUrlParams();
       if (focusKey) {
-        appStore.pendingFocusTarget = focusKey;
+        appStore.setPendingFocusTarget(focusKey);
       }
 
-      const trimmedUrlToken = urlToken.trim();
-      const candidate = trimmedUrlToken || getStoredToken().trim();
-
-      if (candidate) {
-        tokenInput = candidate;
+      // R2-L-26: an invalid / expired URL token (old bookmark or link) falls back to the
+      // locally stored token before showing the login screen.
+      const candidates = resolveStartupTokenCandidates(urlToken, getStoredToken());
+      const rejected: StartupTokenCandidate[] = [];
+      let unreachable: { candidate: StartupTokenCandidate; message: string } | null = null;
+      for (const candidate of candidates) {
         try {
-          const ok = await verifyToken(candidate);
-          if (!ok) {
-            errorText = trimmedUrlToken
-              ? 'URL 中的访问令牌无效，请核对后重新输入'
-              : '令牌验证失败，请核对后重新输入';
-          }
+          if (await verifyToken(candidate.token)) break;
+          rejected.push(candidate);
         } catch (err) {
-          errorText = err instanceof Error ? err.message : '无法连接到 AgentMux 服务';
+          // Server unreachable: the token was not proven wrong, and trying the next one
+          // against the same server would fail the same way.
+          unreachable = {
+            candidate,
+            message: err instanceof Error ? err.message : '无法连接到 AgentMux 服务',
+          };
+          break;
+        }
+      }
+      if (!authenticated) {
+        // Never pre-fill a token that the server just rejected.
+        tokenInput = unreachable?.candidate.token ?? '';
+        if (unreachable) {
+          errorText = unreachable.message;
+        } else if (rejected.length > 0) {
+          const urlRejected = rejected.some((c) => c.source === 'url');
+          const storedRejected = rejected.some((c) => c.source === 'stored');
+          errorText =
+            urlRejected && storedRejected
+              ? 'URL 中的访问令牌与本地保存的令牌均验证失败，请重新输入'
+              : urlRejected
+                ? 'URL 中的访问令牌无效，请核对后重新输入'
+                : '令牌验证失败，请核对后重新输入';
         }
       }
     } finally {

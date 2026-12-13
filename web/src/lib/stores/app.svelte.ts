@@ -84,6 +84,12 @@ import {
   writeStoredHiddenProjectTagScopes,
 } from '../utils/projectTagScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
+import {
+  createPendingFocusTarget,
+  findFocusTargetNode,
+  isPendingFocusTargetExpired,
+  type PendingFocusTarget,
+} from '../utils/focusTarget';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 
@@ -106,6 +112,12 @@ const RESTART_HEALTH_POLL_INTERVAL_MS = 1200;
 const RESTART_HEALTH_INITIAL_DELAY_MS = 800;
 const RESTART_HEALTH_FORCE_RELOAD_MS = 12_000;
 const RESTART_HEALTH_TIMEOUT_MS = 60_000;
+/**
+ * R2-L-21: consecutive failed update-status polls (1 s apart) before assuming the server
+ * went down to restart. A single blip during a download must not trigger restart-wait
+ * (which force-reloads the page once health answers).
+ */
+const UPDATE_POLL_FAILURES_BEFORE_RESTART_WAIT = 3;
 
 type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -1091,6 +1103,8 @@ export class AppStore {
   relationDrop = $state<{ source: TreeNode; target: TreeNode } | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
   reviveTargetNode = $state<TreeNode | null>(null);
+  /** R2-L-25: a ReviveModal submission is in flight; the modal must stay open. */
+  reviveSubmitting = $state<boolean>(false);
   killConfirmOpen = $state<boolean>(false);
   shortcutRecordingActive = $state<boolean>(false);
   creatingQuickTerminal = $state<boolean>(false);
@@ -1107,8 +1121,9 @@ export class AppStore {
   restartingAfterUpdate = $state<boolean>(false);
   updateActionError = $state<string>('');
 
-  // Pending focus target from URL (?focus= / #focus=) or Tauri notification click
-  pendingFocusTarget = $state<string>('');
+  // Pending focus target from URL (?focus= / #focus=) or Tauri notification click.
+  // R2-L-23: expires after PENDING_FOCUS_TTL_MS so a reused tmux `$N` cannot match later.
+  pendingFocusTarget = $state<PendingFocusTarget | null>(null);
 
   // AuthGate state synchronized into the store (M-10)
   authChecking = $state<boolean>(false);
@@ -1125,6 +1140,9 @@ export class AppStore {
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
   private restartFromVersion = '';
   private restartTargetVersion = '';
+  /** R2-L-21: restart-wait was entered because polls failed, not on a `restarting` status. */
+  private restartWaitInferred = false;
+  private updatePollFailures = 0;
   private fontSizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private windowFocusedOverride: boolean | null = null;
@@ -1586,6 +1604,7 @@ export class AppStore {
     this.restartingAfterUpdate = false;
     this.restartFromVersion = '';
     this.restartTargetVersion = '';
+    this.restartWaitInferred = false;
     this.stopRestartHealthPolling();
   }
 
@@ -1597,9 +1616,14 @@ export class AppStore {
     }
   }
 
-  private beginRestartWait(oldVersion: string, targetVersion: string): void {
+  private beginRestartWait(
+    oldVersion: string,
+    targetVersion: string,
+    options: { inferred?: boolean } = {},
+  ): void {
     this.applyingUpdate = true;
     this.restartingAfterUpdate = true;
+    this.restartWaitInferred = Boolean(options.inferred);
     this.restartFromVersion = oldVersion.trim();
     this.restartTargetVersion = targetVersion.trim();
     this.stopUpdateProgressPolling();
@@ -1608,7 +1632,22 @@ export class AppStore {
 
   handleUpdateStatusEvent(status: UpdateStatus): void {
     const prevLatest = this.updateStatus?.latest_version;
+    const prevCur = (this.updateStatus?.current_version || '').trim();
     const normalizedCur = (status.current_version || '').trim();
+    if (
+      this.applyingUpdate &&
+      !this.restartingAfterUpdate &&
+      Boolean(prevCur) &&
+      Boolean(normalizedCur) &&
+      normalizedCur !== prevCur
+    ) {
+      // R2-L-21: the server came back on the new binary between two progress polls
+      // (faster than restart-wait detection): reload exactly as restart-wait would.
+      this.updateStatus = status;
+      this.stopUpdateProgressPolling();
+      this.reloadWindowAfterUpdate();
+      return;
+    }
     const versionUpdatedSinceRestart =
       this.restartingAfterUpdate &&
       Boolean(normalizedCur) &&
@@ -1620,7 +1659,13 @@ export class AppStore {
       !versionUpdatedSinceRestart &&
       (status.state === 'downloading' || status.state === 'installing')
     ) {
-      return;
+      if (!this.restartWaitInferred) {
+        // Stale in-flight progress from before the server announced `restarting`.
+        return;
+      }
+      // R2-L-21: restart-wait was only a guess from failed polls, and the server is
+      // evidently still working on the update: go back to progress polling.
+      this.clearRestartWaitState();
     }
 
     this.updateStatus = status;
@@ -1658,15 +1703,26 @@ export class AppStore {
 
   private startUpdateProgressPolling(): void {
     if (this.updatePollTimer || typeof setInterval === 'undefined') return;
+    this.updatePollFailures = 0;
     this.updatePollTimer = setInterval(() => {
       void fetchUpdateStatus()
-        .then((st) => this.handleUpdateStatusEvent(st))
+        .then((st) => {
+          this.updatePollFailures = 0;
+          this.handleUpdateStatusEvent(st);
+        })
         .catch(() => {
-          // If server already closed to restart, transition to health polling
-          if (this.applyingUpdate && !this.restartingAfterUpdate) {
+          // R2-L-21: only several consecutive failures mean the server closed to restart;
+          // then transition to health polling.
+          this.updatePollFailures += 1;
+          if (
+            this.updatePollFailures >= UPDATE_POLL_FAILURES_BEFORE_RESTART_WAIT &&
+            this.applyingUpdate &&
+            !this.restartingAfterUpdate
+          ) {
             this.beginRestartWait(
               this.updateStatus?.current_version || '',
               this.updateStatus?.latest_version || '',
+              { inferred: true },
             );
           }
         });
@@ -1678,6 +1734,7 @@ export class AppStore {
       clearInterval(this.updatePollTimer);
       this.updatePollTimer = null;
     }
+    this.updatePollFailures = 0;
   }
 
   private startRestartHealthPolling(oldVersion: string, targetVersion: string): void {
@@ -1697,18 +1754,32 @@ export class AppStore {
       if (inFlight) return;
       inFlight = true;
       void fetchHealth()
-        .then((res) => {
+        .then(async (res) => {
           if (!this.restartingAfterUpdate) return;
           if (res?.status !== 'ok') return;
           const versionUpdated =
             Boolean(res.version) &&
             ((Boolean(targetVersion) && res.version === targetVersion) ||
               (Boolean(oldVersion) && res.version !== oldVersion));
-          if (
-            versionUpdated ||
-            sawOffline ||
-            Date.now() - startedAt > RESTART_HEALTH_FORCE_RELOAD_MS
-          ) {
+          if (versionUpdated) {
+            this.reloadWindowAfterUpdate();
+            return;
+          }
+          if (this.restartWaitInferred) {
+            // R2-L-21: restart-wait was only inferred from failed polls and the server
+            // still reports the old version, so the failures may have been a network blip.
+            // Ask what it is doing instead of reloading: `downloading` / `installing`
+            // resumes progress polling, `restarting` turns this into a confirmed wait, and
+            // a terminal state ends the wait (reloading only if the version changed).
+            try {
+              const st = await fetchUpdateStatus();
+              if (this.restartingAfterUpdate) this.handleUpdateStatusEvent(st);
+            } catch {
+              // status still unreachable: keep waiting for the restart
+            }
+            return;
+          }
+          if (sawOffline || Date.now() - startedAt > RESTART_HEALTH_FORCE_RELOAD_MS) {
             this.reloadWindowAfterUpdate();
           }
         })
@@ -1901,15 +1972,16 @@ export class AppStore {
 
     if (this.pendingFocusTarget) {
       const target = this.pendingFocusTarget;
-      const found = findNodeInTree(
-        nextTree.roots,
-        (n) => n.node_key === target || n.tmux_session_id === target || n.av_session_id === target,
-      );
-      if (found) {
-        this.pendingFocusTarget = '';
-        this.ensureNodeVisibleInCurrentScope(found);
-        void this.selectNode(found);
-        return;
+      if (isPendingFocusTargetExpired(target)) {
+        this.pendingFocusTarget = null;
+      } else {
+        const found = findFocusTargetNode(nextTree.roots, target.nodeKey, target.tmuxSessionId);
+        if (found) {
+          this.pendingFocusTarget = null;
+          this.ensureNodeVisibleInCurrentScope(found);
+          void this.selectNode(found);
+          return;
+        }
       }
     }
 
@@ -2173,25 +2245,35 @@ export class AppStore {
     }
   }
 
+  /** Parks a focus request until the next tree snapshot contains it (or it expires). */
+  setPendingFocusTarget(nodeKey: string, fallbackTmuxSessionId = ''): void {
+    this.pendingFocusTarget = createPendingFocusTarget(nodeKey, fallbackTmuxSessionId);
+  }
+
+  clearPendingFocusTarget(): void {
+    this.pendingFocusTarget = null;
+  }
+
+  /**
+   * Restarts the TTL of a parked focus request, e.g. once the user finished logging in:
+   * the time spent on the login screen must not expire a `#focus=` deep link.
+   */
+  renewPendingFocusTarget(): void {
+    const target = this.pendingFocusTarget;
+    if (!target) return;
+    this.pendingFocusTarget = createPendingFocusTarget(target.nodeKey, target.tmuxSessionId);
+  }
+
   async focusNodeByKey(targetKey: string, fallbackTmuxSessionId = ''): Promise<void> {
     if (!targetKey && !fallbackTmuxSessionId) return;
-    const found = findNodeInTree(
-      this.tree.roots,
-      (n) =>
-        (Boolean(targetKey) &&
-          (n.node_key === targetKey ||
-            n.tmux_session_id === targetKey ||
-            n.av_session_id === targetKey)) ||
-        (Boolean(fallbackTmuxSessionId) &&
-          n.kind === 'live' &&
-          n.tmux_session_id === fallbackTmuxSessionId),
-    );
+    const found = findFocusTargetNode(this.tree.roots, targetKey, fallbackTmuxSessionId);
     if (found) {
+      this.pendingFocusTarget = null;
       this.ensureNodeVisibleInCurrentScope(found);
       await this.selectNode(found);
       return;
     }
-    this.pendingFocusTarget = fallbackTmuxSessionId || targetKey;
+    this.setPendingFocusTarget(targetKey, fallbackTmuxSessionId);
     await this.refreshTree(true);
   }
 
@@ -2435,7 +2517,7 @@ export class AppStore {
     });
     notification.onclick = () => {
       window.focus();
-      void this.focusNodeByKey(evt.node_key || evt.tmux_session_id || '');
+      void this.focusNodeByKey(evt.node_key || '', evt.tmux_session_id || '');
       notification.close();
     };
   }
@@ -2550,6 +2632,9 @@ export class AppStore {
   }
 
   closeReviveModal(): void {
+    // R2-L-25: closing mid-request would hide the outcome (errors only render inside the
+    // modal), so the modal stays until the request settles (same as RelationDropModal).
+    if (this.reviveSubmitting) return;
     this.reviveTargetNode = null;
   }
 
@@ -2593,7 +2678,19 @@ export class AppStore {
       throw new Error('缺少会话 CID，无法复活');
     }
     const payload = buildRevivePayload(values);
-    return this.executeRevive(values.node, payload);
+    this.reviveSubmitting = true;
+    try {
+      return await this.executeRevive(values.node, payload);
+    } catch (err) {
+      // The modal renders the error itself; if it is no longer showing this node
+      // (closed by another path), surface the failure globally instead of dropping it.
+      if (this.reviveTargetNode?.node_key !== values.node.node_key) {
+        this.reportActionError('复活终端失败', err);
+      }
+      throw err;
+    } finally {
+      this.reviveSubmitting = false;
+    }
   }
 
   async reviveGhostNode(node: TreeNode): Promise<ReviveResponse | null> {

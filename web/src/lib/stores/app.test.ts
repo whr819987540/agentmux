@@ -2983,3 +2983,298 @@ describe('markUnreadNode, markUnreadOnNodeInTree, and jump-to-unread workflow', 
     ]);
   });
 });
+
+describe('Round 2 Batch 4: R2-L-21 update polling and R2-L-23 focus targets', () => {
+  const DOWNLOADING: UpdateStatus = {
+    current_version: 'v0.2.6',
+    latest_version: 'v0.2.7',
+    update_available: true,
+    state: 'downloading',
+    can_self_update: true,
+  };
+
+  function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status });
+  }
+
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function stubReload(): ReturnType<typeof vi.fn> {
+    const reloadMock = vi.fn();
+    vi.stubGlobal('window', { location: { href: 'https://av.whrpc/term/', reload: reloadMock } });
+    return reloadMock;
+  }
+
+  it('R2-L-21: a single failed status poll during download neither enters restart-wait nor reloads', async () => {
+    vi.useFakeTimers();
+    const reloadMock = stubReload();
+    let statusCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes('/api/update/status')) {
+          statusCalls += 1;
+          if (statusCalls === 1) throw new Error('network blip');
+          return json(DOWNLOADING);
+        }
+        if (url.includes('/api/health')) return json({ status: 'ok', version: 'v0.2.6' });
+        return json({});
+      }),
+    );
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent(DOWNLOADING);
+    expect(store.applyingUpdate).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(statusCalls).toBe(1);
+    expect(store.restartingAfterUpdate).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(true);
+    expect(reloadMock).not.toHaveBeenCalled();
+    store.disconnectSSE();
+  });
+
+  it('R2-L-21: consecutive failures infer a restart, but a still-downloading server resumes progress polling instead of a forced reload', async () => {
+    vi.useFakeTimers();
+    const reloadMock = stubReload();
+    let statusCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes('/api/update/status')) {
+          statusCalls += 1;
+          if (statusCalls <= 3) throw new Error('blip');
+          return json(DOWNLOADING);
+        }
+        if (url.includes('/api/health')) return json({ status: 'ok', version: 'v0.2.6' });
+        return json({});
+      }),
+    );
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent(DOWNLOADING);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(store.restartingAfterUpdate).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(statusCalls).toBe(3);
+    expect(store.restartingAfterUpdate).toBe(true);
+
+    // First health poll: old version, never offline -> asks for status -> downloading
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(true);
+
+    // Well past the 12 s force-reload window: still no reload, progress polling continues
+    const callsBefore = statusCalls;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(statusCalls).toBeGreaterThan(callsBefore);
+    expect(reloadMock).not.toHaveBeenCalled();
+    store.disconnectSSE();
+  });
+
+  it('R2-L-21: a downloading status arriving during an inferred restart-wait falls back to progress polling', async () => {
+    vi.useFakeTimers();
+    const reloadMock = stubReload();
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent(DOWNLOADING);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(store.restartingAfterUpdate).toBe(true);
+
+    // e.g. delivered via a reconnected SSE stream
+    store.handleUpdateStatusEvent({ ...DOWNLOADING });
+    expect(store.restartingAfterUpdate).toBe(false);
+    expect(store.applyingUpdate).toBe(true);
+    expect(store.updateStatus?.state).toBe('downloading');
+    expect(reloadMock).not.toHaveBeenCalled();
+    store.disconnectSSE();
+  });
+
+  it('R2-L-21: reloads once the server is back on the new version, after an inferred restart or between two polls', async () => {
+    vi.useFakeTimers();
+    const reloadMock = stubReload();
+    let healthCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        if (url.includes('/api/health')) {
+          healthCalls += 1;
+          if (healthCalls === 1) throw new Error('ECONNREFUSED');
+          return json({ status: 'ok', version: 'v0.2.7' });
+        }
+        throw new Error('ECONNREFUSED');
+      }),
+    );
+
+    const store = new AppStore();
+    store.handleUpdateStatusEvent(DOWNLOADING);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(store.restartingAfterUpdate).toBe(true);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    store.disconnectSSE();
+
+    // Fast restart: the next successful poll already reports the new binary
+    const reload2 = stubReload();
+    let statusCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (String(input).includes('/api/update/status')) {
+          statusCalls += 1;
+          if (statusCalls === 1) throw new Error('ECONNREFUSED');
+          return json({
+            current_version: 'v0.2.7',
+            latest_version: 'v0.2.7',
+            update_available: false,
+            state: 'idle',
+            can_self_update: true,
+          });
+        }
+        return json({});
+      }),
+    );
+    const store2 = new AppStore();
+    store2.handleUpdateStatusEvent(DOWNLOADING);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(store2.restartingAfterUpdate).toBe(false);
+    expect(reload2).toHaveBeenCalledTimes(1);
+    store2.disconnectSSE();
+  });
+
+  function tree(roots: TreeNode[]): TreeResponse {
+    return { roots, collapsed: [], unread_count: 0, projects: [], synced_at: '' };
+  }
+
+  it('R2-L-23: focusNodeByKey finds a node whose tmux node_key was upgraded to av:, using the tmux fallback', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({})));
+    const store = new AppStore();
+    const upgraded = makeNode({
+      node_key: 'av:antigravity-cli:c42',
+      av_session_id: 'antigravity-cli:c42',
+      tmux_session_id: '$42',
+      tmux_created_at: 4200,
+    });
+    store.tree = tree([upgraded]);
+
+    await store.focusNodeByKey('tmux:$42:4200');
+    expect(store.selectedNodeKey).toBe('av:antigravity-cli:c42');
+
+    store.selectedNodeKey = '';
+    store.selectedTmuxSessionID = '';
+    await store.focusNodeByKey('av:antigravity-cli:stale', '$42');
+    expect(store.selectedTmuxSessionID).toBe('$42');
+    expect(store.pendingFocusTarget).toBeNull();
+  });
+
+  it('R2-L-23: a pending focus target expires, so a later session reusing the tmux id is not auto-selected', async () => {
+    vi.useFakeTimers();
+    const other = makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1', tmux_created_at: 1 });
+    const reused = makeNode({ node_key: 'tmux:$5:999', tmux_session_id: '$5', tmux_created_at: 999 });
+    let nextTree = tree([other]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => (String(input).includes('/api/tree') ? json(nextTree) : json({}))),
+    );
+    const store = new AppStore();
+    store.tree = tree([other]);
+    store.selectedNodeKey = other.node_key;
+    store.selectedTmuxSessionID = '$1';
+
+    // Target not in the tree: parked as pending with a TTL
+    await store.focusNodeByKey('av:antigravity-cli:gone', '$5');
+    expect(store.pendingFocusTarget?.tmuxSessionId).toBe('$5');
+    expect(store.selectedTmuxSessionID).toBe('$1');
+
+    // Long after the TTL a new session reuses $5: it must not steal the selection
+    await vi.advanceTimersByTimeAsync(60_000);
+    nextTree = tree([other, reused]);
+    await store.refreshTree();
+    expect(store.pendingFocusTarget).toBeNull();
+    expect(store.selectedTmuxSessionID).toBe('$1');
+
+    // Within the TTL the pending target is still honoured
+    nextTree = tree([other]);
+    await store.focusNodeByKey('tmux:$7:700');
+    expect(store.pendingFocusTarget?.nodeKey).toBe('tmux:$7:700');
+    nextTree = tree([other, makeNode({ node_key: 'av:antigravity-cli:c7', tmux_session_id: '$7', tmux_created_at: 700 })]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await store.refreshTree();
+    expect(store.pendingFocusTarget).toBeNull();
+    expect(store.selectedTmuxSessionID).toBe('$7');
+    store.disconnectSSE();
+  });
+
+  it('R2-L-23: clicking a web notification passes the tmux session as fallback', async () => {
+    const created: Array<{ onclick: (() => void) | null }> = [];
+    class FakeNotification {
+      static permission = 'granted';
+      onclick: (() => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+      close(): void {}
+    }
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+      constructor(public url: string) {
+        FakeEventSource.instances.push(this);
+      }
+      addEventListener(type: string, cb: (ev: MessageEvent) => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), cb]);
+      }
+      emit(type: string, data: unknown): void {
+        for (const cb of this.listeners.get(type) ?? []) cb({ data: JSON.stringify(data) } as MessageEvent);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('Notification', FakeNotification);
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:22180/' }, focus: vi.fn() });
+    vi.stubGlobal('document', { hidden: false });
+    vi.stubGlobal('fetch', vi.fn(async () => json({})));
+
+    const store = new AppStore();
+    const focusSpy = vi.spyOn(store, 'focusNodeByKey');
+    store.tree = tree([
+      makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1' }),
+      makeNode({ node_key: 'av:antigravity-cli:c2', tmux_session_id: '$2', tmux_created_at: 200 }),
+    ]);
+    store.connectSSE();
+    FakeEventSource.instances[0].emit('state_changed', {
+      node_key: 'tmux:$2:200',
+      tmux_session_id: '$2',
+      title: 'bg',
+      state: 'waiting_input',
+      should_notify: true,
+      unread_done: false,
+      unread_count: 1,
+      timestamp: '2026-12-13T00:00:00Z',
+    });
+    expect(created).toHaveLength(1);
+    created[0].onclick?.();
+    expect(focusSpy).toHaveBeenCalledWith('tmux:$2:200', '$2');
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('$2');
+    store.disconnectSSE();
+  });
+});

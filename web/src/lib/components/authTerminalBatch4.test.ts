@@ -18,6 +18,7 @@ interface FakeTerminalRecord {
   cols: number;
   rows: number;
   disposed: boolean;
+  focusCalls: number;
 }
 
 const terminalRecords: FakeTerminalRecord[] = [];
@@ -40,13 +41,16 @@ vi.mock('@xterm/xterm', () => {
         cols: this.cols,
         rows: this.rows,
         disposed: false,
+        focusCalls: 0,
       };
       terminalRecords.push(this.record);
     }
 
     loadAddon(): void {}
     open(): void {}
-    focus(): void {}
+    focus(): void {
+      this.record.focusCalls += 1;
+    }
     paste(text: string): void {
       this.record.onDataCb?.(text);
     }
@@ -202,7 +206,7 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     appStore.disconnectSSE();
     appStore.setAuthState({ checking: false, authenticated: true });
     appStore.sidebarCollapsed = false;
-    appStore.pendingFocusTarget = '';
+    appStore.clearPendingFocusTarget();
   });
 
   afterEach(() => {
@@ -241,19 +245,78 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     expect(() => window.dispatchEvent(new HashChangeEvent('hashchange'))).not.toThrow();
   });
 
-  it('verifies URL ?token= BEFORE calling setStoredToken and preserves existing stored token when URL token is invalid', async () => {
+  function bootstrapResponse(url: string): Response | null {
+    if (url.includes('/api/tree')) {
+      return new Response(
+        JSON.stringify({ roots: [], collapsed: [], unread_count: 0, projects: [], synced_at: '' }),
+        { status: 200 },
+      );
+    }
+    if (url.includes('/api/workspaces')) {
+      return new Response(JSON.stringify({ workspaces: [] }), { status: 200 });
+    }
+    if (url.includes('/api/preferences')) {
+      return new Response(JSON.stringify({ preferences: {}, profiles: [], projects: [] }), {
+        status: 200,
+      });
+    }
+    if (url.includes('/api/update/status')) {
+      return new Response(
+        JSON.stringify({ current_version: 'v0.2.8', update_available: false, state: 'up_to_date', can_self_update: false }),
+        { status: 200 },
+      );
+    }
+    return null;
+  }
+
+  it('R2-L-26: verifies URL ?token= BEFORE touching storage and falls back to the valid stored token when it is invalid', async () => {
     setStoredToken('existing-good-token');
     window.history.replaceState({}, '', 'http://localhost:3000/?token=bad-url-token');
 
     const observedStoredDuringCheck: string[] = [];
+    const checkedTokens: string[] = [];
     const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
-      if (String(input).includes('/api/auth/check')) {
+      const url = String(input);
+      if (url.includes('/api/auth/check')) {
         observedStoredDuringCheck.push(getStoredToken());
-        const auth = (init?.headers as Headers | undefined)?.get('Authorization');
+        const auth = (init?.headers as Headers | undefined)?.get('Authorization') ?? '';
+        checkedTokens.push(auth);
         if (auth === 'Bearer bad-url-token') {
           return new Response('unauthorized', { status: 401 });
         }
         return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+      }
+      return bootstrapResponse(url) ?? new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const comp = mount(AuthGate, {
+      target: host,
+      props: { children: makeChildrenSnippet() },
+    });
+    mounted.push(comp);
+    await flushAsync(10);
+
+    // URL token checked first, then the stored token; storage never held the bad token
+    expect(checkedTokens).toEqual(['Bearer bad-url-token', 'Bearer existing-good-token']);
+    expect(observedStoredDuringCheck).toEqual(['existing-good-token', 'existing-good-token']);
+    expect(getStoredToken()).toBe('existing-good-token');
+    // Logged in with the stored token instead of stopping at the login screen
+    expect(appStore.authAuthenticated).toBe(true);
+    expect(appStore.hasBlockingModalOpen).toBe(false);
+    expect(host.querySelector('[data-testid="protected-child"]')).not.toBeNull();
+    expect(host.querySelector('#agentmux-token-input')).toBeNull();
+    // The token was stripped from the address bar
+    expect(window.location.search).toBe('');
+  });
+
+  it('R2-L-26: shows the login screen without pre-filling a rejected URL token when both tokens are invalid', async () => {
+    setStoredToken('stale-stored-token');
+    window.history.replaceState({}, '', 'http://localhost:3000/?token=bad-url-token');
+
+    const fetchMock = vi.fn().mockImplementation(async (input: string) => {
+      if (String(input).includes('/api/auth/check')) {
+        return new Response('unauthorized', { status: 401 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     });
@@ -264,15 +327,41 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
       props: { children: makeChildrenSnippet() },
     });
     mounted.push(comp);
-    await flushAsync();
+    await flushAsync(10);
 
-    // Existing good token must NOT have been overwritten before or after failed verification
-    expect(observedStoredDuringCheck).toEqual(['existing-good-token']);
-    expect(getStoredToken()).toBe('existing-good-token');
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/auth/check'))).toHaveLength(2);
+    // Nothing unverified is persisted; the stale stored token is left as it was
+    expect(getStoredToken()).toBe('stale-stored-token');
     expect(appStore.authAuthenticated).toBe(false);
     expect(appStore.hasBlockingModalOpen).toBe(true);
-    expect(host.querySelector('.auth-error')?.textContent).toContain('令牌');
+    const input = host.querySelector('#agentmux-token-input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe('');
+    expect(host.querySelector('.auth-error')?.textContent).toContain('均验证失败');
     expect(host.querySelector('[data-testid="protected-child"]')).toBeNull();
+  });
+
+  it('R2-L-23: strips a consumed #focus= hash on startup and on hashchange, and parks it with a TTL while locked', async () => {
+    window.history.replaceState({}, '', 'http://localhost:3000/?keep=1#focus=tmux%3A%245%3A100');
+    vi.stubGlobal('fetch', vi.fn());
+
+    const comp = mount(AuthGate, {
+      target: host,
+      props: { children: makeChildrenSnippet() },
+    });
+    mounted.push(comp);
+    await flushAsync();
+
+    expect(window.location.hash).toBe('');
+    expect(window.location.search).toBe('?keep=1');
+    expect(appStore.pendingFocusTarget?.nodeKey).toBe('tmux:$5:100');
+    expect(appStore.pendingFocusTarget?.expiresAt).toBeGreaterThan(Date.now());
+
+    window.history.replaceState({}, '', 'http://localhost:3000/#focus=av%3Aantigravity-cli%3Ac9');
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    flushSync();
+    expect(window.location.hash).toBe('');
+    expect(appStore.pendingFocusTarget?.nodeKey).toBe('av:antigravity-cli:c9');
   });
 
   it('persists URL ?token= only AFTER verifyToken succeeds, then locks on 401 and unlocks on re-login', async () => {
@@ -683,5 +772,161 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
       rebuilt += decoder.decode(bytes);
     }
     expect(rebuilt).toBe(largePayload);
+  });
+
+  function makeLiveNode(): Parameters<typeof appStore.openReviveModal>[0] {
+    return {
+      node_key: 'tmux:$9:900',
+      kind: 'live',
+      agent_type: 'shell',
+      profile_id: '',
+      profile_color: '',
+      title: 'other',
+      project: '',
+      project_color: '',
+      cwd: '/tmp',
+      tmux_session_id: '$9',
+      state: 'idle',
+      unread_done: false,
+      children: [],
+    };
+  }
+
+  it('R2-M-10: focuses on the first connection after selecting the node, never on background reconnects behind a modal or away from an outside input', async () => {
+    vi.useFakeTimers();
+    // The tree row the user just clicked holds focus
+    const row = document.createElement('div');
+    row.tabIndex = 0;
+    document.body.appendChild(row);
+    const outsideInput = document.createElement('input');
+    document.body.appendChild(outsideInput);
+    row.focus();
+
+    try {
+      const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+      mounted.push(pane);
+      flushSync();
+      const rec = terminalRecords[0];
+
+      FakeWebSocket.instances[0].emitOpen();
+      expect(rec.focusCalls).toBe(1);
+
+      // Reconnect while a modal is open: no focus steal
+      appStore.renameTargetNode = makeLiveNode();
+      flushSync();
+      FakeWebSocket.instances[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      FakeWebSocket.instances[1].emitOpen();
+      expect(rec.focusCalls).toBe(1);
+      appStore.renameTargetNode = null;
+      flushSync();
+
+      // Reconnect while the user types in an input outside the terminal: no focus steal
+      outsideInput.focus();
+      FakeWebSocket.instances[1].emitClose();
+      await vi.advanceTimersByTimeAsync(1000);
+      FakeWebSocket.instances[2].emitOpen();
+      expect(rec.focusCalls).toBe(1);
+
+      // Reconnect while focus sits on a non-editable control outside: still no steal
+      row.focus();
+      FakeWebSocket.instances[2].emitClose();
+      await vi.advanceTimersByTimeAsync(1000);
+      FakeWebSocket.instances[3].emitOpen();
+      expect(rec.focusCalls).toBe(1);
+
+      // Nothing focused (e.g. after a modal closed): reconnect restores terminal focus
+      row.blur();
+      FakeWebSocket.instances[3].emitClose();
+      await vi.advanceTimersByTimeAsync(1000);
+      FakeWebSocket.instances[4].emitOpen();
+      expect(rec.focusCalls).toBe(2);
+    } finally {
+      row.remove();
+      outsideInput.remove();
+    }
+  });
+
+  it('R2-M-10: first connection does not steal focus from an outside input or from behind a blocking modal', () => {
+    const outsideInput = document.createElement('input');
+    document.body.appendChild(outsideInput);
+    outsideInput.focus();
+    try {
+      const pane1 = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+      flushSync();
+      FakeWebSocket.instances[0].emitOpen();
+      expect(terminalRecords[0].focusCalls).toBe(0);
+      unmount(pane1);
+
+      outsideInput.blur();
+      appStore.reviveTargetNode = makeLiveNode();
+      flushSync();
+      const pane2 = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+      mounted.push(pane2);
+      flushSync();
+      FakeWebSocket.instances[1].emitOpen();
+      expect(terminalRecords[1].focusCalls).toBe(0);
+    } finally {
+      appStore.reviveTargetNode = null;
+      outsideInput.remove();
+    }
+  });
+
+  function pasteEvent(data: {
+    text?: string;
+    image?: File;
+  }): Event {
+    const ev = new Event('paste', { bubbles: true, cancelable: true });
+    const items = [
+      ...(data.text ? [{ type: 'text/plain', getAsFile: () => null }] : []),
+      ...(data.image ? [{ type: data.image.type, getAsFile: () => data.image ?? null }] : []),
+    ];
+    Object.defineProperty(ev, 'clipboardData', {
+      value: {
+        items,
+        files: data.image ? [data.image] : [],
+        getData: (fmt: string) => (fmt === 'text/plain' ? (data.text ?? '') : ''),
+      },
+    });
+    return ev;
+  }
+
+  it('R2-L-20 + R2-M-10: pastes text instead of uploading the bitmap, and image upload completion does not steal focus behind a modal', async () => {
+    const uploads: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        uploads.push(String(input));
+        return new Response(JSON.stringify({ path: '/tmp/up/clip.png' }), { status: 200 });
+      }),
+    );
+    const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+    mounted.push(pane);
+    flushSync();
+    const ws1 = FakeWebSocket.instances[0];
+    ws1.emitOpen();
+    const rec = terminalRecords[0];
+    const pasted: string[] = [];
+    rec.onDataCb = (d) => pasted.push(d);
+    const container = host.querySelector('.terminal-container') as HTMLElement;
+    const bitmap = new File(['png'], 'image.png', { type: 'image/png' });
+
+    container.dispatchEvent(pasteEvent({ text: 'cell A1', image: bitmap }));
+    await flushAsync();
+    expect(pasted).toEqual(['cell A1']);
+    expect(uploads).toHaveLength(0);
+
+    const focusBefore = rec.focusCalls;
+    appStore.renameTargetNode = makeLiveNode();
+    flushSync();
+    try {
+      container.dispatchEvent(pasteEvent({ image: bitmap }));
+      await flushAsync(5);
+      expect(uploads.some((u) => u.includes('/api/uploads/image'))).toBe(true);
+      expect(rec.focusCalls).toBe(focusBefore);
+    } finally {
+      appStore.renameTargetNode = null;
+    }
   });
 });

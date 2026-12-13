@@ -339,6 +339,84 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     }
   });
 
+  it('R2-L-19: Enter/Space on inline row buttons and menu items keep their native activation instead of selecting the row', () => {
+    const node = makeNode({ node_key: 'tmux:$1:100', tmux_session_id: '$1', title: 'row-node' });
+    const selectSpy = vi.spyOn(appStore, 'selectNode').mockResolvedValue();
+    mountComponent(TreeNodeItem, {
+      node,
+      depth: 0,
+      openMenuKey: node.node_key,
+      onToggleMenu: () => {},
+      onRequestKill: () => {},
+    });
+
+    const keydown = (el: Element, key: string) => {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    const quickBtn = target.querySelector('.mark-unread-quick')!;
+    const menuItem = target.querySelector('.node-menu .menu-item')!;
+    for (const el of [quickBtn, menuItem]) {
+      for (const key of ['Enter', ' ']) {
+        const ev = keydown(el, key);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+    }
+    expect(selectSpy).not.toHaveBeenCalled();
+
+    const row = target.querySelector('.tree-row')!;
+    const onRow = keydown(row, 'Enter');
+    expect(onRow.defaultPrevented).toBe(true);
+    expect(selectSpy).toHaveBeenCalledTimes(1);
+    keydown(row, ' ');
+    expect(selectSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('R2-L-22: Rename, Workspace and Settings modals ignore the Escape that cancels an IME composition', () => {
+    const imeEscapes = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229 }));
+      flushSync();
+    };
+    const escape = () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      flushSync();
+    };
+
+    const node = makeNode({ tmux_session_id: '$1', tmux_session_name: 'proj-1' });
+    appStore.renameTargetNode = node;
+    const rename = mountComponent(RenameModal, { node });
+    imeEscapes();
+    expect(appStore.renameTargetNode).not.toBeNull();
+    escape();
+    expect(appStore.renameTargetNode).toBeNull();
+    unmount(rename);
+    mountedComponents.pop();
+
+    appStore.workspaceModalOpen = true;
+    const ws = mountComponent(WorkspaceModal);
+    imeEscapes();
+    expect(appStore.workspaceModalOpen).toBe(true);
+    escape();
+    expect(appStore.workspaceModalOpen).toBe(false);
+    unmount(ws);
+    mountedComponents.pop();
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({}), { status: 200 })));
+    try {
+      appStore.settingsModalOpen = true;
+      mountComponent(SettingsModal);
+      imeEscapes();
+      expect(appStore.settingsModalOpen).toBe(true);
+      escape();
+      expect(appStore.settingsModalOpen).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('M-14: DeriveModal lists only AGY profiles as (AGY), no duplicate claude (AGY), and submits consistent agentType/profileId', async () => {
     const submitSpy = vi.spyOn(appStore, 'submitDerive').mockResolvedValue({
       node_key: 'tmux:$99:1000',

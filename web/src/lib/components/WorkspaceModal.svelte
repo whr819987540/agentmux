@@ -11,6 +11,7 @@
     treeContainsMember,
   } from '../stores/app.svelte';
   import type { TreeNode, WorkspaceMember } from '../types';
+  import { isModalEscapeKey } from '../utils/modalKeys';
 
   const editingWorkspace = $derived(
     appStore.editingWorkspaceId
@@ -205,7 +206,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (appStore.authLocked) return;
-    if (e.key === 'Escape') appStore.closeWorkspaceModal();
+    if (isModalEscapeKey(e)) appStore.closeWorkspaceModal();
   }}
 />
 
