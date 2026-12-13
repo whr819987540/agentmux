@@ -128,7 +128,7 @@
 - **触发与影响**：用户正盯着终端时，Stop 之后已是 idle，约 60s 后被翻成 `waiting_input` 并弹通知（复现测试 `ShouldNotify=true`）。未聚焦时，则在 done 通知之后再弹第二次。
 - **修复方向**：忽略 `idle_prompt`；类型为空的 Notification 仅在消息内容明确属于权限请求时才视为待输入。
 
-### - [ ] `R2-M-07` [Batch 2] [Go] PTY 桥把 tmux 客户端的重绘字节当成 Agent 活动：后台会话被周期性误标为 working → done + 未读
+### - [x] `R2-M-07` [Batch 2] [Go] PTY 桥把 tmux 客户端的重绘字节当成 Agent 活动：后台会话被周期性误标为 working → done + 未读 — PR #45
 - **位置**：
   - `internal/pty/manager.go:369`：每个 chunk 都交给 `HandlePTYOutput`
   - `internal/state/machine.go:1528-1551`：Layer 3 burst 判定
