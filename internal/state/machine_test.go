@@ -190,6 +190,71 @@ func TestHookFlowFocusClearsDoneNotWaitingAndJumpPriority(t *testing.T) {
 	}
 }
 
+// bumpPaneActivity simulates the agent pane's own content changing before the next poll tick,
+// the only signal Layer 3 treats as activity. The first change after start only sets the
+// capture baseline.
+func bumpPaneActivity(ctx context.Context, m *Machine, ft *fakeTmux, live []LiveSessionInfo, idx int, content string) []LiveSessionInfo {
+	next := append([]LiveSessionInfo(nil), live...)
+	next[idx].ActivityAt++
+	ft.captures[next[idx].AgentPaneID] = content
+	m.PollTick(ctx, ft, next)
+	return next
+}
+
+// Opening a terminal resizes the agent pane to the new client's size, and a full-screen TUI such
+// as Claude Code re-renders at the new width. That redraw must not read as the agent working (it
+// used to end as done + unread once the user switched to another terminal).
+func TestLayer3IgnoresRedrawAfterPaneResize(t *testing.T) {
+	now := time.Unix(1700040000, 0).UTC()
+	m := NewMachine(nil)
+	m.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	ft := &fakeTmux{captures: map[string]string{"%4": "──────\n❯ Try \"write a test\"\n──────"}}
+	live := []LiveSessionInfo{{
+		NodeKey:         "tmux:$40:100",
+		TmuxSessionID:   "$40",
+		TmuxCreatedAt:   100,
+		AgentPaneID:     "%4",
+		AgentPaneWidth:  162,
+		AgentPaneHeight: 47,
+		ActivityAt:      1000,
+		AgentType:       "claude",
+	}}
+	m.SyncLiveSessions(live)
+	state := func() SessionState { return m.GetNodeState("tmux:$40:100", "$40", "", "claude") }
+
+	// Baseline capture.
+	live = bumpPaneActivity(ctx, m, ft, live, 0, "──────\n❯ Try \"write a test\"\n──────")
+
+	// The pane is resized and the TUI re-renders at the new width: still idle.
+	now = now.Add(2 * time.Second)
+	live[0].AgentPaneWidth, live[0].AgentPaneHeight = 120, 40
+	live = bumpPaneActivity(ctx, m, ft, live, 0, "────\n❯ Try \"write a test\"\n────")
+	if got := state(); got.State != StateIdle {
+		t.Fatalf("resize redraw turned idle claude into %+v", got)
+	}
+	// A late re-render on the next tick is still part of the resize.
+	now = now.Add(2 * time.Second)
+	live = bumpPaneActivity(ctx, m, ft, live, 0, "────\n❯ Try \"write a test\"\n────\n")
+	if got := state(); got.State != StateIdle {
+		t.Fatalf("late resize redraw turned idle claude into %+v", got)
+	}
+
+	// The user switches away: nothing may end up unread.
+	now = now.Add(6 * time.Second)
+	m.PollTick(ctx, ft, live)
+	if got := state(); got.State != StateIdle || got.UnreadDone || m.UnreadCount() != 0 {
+		t.Fatalf("resize redraw left claude %+v (unread count %d), want idle and read", got, m.UnreadCount())
+	}
+
+	// Real pane activity after the grace window is still detected.
+	live = bumpPaneActivity(ctx, m, ft, live, 0, "● Reading projection.go")
+	if got := state(); got.State != StateWorking {
+		t.Fatalf("expected working on real pane activity after resize grace, got %+v", got)
+	}
+}
+
 func TestLayer2AndLayer3PollerDetection(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	m := NewMachine(nil)
@@ -239,10 +304,11 @@ func TestLayer2AndLayer3PollerDetection(t *testing.T) {
 		t.Fatalf("expected waiting_input from approval prompt silence, got %+v", got)
 	}
 
-	// Layer 3: PTY stdout burst on non-hooked claude -> working -> 5s quiet -> done
-	m.HandlePTYOutput("$20", []byte(strings.Repeat("a", 40)))
+	// Layer 3: non-hooked claude pane content changes -> working -> 5s quiet -> done
+	live = bumpPaneActivity(ctx, m, ft, live, 1, "Streaming output line 2")
+	live = bumpPaneActivity(ctx, m, ft, live, 1, "Streaming output line 3")
 	if got := m.GetNodeState("tmux:$20:100", "$20", "", "claude"); got.State != StateWorking {
-		t.Fatalf("expected claude -> working on stdout burst, got %+v", got)
+		t.Fatalf("expected claude -> working on pane content change, got %+v", got)
 	}
 
 	now = now.Add(6 * time.Second)
@@ -868,7 +934,11 @@ func TestNotificationParity_NotFullyIdle_Hidden_NonTmux_And_Layer3(t *testing.T)
 	}
 
 	// 4. Layer 3 5-second output silence on unhooked claude must NOT emit ShouldNotify=true.
-	m.HandlePTYOutput("$20", []byte(strings.Repeat("x", 40)))
+	live = bumpPaneActivity(ctx, m, ft, live, 2, "Thinking... 1")
+	live = bumpPaneActivity(ctx, m, ft, live, 2, "Thinking... 2")
+	if st := m.GetNodeState("tmux:$20:100", "$20", "", "claude"); st.State != StateWorking {
+		t.Fatalf("expected Layer 3 working state, got %+v", st)
+	}
 	_ = drainPayloads()
 	now = now.Add(6 * time.Second)
 	m.PollTick(ctx, ft, live)
@@ -1787,7 +1857,7 @@ func TestL17_SetNowFuncConcurrentRaceFree(t *testing.T) {
 			for j := 0; j < 200; j++ {
 				_ = m.GetNodeState("tmux:$1:1", "$1", "", "agy")
 				m.BroadcastTreeUpdated("tick")
-				m.HandlePTYOutput("$1", []byte("hello"))
+				m.HandlePTYInput("$1", []byte("hello"))
 			}
 		}()
 	}

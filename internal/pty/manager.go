@@ -390,6 +390,9 @@ func (m *Manager) BridgeWebSocketWithOptions(
 					return
 				}
 
+				// Only explicit bells / OSC notifications feed the state machine. The byte stream
+				// itself is not agent activity: it also carries tmux's full-screen repaints (attach,
+				// resize) and status-line refreshes. Layer 3 activity comes from capture-pane diffs.
 				sigs := scanner.Feed(chunk)
 				for _, sig := range sigs {
 					switch sig.Type {
@@ -404,9 +407,6 @@ func (m *Manager) BridgeWebSocketWithOptions(
 							machine.HandleBellOrOSC(tmuxID, sig.Body)
 						}
 					}
-				}
-				if machine != nil {
-					machine.HandlePTYOutput(tmuxID, chunk)
 				}
 			}
 			if readErr != nil {

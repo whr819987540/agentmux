@@ -102,6 +102,8 @@ type Pane struct {
 	WindowBellFlag bool   `json:"window_bell_flag"`
 	PaneID         string `json:"pane_id"`
 	PaneActive     bool   `json:"pane_active"`
+	Width          int    `json:"width"`
+	Height         int    `json:"height"`
 	Command        string `json:"command"`
 	PID            int    `json:"pid"`
 	Title          string `json:"title"`
@@ -319,8 +321,8 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 
 func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 	// Keep #{pane_title} as the LAST column so any literal '\t' inside pane titles
-	// stays in parts[9] with SplitN(..., 10) and never shifts/corrupts CWD or prior fields.
-	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}"
+	// stays in parts[11] with SplitN(..., 12) and never shifts/corrupts CWD or prior fields.
+	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_width}\t#{pane_height}\t#{pane_title}"
 	out, err := c.runner.Run(ctx, "list-panes", "-a", "-F", format)
 	if err != nil {
 		if isNoServerError(err) {
@@ -334,11 +336,13 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 10)
-		if len(parts) < 10 {
+		parts := strings.SplitN(line, "\t", 12)
+		if len(parts) < 12 {
 			continue
 		}
 		pid, _ := strconv.Atoi(parts[7])
+		width, _ := strconv.Atoi(parts[9])
+		height, _ := strconv.Atoi(parts[10])
 		panes = append(panes, Pane{
 			SessionID:      parts[0],
 			WindowID:       parts[1],
@@ -346,10 +350,12 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 			WindowBellFlag: parts[3] == "1",
 			PaneID:         parts[4],
 			PaneActive:     parts[5] == "1",
+			Width:          width,
+			Height:         height,
 			Command:        parts[6],
 			PID:            pid,
 			CWD:            parts[8],
-			Title:          parts[9],
+			Title:          parts[11],
 		})
 	}
 	return panes, nil

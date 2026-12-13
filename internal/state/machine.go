@@ -47,6 +47,10 @@ type LiveSessionInfo struct {
 	TmuxCreatedAt   int64
 	TmuxSessionName string
 	AgentPaneID     string
+	// AgentPaneWidth / AgentPaneHeight are the agent pane's size (0 = unknown). A size change makes
+	// full-screen TUIs re-render, which must not read as agent activity.
+	AgentPaneWidth  int
+	AgentPaneHeight int
 	BellFlag        bool
 	ActivityAt      int64
 	AgentType       string
@@ -108,6 +112,9 @@ type HeartbeatPayload struct {
 const (
 	focusLeaseTTL              = 90 * time.Second
 	postStopBellSuppressWindow = 5 * time.Second
+	// paneResizeRedrawGrace covers the poll tick after an agent pane resize: the pane content a
+	// full-screen TUI re-renders at the new size is a redraw, not agent activity.
+	paneResizeRedrawGrace = 5 * time.Second
 
 	bracketedPasteStart       = "\x1b[200~"
 	bracketedPasteEnd         = "\x1b[201~"
@@ -224,10 +231,11 @@ type sessionRecord struct {
 	lastOutputAt   time.Time
 	lastBellAt     time.Time
 	lastStopAt     time.Time
-	burstStart     time.Time
-	burstBytes     int
 	tmuxActivityAt int64
 	lastCaptureSum string
+	paneWidth      int
+	paneHeight     int
+	paneResizedAt  time.Time
 	bellFlagActive bool
 	paste          bracketedPasteTracker
 }
@@ -1524,39 +1532,6 @@ func (m *Machine) HandleBellOrOSC(tmuxID, detail string) {
 	}
 }
 
-// HandlePTYOutput processes Layer 3 stdout activity bursts (>32 non-control bytes in 500ms).
-func (m *Machine) HandlePTYOutput(tmuxID string, chunk []byte) {
-	if tmuxID == "" || len(chunk) == 0 {
-		return
-	}
-	nonCtrl := countNonControlBytes(chunk)
-	now := m.now()
-
-	var evt *SSEEvent
-	m.mu.Lock()
-	rec := m.resolveRecordLocked("", tmuxID, "")
-	if rec != nil {
-		rec.lastOutputAt = now
-		if nonCtrl > 0 {
-			if rec.burstStart.IsZero() || now.Sub(rec.burstStart) > 500*time.Millisecond {
-				rec.burstStart = now
-				rec.burstBytes = nonCtrl
-			} else {
-				rec.burstBytes += nonCtrl
-			}
-			if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") &&
-				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) && rec.burstBytes > 32 {
-				evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
-			}
-		}
-	}
-	m.mu.Unlock()
-
-	if evt != nil {
-		m.Broadcast(*evt)
-	}
-}
-
 // HandlePTYInput detects Enter (\r / \n) sent by user outside bracketed paste
 // (\x1b[200~ ... \x1b[201~) to clear waiting_input/done.
 func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
@@ -1804,11 +1779,18 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 	}
 	var toCapture []captureReq
 
+	tickStart := m.now()
 	m.mu.Lock()
 	for _, info := range live {
 		rec := m.byTmux[info.TmuxSessionID]
 		if rec == nil {
 			continue
+		}
+		if info.AgentPaneWidth > 0 && info.AgentPaneHeight > 0 {
+			if rec.paneWidth > 0 && (rec.paneWidth != info.AgentPaneWidth || rec.paneHeight != info.AgentPaneHeight) {
+				rec.paneResizedAt = tickStart
+			}
+			rec.paneWidth, rec.paneHeight = info.AgentPaneWidth, info.AgentPaneHeight
 		}
 		bellRising := info.BellFlag && !rec.bellFlagActive
 		rec.bellFlagActive = info.BellFlag
@@ -1903,9 +1885,14 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 
 		// Layer 3: non-hooked claude/other activity fallback (passive visual state only;
 		// never triggers toast/taskbar-flash notifications because a 5s stdout pause does not
-		// prove a turn has actually completed).
+		// prove a turn has actually completed). Activity is only ever the agent pane's own content
+		// changing: the attached clients' byte stream also carries tmux's full-screen repaints
+		// (attach, resize) and status-line refreshes, so it is not used here. A change right after
+		// the pane was resized is the TUI re-rendering at the new size, not the agent working.
 		if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") {
-			if activityChanged && captureChanged && (rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
+			resizeRedraw := !rec.paneResizedAt.IsZero() && now.Sub(rec.paneResizedAt) < paneResizeRedrawGrace
+			if activityChanged && captureChanged && !resizeRedraw &&
+				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
 				if evt := m.applyTransitionLocked(rec, StateWorking, "", false, false); evt != nil {
 					events = append(events, *evt)
 				}
@@ -2040,16 +2027,6 @@ func (m *Machine) BroadcastUpdateStatus(payload any) {
 }
 
 // --- Helpers ---
-
-func countNonControlBytes(b []byte) int {
-	n := 0
-	for _, c := range b {
-		if c >= 0x20 && c != 0x7f {
-			n++
-		}
-	}
-	return n
-}
 
 func lastNonEmptyLine(text string) string {
 	lines := strings.Split(text, "\n")

@@ -51,7 +51,7 @@ func TestListSessionsAndPanes(t *testing.T) {
 			case "list-sessions":
 				return "$117\tautodl-tmp-10\t1796960006\t1797008683\t1\tautodl-tmp\tauto:autodl-tmp-10\n$81\tagentsview-1\t1796782461\t1796789119\t0\t\n", nil
 			case "list-panes":
-				return "$117\t@1\t1\t0\t%175\t1\tagy\t12345\t/home/user/proj\tagy title\n$117\t@2\t0\t1\t%176\t1\tzsh\t12346\t/home/user/proj\tzsh\n", nil
+				return "$117\t@1\t1\t0\t%175\t1\tagy\t12345\t/home/user/proj\t162\t47\tagy title\n$117\t@2\t0\t1\t%176\t1\tzsh\t12346\t/home/user/proj\t80\t24\tzsh\n", nil
 			default:
 				return "", nil
 			}
@@ -80,10 +80,10 @@ func TestListSessionsAndPanes(t *testing.T) {
 	if len(panes) != 2 {
 		t.Fatalf("len(panes) = %d, want 2", len(panes))
 	}
-	if panes[0].CWD != "/home/user/proj" || panes[0].Title != "agy title" {
+	if panes[0].CWD != "/home/user/proj" || panes[0].Title != "agy title" || panes[0].Width != 162 || panes[0].Height != 47 {
 		t.Fatalf("unexpected pane[0]: %+v", panes[0])
 	}
-	if panes[1].WindowBellFlag != true || panes[1].PaneID != "%176" || panes[1].PID != 12346 || panes[1].CWD != "/home/user/proj" || panes[1].Title != "zsh" {
+	if panes[1].WindowBellFlag != true || panes[1].PaneID != "%176" || panes[1].PID != 12346 || panes[1].CWD != "/home/user/proj" || panes[1].Title != "zsh" || panes[1].Width != 80 || panes[1].Height != 24 {
 		t.Fatalf("unexpected pane[1]: %+v", panes[1])
 	}
 }
@@ -94,7 +94,7 @@ func TestListPanes_TabInPaneTitlePreservesCWD(t *testing.T) {
 		fn: func(args []string) (string, error) {
 			if args[0] == "list-panes" {
 				// pane_title is the last column and contains multiple literal tabs
-				return "$12\t@1\t1\t0\t%55\t1\tagy\t4242\t/home/user/my-project\ttitle\twith\ttabs\n", nil
+				return "$12\t@1\t1\t0\t%55\t1\tagy\t4242\t/home/user/my-project\t120\t40\ttitle\twith\ttabs\n", nil
 			}
 			return "", nil
 		},

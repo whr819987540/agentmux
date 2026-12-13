@@ -199,11 +199,8 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 			AgentType:     "agy",
 		},
 	})
-	// Transition to working so HandleBellOrOSC can transition to waiting_input
-	_ = sm.HandleHook(context.Background(), nil)
-	sm.HandlePTYOutput("$117", []byte("hi"))
-	// Simulate working via PollTick / direct state: set via Hook
-	// Wait: SyncLiveSessions created record in idle, and AGY idle IS eligible for HandleBellOrOSC!
+	// SyncLiveSessions creates the record idle, and an unfocused idle AGY is eligible for
+	// HandleBellOrOSC -> waiting_input.
 
 	bridgeErr := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,6 +388,70 @@ func TestBridgeWebSocket_ClientDisconnectDoesNotBroadcastSessionEnded(t *testing
 	case evt := <-subCh:
 		t.Fatalf("client disconnect unexpectedly emitted SSE event: %+v", evt)
 	default:
+	}
+}
+
+// Opening a terminal makes tmux repaint the whole screen (and later its status line) to the new
+// client. Those bytes are not agent activity: they must not turn an idle, hook-less Claude
+// session into working (which then ended as done + unread once the user switched away).
+func TestBridgeWebSocket_AttachRepaintIsNotAgentActivity(t *testing.T) {
+	fake := newFakePTYSession()
+	mgr := NewManagerWithStarter(func(_ context.Context, _ string, _, _ uint16) (Session, error) {
+		return fake, nil
+	})
+
+	sm := state.NewMachine(nil)
+	sm.SyncLiveSessions([]state.LiveSessionInfo{{
+		NodeKey:       "tmux:$119:1700000000",
+		TmuxSessionID: "$119",
+		TmuxCreatedAt: 1700000000,
+		AgentPaneID:   "%119",
+		AgentType:     "claude",
+	}})
+	_, subCh, subCancel := sm.Subscribe()
+	defer subCancel()
+
+	bridgeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("accept ws: %v", err)
+			return
+		}
+		bridgeErr <- mgr.BridgeWebSocket(r.Context(), conn, "$119", 162, 47, sm)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, err := websocket.Dial(ctx, "ws"+srv.URL[len("http"):], nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+
+	repaint := "\x1b[H\x1b[2J" + strings.Repeat("\u2500", 80) + "\r\n\u276f Try \"write a test for projection.go\"\r\n" +
+		strings.Repeat("\u2500", 80) + "\r\n  Opus ~/projects/agentmux (main*) ctx:0/1000k cost:$0.00\r\n" +
+		"\x1b[47;1H\x1b[42m[agentmux-4] 0:rec*                                  \"host\" 12:34 13-Dec-26\x1b[0m"
+	fake.readCh <- []byte(repaint)
+	if mt, data, err := client.Read(ctx); err != nil || mt != websocket.MessageBinary || string(data) != repaint {
+		t.Fatalf("unexpected repaint frame: mt=%v err=%v", mt, err)
+	}
+
+	// The user switches to another terminal. Once the bridge returns, the PTY pump has finished
+	// handling every chunk it read.
+	_ = client.Close(websocket.StatusNormalClosure, "client_leave")
+	if err := <-bridgeErr; err != nil {
+		t.Fatalf("BridgeWebSocket returned error: %v", err)
+	}
+
+	select {
+	case evt := <-subCh:
+		t.Fatalf("attach repaint emitted a state event: %+v", evt)
+	default:
+	}
+	if st := sm.GetNodeState("tmux:$119:1700000000", "$119", "", "claude"); st.State != state.StateIdle || st.UnreadDone {
+		t.Fatalf("attach repaint changed state to %+v, want idle and read", st)
 	}
 }
 
