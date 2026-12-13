@@ -500,8 +500,18 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 	if err := c.KillSession(ctx, sess.ID); err != nil {
 		t.Fatalf("KillSession failed: %v", err)
 	}
-	sessions, err = c.ListSessions(ctx)
-	if err != nil || len(sessions) != 0 {
-		t.Fatalf("after KillSession, ListSessions = (%+v, %v), want empty", sessions, err)
+	// Killing the sole session causes the isolated tmux daemon to exit asynchronously;
+	// connecting mid-exit can transiently return "server exited unexpectedly", which
+	// ExecClient intentionally propagates instead of swallowing as 0 sessions.
+	killDeadline := time.Now().Add(2 * time.Second)
+	for {
+		sessions, err = c.ListSessions(ctx)
+		if err == nil && len(sessions) == 0 {
+			break
+		}
+		if time.Now().After(killDeadline) {
+			t.Fatalf("after KillSession, ListSessions = (%+v, %v), want empty", sessions, err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
