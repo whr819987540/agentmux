@@ -63,7 +63,7 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     id: 'toggle_project_tags',
     category: 'layout',
     label: '显隐侧边栏项目名',
-    description: '切换每个终端条目末尾是否显示项目名，隐藏后可扩大标题显示空间',
+    description: '切换当前工作区（或「全部」视图）终端条目末尾是否显示项目名，每个工作区单独记忆；隐藏后可扩大标题显示空间',
     defaultBinding: 'Ctrl+P',
   },
   {

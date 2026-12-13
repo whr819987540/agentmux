@@ -36,6 +36,10 @@ import {
   stateEventMatchesNode,
   stateEventMatchesSelection,
 } from './app.svelte';
+import {
+  HIDDEN_PROJECT_TAGS_STORAGE_KEY,
+  LEGACY_SHOW_PROJECT_TAGS_STORAGE_KEY,
+} from '../utils/projectTagScope';
 
 function makeNode(overrides: Partial<TreeNode>): TreeNode {
   return {
@@ -1126,7 +1130,7 @@ describe('window focus lifecycle and desktop active session sync', () => {
   });
 });
 
-describe('sidebar project tag toggle preference and Ctrl+P shortcut', () => {
+describe('per-workspace sidebar project tag toggle and Ctrl+P shortcut', () => {
   let storageMap: Map<string, string>;
 
   beforeEach(() => {
@@ -1148,43 +1152,98 @@ describe('sidebar project tag toggle preference and Ctrl+P shortcut', () => {
     vi.unstubAllGlobals();
   });
 
-  it('toggles show_project_tags optimistically, syncs localStorage, and persists via preferences API', async () => {
-    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
-      const body = init?.body ? JSON.parse(String(init.body)) : {};
+  function ws(id: string, name: string): Workspace {
+    return {
+      id,
+      name,
+      color: '#6e8efb',
+      description: '',
+      sort_order: 0,
+      members: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+  }
+
+  it('remembers the project tag toggle per workspace in localStorage, without calling the preferences API', () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    store.workspaces = [ws('ws-1', 'Alpha'), ws('ws-2', 'Beta')];
+    expect(store.showProjectTags).toBe(true);
+    expect(store.shortcuts.toggle_project_tags).toBe('Ctrl+P');
+    expect(store.getShortcutLabel('toggle_project_tags')).toBe('Ctrl+P');
+
+    store.selectWorkspace('ws-1');
+    expect(store.toggleProjectTags(true)).toBe(false);
+    expect(store.showProjectTags).toBe(false);
+    expect(store.toastMessage).toContain('工作区「Alpha」已隐藏终端末尾项目名');
+
+    // Other scopes keep their own choice
+    store.selectWorkspace('ws-2');
+    expect(store.showProjectTags).toBe(true);
+    store.selectAllScope('');
+    expect(store.showProjectTags).toBe(true);
+    store.selectWorkspace('ws-1');
+    expect(store.showProjectTags).toBe(false);
+
+    expect(JSON.parse(storageMap.get(HIDDEN_PROJECT_TAGS_STORAGE_KEY)!)).toEqual(['ws-1']);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // A freshly initialized store hydrates the per-workspace choice from localStorage
+    const rehydrated = new AppStore();
+    rehydrated.workspaces = [ws('ws-1', 'Alpha'), ws('ws-2', 'Beta')];
+    rehydrated.selectWorkspace('ws-1');
+    expect(rehydrated.showProjectTags).toBe(false);
+
+    // Shortcut execution toggles only the active workspace back on
+    rehydrated.executeShortcutAction('toggle_project_tags');
+    expect(rehydrated.showProjectTags).toBe(true);
+    expect(rehydrated.toastMessage).toContain('工作区「Alpha」已显示终端末尾项目名');
+    rehydrated.selectAllScope('');
+    rehydrated.executeShortcutAction('toggle_project_tags');
+    expect(rehydrated.toastMessage).toContain('「全部」视图已隐藏终端末尾项目名');
+    expect(JSON.parse(storageMap.get(HIDDEN_PROJECT_TAGS_STORAGE_KEY)!)).toEqual(['__all__']);
+  });
+
+  it('migrates the former global hide switch to every workspace and drops deleted workspaces', async () => {
+    storageMap.set(LEGACY_SHOW_PROJECT_TAGS_STORAGE_KEY, '0');
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/api/workspaces') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
       return new Response(
-        JSON.stringify({
-          ...DEFAULT_PREFERENCES,
-          ...body,
-        }),
+        JSON.stringify({ workspaces: [ws('ws-1', 'Alpha'), ws('ws-2', 'Beta')] }),
         { status: 200 },
       );
     });
     vi.stubGlobal('fetch', fetchMock);
 
     const store = new AppStore();
-    expect(store.preferences.show_project_tags).toBe(true);
-    expect(store.shortcuts.toggle_project_tags).toBe('Ctrl+P');
-    expect(store.getShortcutLabel('toggle_project_tags')).toBe('Ctrl+P');
+    // Before workspaces load, the "全部" scope already honors the former global switch
+    expect(store.showProjectTags).toBe(false);
 
-    const nextAfterHide = await store.toggleProjectTags(true);
-    expect(nextAfterHide).toBe(false);
-    expect(store.preferences.show_project_tags).toBe(false);
-    expect(storageMap.get('agentmux_show_project_tags')).toBe('0');
-    expect(store.toastMessage).toContain('已隐藏终端末尾项目名');
+    await store.loadWorkspaces();
+    expect(store.hiddenProjectTagScopes).toEqual(['__all__', 'ws-1', 'ws-2']);
+    expect(storageMap.has(LEGACY_SHOW_PROJECT_TAGS_STORAGE_KEY)).toBe(false);
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, hideInit] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(String(hideInit.body))).toEqual({ show_project_tags: false });
+    store.selectWorkspace('ws-2');
+    expect(store.showProjectTags).toBe(false);
+    store.toggleProjectTags();
+    expect(store.showProjectTags).toBe(true);
+    store.selectWorkspace('ws-1');
+    expect(store.showProjectTags).toBe(false);
 
-    // A freshly initialized store hydrates from localStorage immediately before server load
+    // Migration runs once: reloading keeps ws-2's own choice
     const rehydrated = new AppStore();
-    expect(rehydrated.preferences.show_project_tags).toBe(false);
+    await rehydrated.loadWorkspaces();
+    rehydrated.selectWorkspace('ws-2');
+    expect(rehydrated.showProjectTags).toBe(true);
 
-    // Shortcut execution toggles it back on
-    rehydrated.executeShortcutAction('toggle_project_tags');
-    expect(rehydrated.preferences.show_project_tags).toBe(true);
-    expect(storageMap.get('agentmux_show_project_tags')).toBe('1');
-    expect(rehydrated.toastMessage).toContain('已显示终端末尾项目名');
+    expect(await rehydrated.removeWorkspace('ws-1')).toBe(true);
+    expect(rehydrated.hiddenProjectTagScopes).toEqual(['__all__']);
+    expect(JSON.parse(storageMap.get(HIDDEN_PROJECT_TAGS_STORAGE_KEY)!)).toEqual(['__all__']);
   });
 });
 

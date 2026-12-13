@@ -52,7 +52,7 @@
         : titleText,
   );
   const showProjectBadge = $derived(
-    appStore.preferences.show_project_tags &&
+    appStore.showProjectTags &&
       Boolean(node.project) &&
       (!appStore.projectFilter || Boolean(activeWs)),
   );

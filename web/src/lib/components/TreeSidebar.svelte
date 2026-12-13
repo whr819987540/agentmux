@@ -52,7 +52,7 @@
     () => flattenTree(appStore.filteredRoots).filter((n) => n.kind === 'live').length,
   );
 
-  const showProjectTags = $derived(appStore.preferences.show_project_tags);
+  const showProjectTags = $derived(appStore.showProjectTags);
 
   const projectTagShortcut = $derived(
     appStore.shortcuts.toggle_project_tags
@@ -65,7 +65,9 @@
   );
 
   const projectTagToggleTitle = $derived(
-    `${projectTagToggleLabel}${projectTagShortcut ? ` (${projectTagShortcut})` : ''}`,
+    `${projectTagToggleLabel}${projectTagShortcut ? ` (${projectTagShortcut})` : ''}` +
+      (activeWs ? `，只作用于工作区「${activeWs.name}」` : '，只作用于「全部」视图') +
+      '，每个工作区单独记忆',
   );
 
   function handleWindowClick(): void {
@@ -274,7 +276,7 @@
           aria-pressed={showProjectTags}
           aria-label={projectTagToggleLabel}
           title={projectTagToggleTitle}
-          onclick={() => void appStore.toggleProjectTags(true)}
+          onclick={() => appStore.toggleProjectTags(true)}
         >
           <Icon name={showProjectTags ? 'tag' : 'tag-off'} size={15} strokeWidth={2} />
         </button>

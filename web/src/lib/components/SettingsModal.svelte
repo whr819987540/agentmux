@@ -59,7 +59,6 @@
     shortcuts: { ...initialPreferences.shortcuts },
   });
   let syncedFontSize = initialPreferences.font_size;
-  let syncedShowProjectTags = initialPreferences.show_project_tags;
   let localToken = $state(getStoredToken());
 
   // Shortcut recording state
@@ -74,15 +73,6 @@
       syncedFontSize = latest;
       baseline.font_size = latest;
       form.font_size = latest;
-    }
-  });
-
-  $effect(() => {
-    const latest = appStore.preferences.show_project_tags;
-    if (latest !== syncedShowProjectTags) {
-      syncedShowProjectTags = latest;
-      baseline.show_project_tags = latest;
-      form.show_project_tags = latest;
     }
   });
 
@@ -659,10 +649,9 @@
                   />
                 </div>
 
-                <label class="checkbox-row">
-                  <input type="checkbox" bind:checked={form.show_project_tags} />
-                  <span>侧边栏终端条目末尾显示项目名{projectTagShortcutHint}</span>
-                </label>
+                <p class="setting-note">
+                  侧边栏终端条目末尾的项目名按工作区分别显示 / 隐藏：用筛选栏右侧的标签按钮切换{projectTagShortcutHint}，每个工作区单独记忆。
+                </p>
 
                 <label class="checkbox-row">
                   <input type="checkbox" bind:checked={form.detach_other_clients} />
@@ -1348,6 +1337,13 @@
     font-size: 14px;
     font-weight: 600;
     color: var(--ink-primary);
+  }
+
+  .setting-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.45;
   }
 
   .shortcuts-desc {
