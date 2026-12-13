@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -192,9 +193,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 
 	if plan.PrefillText != "" {
 		paneID := s.findSessionPaneID(ctx, sess.ID)
-		if paneID != "" {
-			go s.prefillWhenReady(sess.ID, paneID, agentType, launchMode, plan.PrefillText)
-		}
+		go s.prefillWhenReady(sess.ID, paneID, agentType, launchMode, plan.PrefillText)
 	}
 
 	if s.deps.StateMachine != nil {
@@ -350,8 +349,13 @@ func (s *Server) handleRenameSession(w http.ResponseWriter, r *http.Request) {
 					if proj == "" && s.deps.Projects != nil {
 						proj, _ = s.deps.Projects.InferProject(ts.CCProject, "", ts.Name)
 					}
-					if proj != "" && !strings.HasPrefix(newName, proj+"-") && newName != proj {
-						newName = sanitizeTmuxName(proj + "-" + newName)
+					sanitizedProj := sanitizeTmuxName(proj)
+					if sanitizedProj != "" &&
+						!strings.HasPrefix(newName, sanitizedProj+"-") &&
+						newName != sanitizedProj &&
+						!strings.HasPrefix(newName, proj+"-") &&
+						newName != proj {
+						newName = sanitizeTmuxName(sanitizedProj + "-" + newName)
 					}
 					break
 				}
@@ -413,6 +417,7 @@ func (s *Server) handleCollapseSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.deps.StateMachine != nil {
+		s.deps.StateMachine.SetSessionHidden(tmuxID, true)
 		s.deps.StateMachine.BroadcastTreeUpdated("session_collapsed")
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -433,6 +438,7 @@ func (s *Server) handleRestoreSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.deps.StateMachine != nil {
+		s.deps.StateMachine.SetSessionHidden(tmuxID, false)
 		s.deps.StateMachine.BroadcastTreeUpdated("session_restored")
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -453,6 +459,9 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 	if err := s.deps.Tmux.KillSession(ctx, tmuxID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.deps.StateMachine != nil {
+		s.deps.StateMachine.RemoveTmuxSession(tmuxID)
 	}
 	if s.deps.Store != nil {
 		_ = s.deps.Store.UnhideSession(ctx, tmuxID)
@@ -526,9 +535,15 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if resolved.hasLiveTmux && s.deps.Store != nil {
-		s.enqueuePendingContinuation(ctx, w, resolved, prevAV)
-		return
+	if resolved.hasLiveTmux {
+		if !isContinuationAgentType(resolved.agentType) {
+			writeJSONError(w, http.StatusBadRequest, "continuations are only supported for agent sessions (agy/claude)")
+			return
+		}
+		if s.deps.Store != nil {
+			s.enqueuePendingContinuation(ctx, w, resolved, prevAV)
+			return
+		}
 	}
 
 	writeJSONError(w, http.StatusNotFound, "session not found")
@@ -667,6 +682,10 @@ type childTargetInfo struct {
 	hasLiveTmux   bool
 }
 
+func isContinuationAgentType(agentType string) bool {
+	return agentType == "agy" || agentType == "claude"
+}
+
 func (s *Server) resolveChildTarget(ctx context.Context, key string) childTargetInfo {
 	var info childTargetInfo
 
@@ -676,10 +695,14 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 	case strings.HasPrefix(key, "tmux:"):
 		rest := strings.TrimPrefix(key, "tmux:")
 		parts := strings.SplitN(rest, ":", 2)
-		info.tmuxID = parts[0]
-		if len(parts) == 2 {
-			info.tmuxCreatedAt, _ = strconv.ParseInt(parts[1], 10, 64)
+		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			createdAt, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			if err != nil {
+				return childTargetInfo{}
+			}
+			info.tmuxCreatedAt = createdAt
 		}
+		info.tmuxID = parts[0]
 	case strings.HasPrefix(key, "$"):
 		info.tmuxID = key
 	default:
@@ -696,14 +719,21 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 	}
 	panes, _ := s.deps.Tmux.ListPanes(ctx)
 
-	for _, ts := range sessions {
-		if info.tmuxID != "" && ts.ID == info.tmuxID {
+	if info.tmuxID != "" {
+		for _, ts := range sessions {
+			if ts.ID != info.tmuxID {
+				continue
+			}
+			if info.tmuxCreatedAt != 0 && ts.CreatedAt != info.tmuxCreatedAt {
+				continue
+			}
 			info.hasLiveTmux = true
 			info.tmuxName = ts.Name
 			info.tmuxCreatedAt = ts.CreatedAt
 			s.inspectSessionIntoTarget(ts.ID, panes, &info)
 			return info
 		}
+		return info
 	}
 
 	// If looked up by avID, inspect panes to see if it's currently live in tmux
@@ -732,25 +762,73 @@ func (s *Server) inspectSessionIntoTarget(tmuxID string, panes []tmux.Pane, info
 	if s.deps.Registry == nil {
 		return
 	}
+
+	type paneCandidate struct {
+		pane     tmux.Pane
+		detected *provider.DetectedSession
+		tier     int
+		pri      int
+	}
+
+	var cands []paneCandidate
 	for _, p := range panes {
 		if p.SessionID != tmuxID {
 			continue
 		}
 		det, err := s.deps.Registry.InspectPane(p.Command, p.PID, p.Title)
 		if err != nil || det == nil {
-			continue
+			det = &provider.DetectedSession{AgentType: "other"}
 		}
-		if det.AgentType == "agy" || det.AgentType == "claude" {
-			info.agentType = det.AgentType
-			if det.Profile != nil {
-				info.profileID = det.Profile.ID
-			}
-			if det.AVSessionID != "" {
-				info.avID = det.AVSessionID
-				info.rawCID = det.RawCID
-			}
-			return
+
+		isAgent := isContinuationAgentType(det.AgentType)
+		isActive := p.WindowActive && p.PaneActive
+
+		tier := 1
+		switch {
+		case isActive && isAgent:
+			tier = 4
+		case isAgent:
+			tier = 3
+		case isActive:
+			tier = 2
 		}
+
+		cands = append(cands, paneCandidate{
+			pane:     p,
+			detected: det,
+			tier:     tier,
+			pri:      provider.AgentPriority(det.AgentType),
+		})
+	}
+
+	if len(cands) == 0 {
+		return
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].tier != cands[j].tier {
+			return cands[i].tier > cands[j].tier
+		}
+		if cands[i].pri != cands[j].pri {
+			return cands[i].pri > cands[j].pri
+		}
+		if cands[i].pane.WindowActive != cands[j].pane.WindowActive {
+			return cands[i].pane.WindowActive
+		}
+		if cands[i].pane.PaneActive != cands[j].pane.PaneActive {
+			return cands[i].pane.PaneActive
+		}
+		return tree.NaturalLess(cands[i].pane.PaneID, cands[j].pane.PaneID)
+	})
+
+	best := cands[0].detected
+	info.agentType = best.AgentType
+	if best.Profile != nil {
+		info.profileID = best.Profile.ID
+	}
+	if best.AVSessionID != "" {
+		info.avID = best.AVSessionID
+		info.rawCID = best.RawCID
 	}
 }
 
@@ -813,6 +891,17 @@ func (s *Server) findSessionPaneID(ctx context.Context, tmuxID string) string {
 	return ""
 }
 
+func formatPrefillForSend(launchMode, prefillText string) string {
+	if launchMode == "direct" && strings.ContainsAny(prefillText, "\r\n") {
+		cleaned := strings.ReplaceAll(prefillText, "\r\n", "\n")
+		cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+		cleaned = strings.ReplaceAll(cleaned, "\x1b[200~", "")
+		cleaned = strings.ReplaceAll(cleaned, "\x1b[201~", "")
+		return "\x1b[200~" + cleaned + "\x1b[201~"
+	}
+	return prefillText
+}
+
 func (s *Server) prefillWhenReady(tmuxID, paneID, agentType, launchMode, prefillText string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -832,13 +921,22 @@ func (s *Server) prefillWhenReady(tmuxID, paneID, agentType, launchMode, prefill
 			}
 			var targetPane *tmux.Pane
 			for i := range panes {
-				if panes[i].PaneID == paneID || (paneID == "" && panes[i].SessionID == tmuxID) {
-					targetPane = &panes[i]
-					break
+				if paneID != "" {
+					if panes[i].PaneID == paneID {
+						targetPane = &panes[i]
+						break
+					}
+				} else if panes[i].SessionID == tmuxID {
+					if targetPane == nil || (panes[i].WindowActive && panes[i].PaneActive) {
+						targetPane = &panes[i]
+					}
 				}
 			}
 			if targetPane == nil {
 				return
+			}
+			if paneID == "" {
+				paneID = targetPane.PaneID
 			}
 
 			ready := false
@@ -856,7 +954,7 @@ func (s *Server) prefillWhenReady(tmuxID, paneID, agentType, launchMode, prefill
 				}
 			}
 			if ready {
-				_ = s.deps.Tmux.SendKeysLiteral(ctx, targetPane.PaneID, prefillText)
+				_ = s.deps.Tmux.SendKeysLiteral(ctx, targetPane.PaneID, formatPrefillForSend(launchMode, prefillText))
 				return
 			}
 		}

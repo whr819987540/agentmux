@@ -319,3 +319,334 @@ func TestContinuationSyncerSkipsSelfLoopOnPendingSwitch(t *testing.T) {
 		t.Fatalf("syncedID = %q, want antigravity-cli:child-real", syncedID)
 	}
 }
+
+func TestContinuationSyncerClosedTmuxWithChildAVSessionID(t *testing.T) {
+	t.Run("syncs_immediately_on_200", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var putPair string
+		av := &mockAV{
+			putFn: func(sessionID, prevID string) error {
+				putPair = sessionID + "->" + prevID
+				return nil
+			},
+		}
+		id, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$90",
+			TmuxSessionName:   "fast-exit",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ChildCID:          "fast-child",
+			ChildAVSessionID:  "antigravity-cli:fast-child",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var gotReason string
+		syncer := NewContinuationSyncer(st, av, &mockTmux{}, nil, func(reason string) { gotReason = reason })
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if putPair != "antigravity-cli:fast-child->antigravity-cli:parent" {
+			t.Fatalf("putPair = %q, want fast-child->parent", putPair)
+		}
+		if gotReason != "continuation_synced" {
+			t.Fatalf("reason = %q, want continuation_synced", gotReason)
+		}
+		synced, _ := st.ListPendingContinuations(ctx, "synced")
+		if len(synced) != 1 || synced[0].ID != id {
+			t.Fatalf("expected closed tmux row synced, got %+v", synced)
+		}
+	})
+
+	t.Run("retries_404_until_200_then_syncs", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var attempts atomic.Int32
+		av := &mockAV{
+			putFn: func(sessionID, prevID string) error {
+				if attempts.Add(1) == 1 {
+					return &agentsview.APIError{StatusCode: 404, Message: "ingesting"}
+				}
+				return nil
+			},
+		}
+		id, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$91",
+			TmuxSessionName:   "closed-retry",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ChildCID:          "child-retry",
+			ChildAVSessionID:  "antigravity-cli:child-retry",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now().UTC().Add(2 * time.Minute)
+		syncer := NewContinuationSyncer(st, av, &mockTmux{}, nil, nil)
+		syncer.SetNowFunc(func() time.Time { return now })
+
+		// Tick 1 (within 10m timeout): 404 keeps row pending.
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		pending, _ := st.ListPendingContinuations(ctx, "pending")
+		if len(pending) != 1 || pending[0].ID != id {
+			t.Fatalf("expected closed row to stay pending after 404 within timeout, got %+v", pending)
+		}
+
+		// Tick 2 (still within timeout): 200 marks synced.
+		now = now.Add(3 * time.Minute)
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synced, _ := st.ListPendingContinuations(ctx, "synced")
+		if len(synced) != 1 || synced[0].ID != id {
+			t.Fatalf("expected closed row synced on retry 200, got %+v", synced)
+		}
+	})
+
+	t.Run("retries_404_then_times_out_and_handles_400_nil_av_and_pruning", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		av := &mockAV{
+			putFn: func(sessionID, prevID string) error {
+				if sessionID == "antigravity-cli:c-bad" {
+					return &agentsview.APIError{StatusCode: 400, Message: "invalid parent"}
+				}
+				return &agentsview.APIError{StatusCode: 404, Message: "missing"}
+			},
+		}
+
+		id404, _ := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$92",
+			TmuxSessionName:   "closed-404",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ChildCID:          "c-404",
+			ChildAVSessionID:  "antigravity-cli:c-404",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+		idBad, _ := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$93",
+			TmuxSessionName:   "closed-400",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ChildCID:          "c-bad",
+			ChildAVSessionID:  "antigravity-cli:c-bad",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+		idEmpty, _ := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$94",
+			TmuxSessionName:   "closed-empty",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+
+		now := time.Now().UTC().Add(2 * time.Minute)
+		syncer := NewContinuationSyncer(st, av, &mockTmux{}, nil, nil)
+		syncer.SetNowFunc(func() time.Time { return now })
+
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Empty child pruned; 400 immediately failed; 404 still pending within timeout.
+		pending, _ := st.ListPendingContinuations(ctx, "pending")
+		if len(pending) != 1 || pending[0].ID != id404 {
+			t.Fatalf("expected only id404 pending after tick 1, got %+v", pending)
+		}
+		failed, _ := st.ListPendingContinuations(ctx, "failed")
+		if len(failed) != 1 || failed[0].ID != idBad {
+			t.Fatalf("expected only idBad failed after tick 1, got %+v", failed)
+		}
+		all, _ := st.ListPendingContinuations(ctx, "pending", "failed", "synced")
+		for _, r := range all {
+			if r.ID == idEmpty {
+				t.Fatalf("expected closed tmux without ChildAVSessionID (%d) pruned", idEmpty)
+			}
+		}
+
+		// Advance past 10m timeout -> id404 now fails.
+		now = now.Add(9 * time.Minute)
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		failed, _ = st.ListPendingContinuations(ctx, "failed")
+		if len(failed) != 2 {
+			t.Fatalf("expected both idBad and timed-out id404 failed, got %+v", failed)
+		}
+
+		// Closed tmux with ChildAVSessionID when av == nil -> immediately marked failed.
+		idNilAV, _ := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$95",
+			TmuxSessionName:   "closed-nil-av",
+			TmuxCreatedAt:     1000,
+			AgentType:         "agy",
+			ChildCID:          "c-nil",
+			ChildAVSessionID:  "antigravity-cli:c-nil",
+			ParentAVSessionID: "antigravity-cli:parent",
+		})
+		syncerNilAV := NewContinuationSyncer(st, nil, &mockTmux{}, nil, nil)
+		if err := syncerNilAV.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		failed, _ = st.ListPendingContinuations(ctx, "failed")
+		foundNilAV := false
+		for _, r := range failed {
+			if r.ID == idNilAV {
+				foundNilAV = true
+			}
+		}
+		if !foundNilAV {
+			t.Fatalf("expected idNilAV (%d) marked failed when av == nil, failed=%+v", idNilAV, failed)
+		}
+	})
+
+	t.Run("recycled_tmux_syncs_original_child_without_inspecting_new_panes", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		reg := makeTestAGYRegistry(t, map[int]string{101: "cid-new-session"})
+		tm := &mockTmux{
+			sessions: []tmux.Session{{ID: "$1", Name: "recycled", CreatedAt: 2000}},
+			panes:    []tmux.Pane{{SessionID: "$1", PaneID: "%1", WindowActive: true, PaneActive: true, Command: "agy", PID: 101}},
+		}
+		var syncedChild string
+		av := &mockAV{
+			putFn: func(sessionID, prevID string) error {
+				syncedChild = sessionID
+				return nil
+			},
+		}
+		if _, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$1",
+			TmuxSessionName:   "orig",
+			TmuxCreatedAt:     1000, // differs from live CreatedAt 2000
+			AgentType:         "agy",
+			ChildCID:          "cid-orig",
+			ChildAVSessionID:  "antigravity-cli:cid-orig",
+			ParentAVSessionID: "antigravity-cli:parent",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		syncer := NewContinuationSyncer(st, av, tm, reg, nil)
+		if err := syncer.SyncOnce(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if syncedChild != "antigravity-cli:cid-orig" {
+			t.Fatalf("syncedChild = %q, want antigravity-cli:cid-orig (must not inspect recycled tmux panes)", syncedChild)
+		}
+	})
+}
+
+func TestContinuationSyncerNoChildTimeout(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := makeTestAGYRegistry(t, map[int]string{
+		101: "",             // $1 never produces a child CID
+		102: "late-arrival", // $2 produces a child CID even after 31m
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$1", Name: "stuck-shell", CreatedAt: 1000},
+			{ID: "$2", Name: "late-agent", CreatedAt: 1001},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", PaneID: "%1", WindowActive: true, PaneActive: true, Command: "zsh", PID: 101},
+			{SessionID: "$2", PaneID: "%2", WindowActive: true, PaneActive: true, Command: "zsh", PID: 101},
+		},
+	}
+	av := &mockAV{
+		putFn: func(sessionID, prevID string) error { return nil },
+	}
+
+	idStuck, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$1",
+		TmuxSessionName:   "stuck-shell",
+		TmuxCreatedAt:     1000,
+		AgentType:         "shell",
+		ParentAVSessionID: "antigravity-cli:parent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idLate, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$2",
+		TmuxSessionName:   "late-agent",
+		TmuxCreatedAt:     1001,
+		AgentType:         "agy",
+		ParentAVSessionID: "antigravity-cli:parent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reasons []string
+	now := time.Now().UTC().Add(20 * time.Minute)
+	syncer := NewContinuationSyncer(st, av, tm, reg, func(reason string) {
+		reasons = append(reasons, reason)
+	})
+	syncer.SetNowFunc(func() time.Time { return now })
+
+	// Tick 1 at +20m (<= 30m defaultNoChildTimeout): both remain pending.
+	if err := syncer.SyncOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := st.ListPendingContinuations(ctx, "pending")
+	if len(pending) != 2 {
+		t.Fatalf("expected both rows pending at +20m, got %+v", pending)
+	}
+
+	// Before tick 2 at +31m, $2 starts an agent with CID "late-arrival", while $1 still has no CID.
+	tm.panes[1].Command = "agy"
+	tm.panes[1].PID = 102
+	now = now.Add(11 * time.Minute) // +31m > 30m
+
+	if err := syncer.SyncOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed, _ := st.ListPendingContinuations(ctx, "failed")
+	if len(failed) != 1 || failed[0].ID != idStuck {
+		t.Fatalf("expected idStuck (%d) failed on no-child timeout, got %+v", idStuck, failed)
+	}
+	if failed[0].ErrorMessage != "timed out waiting for child session ID" {
+		t.Errorf("failed ErrorMessage = %q, want %q", failed[0].ErrorMessage, "timed out waiting for child session ID")
+	}
+	synced, _ := st.ListPendingContinuations(ctx, "synced")
+	if len(synced) != 1 || synced[0].ID != idLate || synced[0].ChildAVSessionID != "antigravity-cli:late-arrival" {
+		t.Fatalf("expected idLate (%d) detected & synced despite +31m elapsed, got %+v", idLate, synced)
+	}
+	if len(reasons) == 0 {
+		t.Errorf("expected onUpdate callback to fire")
+	}
+}

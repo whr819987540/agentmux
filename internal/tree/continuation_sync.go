@@ -11,20 +11,22 @@ import (
 )
 
 const (
-	defaultSyncInterval = 3 * time.Second
-	defaultSyncTimeout  = 10 * time.Minute
+	defaultSyncInterval   = 3 * time.Second
+	defaultSyncTimeout    = 10 * time.Minute
+	defaultNoChildTimeout = 30 * time.Minute
 )
 
 type ContinuationSyncer struct {
-	store     *store.Store
-	av        agentsview.Client
-	tmux      tmux.Client
-	registry  *provider.Registry
-	onUpdate  func(reason string)
-	interval  time.Duration
-	timeout   time.Duration
-	nowFn     func() time.Time
-	triggerCh chan struct{}
+	store          *store.Store
+	av             agentsview.Client
+	tmux           tmux.Client
+	registry       *provider.Registry
+	onUpdate       func(reason string)
+	interval       time.Duration
+	timeout        time.Duration
+	noChildTimeout time.Duration
+	nowFn          func() time.Time
+	triggerCh      chan struct{}
 }
 
 func NewContinuationSyncer(
@@ -35,15 +37,16 @@ func NewContinuationSyncer(
 	onUpdate func(reason string),
 ) *ContinuationSyncer {
 	return &ContinuationSyncer{
-		store:     st,
-		av:        avClient,
-		tmux:      tmuxClient,
-		registry:  reg,
-		onUpdate:  onUpdate,
-		interval:  defaultSyncInterval,
-		timeout:   defaultSyncTimeout,
-		nowFn:     time.Now,
-		triggerCh: make(chan struct{}, 1),
+		store:          st,
+		av:             avClient,
+		tmux:           tmuxClient,
+		registry:       reg,
+		onUpdate:       onUpdate,
+		interval:       defaultSyncInterval,
+		timeout:        defaultSyncTimeout,
+		noChildTimeout: defaultNoChildTimeout,
+		nowFn:          time.Now,
+		triggerCh:      make(chan struct{}, 1),
 	}
 }
 
@@ -113,22 +116,25 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 
 	for _, row := range pending {
 		ts, alive := liveByID[row.TmuxSessionID]
-		if !alive || (row.TmuxCreatedAt != 0 && ts.CreatedAt != row.TmuxCreatedAt) {
+		tmuxAlive := alive && (row.TmuxCreatedAt == 0 || ts.CreatedAt == row.TmuxCreatedAt)
+		if !tmuxAlive {
 			if row.ChildAVSessionID == "" {
 				if err := s.store.DeletePendingContinuationByID(ctx, row.ID); err == nil {
 					changed = true
 					reason = "pending_pruned"
 				}
-			} else {
+				continue
+			}
+			if s.av == nil {
 				if err := s.store.MarkPendingContinuationFailed(ctx, row.ID, "tmux session closed before sync"); err == nil {
 					changed = true
 					reason = "pending_failed"
 				}
+				continue
 			}
-			continue
-		}
-
-		if s.registry != nil && panesBySess != nil {
+			// Tmux exited/recycled after ChildAVSessionID was already detected:
+			// still attempt PutContinuation and retry until synced or timeout.
+		} else if s.registry != nil && panesBySess != nil {
 			if det := detectLiveChildSession(s.registry, panesBySess[row.TmuxSessionID]); det != nil &&
 				det.AVSessionID != "" &&
 				det.AVSessionID != row.ChildAVSessionID &&
@@ -144,7 +150,18 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 
-		if row.ChildAVSessionID == "" || s.av == nil {
+		if row.ChildAVSessionID == "" {
+			if s.noChildTimeout > 0 {
+				if createdAt, ok := pendingCreatedAt(row); ok && now.Sub(createdAt) > s.noChildTimeout {
+					if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for child session ID"); markErr == nil {
+						changed = true
+						reason = "continuation_timeout"
+					}
+				}
+			}
+			continue
+		}
+		if s.av == nil {
 			continue
 		}
 
@@ -161,14 +178,14 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 				reason = "continuation_failed"
 			}
 		case agentsview.IsNotFound(err):
-			if since, ok := pendingTimeoutSince(row); ok && now.Sub(since) > s.timeout {
+			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {
 				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for agentsview ingestion (404)"); markErr == nil {
 					changed = true
 					reason = "continuation_timeout"
 				}
 			}
 		default:
-			if since, ok := pendingTimeoutSince(row); ok && now.Sub(since) > s.timeout {
+			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {
 				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, err.Error()); markErr == nil {
 					changed = true
 					reason = "continuation_failed"
@@ -194,6 +211,18 @@ func detectLiveChildSession(reg *provider.Registry, sessPanes []tmux.Pane) *prov
 
 func pendingTimeoutSince(row store.PendingContinuation) (time.Time, bool) {
 	for _, raw := range []string{row.ChildDetectedAt, row.UpdatedAt, row.CreatedAt} {
+		if raw == "" {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func pendingCreatedAt(row store.PendingContinuation) (time.Time, bool) {
+	for _, raw := range []string{row.CreatedAt, row.UpdatedAt} {
 		if raw == "" {
 			continue
 		}

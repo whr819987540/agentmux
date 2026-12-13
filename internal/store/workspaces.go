@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -321,6 +322,33 @@ func (s *Store) AddWorkspaceMembers(ctx context.Context, workspaceID string, mem
 	return updated, nil
 }
 
+// parseTmuxMemberSpec parses a tmux session specifier in one of three forms:
+//   - "tmux:$1:1700000001" -> ("$1", 1700000001, true)
+//   - "$1:1700000001"      -> ("$1", 1700000001, true)
+//   - "$1"                 -> ("$1", 0, false)
+//
+// Returns ("", 0, false) on empty input or a malformed created_at suffix.
+func parseTmuxMemberSpec(raw string) (string, int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, false
+	}
+	s = strings.TrimPrefix(s, "tmux:")
+	if idx := strings.IndexByte(s, ':'); idx >= 0 {
+		tid := strings.TrimSpace(s[:idx])
+		tsStr := strings.TrimSpace(s[idx+1:])
+		if tid == "" || tsStr == "" {
+			return "", 0, false
+		}
+		ts, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil || ts < 0 {
+			return "", 0, false
+		}
+		return tid, ts, true
+	}
+	return s, 0, false
+}
+
 func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, memberKeys, avSessionIDs, tmuxSessionIDs []string) (*Workspace, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -330,6 +358,36 @@ func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, 
 
 	if _, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID); err != nil {
 		return nil, err
+	}
+
+	// Collect explicit tmux_created_at hints from member_keys ("tmux:<tid>:<created>")
+	// and qualified tmuxSessionIDs ("<tid>:<created>" / "tmux:<tid>:<created>") so
+	// deleting by tmux_session_id never wipes rows belonging to a different recycled session.
+	createdHints := make(map[string][]int64)
+	hintSeen := make(map[TmuxIdentity]bool)
+	addHint := func(tid string, ts int64) {
+		if tid == "" || ts <= 0 {
+			return
+		}
+		ident := TmuxIdentity{TmuxSessionID: tid, TmuxCreatedAt: ts}
+		if hintSeen[ident] {
+			return
+		}
+		hintSeen[ident] = true
+		createdHints[tid] = append(createdHints[tid], ts)
+	}
+	for _, key := range memberKeys {
+		key = strings.TrimSpace(key)
+		if strings.HasPrefix(key, "tmux:") {
+			if tid, ts, ok := parseTmuxMemberSpec(key); ok && ts > 0 {
+				addHint(tid, ts)
+			}
+		}
+	}
+	for _, raw := range tmuxSessionIDs {
+		if tid, ts, ok := parseTmuxMemberSpec(raw); ok && ts > 0 {
+			addHint(tid, ts)
+		}
 	}
 
 	for _, key := range memberKeys {
@@ -350,13 +408,37 @@ func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, 
 			return nil, fmt.Errorf("remove workspace member av %s: %w", avID, err)
 		}
 	}
-	for _, tid := range tmuxSessionIDs {
-		tid = strings.TrimSpace(tid)
+	for _, raw := range tmuxSessionIDs {
+		tid, createdAt, hasCreatedAt := parseTmuxMemberSpec(raw)
 		if tid == "" {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND tmux_session_id = ?`, workspaceID, tid); err != nil {
-			return nil, fmt.Errorf("remove workspace member tmux %s: %w", tid, err)
+		switch {
+		case hasCreatedAt && createdAt > 0:
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM workspace_members WHERE workspace_id = ? AND tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0)`,
+				workspaceID, tid, createdAt,
+			); err != nil {
+				return nil, fmt.Errorf("remove workspace member tmux %s: %w", raw, err)
+			}
+		case !hasCreatedAt && len(createdHints[tid]) > 0:
+			for _, ts := range createdHints[tid] {
+				if _, err := tx.ExecContext(ctx,
+					`DELETE FROM workspace_members WHERE workspace_id = ? AND tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0)`,
+					workspaceID, tid, ts,
+				); err != nil {
+					return nil, fmt.Errorf("remove workspace member tmux %s: %w", raw, err)
+				}
+			}
+		default:
+			// Bare tmux session ID with no created_at hint (or explicit 0): only remove
+			// legacy rows lacking tmux_created_at so recycled sessions are never wiped.
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM workspace_members WHERE workspace_id = ? AND tmux_session_id = ? AND tmux_created_at = 0`,
+				workspaceID, tid,
+			); err != nil {
+				return nil, fmt.Errorf("remove workspace member tmux %s: %w", raw, err)
+			}
 		}
 	}
 

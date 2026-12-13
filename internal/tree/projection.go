@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
 	"github.com/whr-pc/agentmux/internal/config"
@@ -115,6 +115,7 @@ func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 		return nil, err
 	}
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+	assignLiveNodeKeys(inspected)
 
 	// Backfill discovered av_session_id into workspace_members so transient tmux-only
 	// workspace anchors remain stable once the session upgrades to av:<id>.
@@ -145,6 +146,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	}
 
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
+	primaryByAV, hiddenByAV := assignLiveNodeKeys(inspected)
 
 	// Backfill discovered av_session_id into workspace_members so transient tmux-only
 	// workspace anchors remain stable once the session upgrades to av:<id>.
@@ -157,7 +159,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 	}
 
-	// Separate active (non-collapsed) vs collapsed sessions
+	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
 	var activeLive []*inspectedLive
 	var collapsedLive []*inspectedLive
 	for i := range inspected {
@@ -168,6 +170,12 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			activeLive = append(activeLive, item)
 		}
 	}
+	sort.SliceStable(activeLive, func(i, j int) bool {
+		return compareInspectedLiveOrder(activeLive[i], activeLive[j])
+	})
+	sort.SliceStable(collapsedLive, func(i, j int) bool {
+		return compareInspectedLiveOrder(collapsedLive[i], collapsedLive[j])
+	})
 
 	// Load pending continuations for live sessions
 	pendingByTmux := make(map[string]store.PendingContinuation)
@@ -203,9 +211,37 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 	}
 
+	// Local pending continuation overrides by canonical AV session ID.
+	// Active primary sessions take precedence; hiddenByAV only contains AV IDs
+	// not claimed by any active session.
+	pendingParentByAV := make(map[string]string)
+	for avID, it := range primaryByAV {
+		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" && pending.ParentAVSessionID != avID {
+			pendingParentByAV[avID] = pending.ParentAVSessionID
+		}
+	}
+	for avID, it := range hiddenByAV {
+		if _, exists := pendingParentByAV[avID]; exists {
+			continue
+		}
+		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" && pending.ParentAVSessionID != avID {
+			pendingParentByAV[avID] = pending.ParentAVSessionID
+		}
+	}
+
 	// Fetch AgentsView continuations and ancestor chains (graceful degradation if AV is unavailable)
 	logicalParent := make(map[string]string)
 	avSessions := make(map[string]agentsview.Session)
+	resolveParentAVID := func(avID string) string {
+		if pAV := pendingParentByAV[avID]; pAV != "" && pAV != avID {
+			return pAV
+		}
+		if s, ok := avSessions[avID]; ok && s.ParentSessionID != "" {
+			return s.ParentSessionID
+		}
+		return logicalParent[avID]
+	}
+
 	if b.av != nil {
 		if conts, err := b.av.GetContinuations(ctx); err == nil {
 			for _, c := range conts {
@@ -215,13 +251,17 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
+		fetchedIDs := make(map[string]struct{})
 		frontier := make([]string, 0, len(activeLive)+len(pendingByTmux))
 		frontierSet := make(map[string]struct{})
 		enqueue := func(id string) {
 			if id == "" {
 				return
 			}
-			if _, ok := frontierSet[id]; ok {
+			if _, done := fetchedIDs[id]; done {
+				return
+			}
+			if _, queued := frontierSet[id]; queued {
 				return
 			}
 			frontierSet[id] = struct{}{}
@@ -232,39 +272,24 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			if it.detected != nil && it.detected.AVSessionID != "" {
 				enqueue(it.detected.AVSessionID)
 			}
-			if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok {
+			if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
 				enqueue(pending.ParentAVSessionID)
 			}
 		}
 
-		// Map collapsed live sessions by AV ID so if one is reached as an intermediate
-		// ancestor, any pending_continuation attached to it also seeds its parent chain.
-		collapsedPendingParent := make(map[string]string)
-		for _, it := range collapsedLive {
-			if it.detected != nil && it.detected.AVSessionID != "" {
-				if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
-					collapsedPendingParent[it.detected.AVSessionID] = pending.ParentAVSessionID
-				}
-			}
-		}
-
-		fetchedIDs := make(map[string]struct{})
 		const maxDepth = 64
 		for depth := 0; depth < maxDepth && len(frontier) > 0; depth++ {
-			var toFetch []string
-			for _, id := range frontier {
+			batch := frontier
+			frontier = nil
+			frontierSet = make(map[string]struct{})
+
+			toFetch := make([]string, 0, len(batch))
+			for _, id := range batch {
 				if _, done := fetchedIDs[id]; !done {
 					fetchedIDs[id] = struct{}{}
 					toFetch = append(toFetch, id)
 				}
-				if pAV := collapsedPendingParent[id]; pAV != "" {
-					if _, done := fetchedIDs[pAV]; !done {
-						enqueue(pAV)
-					}
-				}
 			}
-			frontier = nil
-			frontierSet = make(map[string]struct{})
 			if len(toFetch) == 0 {
 				break
 			}
@@ -278,63 +303,18 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 					continue
 				}
 				avSessions[s.ID] = s
-				parentID := s.ParentSessionID
-				if parentID == "" {
-					parentID = logicalParent[s.ID]
+			}
+			for _, id := range toFetch {
+				_, isLive := primaryByAV[id]
+				_, isCollapsed := hiddenByAV[id]
+				_, isFetched := avSessions[id]
+				if !isLive && !isCollapsed && !isFetched {
+					continue
 				}
-				if parentID == "" {
-					parentID = collapsedPendingParent[s.ID]
-				}
-				if parentID != "" {
-					if _, done := fetchedIDs[parentID]; !done {
-						enqueue(parentID)
-					}
+				if parentID := resolveParentAVID(id); parentID != "" && parentID != id {
+					enqueue(parentID)
 				}
 			}
-		}
-	}
-
-	// Determine primary vs duplicate live node keys when multiple tmux sessions share an av_session_id
-	sort.SliceStable(activeLive, func(i, j int) bool {
-		if activeLive[i].tmuxSess.CreatedAt != activeLive[j].tmuxSess.CreatedAt {
-			return activeLive[i].tmuxSess.CreatedAt < activeLive[j].tmuxSess.CreatedAt
-		}
-		return NaturalLess(activeLive[i].tmuxSess.ID, activeLive[j].tmuxSess.ID)
-	})
-
-	primaryByAV := make(map[string]*inspectedLive)
-	hiddenByAV := make(map[string]*inspectedLive)
-	for _, it := range collapsedLive {
-		if it.detected != nil && it.detected.AVSessionID != "" {
-			if _, exists := hiddenByAV[it.detected.AVSessionID]; !exists {
-				hiddenByAV[it.detected.AVSessionID] = it
-			}
-		}
-	}
-
-	for _, it := range activeLive {
-		avID := ""
-		if it.detected != nil {
-			avID = it.detected.AVSessionID
-		}
-		if avID != "" {
-			if _, taken := primaryByAV[avID]; !taken {
-				primaryByAV[avID] = it
-				it.nodeKey = "av:" + avID
-				continue
-			}
-		}
-		it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
-	}
-	for _, it := range collapsedLive {
-		avID := ""
-		if it.detected != nil {
-			avID = it.detected.AVSessionID
-		}
-		if avID != "" {
-			it.nodeKey = "av:" + avID
-		} else {
-			it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
 		}
 	}
 
@@ -347,15 +327,6 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	// Build nodes map and parent links
 	nodeByKey := make(map[string]*TreeNode)
 	parentEdge := make(map[string]string) // childNodeKey -> parentNodeKey
-
-	resolveAVParentID := func(avID string) string {
-		if s, ok := avSessions[avID]; ok {
-			if s.ParentSessionID != "" {
-				return s.ParentSessionID
-			}
-		}
-		return logicalParent[avID]
-	}
 
 	buildLiveNode := func(it *inspectedLive) *TreeNode {
 		var avSess *agentsview.Session
@@ -552,23 +523,9 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
-		// Determine parent AV ID (checking both active and collapsed pending_continuations)
-		var pAV string
-		if liveIt, ok := primaryByAV[avID]; ok {
-			if pending, ok := pendingByTmux[liveIt.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
-				pAV = pending.ParentAVSessionID
-			}
-		}
-		if pAV == "" {
-			if hiddenIt, ok := hiddenByAV[avID]; ok {
-				if pending, ok := pendingByTmux[hiddenIt.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
-					pAV = pending.ParentAVSessionID
-				}
-			}
-		}
-		if pAV == "" {
-			pAV = resolveAVParentID(avID)
-		}
+		// Determine parent AV ID using the same priority as BFS
+		// (local pending continuation overrides AgentsView parent/continuation).
+		pAV := resolveParentAVID(avID)
 		if pAV != "" && pAV != avID {
 			if parentKey := ensureAncestorChain(pAV, depth+1, pathVisited); parentKey != "" && !wouldCreateCycle(key, parentKey, parentEdge) {
 				parentEdge[key] = parentKey
@@ -588,7 +545,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" {
 			parentAV = pending.ParentAVSessionID
 		} else if it.detected != nil && it.detected.AVSessionID != "" {
-			parentAV = resolveAVParentID(it.detected.AVSessionID)
+			parentAV = resolveParentAVID(it.detected.AVSessionID)
 		}
 
 		if it.detected != nil && it.detected.AVSessionID != "" && it.nodeKey == "av:"+it.detected.AVSessionID {
@@ -685,6 +642,101 @@ func (b *Builder) loadAndGCHidden(ctx context.Context, sessions []tmux.Session) 
 	return hiddenSet, nil
 }
 
+func compareInspectedLiveOrder(a, b *inspectedLive) bool {
+	if a.tmuxSess.CreatedAt != b.tmuxSess.CreatedAt {
+		return a.tmuxSess.CreatedAt < b.tmuxSess.CreatedAt
+	}
+	return NaturalLess(a.tmuxSess.ID, b.tmuxSess.ID)
+}
+
+// assignLiveNodeKeys deterministically assigns unique nodeKey values to all inspected
+// live sessions so Builder.Build() and Builder.ScanLiveSessions() always agree.
+//
+// Priority:
+//  1. Active (!hidden) sessions sorted by (CreatedAt asc, NaturalLess(ID)):
+//     the first active session for a non-empty avID claims "av:" + avID;
+//     duplicate active sessions (or empty avID) receive "tmux:<id>:<created>".
+//  2. Collapsed (hidden) sessions sorted by (CreatedAt asc, NaturalLess(ID)):
+//     only when avID != "" and unclaimed by any active or earlier collapsed session
+//     may it claim "av:" + avID; otherwise it receives "tmux:<id>:<created>".
+func assignLiveNodeKeys(inspected []inspectedLive) (primaryByAV map[string]*inspectedLive, hiddenByAV map[string]*inspectedLive) {
+	active := make([]*inspectedLive, 0, len(inspected))
+	collapsed := make([]*inspectedLive, 0)
+	for i := range inspected {
+		it := &inspected[i]
+		if it.hidden {
+			collapsed = append(collapsed, it)
+		} else {
+			active = append(active, it)
+		}
+	}
+
+	sort.SliceStable(active, func(i, j int) bool {
+		return compareInspectedLiveOrder(active[i], active[j])
+	})
+	sort.SliceStable(collapsed, func(i, j int) bool {
+		return compareInspectedLiveOrder(collapsed[i], collapsed[j])
+	})
+
+	claimedAV := make(map[string]struct{}, len(inspected))
+	primaryByAV = make(map[string]*inspectedLive)
+	hiddenByAV = make(map[string]*inspectedLive)
+
+	for _, it := range active {
+		avID := ""
+		if it.detected != nil {
+			avID = it.detected.AVSessionID
+		}
+		if avID != "" {
+			if _, taken := claimedAV[avID]; !taken {
+				claimedAV[avID] = struct{}{}
+				primaryByAV[avID] = it
+				it.nodeKey = "av:" + avID
+				continue
+			}
+		}
+		it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
+	}
+
+	for _, it := range collapsed {
+		avID := ""
+		if it.detected != nil {
+			avID = it.detected.AVSessionID
+		}
+		if avID != "" {
+			if _, taken := claimedAV[avID]; !taken {
+				claimedAV[avID] = struct{}{}
+				hiddenByAV[avID] = it
+				it.nodeKey = "av:" + avID
+				continue
+			}
+		}
+		it.nodeKey = fmt.Sprintf("tmux:%s:%d", it.tmuxSess.ID, it.tmuxSess.CreatedAt)
+	}
+
+	return primaryByAV, hiddenByAV
+}
+
+func selectedWindowBellFlag(sessPanes []tmux.Pane, selectedPane tmux.Pane) bool {
+	if selectedPane.WindowBellFlag {
+		return true
+	}
+	if selectedPane.WindowID != "" {
+		for _, p := range sessPanes {
+			if p.WindowID == selectedPane.WindowID && p.WindowBellFlag {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range sessPanes {
+		if p.WindowActive && p.WindowBellFlag {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane, hiddenSet map[store.TmuxIdentity]bool) []inspectedLive {
 	panesBySess := make(map[string][]tmux.Pane)
 	for _, p := range panes {
@@ -694,21 +746,9 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 	out := make([]inspectedLive, 0, len(sessions))
 	for _, s := range sessions {
 		sessPanes := panesBySess[s.ID]
-		bellFlag := false
-		for _, p := range sessPanes {
-			if p.WindowBellFlag {
-				bellFlag = true
-				break
-			}
-		}
-
 		selectedPane, detected := b.selectBestPane(sessPanes)
+		bellFlag := selectedWindowBellFlag(sessPanes, selectedPane)
 		projName, projColor := b.projects.InferProject(s.CCProject, selectedPane.CWD, s.Name)
-
-		nodeKey := fmt.Sprintf("tmux:%s:%d", s.ID, s.CreatedAt)
-		if detected != nil && detected.AVSessionID != "" {
-			nodeKey = "av:" + detected.AVSessionID
-		}
 
 		out = append(out, inspectedLive{
 			tmuxSess:     s,
@@ -718,7 +758,7 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 			project:      projName,
 			projectColor: projColor,
 			hidden:       hiddenSet[store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}],
-			nodeKey:      nodeKey,
+			nodeKey:      fmt.Sprintf("tmux:%s:%d", s.ID, s.CreatedAt),
 		})
 	}
 	return out
@@ -1051,38 +1091,47 @@ func collectProjects(reg *config.ProjectRegistry, roots, collapsed []*TreeNode) 
 	return out
 }
 
+func compareTreeNodes(a, b *TreeNode) bool {
+	aGhost := a.Kind == "ghost"
+	bGhost := b.Kind == "ghost"
+	if aGhost != bGhost {
+		// Partition live nodes before ghost nodes so the comparator defines a
+		// strict weak order even when live and ghost siblings are mixed.
+		return !aGhost
+	}
+	if aGhost {
+		if a.StartedAt != b.StartedAt {
+			if a.StartedAt == "" {
+				return false
+			}
+			if b.StartedAt == "" {
+				return true
+			}
+			return a.StartedAt < b.StartedAt
+		}
+		return NaturalLess(a.NodeKey, b.NodeKey)
+	}
+	// Live nodes sort by Title / TmuxSessionName using natural ordering, then NodeKey.
+	aLabel := a.Title
+	if aLabel == "" {
+		aLabel = a.TmuxSessionName
+	}
+	bLabel := b.Title
+	if bLabel == "" {
+		bLabel = b.TmuxSessionName
+	}
+	if aLabel != bLabel {
+		return NaturalLess(aLabel, bLabel)
+	}
+	return NaturalLess(a.NodeKey, b.NodeKey)
+}
+
 func sortTreeRecursive(nodes []*TreeNode) {
 	if len(nodes) == 0 {
 		return
 	}
 	sort.SliceStable(nodes, func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
-		// Ghosts sorted by StartedAt ascending, then NodeKey
-		if a.Kind == "ghost" && b.Kind == "ghost" {
-			if a.StartedAt != b.StartedAt {
-				if a.StartedAt == "" {
-					return false
-				}
-				if b.StartedAt == "" {
-					return true
-				}
-				return a.StartedAt < b.StartedAt
-			}
-			return NaturalLess(a.NodeKey, b.NodeKey)
-		}
-		// Live nodes sort by Title / TmuxSessionName using natural ordering
-		aLabel := a.Title
-		if aLabel == "" {
-			aLabel = a.TmuxSessionName
-		}
-		bLabel := b.Title
-		if bLabel == "" {
-			bLabel = b.TmuxSessionName
-		}
-		if aLabel != bLabel {
-			return NaturalLess(aLabel, bLabel)
-		}
-		return NaturalLess(a.NodeKey, b.NodeKey)
+		return compareTreeNodes(nodes[i], nodes[j])
 	})
 	for _, n := range nodes {
 		sortTreeRecursive(n.Children)
@@ -1094,50 +1143,79 @@ func sortCollapsed(nodes []*TreeNode) {
 		if nodes[i].TmuxSessionName != nodes[j].TmuxSessionName {
 			return NaturalLess(nodes[i].TmuxSessionName, nodes[j].TmuxSessionName)
 		}
-		return NaturalLess(nodes[i].TmuxSessionID, nodes[j].TmuxSessionID)
+		if nodes[i].TmuxSessionID != nodes[j].TmuxSessionID {
+			return NaturalLess(nodes[i].TmuxSessionID, nodes[j].TmuxSessionID)
+		}
+		return NaturalLess(nodes[i].NodeKey, nodes[j].NodeKey)
 	})
 }
 
-// NaturalLess compares strings with embedded numbers ordered numerically (e.g. "proj-2" < "proj-10").
+// NaturalLess compares strings with embedded ASCII numbers ordered numerically
+// (e.g. "proj-2" < "proj-10") using UTF-8 rune-aware case folding and
+// overflow-free numeric comparison. It defines a strict total order over all strings.
 func NaturalLess(a, b string) bool {
 	ia, ib := 0, 0
 	for ia < len(a) && ib < len(b) {
-		ra, rb := rune(a[ia]), rune(b[ib])
-		da, db := unicode.IsDigit(ra), unicode.IsDigit(rb)
+		da, db := isASCIIDigit(a[ia]), isASCIIDigit(b[ib])
 		if da && db {
-			na, nextA := readNumber(a, ia)
-			nb, nextB := readNumber(b, ib)
-			if na != nb {
-				return na < nb
+			endA := scanDigits(a, ia)
+			endB := scanDigits(b, ib)
+			if cmp := compareDigitRuns(a[ia:endA], b[ib:endB]); cmp != 0 {
+				return cmp < 0
 			}
-			if (nextA - ia) != (nextB - ib) {
-				return (nextA - ia) < (nextB - ib)
-			}
-			ia, ib = nextA, nextB
+			ia, ib = endA, endB
 			continue
 		}
+		ra, sizeA := utf8.DecodeRuneInString(a[ia:])
+		rb, sizeB := utf8.DecodeRuneInString(b[ib:])
 		la := unicode.ToLower(ra)
 		lb := unicode.ToLower(rb)
 		if la != lb {
 			return la < lb
 		}
-		ia++
-		ib++
+		ia += sizeA
+		ib += sizeB
 	}
-	if len(a) != len(b) {
-		return len(a) < len(b)
+	if ia < len(a) || ib < len(b) {
+		return ia == len(a)
 	}
 	return a < b
 }
 
-func readNumber(s string, start int) (uint64, int) {
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func scanDigits(s string, start int) int {
 	end := start
-	for end < len(s) && unicode.IsDigit(rune(s[end])) {
+	for end < len(s) && isASCIIDigit(s[end]) {
 		end++
 	}
-	val, err := strconv.ParseUint(s[start:end], 10, 64)
-	if err != nil {
-		return 0, end
+	return end
+}
+
+// compareDigitRuns compares two non-empty ASCII digit runs numerically without
+// integer overflow, breaking numerically equal ties by raw run length ("1" < "01").
+func compareDigitRuns(a, b string) int {
+	ta := strings.TrimLeft(a, "0")
+	tb := strings.TrimLeft(b, "0")
+	if len(ta) != len(tb) {
+		if len(ta) < len(tb) {
+			return -1
+		}
+		return 1
 	}
-	return val, end
+	if ta != tb {
+		if ta < tb {
+			return -1
+		}
+		return 1
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }

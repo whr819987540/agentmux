@@ -33,7 +33,7 @@ var AGYColors = []string{
 var (
 	agyCmdRe           = regexp.MustCompile(`^agy(\d*)$`)
 	accDirRe           = regexp.MustCompile(`^acc(\d+)$`)
-	accPathRe          = regexp.MustCompile(`agy-profiles/acc(\d+)`)
+	accPathRe          = regexp.MustCompile(`(^|.*/)agy-profiles/(acc(\d+))(?:/|$)`)
 	presenceLockRe     = regexp.MustCompile(`/presence/([0-9a-zA-Z_-]+)\.lock$`)
 	titleConvRe        = regexp.MustCompile(`--conversation=([0-9a-fA-F-]{8,})`)
 	pbtxtTitleRe       = regexp.MustCompile(`title:"((?:[^"\\]|\\.)*)"`)
@@ -72,13 +72,76 @@ func NewAGYProvider(opts AGYOptions) *AGYProvider {
 	}
 
 	p := &AGYProvider{
-		mainDir:     filepath.Clean(opts.MainDir),
-		profilesDir: filepath.Clean(opts.ProfilesDir),
-		binDir:      filepath.Clean(opts.BinDir),
-		procRoot:    filepath.Clean(opts.ProcRoot),
+		mainDir:     cleanOrEmpty(opts.MainDir),
+		profilesDir: cleanOrEmpty(opts.ProfilesDir),
+		binDir:      cleanOrEmpty(opts.BinDir),
+		procRoot:    cleanOrEmpty(opts.ProcRoot),
 	}
 	p.profiles = p.discoverProfiles()
 	return p
+}
+
+func cleanOrEmpty(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return filepath.Clean(s)
+}
+
+func accNumToProfileID(n int) string {
+	if n < 1 {
+		return ""
+	}
+	if n == 1 {
+		return "agy"
+	}
+	return fmt.Sprintf("agy%d", n)
+}
+
+func pathRelWithin(baseDir, targetPath string) (string, bool) {
+	if baseDir == "" || targetPath == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return ".", true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+func relWithinDir(baseDir, targetPath string) (string, bool) {
+	if baseDir == "" || targetPath == "" {
+		return "", false
+	}
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+	if rel, ok := pathRelWithin(cleanBase, cleanTarget); ok {
+		return rel, true
+	}
+	evalBase, errBase := filepath.EvalSymlinks(cleanBase)
+	if errBase == nil && evalBase != "" && evalBase != cleanBase {
+		if rel, ok := pathRelWithin(evalBase, cleanTarget); ok {
+			return rel, true
+		}
+	}
+	if evalTarget, errTarget := filepath.EvalSymlinks(cleanTarget); errTarget == nil && evalTarget != "" && evalTarget != cleanTarget {
+		if rel, ok := pathRelWithin(cleanBase, evalTarget); ok {
+			return rel, true
+		}
+		if errBase == nil && evalBase != "" && evalBase != cleanBase {
+			if rel, ok := pathRelWithin(evalBase, evalTarget); ok {
+				return rel, true
+			}
+		}
+	}
+	return "", false
 }
 
 func (p *AGYProvider) Type() string { return "agy" }
@@ -98,6 +161,9 @@ func (p *AGYProvider) discoverProfiles() []Profile {
 		},
 	}
 
+	if p.profilesDir == "" {
+		return profiles
+	}
 	entries, err := os.ReadDir(p.profilesDir)
 	if err != nil {
 		return profiles
@@ -109,7 +175,14 @@ func (p *AGYProvider) discoverProfiles() []Profile {
 	}
 	var found []accEntry
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		entryPath := filepath.Join(p.profilesDir, entry.Name())
+		isDir := entry.IsDir()
+		if !isDir && entry.Type()&os.ModeSymlink != 0 {
+			if st, err := os.Stat(entryPath); err == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		if !isDir {
 			continue
 		}
 		m := accDirRe.FindStringSubmatch(entry.Name())
@@ -126,13 +199,13 @@ func (p *AGYProvider) discoverProfiles() []Profile {
 		}
 		found = append(found, accEntry{
 			num: n,
-			dir: filepath.Join(p.profilesDir, entry.Name()),
+			dir: entryPath,
 		})
 	}
 
 	sort.Slice(found, func(i, j int) bool { return found[i].num < found[j].num })
 	for _, item := range found {
-		id := fmt.Sprintf("agy%d", item.num)
+		id := accNumToProfileID(item.num)
 		color := AGYColors[(item.num-1)%len(AGYColors)]
 		profiles = append(profiles, Profile{
 			ID:      id,
@@ -175,7 +248,7 @@ func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string)
 	var rawCID string
 
 	if m := agyCmdRe.FindStringSubmatch(strings.TrimSpace(paneCmd)); len(m) == 2 {
-		if m[1] == "" {
+		if m[1] == "" || m[1] == "1" {
 			matchedProfile = p.profileByID("agy")
 		} else {
 			matchedProfile = p.profileByID("agy" + m[1])
@@ -197,7 +270,7 @@ func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string)
 					base := filepath.Base(args[0])
 					if m := agyCmdRe.FindStringSubmatch(base); len(m) == 2 {
 						id := "agy"
-						if m[1] != "" {
+						if m[1] != "" && m[1] != "1" {
 							id = "agy" + m[1]
 						}
 						if prof := p.profileByID(id); prof != nil {
@@ -254,33 +327,73 @@ func (p *AGYProvider) profileByID(id string) *Profile {
 }
 
 func (p *AGYProvider) profileByDataDir(dir string) *Profile {
-	clean := filepath.Clean(dir)
+	return p.matchProfileByPath(dir)
+}
+
+func (p *AGYProvider) matchProfileByPath(rawPath string) *Profile {
+	clean := cleanOrEmpty(rawPath)
+	if clean == "" {
+		return nil
+	}
+
+	var bestProf *Profile
+	bestLen := -1
 	for i := range p.profiles {
-		if filepath.Clean(p.profiles[i].DataDir) == clean {
-			cp := p.profiles[i]
-			return &cp
+		dir := cleanOrEmpty(p.profiles[i].DataDir)
+		if dir == "" {
+			continue
+		}
+		if _, ok := relWithinDir(dir, clean); ok {
+			if len(dir) > bestLen {
+				cp := p.profiles[i]
+				bestProf = &cp
+				bestLen = len(dir)
+			}
 		}
 	}
-	// Dynamically match accN even if wrapper wasn't scanned earlier
-	if m := accPathRe.FindStringSubmatch(filepath.ToSlash(clean)); len(m) == 2 {
-		id := "agy" + m[1]
-		if prof := p.profileByID(id); prof != nil {
-			return prof
+	if bestProf != nil {
+		return bestProf
+	}
+
+	if p.profilesDir != "" {
+		if rel, ok := relWithinDir(p.profilesDir, clean); ok && rel != "." {
+			firstSeg := strings.Split(filepath.ToSlash(rel), "/")[0]
+			if m := accDirRe.FindStringSubmatch(firstSeg); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n >= 1 {
+					accDir := filepath.Clean(filepath.Join(p.profilesDir, firstSeg))
+					return p.profileForAccNumber(n, accDir)
+				}
+			}
 		}
-		n, _ := strconv.Atoi(m[1])
-		color := AGYColors[0]
-		if n >= 1 {
-			color = AGYColors[(n-1)%len(AGYColors)]
-		}
-		return &Profile{
-			ID:      id,
-			Label:   id,
-			Color:   color,
-			DataDir: clean,
-			Binary:  filepath.Join(p.binDir, id),
+	}
+
+	if m := accPathRe.FindStringSubmatch(filepath.ToSlash(clean)); len(m) == 4 {
+		if n, err := strconv.Atoi(m[3]); err == nil && n >= 1 {
+			accDir := filepath.Clean(filepath.FromSlash(m[1] + "agy-profiles/" + m[2]))
+			return p.profileForAccNumber(n, accDir)
 		}
 	}
 	return nil
+}
+
+func (p *AGYProvider) profileForAccNumber(n int, accDir string) *Profile {
+	id := accNumToProfileID(n)
+	if id == "" {
+		return nil
+	}
+	if prof := p.profileByID(id); prof != nil {
+		if n == 1 && accDir != "" && filepath.Clean(accDir) != filepath.Clean(prof.DataDir) {
+			prof.DataDir = filepath.Clean(accDir)
+		}
+		return prof
+	}
+	return &Profile{
+		ID:      id,
+		Label:   id,
+		Color:   AGYColors[(n-1)%len(AGYColors)],
+		DataDir: filepath.Clean(accDir),
+		Binary:  filepath.Join(p.binDir, id),
+	}
 }
 
 func (p *AGYProvider) resolveAppDataDir(val string) string {
@@ -593,10 +706,10 @@ func (p *AGYProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		cwd = raw.WorkspacePaths[0]
 	}
 
-	profileID := "agy"
+	profileID := ""
 	for _, pathHint := range []string{raw.TranscriptPath, raw.ArtifactDirectoryPath} {
-		if m := accPathRe.FindStringSubmatch(filepath.ToSlash(pathHint)); len(m) == 2 {
-			profileID = "agy" + m[1]
+		if prof := p.matchProfileByPath(pathHint); prof != nil {
+			profileID = prof.ID
 			break
 		}
 	}

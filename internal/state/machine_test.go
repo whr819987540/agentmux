@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,13 +23,13 @@ func (f *fakeTmux) ListPanes(context.Context) ([]tmux.Pane, error)       { retur
 func (f *fakeTmux) NewSession(context.Context, tmux.NewSessionOpts) (tmux.Session, error) {
 	return tmux.Session{}, nil
 }
-func (f *fakeTmux) RenameSession(context.Context, string, string) error        { return nil }
-func (f *fakeTmux) KillSession(context.Context, string) error                  { return nil }
-func (f *fakeTmux) SendKeysLiteral(context.Context, string, string) error      { return nil }
-func (f *fakeTmux) SendKeys(context.Context, string, ...string) error          { return nil }
-func (f *fakeTmux) SetOption(context.Context, string, string, string) error    { return nil }
-func (f *fakeTmux) Bin() string                                                { return "tmux" }
-func (f *fakeTmux) Socket() string                                             { return "" }
+func (f *fakeTmux) RenameSession(context.Context, string, string) error     { return nil }
+func (f *fakeTmux) KillSession(context.Context, string) error               { return nil }
+func (f *fakeTmux) SendKeysLiteral(context.Context, string, string) error   { return nil }
+func (f *fakeTmux) SendKeys(context.Context, string, ...string) error       { return nil }
+func (f *fakeTmux) SetOption(context.Context, string, string, string) error { return nil }
+func (f *fakeTmux) Bin() string                                             { return "tmux" }
+func (f *fakeTmux) Socket() string                                          { return "" }
 func (f *fakeTmux) CapturePane(_ context.Context, paneID string, _ int) (string, error) {
 	f.calls++
 	return f.captures[paneID], nil
@@ -879,4 +880,918 @@ func TestNotificationParity_NotFullyIdle_Hidden_NonTmux_And_Layer3(t *testing.T)
 			t.Fatalf("Layer 3 5s silence heuristic falsely emitted ShouldNotify=true: %+v", p)
 		}
 	}
+}
+
+func TestH06_ActiveSessionWinsHookOwnershipAndPreservesPrimarySQLite(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := NewMachine(st)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	_, subCh, unsub := m.Subscribe()
+	defer unsub()
+
+	// Hidden session $1 appears FIRST in the slice, active $2 appears SECOND.
+	// Active $2 must win byAV/avToTmux ownership so hooks never get hijacked by hidden $1.
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$1:100",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+			Hidden:        true,
+		},
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+			Hidden:        false,
+		},
+	})
+
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-1",
+		EventName:   "pre_tool",
+		ToolName:    "ask_question",
+		WaitingHint: true,
+		Detail:      "Approve?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotActive := m.GetNodeState("av:antigravity-cli:shared-1", "$2", "antigravity-cli:shared-1", "agy")
+	if gotActive.State != StateWaitingInput || gotActive.TmuxSessionID != "$2" {
+		t.Fatalf("expected active $2 to receive hook, got %+v", gotActive)
+	}
+	gotHidden := m.GetNodeState("tmux:$1:100", "$1", "antigravity-cli:shared-1", "agy")
+	if gotHidden.State != StateIdle || gotHidden.TmuxSessionID != "$1" {
+		t.Fatalf("hidden $1 should remain idle, got %+v", gotHidden)
+	}
+	select {
+	case evt := <-subCh:
+		p, ok := evt.Data.(StateChangedPayload)
+		if !ok || p.TmuxSessionID != "$2" || !p.ShouldNotify {
+			t.Fatalf("expected ShouldNotify=true for active $2, got %+v", evt)
+		}
+	default:
+		t.Fatal("expected SSE event for active $2")
+	}
+
+	// Simulate duplicate $3 briefly holding av:antigravity-cli:shared-1, then being normalized
+	// back to tmux:$3:300 while $2 still owns av:antigravity-cli:shared-1.
+	// $3's nodeKey change MUST NOT delete $2's SQLite row for av:antigravity-cli:shared-1!
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+	})
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$3:300",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+	})
+
+	// Also verify takeover when $1 previously owned byAV as hidden and active $4 arrives.
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:takeover",
+			TmuxSessionID: "$10",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:takeover",
+			AgentType:     "agy",
+			Hidden:        true,
+		},
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$3:300",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+	})
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$10:100",
+			TmuxSessionID: "$10",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:takeover",
+			AgentType:     "agy",
+			Hidden:        true,
+		},
+		{
+			NodeKey:       "av:antigravity-cli:takeover",
+			TmuxSessionID: "$11",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:takeover",
+			AgentType:     "agy",
+			Hidden:        false,
+		},
+		{
+			NodeKey:       "av:antigravity-cli:shared-1",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$3:300",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AVSessionID:   "antigravity-cli:shared-1",
+			AgentType:     "agy",
+		},
+	})
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:takeover",
+		EventName:   "pre_invocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st11 := m.GetNodeState("av:antigravity-cli:takeover", "$11", "antigravity-cli:takeover", "agy"); st11.State != StateWorking {
+		t.Fatalf("active $11 should take over byAV from previously hidden $10, got %+v", st11)
+	}
+
+	cancel()
+	m.Wait()
+
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPrimary := false
+	for _, r := range rows {
+		if r.SessionKey == "av:antigravity-cli:shared-1" && r.TmuxSessionID == "$2" && r.State == StateWaitingInput {
+			foundPrimary = true
+		}
+	}
+	if !foundPrimary {
+		t.Fatalf("primary $2 SQLite row av:antigravity-cli:shared-1 was lost/deleted! rows=%+v", rows)
+	}
+}
+
+func TestH06_IsFocusedDoesNotMatchDifferentTmuxSharingAVSession(t *testing.T) {
+	m := NewMachine(nil)
+	ctx := context.Background()
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:shared-focus",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:shared-focus",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$2:200",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-focus",
+			AgentType:     "agy",
+		},
+	})
+
+	// User focuses duplicate $2 (which carries the same AVSessionID as $1).
+	m.SetFocus(ctx, "web-1", "tmux:$2:200", "$2")
+
+	// Primary $1 finishes via Stop hook: focusing $2 must NOT suppress $1's done state!
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-focus",
+		EventName:   "stop",
+	})
+	st1 := m.GetNodeState("av:antigravity-cli:shared-focus", "$1", "antigravity-cli:shared-focus", "agy")
+	if st1.State != StateDone || !st1.UnreadDone {
+		t.Fatalf("focus on duplicate $2 falsely suppressed primary $1 done state: %+v", st1)
+	}
+
+	// Focusing primary $1 itself clears done and suppresses subsequent Stop to idle.
+	m.SetFocus(ctx, "web-1", "av:antigravity-cli:shared-focus", "$1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-focus",
+		EventName:   "pre_invocation",
+	})
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-focus",
+		EventName:   "stop",
+	})
+	st1After := m.GetNodeState("av:antigravity-cli:shared-focus", "$1", "antigravity-cli:shared-focus", "agy")
+	if st1After.State != StateIdle || st1After.UnreadDone {
+		t.Fatalf("focus on primary $1 should suppress stop to idle, got %+v", st1After)
+	}
+}
+
+func TestM01_OrphanHookSuppressesSSEAndSQLitePersistence(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1700010000, 0).UTC()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := NewMachine(st)
+	m.SetNowFunc(func() time.Time { return now })
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	_, subCh, unsub := m.Subscribe()
+	defer unsub()
+
+	for _, sig := range []*provider.HookSignal{
+		{AgentType: "agy", AVSessionID: "antigravity-cli:orphan-1", EventName: "pre_invocation"},
+		{AgentType: "agy", AVSessionID: "antigravity-cli:orphan-1", EventName: "pre_tool", WaitingHint: true, Detail: "Confirm?"},
+		{AgentType: "agy", AVSessionID: "antigravity-cli:orphan-1", EventName: "stop"},
+	} {
+		if err := m.HandleHook(ctx, sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	select {
+	case evt := <-subCh:
+		t.Fatalf("orphan non-tmux hook must not broadcast SSE event, got %+v", evt)
+	default:
+	}
+
+	if m.UnreadCount() != 0 || m.JumpNext() != nil {
+		t.Fatalf("orphan hook polluted unread=%d jump=%+v", m.UnreadCount(), m.JumpNext())
+	}
+
+	// Still kept in memory within 30s window, pruned after >30s.
+	m.SyncLiveSessions(nil)
+	if got := m.GetNodeState("av:antigravity-cli:orphan-1", "", "antigravity-cli:orphan-1", "agy"); got.State != StateDone {
+		t.Fatalf("orphan hook should remain in memory within 30s, got %+v", got)
+	}
+	now = now.Add(31 * time.Second)
+	m.SyncLiveSessions(nil)
+	if got := m.GetNodeState("av:antigravity-cli:orphan-1", "", "antigravity-cli:orphan-1", "agy"); got.State != StateIdle {
+		t.Fatalf("orphan hook should be pruned after 30s, got %+v", got)
+	}
+
+	cancel()
+	m.Wait()
+
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("orphan hook must not persist to SQLite, got %+v", rows)
+	}
+}
+
+func TestM04_NodeKeyUpgradeFromTmuxToAVPersistsNewRow(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := NewMachine(st)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	// Start as tmux-only session and enter waiting_input via Layer 2 bell (persisted under tmux:$1:100).
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "tmux:$1:100",
+		TmuxSessionID: "$1",
+		TmuxCreatedAt: 100,
+		AgentType:     "agy",
+		ProfileID:     "agy2",
+	}})
+	m.HandleBellOrOSC("$1", "Approve deploy?")
+
+	// Poller discovers AVSessionID with no new hook arriving -> nodeKey upgrades from tmux: to av:.
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "av:antigravity-cli:m04-cid",
+		TmuxSessionID: "$1",
+		TmuxCreatedAt: 100,
+		AVSessionID:   "antigravity-cli:m04-cid",
+		AgentType:     "agy",
+		ProfileID:     "agy2",
+	}})
+
+	cancel()
+	m.Wait()
+
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SessionKey != "av:antigravity-cli:m04-cid" ||
+		rows[0].State != StateWaitingInput || rows[0].Detail != "Approve deploy?" {
+		t.Fatalf("expected upgraded av: row persisted in SQLite, got %+v", rows)
+	}
+
+	// Simulate restart: new Machine loads state from SQLite.
+	m2 := NewMachine(st)
+	restored := m2.GetNodeState("av:antigravity-cli:m04-cid", "$1", "antigravity-cli:m04-cid", "agy")
+	if restored.State != StateWaitingInput || restored.Detail != "Approve deploy?" {
+		t.Fatalf("expected waiting_input restored after restart, got %+v", restored)
+	}
+}
+
+func TestM05_MergeCleanup_SwitchToOccupiedAV_And_PrePollerOrphanNotify(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("merge_cleans_stale_recAV_aliases_and_sqlite_key", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		m := NewMachine(st)
+		mCtx, cancel := context.WithCancel(ctx)
+		m.Start(mCtx)
+
+		// $dead owns conv-merge under tmux:$dead:100; $live starts without AVSessionID.
+		m.SyncLiveSessions([]LiveSessionInfo{
+			{
+				NodeKey:       "tmux:$dead:100",
+				TmuxSessionID: "$dead",
+				TmuxCreatedAt: 100,
+				AVSessionID:   "antigravity-cli:conv-merge",
+				AgentType:     "agy",
+			},
+			{
+				NodeKey:       "tmux:$live:200",
+				TmuxSessionID: "$live",
+				TmuxCreatedAt: 200,
+				AgentType:     "agy",
+			},
+		})
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:conv-merge",
+			EventName:   "pre_tool",
+			WaitingHint: true,
+			Detail:      "Continue?",
+		})
+
+		// $dead exits and $live takes over conv-merge -> recAV ($dead) merges into recTmux ($live).
+		m.SyncLiveSessions([]LiveSessionInfo{
+			{
+				NodeKey:       "av:antigravity-cli:conv-merge",
+				TmuxSessionID: "$live",
+				TmuxCreatedAt: 200,
+				AVSessionID:   "antigravity-cli:conv-merge",
+				AgentType:     "agy",
+			},
+		})
+
+		m.mu.RLock()
+		_, hasDeadTmux := m.byTmux["$dead"]
+		_, hasDeadTmuxToAV := m.tmuxToAV["$dead"]
+		ownerAV := m.byAV["antigravity-cli:conv-merge"]
+		m.mu.RUnlock()
+
+		if hasDeadTmux || hasDeadTmuxToAV {
+			t.Fatalf("stale aliases leaked for $dead: byTmux=%v tmuxToAV=%v", hasDeadTmux, hasDeadTmuxToAV)
+		}
+		if ownerAV == nil || ownerAV.tmuxSessionID != "$live" || ownerAV.state != StateWaitingInput {
+			t.Fatalf("expected $live to own merged waiting_input record, got %+v", ownerAV)
+		}
+
+		cancel()
+		m.Wait()
+
+		rows, err := st.ListRuntimeStates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].SessionKey != "av:antigravity-cli:conv-merge" || rows[0].TmuxSessionID != "$live" {
+			t.Fatalf("expected old tmux:$dead:100 deleted and av:conv-merge persisted for $live, got %+v", rows)
+		}
+	})
+
+	t.Run("switch_to_occupied_AV_resets_stale_state", func(t *testing.T) {
+		m := NewMachine(nil)
+		m.SyncLiveSessions([]LiveSessionInfo{
+			{
+				NodeKey:       "av:antigravity-cli:conv-A",
+				TmuxSessionID: "$1",
+				TmuxCreatedAt: 100,
+				AVSessionID:   "antigravity-cli:conv-A",
+				AgentType:     "agy",
+			},
+			{
+				NodeKey:       "av:antigravity-cli:conv-B",
+				TmuxSessionID: "$2",
+				TmuxCreatedAt: 200,
+				AVSessionID:   "antigravity-cli:conv-B",
+				AgentType:     "agy",
+			},
+		})
+
+		// Put $2 (conv-B) into waiting_input with hasHooks=true.
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:conv-B",
+			EventName:   "pre_tool",
+			WaitingHint: true,
+			Detail:      "Old question on B",
+		})
+		if m.UnreadCount() != 1 {
+			t.Fatalf("expected UnreadCount=1 before switch, got %d", m.UnreadCount())
+		}
+
+		// Now $2 resumes conv-A (which is already owned by live $1!).
+		m.SyncLiveSessions([]LiveSessionInfo{
+			{
+				NodeKey:       "av:antigravity-cli:conv-A",
+				TmuxSessionID: "$1",
+				TmuxCreatedAt: 100,
+				AVSessionID:   "antigravity-cli:conv-A",
+				AgentType:     "agy",
+			},
+			{
+				NodeKey:       "tmux:$2:200",
+				TmuxSessionID: "$2",
+				TmuxCreatedAt: 200,
+				AVSessionID:   "antigravity-cli:conv-A",
+				AgentType:     "agy",
+			},
+		})
+
+		got2 := m.GetNodeState("tmux:$2:200", "$2", "antigravity-cli:conv-A", "agy")
+		if got2.State != StateIdle || got2.Detail != "" || got2.UnreadDone {
+			t.Fatalf("switching to occupied AV failed to reset stale state on $2: %+v", got2)
+		}
+		if m.UnreadCount() != 0 {
+			t.Fatalf("expected UnreadCount=0 after $2 switched to occupied AV, got %d", m.UnreadCount())
+		}
+		m.mu.RLock()
+		rec2 := m.byTmux["$2"]
+		hasHooks := rec2 != nil && rec2.hasHooks
+		m.mu.RUnlock()
+		if hasHooks {
+			t.Fatal("expected hasHooks reset on $2 after switching to occupied AV")
+		}
+	})
+
+	t.Run("pre_poller_orphan_hook_emits_delayed_notification_once", func(t *testing.T) {
+		m := NewMachine(nil)
+		_, subCh, unsub := m.Subscribe()
+		defer unsub()
+
+		drainStateEvents := func() []StateChangedPayload {
+			var out []StateChangedPayload
+			for {
+				select {
+				case evt := <-subCh:
+					if evt.Event == "state_changed" {
+						if p, ok := evt.Data.(StateChangedPayload); ok {
+							out = append(out, p)
+						}
+					}
+				default:
+					return out
+				}
+			}
+		}
+
+		// 1. Direct promotion (recTmux == nil && recAV.tmuxSessionID == ""):
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:early-1",
+			EventName:   "stop",
+		})
+		if evts := drainStateEvents(); len(evts) != 0 {
+			t.Fatalf("orphan hook before bind must emit 0 SSE events, got %+v", evts)
+		}
+		live1 := []LiveSessionInfo{{
+			NodeKey:       "av:antigravity-cli:early-1",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:early-1",
+			AgentType:     "agy",
+		}}
+		m.SyncLiveSessions(live1)
+		evts := drainStateEvents()
+		if len(evts) != 1 || evts[0].State != StateDone || !evts[0].ShouldNotify || evts[0].TmuxSessionID != "$1" {
+			t.Fatalf("expected 1 should_notify=true done event on first bind, got %+v", evts)
+		}
+		// Subsequent sync must NOT double-notify.
+		m.SyncLiveSessions(live1)
+		if evts := drainStateEvents(); len(evts) != 0 {
+			t.Fatalf("subsequent sync must not double-notify, got %+v", evts)
+		}
+
+		// 2. Merge into existing tmux record (recTmux != nil && recAV.tmuxSessionID == ""):
+		live2 := append(live1, LiveSessionInfo{
+			NodeKey:       "tmux:$2:200",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AgentType:     "agy",
+		})
+		m.SyncLiveSessions(live2)
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:early-2",
+			EventName:   "pre_tool",
+			WaitingHint: true,
+			Detail:      "Allow tool?",
+		})
+		if evts := drainStateEvents(); len(evts) != 0 {
+			t.Fatalf("orphan pre_tool before bind must emit 0 events, got %+v", evts)
+		}
+		live2Bound := append(live1, LiveSessionInfo{
+			NodeKey:       "av:antigravity-cli:early-2",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:early-2",
+			AgentType:     "agy",
+		})
+		m.SyncLiveSessions(live2Bound)
+		evts = drainStateEvents()
+		if len(evts) != 1 || evts[0].State != StateWaitingInput || !evts[0].ShouldNotify || evts[0].Detail != "Allow tool?" {
+			t.Fatalf("expected 1 waiting_input notify event on merge bind, got %+v", evts)
+		}
+		m.SyncLiveSessions(live2Bound)
+		if evts := drainStateEvents(); len(evts) != 0 {
+			t.Fatalf("subsequent sync after merge must not double-notify, got %+v", evts)
+		}
+
+		// 3. Orphan Stop bound to FOCUSED tmux session -> downgraded to idle, ShouldNotify=false:
+		live3 := append(live2Bound, LiveSessionInfo{
+			NodeKey:       "tmux:$3:300",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AgentType:     "agy",
+		})
+		m.SyncLiveSessions(live3)
+		m.SetFocus(ctx, "web-focus", "tmux:$3:300", "$3")
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:early-3",
+			EventName:   "stop",
+		})
+		live3Bound := append(live2Bound, LiveSessionInfo{
+			NodeKey:       "av:antigravity-cli:early-3",
+			TmuxSessionID: "$3",
+			TmuxCreatedAt: 300,
+			AVSessionID:   "antigravity-cli:early-3",
+			AgentType:     "agy",
+		})
+		m.SyncLiveSessions(live3Bound)
+		if got3 := m.GetNodeState("av:antigravity-cli:early-3", "$3", "antigravity-cli:early-3", "agy"); got3.State != StateIdle || got3.UnreadDone {
+			t.Fatalf("focused session binding orphan Stop should become idle, got %+v", got3)
+		}
+		for _, p := range drainStateEvents() {
+			if p.ShouldNotify {
+				t.Fatalf("focused session binding orphan Stop emitted ShouldNotify=true: %+v", p)
+			}
+		}
+
+		// 4. Orphan waiting_input bound to HIDDEN tmux session -> ShouldNotify=false:
+		_ = m.HandleHook(ctx, &provider.HookSignal{
+			AgentType:   "agy",
+			AVSessionID: "antigravity-cli:early-4",
+			EventName:   "pre_tool",
+			WaitingHint: true,
+			Detail:      "Hidden prompt",
+		})
+		live4Bound := append(live3Bound, LiveSessionInfo{
+			NodeKey:       "av:antigravity-cli:early-4",
+			TmuxSessionID: "$4",
+			TmuxCreatedAt: 400,
+			AVSessionID:   "antigravity-cli:early-4",
+			AgentType:     "agy",
+			Hidden:        true,
+		})
+		m.SyncLiveSessions(live4Bound)
+		for _, p := range drainStateEvents() {
+			if p.ShouldNotify {
+				t.Fatalf("hidden session binding orphan hook emitted ShouldNotify=true: %+v", p)
+			}
+		}
+	})
+}
+
+func TestM06_HandleHookEmptyProfilePreservesNonPrimaryProfile(t *testing.T) {
+	m := NewMachine(nil)
+	ctx := context.Background()
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:p3",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:p3",
+			AgentType:     "agy",
+			ProfileID:     "agy3",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:p-empty",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:p-empty",
+			AgentType:     "agy",
+			ProfileID:     "",
+		},
+	})
+
+	// Hook without path hint leaves sig.ProfileID == ""; must NOT overwrite rec.profileID ("agy3").
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:p3",
+		ProfileID:   "",
+		EventName:   "pre_invocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.GetNodeState("av:antigravity-cli:p3", "$1", "antigravity-cli:p3", "agy"); got.ProfileID != "agy3" {
+		t.Fatalf("empty hook ProfileID overwrote agy3 -> %q", got.ProfileID)
+	}
+
+	// When rec.profileID is empty on an AGY session, empty sig.ProfileID falls back to "agy".
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:p-empty",
+		ProfileID:   "",
+		EventName:   "pre_invocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.GetNodeState("av:antigravity-cli:p-empty", "$2", "antigravity-cli:p-empty", "agy"); got.ProfileID != "agy" {
+		t.Fatalf("expected fallback profileID=agy when empty, got %q", got.ProfileID)
+	}
+}
+
+func TestL03_StickyBellFlagTriggersOnlyOnRisingEdge(t *testing.T) {
+	now := time.Unix(1700020000, 0).UTC()
+	m := NewMachine(nil)
+	m.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	ft := &fakeTmux{
+		captures: map[string]string{
+			"%1": "Running task...\nAllow once? [y/n]",
+		},
+	}
+	base := []LiveSessionInfo{{
+		NodeKey:       "tmux:$10:100",
+		TmuxSessionID: "$10",
+		TmuxCreatedAt: 100,
+		AgentPaneID:   "%1",
+		ActivityAt:    1000,
+		AgentType:     "agy",
+	}}
+	m.SyncLiveSessions(base)
+
+	// 1. Rising edge false -> true triggers waiting_input.
+	bellOn := append([]LiveSessionInfo(nil), base...)
+	bellOn[0].BellFlag = true
+	m.PollTick(ctx, ft, bellOn)
+	if got := m.GetNodeState("tmux:$10:100", "$10", "", "agy"); got.State != StateWaitingInput {
+		t.Fatalf("expected waiting_input on bell rising edge, got %+v", got)
+	}
+
+	// 2. User responds with Enter -> transitions to working.
+	m.HandlePTYInput("$10", []byte("y\r"))
+	if got := m.GetNodeState("tmux:$10:100", "$10", "", "agy"); got.State != StateWorking {
+		t.Fatalf("expected working after Enter, got %+v", got)
+	}
+
+	// 3. Subsequent poll 3s later with BellFlag STILL latched true must NOT yank back to waiting_input!
+	now = now.Add(3 * time.Second)
+	m.PollTick(ctx, ft, bellOn)
+	if got := m.GetNodeState("tmux:$10:100", "$10", "", "agy"); got.State != StateWorking {
+		t.Fatalf("continuously latched BellFlag falsely yanked working -> %+v", got)
+	}
+
+	// 4. BellFlag clears to false (even while idle with unchanged activity), then rises to true again -> triggers!
+	m.ClearPending(ctx, "tmux:$10:100", "$10")
+	m.mu.Lock()
+	m.byTmux["$10"].state = StateIdle
+	m.mu.Unlock()
+	now = now.Add(3 * time.Second)
+	m.PollTick(ctx, ft, base) // BellFlag == false, idle, unchanged activity
+
+	now = now.Add(3 * time.Second)
+	m.PollTick(ctx, ft, bellOn) // new rising edge false -> true
+	if got := m.GetNodeState("tmux:$10:100", "$10", "", "agy"); got.State != StateWaitingInput {
+		t.Fatalf("expected waiting_input on fresh bell rising edge after clearing, got %+v", got)
+	}
+}
+
+func TestL13_RemoveTmuxSessionAndSetSessionHidden(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := NewMachine(st)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	_, subCh, unsub := m.Subscribe()
+	defer unsub()
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:shared-l13",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:shared-l13",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "tmux:$2:200",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-l13",
+			AgentType:     "agy",
+		},
+	})
+
+	m.SetFocus(ctx, "web-1", "av:antigravity-cli:shared-l13", "$1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-l13",
+		EventName:   "pre_tool",
+		WaitingHint: true,
+		Detail:      "Confirm?",
+	})
+	if m.UnreadCount() != 1 {
+		t.Fatalf("expected UnreadCount=1 before SetSessionHidden, got %d", m.UnreadCount())
+	}
+
+	// Drain initial event
+	for {
+		select {
+		case <-subCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	// Collapse $1: immediately hides $1, prunes its focus, and transfers byAV/avToTmux to active $2.
+	m.SetSessionHidden("$1", true)
+	if m.UnreadCount() != 0 {
+		t.Fatalf("expected UnreadCount=0 immediately after SetSessionHidden($1, true), got %d", m.UnreadCount())
+	}
+	if jump := m.JumpNext(); jump != nil {
+		t.Fatalf("expected JumpNext=nil for hidden $1, got %+v", jump)
+	}
+	if snap := m.SnapshotStates(); len(snap) != 1 || snap["tmux:$2:200"].TmuxSessionID != "$2" {
+		t.Fatalf("expected SnapshotStates to exclude hidden $1, got %+v", snap)
+	}
+	m.mu.RLock()
+	_, hasFocus := m.focusClients["web-1"]
+	m.mu.RUnlock()
+	if hasFocus {
+		t.Fatal("expected focus targeting collapsed $1 to be pruned immediately")
+	}
+
+	// Hook arriving right after collapsing $1 must route to active $2 (not collapsed $1)!
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:shared-l13",
+		EventName:   "stop",
+	})
+	got2 := m.GetNodeState("tmux:$2:200", "$2", "antigravity-cli:shared-l13", "agy")
+	if got2.State != StateDone || !got2.UnreadDone {
+		t.Fatalf("expected active $2 to receive hook after $1 collapsed, got %+v", got2)
+	}
+	select {
+	case evt := <-subCh:
+		p, ok := evt.Data.(StateChangedPayload)
+		if !ok || p.TmuxSessionID != "$2" || !p.ShouldNotify {
+			t.Fatalf("expected ShouldNotify=true SSE event for $2, got %+v", evt)
+		}
+	default:
+		t.Fatal("expected SSE event for $2 after hook takeover")
+	}
+
+	// Restore $1, trigger an upsert, then immediately RemoveTmuxSession("$1") -> ordered delete wins in SQLite.
+	m.SetSessionHidden("$1", false)
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:only-1",
+			TmuxSessionID: "$1",
+			TmuxCreatedAt: 100,
+			AVSessionID:   "antigravity-cli:only-1",
+			AgentType:     "agy",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:shared-l13",
+			TmuxSessionID: "$2",
+			TmuxCreatedAt: 200,
+			AVSessionID:   "antigravity-cli:shared-l13",
+			AgentType:     "agy",
+		},
+	})
+	m.SetFocus(ctx, "web-kill", "av:antigravity-cli:only-1", "$1")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:only-1",
+		EventName:   "pre_invocation",
+	})
+	m.RemoveTmuxSession("$1")
+
+	if snap := m.SnapshotStates(); snap["av:antigravity-cli:only-1"].TmuxSessionID != "" {
+		t.Fatalf("removed $1 still present in SnapshotStates: %+v", snap)
+	}
+	m.mu.RLock()
+	_, stillFocused := m.focusClients["web-kill"]
+	_, inTopo := m.liveTopology["$1"]
+	m.mu.RUnlock()
+	if stillFocused || inTopo {
+		t.Fatalf("RemoveTmuxSession left focus=%v or topology=%v for $1", stillFocused, inTopo)
+	}
+
+	cancel()
+	m.Wait()
+
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.TmuxSessionID == "$1" || r.SessionKey == "av:antigravity-cli:only-1" {
+			t.Fatalf("removed $1 row survived in SQLite (persistLoop race): %+v", rows)
+		}
+	}
+}
+
+func TestL17_SetNowFuncConcurrentRaceFree(t *testing.T) {
+	m := NewMachine(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	m.Start(ctx)
+
+	base := time.Unix(1700030000, 0).UTC()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				ts := base.Add(time.Duration(offset*1000+j) * time.Millisecond)
+				m.SetNowFunc(func() time.Time { return ts })
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_ = m.GetNodeState("tmux:$1:1", "$1", "", "agy")
+				m.BroadcastTreeUpdated("tick")
+				m.HandlePTYOutput("$1", []byte("hello"))
+			}
+		}()
+	}
+	wg.Wait()
+	cancel()
+	m.Wait()
 }

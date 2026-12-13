@@ -106,3 +106,88 @@ func TestWorkspacesCRUD_And_Backfill(t *testing.T) {
 		t.Fatalf("updated DetachOtherClients = %v (err=%v), want true", prefs.DetachOtherClients, err)
 	}
 }
+
+func TestRemoveWorkspaceMembers_PreservesDifferentTmuxCreatedAt(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Seed workspace with:
+	// - earlier recycled session $1 (created_at=100)
+	// - current session $1 (created_at=200)
+	// - legacy row $1 (created_at=0)
+	// - another recycled session $2 (created_at=300) and $2 (created_at=400)
+	ws, err := st.CreateWorkspace(ctx, Workspace{
+		Name: "Recycle Safety",
+		Members: []WorkspaceMember{
+			{MemberKey: "tmux:$1:100", TmuxSessionID: "$1", TmuxCreatedAt: 100},
+			{MemberKey: "tmux:$1:200", TmuxSessionID: "$1", TmuxCreatedAt: 200},
+			{MemberKey: "tmux:$1:0", TmuxSessionID: "$1", TmuxCreatedAt: 0},
+			{MemberKey: "av:cid-old", AVSessionID: "cid-old", TmuxSessionID: "$2", TmuxCreatedAt: 300},
+			{MemberKey: "av:cid-new", AVSessionID: "cid-new", TmuxSessionID: "$2", TmuxCreatedAt: 400},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	// 1. Web client style payload: member_keys carries "tmux:$1:200", tmux_session_ids carries bare "$1".
+	// Must remove $1:200 and legacy $1:0, while strictly preserving $1:100.
+	updated, err := st.RemoveWorkspaceMembers(ctx, ws.ID, []string{"tmux:$1:200"}, nil, []string{"$1"})
+	if err != nil {
+		t.Fatalf("RemoveWorkspaceMembers (memberKey hint): %v", err)
+	}
+	gotKeys := make(map[string]bool)
+	for _, m := range updated.Members {
+		gotKeys[m.MemberKey] = true
+	}
+	if !gotKeys["tmux:$1:100"] {
+		t.Fatalf("expected recycled tmux:$1:100 to be preserved, got %+v", updated.Members)
+	}
+	if gotKeys["tmux:$1:200"] || gotKeys["tmux:$1:0"] {
+		t.Fatalf("expected tmux:$1:200 and legacy tmux:$1:0 to be removed, got %+v", updated.Members)
+	}
+
+	// 2. Bare tmux_session_id "$1" with NO created_at hint must NOT delete tmux:$1:100.
+	updated, err = st.RemoveWorkspaceMembers(ctx, ws.ID, nil, nil, []string{"$1"})
+	if err != nil {
+		t.Fatalf("RemoveWorkspaceMembers (bare): %v", err)
+	}
+	found100 := false
+	for _, m := range updated.Members {
+		if m.MemberKey == "tmux:$1:100" {
+			found100 = true
+		}
+	}
+	if !found100 {
+		t.Fatalf("bare tmux_session_id unexpectedly wiped tmux:$1:100: %+v", updated.Members)
+	}
+
+	// 3. Qualified "$2:400" removes only $2@400 while preserving $2@300.
+	updated, err = st.RemoveWorkspaceMembers(ctx, ws.ID, nil, nil, []string{"$2:400"})
+	if err != nil {
+		t.Fatalf("RemoveWorkspaceMembers (qualified $2:400): %v", err)
+	}
+	gotKeys = make(map[string]bool)
+	for _, m := range updated.Members {
+		gotKeys[m.MemberKey] = true
+	}
+	if gotKeys["av:cid-new"] {
+		t.Fatalf("expected av:cid-new ($2:400) to be removed, got %+v", updated.Members)
+	}
+	if !gotKeys["av:cid-old"] || !gotKeys["tmux:$1:100"] {
+		t.Fatalf("expected av:cid-old ($2:300) and tmux:$1:100 to be preserved, got %+v", updated.Members)
+	}
+
+	// 4. Qualified "tmux:$1:100" removes $1@100 cleanly.
+	updated, err = st.RemoveWorkspaceMembers(ctx, ws.ID, nil, nil, []string{"tmux:$1:100"})
+	if err != nil {
+		t.Fatalf("RemoveWorkspaceMembers (qualified tmux:$1:100): %v", err)
+	}
+	if len(updated.Members) != 1 || updated.Members[0].MemberKey != "av:cid-old" {
+		t.Fatalf("expected only av:cid-old remaining, got %+v", updated.Members)
+	}
+}
