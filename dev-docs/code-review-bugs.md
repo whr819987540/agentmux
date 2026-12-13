@@ -63,7 +63,7 @@
 - **根因**：`tmux attach-session` 退出导致 `sess.Read` EOF 时，服务端不区分“tmux 会话已结束”与“当前 attach 客户端被其他客户端踢掉（如开启 `detach_other_clients` 或 SSH 中运行 `tmux attach -d`）”，一律发送 `{"type":"closed","reason":"session_ended"}`。前端置 `sessionEnded = true` 停用自动重连，且 `#key selectedTmuxSessionID` 未变、界面无重连按钮，用户必须切去其他会话再切回。
 - **修复方向**：服务端在 `sess.Wait()` 后检查目标 `tmuxID` 是否仍存在于活跃 tmux 会话中：若仍存活则发送 `reason: "detached"`（不广播 `session_ended`）；前端收到 `detached` 时展示明确提示与「重新连接」按钮（不自动死循环抢占，也不永久锁死）。
 
-### - [ ] `H-06` [Batch 2 + Batch 4] [Go + Web + Desktop] 多会话共享同一 `av_session_id` 时触发 Svelte 崩溃、Hook 劫持、误删主会话 SQLite、三端焦点/事件误匹配
+### - [ ] `H-06` [Batch 2 + Batch 4] [Go + Web + Desktop] 多会话共享同一 `av_session_id` 时触发 Svelte 崩溃、Hook 劫持、误删主会话 SQLite、三端焦点/事件误匹配（Go 部分已于 PR #29 修复；Web/Desktop 部分待 Batch 4）
 - **位置**：
   - Go：`internal/tree/projection.go:108-130` (`ScanLiveSessions`)、`projection.go:310-334` (`Build`)、`internal/state/machine.go:424-435` (`syncLiveSessions`)、`machine.go:635-684` (`upsertLiveRecordLocked`)、`machine.go:810-830` (`SnapshotStates`)、`machine.go:861-866` (`isFocusedLocked`)
   - Web：`web/src/lib/components/TreeSidebar.svelte:341`、`web/src/lib/stores/app.svelte.ts:730-735` (`applyStateChangedToTree`)、`app.svelte.ts:1709-1728` (`isEventForSelectedNode`)
@@ -77,7 +77,7 @@
   - Batch 2（Go）：抽取统一的 `assignLiveNodeKeys` 供 `Build()` 与 `ScanLiveSessions()` 共用，优先 `!hidden` 活跃会话占用 `av:<id>`，其余（含重复/与活跃冲突的已收起会话）使用唯一 `tmux:<id>:<created>`；`syncLiveSessions` 第一遍优先非隐藏会话；`isFocusedLocked` 在双方均有非空 `tmuxSessionID` 且不等时直接不匹配。
   - Batch 4（Web + Desktop）：Web 与 Rust 的事件匹配逻辑均在双方 `tmux_session_id` 均非空且不等时直接返回 `false`；`TreeSidebar` 收起列表使用稳定唯一 key（如 `item.tmux_session_id || item.node_key`）。
 
-### - [ ] `H-07` [Batch 2] [Go] 投影树祖先链 BFS 中 `frontier = nil` 丢弃 `collapsedPendingParent`，且父节点优先级与建树倒置
+### - [x] `H-07` [Batch 2] [Go] 投影树祖先链 BFS 中 `frontier = nil` 丢弃 `collapsedPendingParent`，且父节点优先级与建树倒置 — PR #29
 - **位置**：`internal/tree/projection.go:248-289` (`Builder.Build`)、`projection.go:524-566` (`ensureAncestorChain`)
 - **根因**：
   1. `for _, id := range frontier` 循环内调用 `enqueue(pAV)` 向 `frontier` 追加后，紧接着 L261 执行 `frontier = nil` 将其立即清空。若中间祖先节点是“已收起且尚未被 AgentsView 入库、仅在 `pending_continuations` 中记录了父节点”的节点，`pAV` 及以上的祖先链完全不会拉取；
@@ -111,7 +111,7 @@
 
 ## 二、Medium 严重度（14 项）
 
-### - [ ] `M-01` [Batch 2 + Batch 4] [Go + Web] 外部（非 tmux）Hook 广播未匹配 `state_changed`，持续引发 `/api/tree` 刷新风暴与表单重置
+### - [ ] `M-01` [Batch 2 + Batch 4] [Go + Web] 外部（非 tmux）Hook 广播未匹配 `state_changed`，持续引发 `/api/tree` 刷新风暴与表单重置（Go 部分已于 PR #29 修复；Web 部分待 Batch 4）
 - **位置**：`internal/state/machine.go:882-978, 1389-1406`、`web/src/lib/stores/app.svelte.ts:1971-1979`
 - **根因**：在 tmux 外运行的 `agy`（或孤儿 Hook）到达 `HandleHook` 时虽置 `ShouldNotify = false`，但仍广播 `state_changed`（`tmuxSessionID == ""`）。前端收到后无论 `matched` 是否为真都执行 `this.tree = tree`（破坏对象引用）且 `!matched` 时立即触发全量 `GET /api/tree`。
 - **修复方向**：后端对无 `tmuxSessionID` 的非托管孤儿记录不广播无意义的 `state_changed`（仅保留在内存供短期 `syncLiveSessions` 合并）；前端仅在 `matched === true` 时更新 `this.tree`，对未匹配且 `tmux_session_id` 为空的事件不做无脑全量刷树（有 `tmux_session_id` 的新会话可防抖刷新）。
@@ -128,12 +128,12 @@
 - **根因**：XML 1.0 仅允许 `0x09` / `0x0A` / `0x0D` 及 `>= 0x20` 的有效 Unicode 标量值。标题、OSC 通知体、Hook 错误文本或 `capture-pane` 摘录若含 `0x00–0x08`、`0x0B`、`0x0C`、`0x0E–0x1F`，`XmlDocument::LoadXml` 会严格拒绝并返回解析错误，直接丢弃通知。
 - **修复方向**：在 `xml_escape`（及 `agentmux-core` 通知格式化层，便于非 Windows 单测验证）过滤所有 XML 1.0 非法控制字符。
 
-### - [ ] `M-04` [Batch 2] [Go] `Machine.upsertLiveRecordLocked` 在 `nodeKey` 从 `tmux:...` 升级为 `av:...` 时删除旧 SQLite 行却漏写新行
+### - [x] `M-04` [Batch 2] [Go] `Machine.upsertLiveRecordLocked` 在 `nodeKey` 从 `tmux:...` 升级为 `av:...` 时删除旧 SQLite 行却漏写新行 — PR #29
 - **位置**：`internal/state/machine.go:561-562, 635-700` (`upsertLiveRecordLocked`)
 - **根因**：初始以 `tmux:$id:<ts>` 持久化了状态后，在无新 Hook 到达时通过轮询探测到 `av_session_id`（`recTmux != nil && recAV == nil && oldAV == ""`）。此时 `shouldPersist` 为 `false`，L682-684 删除了旧 `tmux:...` 行，但 L685 因 `shouldPersist == false` 未持久化新 `av:...` 行，服务重启即丢状态。
 - **修复方向**：当 `oldNodeKey != "" && oldNodeKey != rec.nodeKey` 时同步置 `shouldPersist = true`。
 
-### - [ ] `M-05` [Batch 2] [Go] `Machine.upsertLiveRecordLocked` 合并 `recAV` 泄漏 `byTmux`/`tmuxToAV` 与 SQLite 旧键，切换至被占 AV 未清旧态，首轮 Poller 前 Hook 丢通知
+### - [x] `M-05` [Batch 2] [Go] `Machine.upsertLiveRecordLocked` 合并 `recAV` 泄漏 `byTmux`/`tmuxToAV` 与 SQLite 旧键，切换至被占 AV 未清旧态，首轮 Poller 前 Hook 丢通知 — PR #29
 - **位置**：`internal/state/machine.go:533-572, 600-616, 1389`
 - **根因**：
   1. L558 `removeRecordLocked(recAV)` 未清理 `m.byTmux[recAV.tmuxSessionID]`、`m.tmuxToAV[recAV.tmuxSessionID]` 及旧 `recAV.nodeKey`（若与 `rec.nodeKey` 不同）的 SQLite 行，导致僵尸映射永久滞留；
@@ -141,17 +141,17 @@
   3. 新会话在首轮 2s Poller 关联 `av -> tmux` 前触发的 `waiting_input`/`done` Hook 因 `tmuxSessionID == ""` 导致 `ShouldNotify = false`，合并后仅发 `tree_updated` 不补发 `state_changed`，丢失首轮通知。
 - **修复方向**：合并摘除 `recAV` 时完整清理别名映射与旧 SQLite 键；将切换对话清理条件覆盖 `avOwnedByOtherLiveTmux` 场景；合并发现待通知态（`waiting_input`/`done`）首次绑定 canonical live tmux 时补发 `state_changed`。
 
-### - [ ] `M-06` [Batch 2] [Go] `AGYProvider.ParseHook` 缺少路径提示时默认 `ProfileID = "agy"`，覆写 `agy2`/`agy3`/`agy4` 的 `rec.profileID`
+### - [x] `M-06` [Batch 2] [Go] `AGYProvider.ParseHook` 缺少路径提示时默认 `ProfileID = "agy"`，覆写 `agy2`/`agy3`/`agy4` 的 `rec.profileID` — PR #29
 - **位置**：`internal/provider/agy.go:596-608` (`ParseHook`)、`internal/state/machine.go:906-908` (`HandleHook`)
 - **根因**：`ParseHook` 默认 `profileID := "agy"`，仅当 `transcriptPath`/`artifactDirectoryPath` 匹配硬编码 `agy-profiles/acc(\d+)` 时才覆盖。非主账号触发不含这两个路径字段的 Hook（或自定义了 `AGYProfilesDir`）时，会将 `rec.profileID` 覆写为 `"agy"`。
 - **修复方向**：未从路径明确解析出 profile 时让 `sig.ProfileID` 保持为空（或仅在 `rec.profileID == ""` 时回退 `"agy"`），避免覆盖 `InspectPane` 已识别的多账号归属；同时匹配自定义 `p.profilesDir`。
 
-### - [ ] `M-07` [Batch 2] [Go] `sortTreeRecursive` 在同级混合 `ghost` 与 `live` 节点时违反严格弱序传递性
+### - [x] `M-07` [Batch 2] [Go] `sortTreeRecursive` 在同级混合 `ghost` 与 `live` 节点时违反严格弱序传递性 — PR #29
 - **位置**：`internal/tree/projection.go:1041-1077` (`sortTreeRecursive`)
 - **根因**：仅当 `a.Kind == "ghost" && b.Kind == "ghost"` 时按 `StartedAt` 比较，其余组合（`ghost` vs `live`、`live` vs `live`）回退按 `Title` 比较，可构造非传递环 `G1 < G2 < L1 < G1`，违反 `sort.SliceStable` 前提导致列表顺序跳动。
 - **修复方向**：对所有节点建立满足严格弱序的总排序键（例如先按组别/类型分区再各自按既定规则排序，或统一排序字段）。
 
-### - [ ] `M-08` [Batch 2] [Go + Web] 对普通 `shell`/`other` 会话执行「设为子会话」会写入永不超时的 `pending_continuation`
+### - [ ] `M-08` [Batch 2] [Go + Web] 对普通 `shell`/`other` 会话执行「设为子会话」会写入永不超时的 `pending_continuation`（Go 部分已于 PR #29 修复；Web 部分待 Batch 4）
 - **位置**：`web/src/lib/components/TreeNodeItem.svelte:317-324`、`internal/server/handlers_tree.go:529-532` (`handlePutContinuation`)、`internal/tree/continuation_sync.go:153-187` (`SyncOnce`)
 - **根因**：`handlePutContinuation` 未像 `handleDeriveSession`（L163）一样校验 `agentType == "agy" || agentType == "claude"`，直接对 `shell`/`other` 入队 `pending_continuations`；而 `SyncOnce` 在 `ChildAVSessionID == ""` 时 L153 直接 `continue` 绕过超时逻辑，节点永久旋转 `↻`。
 - **修复方向**：后端 `handlePutContinuation` 拒绝无法产生 AgentsView 会话的 `shell`/`other` 节点（返回 400），同时给 `SyncOnce` 中长期未检出 `ChildAVSessionID` 的记录也加上超时退出；前端（Batch 4）在非 Agent 节点隐藏或禁用该菜单项。
@@ -198,17 +198,17 @@
 
 ## 三、Low / 边界隐患（19 项）
 
-- [ ] **`L-01` [Batch 2] [Go] `tmux.ExecClient` 错误分类过宽、`ListPanes` 列顺序易受 `pane_title` 污染、CLI 缺 `--`**
+- [x] **`L-01` [Batch 2] [Go] `tmux.ExecClient` 错误分类过宽、`ListPanes` 列顺序易受 `pane_title` 污染、CLI 缺 `--`** — PR #29
   - `internal/tmux/client.go:209-220, 265-299, 354-363, 402-411`：`isNoServerError` 将 `"error connecting to"`/`"lost server"` 视作 0 会话返回 `nil, nil`，会误触发 `GCStaleHiddenSessions` 清空所有已收起记录和在线状态；`ListPanes` 把 `#{pane_title}` 放在 `#{pane_current_path}` 之前，标题含 `\t` 会污染 `CWD`；`RenameSession` 与 `SetOption` 缺少 `--` 参数分隔符。
-- [ ] **`L-02` [Batch 2] [Go] `NaturalLess` 按原始 UTF-8 字节调用 `unicode.ToLower` 破坏非 ASCII 排序，且 `readNumber` 溢出返回 0**
+- [x] **`L-02` [Batch 2] [Go] `NaturalLess` 按原始 UTF-8 字节调用 `unicode.ToLower` 破坏非 ASCII 排序，且 `readNumber` 溢出返回 0** — PR #29
   - `internal/tree/projection.go:1089-1130`：将首字节 `0xC0..0xDE` 折叠到 `0xE0..0xFE` 破坏多字节字符排序；>19 位纯数字 `strconv.ParseUint` 溢出静默返回 `0` 排在 `1` 之前。
-- [ ] **`L-03` [Batch 2] [Go] 非活动 tmux 窗口残留 `window_bell_flag` 反复把无 Hook 会话拉回 `waiting_input`**
+- [x] **`L-03` [Batch 2] [Go] 非活动 tmux 窗口残留 `window_bell_flag` 反复把无 Hook 会话拉回 `waiting_input`** — PR #29
   - `internal/tree/projection.go:692-698`、`internal/state/machine.go:1286-1308`：同会话任意非活动窗口的 `WindowBellFlag` 未切换窗口前不会清零，每 2s 重复拉回 `waiting_input`。
 - [ ] **`L-04` [Batch 3] [Go] `HandlePTYInput` 对多行粘贴（bracketed paste）误将 `waiting_input` 翻为 `working`**
   - `internal/state/machine.go:1057-1078`：仅检测 `bytes.ContainsAny(data, "\r\n")`，在 `waiting_input` 下粘贴多行文本未按回车确认即转 `working`，对有 Hook 的会话无法被 Layer 3 清除。
-- [ ] **`L-05` [Batch 2] [Go] `resolveChildTarget` 忽略已解析的 `tmuxCreatedAt` 且 `inspectSessionIntoTarget` 不优先活动窗格；`prefillWhenReady` 死代码与多行模板提前提交**
+- [x] **`L-05` [Batch 2] [Go] `resolveChildTarget` 忽略已解析的 `tmuxCreatedAt` 且 `inspectSessionIntoTarget` 不优先活动窗格；`prefillWhenReady` 死代码与多行模板提前提交** — PR #29
   - `internal/server/handlers_tree.go:193-198, 676-755, 816-864`：`resolveChildTarget` 解析 `tmuxCreatedAt` 后匹配时未校验；`inspectSessionIntoTarget` 取首个 Agent pane 不优先活动窗口/窗格；`prefillWhenReady` L835 回退分支为死代码且 `direct` 模式含 `\n` 模板可能提前提交。
-- [ ] **`L-06` [Batch 2] [Go] `ContinuationSyncer.SyncOnce` 已拿到 `ChildAVSessionID` 后遇到 tmux 退出直接标 `failed`**
+- [x] **`L-06` [Batch 2] [Go] `ContinuationSyncer.SyncOnce` 已拿到 `ChildAVSessionID` 后遇到 tmux 退出直接标 `failed`** — PR #29
   - `internal/tree/continuation_sync.go:123-135`：已有 `ChildAVSessionID` 时不再需要 tmux 存活即可尝试调用 `PutContinuation`，快速结束的派生会话因此丢失父子关联。
 - [ ] **`L-07` [Batch 5] [Go] `ClaudeProvider.ParseHook` 缺少 `UserPromptSubmit` 事件映射**
   - `internal/provider/claude.go:147-182`：接入 Claude Code `UserPromptSubmit` Hook 会直接返回 HTTP 400，应映射到 `"pre_invocation"`。
@@ -223,7 +223,7 @@
   - `desktop/crates/agentmux-core/src/config.rs:117`、`desktop/src-tauri/src/win32.rs:302`：直接 `fs::write` 异常崩溃可能截断配置文件，应改为同目录临时文件 + `rename`。
 - [ ] **`L-12` [Batch 3] [Go] `<DataDir>/uploads/` 剪贴板图片无清理机制，以及 `HTTPClient.sessionsCache` 过期条目不淘汰**
   - `internal/server/handlers_pty.go:132-149`、`internal/agentsview/client.go:250-257`：长期运行会持续占用磁盘/内存。
-- [ ] **`L-13` [Batch 2] [Go] `handleKillSession`/`handleCollapseSession` 未同步更新内存 `StateMachine` 且与 `persistLoop` 存在写入竞态**
+- [x] **`L-13` [Batch 2] [Go] `handleKillSession`/`handleCollapseSession` 未同步更新内存 `StateMachine` 且与 `persistLoop` 存在写入竞态** — PR #29
   - `internal/server/handlers_tree.go:406-465`。
 - [ ] **`L-14` [Batch 4] [Web] `SettingsModal` 整表单回写可能覆盖期间变更的 `theme`/`skipped_update_version`，且修改本地 Token 未校验即覆写；`ReparentModal` 未过滤自身子孙及副本节点**
   - `web/src/lib/components/SettingsModal.svelte:46-75, 375-379`、`web/src/lib/components/ReparentModal.svelte:13-17`。
@@ -231,7 +231,7 @@
   - `desktop/src-tauri/src/lib.rs:172-195`、`web/src/lib/components/AuthGate.svelte:132-181`。
 - [ ] **`L-16` [Batch 3] [Go] `EnsureAuthToken()` 首次生成 Token 固化临时 CLI/Env 覆盖；`projects.toml` 启动解析失败丧失热重载**
   - `internal/config/config.go:181-196`、`cmd/agentmux/main.go:45-69`。
-- [ ] **`L-17` [Batch 2] [Go] `Store.RemoveWorkspaceMembers` 按 `tmux_session_id` 删除未限定 `tmux_created_at`；AGY Profile 发现硬编码路径与 `acc1` 边界；`Machine.SetNowFunc` 并发读写竞态；重命名项目名含 `.`/空格时重复拼前缀**
+- [x] **`L-17` [Batch 2] [Go] `Store.RemoveWorkspaceMembers` 按 `tmux_session_id` 删除未限定 `tmux_created_at`；AGY Profile 发现硬编码路径与 `acc1` 边界；`Machine.SetNowFunc` 并发读写竞态；重命名项目名含 `.`/空格时重复拼前缀** — PR #29
   - `internal/store/workspaces.go:353-361`、`internal/provider/agy.go:36, 111-114, 256-284`、`internal/state/machine.go:205-218`、`internal/server/handlers_tree.go:353-355`。
 - [ ] **`L-18` [Batch 3] [Go] `agentsview/client.go` 批量拉取 `chunkSize = 100` 且 `limit = 100` + `include_children = true` 存在潜在截断边界**
   - `internal/agentsview/client.go:221-233`：单批传入 100 个 ID 时，若带回子会话可能超出 `limit=100`，建议调小 `chunkSize`（如 25–50）或增大 `limit`。

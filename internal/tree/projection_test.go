@@ -799,3 +799,521 @@ func TestBuildUpdatesPendingCIDOnSwitchButLeavesFailedUntouched(t *testing.T) {
 		t.Fatalf("expected cid-new attached as pending child under parent, children = %+v", res.Tree.Roots[0].Children)
 	}
 }
+
+func TestAssignLiveNodeKeysConsistencyBetweenBuildAndScan(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Intentionally list collapsed $1 BEFORE active $2 sharing the same AV session,
+	// plus duplicate active $3 sharing that AV session, and two collapsed sessions ($4, $5)
+	// sharing another AV session with no active owner.
+	reg := makeTestAGYRegistry(t, map[int]string{
+		101: "shared",
+		102: "shared",
+		103: "shared",
+		104: "collapsed-dup",
+		105: "collapsed-dup",
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$1", Name: "collapsed-earlier", CreatedAt: 100},
+			{ID: "$3", Name: "active-later", CreatedAt: 300},
+			{ID: "$2", Name: "active-earlier", CreatedAt: 200},
+			{ID: "$5", Name: "collapsed-dup-later", CreatedAt: 150},
+			{ID: "$4", Name: "collapsed-dup-earlier", CreatedAt: 50},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101},
+			{SessionID: "$2", WindowID: "@2", WindowActive: true, PaneID: "%2", PaneActive: true, Command: "agy", PID: 102},
+			{SessionID: "$3", WindowID: "@3", WindowActive: true, PaneID: "%3", PaneActive: true, Command: "agy", PID: 103},
+			{SessionID: "$4", WindowID: "@4", WindowActive: true, PaneID: "%4", PaneActive: true, Command: "agy", PID: 104},
+			{SessionID: "$5", WindowID: "@5", WindowActive: true, PaneID: "%5", PaneActive: true, Command: "agy", PID: 105},
+		},
+	}
+
+	for _, h := range []store.HiddenSession{
+		{TmuxSessionID: "$1", TmuxCreatedAt: 100, TmuxSessionName: "collapsed-earlier"},
+		{TmuxSessionID: "$4", TmuxCreatedAt: 50, TmuxSessionName: "collapsed-dup-earlier"},
+		{TmuxSessionID: "$5", TmuxCreatedAt: 150, TmuxSessionName: "collapsed-dup-later"},
+	} {
+		if err := st.HideSession(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	b := NewBuilder(tm, &mockAV{}, st, reg, &config.ProjectRegistry{}, state.NewMachine(st))
+	buildRes, err := b.Build(ctx, true)
+	if err != nil {
+		t.Fatalf("Build error = %v", err)
+	}
+	scanned, err := b.ScanLiveSessions(ctx)
+	if err != nil {
+		t.Fatalf("ScanLiveSessions error = %v", err)
+	}
+
+	wantKeys := map[string]string{
+		"$2": "av:antigravity-cli:shared",        // earliest active wins av:
+		"$3": "tmux:$3:300",                      // duplicate active gets unique tmux key
+		"$1": "tmux:$1:100",                      // collapsed sharing active AV gets unique tmux key
+		"$4": "av:antigravity-cli:collapsed-dup", // earliest collapsed wins unclaimed av:
+		"$5": "tmux:$5:150",                      // second collapsed sharing same AV gets unique tmux key
+	}
+
+	buildKeys := make(map[string]string, len(buildRes.LiveSessions))
+	for _, ls := range buildRes.LiveSessions {
+		buildKeys[ls.TmuxSessionID] = ls.NodeKey
+	}
+	scanKeys := make(map[string]string, len(scanned))
+	for _, ls := range scanned {
+		scanKeys[ls.TmuxSessionID] = ls.NodeKey
+	}
+
+	for sid, want := range wantKeys {
+		if got := buildKeys[sid]; got != want {
+			t.Errorf("Build LiveSessions[%s].NodeKey = %q, want %q", sid, got, want)
+		}
+		if got := scanKeys[sid]; got != want {
+			t.Errorf("ScanLiveSessions[%s].NodeKey = %q, want %q", sid, got, want)
+		}
+	}
+
+	// Verify TreeResponse.Collapsed has strictly unique node_key values and none collide with active roots.
+	seenCollapsed := make(map[string]string, len(buildRes.Tree.Collapsed))
+	for _, c := range buildRes.Tree.Collapsed {
+		if prev, dup := seenCollapsed[c.NodeKey]; dup {
+			t.Fatalf("duplicate node_key %q in TreeResponse.Collapsed (sessions %s and %s)", c.NodeKey, prev, c.TmuxSessionID)
+		}
+		seenCollapsed[c.NodeKey] = c.TmuxSessionID
+		if want := wantKeys[c.TmuxSessionID]; c.NodeKey != want {
+			t.Errorf("Collapsed[%s].NodeKey = %q, want %q", c.TmuxSessionID, c.NodeKey, want)
+		}
+	}
+	if len(buildRes.Tree.Collapsed) != 3 {
+		t.Fatalf("len(Collapsed) = %d, want 3", len(buildRes.Tree.Collapsed))
+	}
+	for _, r := range buildRes.Tree.Roots {
+		if _, collision := seenCollapsed[r.NodeKey]; collision {
+			t.Fatalf("active root %q collides with Collapsed node_key", r.NodeKey)
+		}
+	}
+}
+
+type recordingMockAV struct {
+	mockAV
+	requestedIDs []string
+}
+
+func (m *recordingMockAV) GetSessionsByIDs(ctx context.Context, ids []string) ([]agentsview.Session, error) {
+	m.requestedIDs = append(m.requestedIDs, ids...)
+	return m.mockAV.GetSessionsByIDs(ctx, ids)
+}
+
+func TestBFSCollapsedPendingAncestorMultiHopAndReparentPriority(t *testing.T) {
+	t.Run("multi_hop_uningested_collapsed_pending_chain", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Chain:
+		//   ggp (in AV) <- gp (in AV) <- c2 (collapsed, NOT in AV, pending -> gp)
+		//     <- c1 (collapsed, NOT in AV, pending -> c2) <- activeChild (live, pending -> c1)
+		reg := makeTestAGYRegistry(t, map[int]string{
+			101: "active-child",
+			102: "c1",
+			103: "c2",
+		})
+		tm := &mockTmux{
+			sessions: []tmux.Session{
+				{ID: "$10", Name: "child", CreatedAt: 1000},
+				{ID: "$11", Name: "collapsed-1", CreatedAt: 1001},
+				{ID: "$12", Name: "collapsed-2", CreatedAt: 1002},
+			},
+			panes: []tmux.Pane{
+				{SessionID: "$10", WindowID: "@1", WindowActive: true, PaneID: "%10", PaneActive: true, Command: "agy", PID: 101},
+				{SessionID: "$11", WindowID: "@2", WindowActive: true, PaneID: "%11", PaneActive: true, Command: "agy", PID: 102},
+				{SessionID: "$12", WindowID: "@3", WindowActive: true, PaneID: "%12", PaneActive: true, Command: "agy", PID: 103},
+			},
+		}
+		av := &recordingMockAV{
+			mockAV: mockAV{
+				sessions: map[string]agentsview.Session{
+					"antigravity-cli:ggp": {
+						ID:          "antigravity-cli:ggp",
+						Agent:       "antigravity-cli",
+						DisplayName: "Great Grandparent",
+						StartedAt:   "2026-12-01T00:00:00Z",
+					},
+					"antigravity-cli:gp": {
+						ID:              "antigravity-cli:gp",
+						Agent:           "antigravity-cli",
+						DisplayName:     "Grandparent",
+						ParentSessionID: "antigravity-cli:ggp",
+						StartedAt:       "2026-12-02T00:00:00Z",
+					},
+				},
+			},
+		}
+
+		for _, h := range []store.HiddenSession{
+			{TmuxSessionID: "$11", TmuxCreatedAt: 1001, TmuxSessionName: "collapsed-1"},
+			{TmuxSessionID: "$12", TmuxCreatedAt: 1002, TmuxSessionName: "collapsed-2"},
+		} {
+			if err := st.HideSession(ctx, h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range []store.PendingContinuation{
+			{TmuxSessionID: "$10", TmuxSessionName: "child", TmuxCreatedAt: 1000, AgentType: "agy", ChildCID: "active-child", ChildAVSessionID: "antigravity-cli:active-child", ParentAVSessionID: "antigravity-cli:c1"},
+			{TmuxSessionID: "$11", TmuxSessionName: "collapsed-1", TmuxCreatedAt: 1001, AgentType: "agy", ChildCID: "c1", ChildAVSessionID: "antigravity-cli:c1", ParentAVSessionID: "antigravity-cli:c2"},
+			{TmuxSessionID: "$12", TmuxSessionName: "collapsed-2", TmuxCreatedAt: 1002, AgentType: "agy", ChildCID: "c2", ChildAVSessionID: "antigravity-cli:c2", ParentAVSessionID: "antigravity-cli:gp"},
+		} {
+			if _, err := st.UpsertPendingContinuation(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		b := NewBuilder(tm, av, st, reg, &config.ProjectRegistry{}, state.NewMachine(st))
+		res, err := b.Build(ctx, true)
+		if err != nil {
+			t.Fatalf("Build error = %v", err)
+		}
+
+		if len(res.Tree.Roots) != 1 || res.Tree.Roots[0].AVSessionID != "antigravity-cli:ggp" {
+			t.Fatalf("expected root ggp, got %+v", res.Tree.Roots)
+		}
+		ggp := res.Tree.Roots[0]
+		if len(ggp.Children) != 1 || ggp.Children[0].AVSessionID != "antigravity-cli:gp" {
+			t.Fatalf("expected gp under ggp, got %+v", ggp.Children)
+		}
+		gp := ggp.Children[0]
+		if len(gp.Children) != 1 || gp.Children[0].AVSessionID != "antigravity-cli:c2" || !gp.Children[0].Collapsed {
+			t.Fatalf("expected collapsed c2 under gp, got %+v", gp.Children)
+		}
+		c2 := gp.Children[0]
+		if len(c2.Children) != 1 || c2.Children[0].AVSessionID != "antigravity-cli:c1" || !c2.Children[0].Collapsed {
+			t.Fatalf("expected collapsed c1 under c2, got %+v", c2.Children)
+		}
+		c1 := c2.Children[0]
+		if len(c1.Children) != 1 || c1.Children[0].AVSessionID != "antigravity-cli:active-child" || c1.Children[0].Kind != "live" {
+			t.Fatalf("expected live active-child under c1, got %+v", c1.Children)
+		}
+	})
+
+	t.Run("collapsed_reparent_overrides_av_parent_in_bfs_and_tree", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Collapsed c1 already exists in AV with ParentSessionID = old-gp,
+		// AND locally has a pending reparent to new-gp (whose parent is new-ggp).
+		// Both BFS and ensureAncestorChain must prefer new-gp over old-gp.
+		reg := makeTestAGYRegistry(t, map[int]string{
+			201: "active-child",
+			202: "c1",
+		})
+		tm := &mockTmux{
+			sessions: []tmux.Session{
+				{ID: "$20", Name: "child", CreatedAt: 2000},
+				{ID: "$21", Name: "collapsed-reparented", CreatedAt: 2001},
+			},
+			panes: []tmux.Pane{
+				{SessionID: "$20", WindowID: "@1", WindowActive: true, PaneID: "%20", PaneActive: true, Command: "agy", PID: 201},
+				{SessionID: "$21", WindowID: "@2", WindowActive: true, PaneID: "%21", PaneActive: true, Command: "agy", PID: 202},
+			},
+		}
+		av := &recordingMockAV{
+			mockAV: mockAV{
+				sessions: map[string]agentsview.Session{
+					"antigravity-cli:old-gp": {
+						ID:          "antigravity-cli:old-gp",
+						Agent:       "antigravity-cli",
+						DisplayName: "Old Grandparent",
+					},
+					"antigravity-cli:new-ggp": {
+						ID:          "antigravity-cli:new-ggp",
+						Agent:       "antigravity-cli",
+						DisplayName: "New Great Grandparent",
+					},
+					"antigravity-cli:new-gp": {
+						ID:              "antigravity-cli:new-gp",
+						Agent:           "antigravity-cli",
+						DisplayName:     "New Grandparent",
+						ParentSessionID: "antigravity-cli:new-ggp",
+					},
+					"antigravity-cli:c1": {
+						ID:              "antigravity-cli:c1",
+						Agent:           "antigravity-cli",
+						DisplayName:     "Collapsed C1",
+						ParentSessionID: "antigravity-cli:old-gp",
+					},
+					"antigravity-cli:active-child": {
+						ID:              "antigravity-cli:active-child",
+						Agent:           "antigravity-cli",
+						DisplayName:     "Active Child",
+						ParentSessionID: "antigravity-cli:c1",
+					},
+				},
+				continuations: []agentsview.Continuation{
+					{SessionID: "antigravity-cli:c1", PreviousSessionID: "antigravity-cli:old-gp"},
+				},
+			},
+		}
+
+		if err := st.HideSession(ctx, store.HiddenSession{TmuxSessionID: "$21", TmuxCreatedAt: 2001, TmuxSessionName: "collapsed-reparented"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+			TmuxSessionID:     "$21",
+			TmuxSessionName:   "collapsed-reparented",
+			TmuxCreatedAt:     2001,
+			AgentType:         "agy",
+			ChildCID:          "c1",
+			ChildAVSessionID:  "antigravity-cli:c1",
+			ParentAVSessionID: "antigravity-cli:new-gp",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		b := NewBuilder(tm, av, st, reg, &config.ProjectRegistry{}, state.NewMachine(st))
+		res, err := b.Build(ctx, true)
+		if err != nil {
+			t.Fatalf("Build error = %v", err)
+		}
+
+		if len(res.Tree.Roots) != 1 || res.Tree.Roots[0].AVSessionID != "antigravity-cli:new-ggp" {
+			t.Fatalf("expected root new-ggp (following local reparent priority), got %+v", res.Tree.Roots)
+		}
+		newGGP := res.Tree.Roots[0]
+		if len(newGGP.Children) != 1 || newGGP.Children[0].AVSessionID != "antigravity-cli:new-gp" {
+			t.Fatalf("expected new-gp under new-ggp, got %+v", newGGP.Children)
+		}
+		newGP := newGGP.Children[0]
+		if len(newGP.Children) != 1 || newGP.Children[0].AVSessionID != "antigravity-cli:c1" {
+			t.Fatalf("expected c1 under new-gp, got %+v", newGP.Children)
+		}
+		c1 := newGP.Children[0]
+		if len(c1.Children) != 1 || c1.Children[0].AVSessionID != "antigravity-cli:active-child" {
+			t.Fatalf("expected active-child under c1, got %+v", c1.Children)
+		}
+
+		for _, reqID := range av.requestedIDs {
+			if reqID == "antigravity-cli:old-gp" {
+				t.Errorf("BFS should not have fetched superseded AV parent old-gp; requested=%v", av.requestedIDs)
+			}
+		}
+	})
+}
+
+func TestSortTreeRecursiveStrictWeakOrdering(t *testing.T) {
+	// Include nodes that previously formed the cycle G1 < G2 < L1 < G1:
+	//   G1: ghost, Title="Zebra", StartedAt="2026-01-01"
+	//   G2: ghost, Title="Alpha", StartedAt="2026-01-02"
+	//   L1: live,  Title="Middle"
+	nodes := []*TreeNode{
+		{NodeKey: "av:g1", Kind: "ghost", Title: "Zebra", StartedAt: "2026-01-01T00:00:00Z"},
+		{NodeKey: "av:g2", Kind: "ghost", Title: "Alpha", StartedAt: "2026-01-02T00:00:00Z"},
+		{NodeKey: "av:g3", Kind: "ghost", Title: "Beta", StartedAt: ""},
+		{NodeKey: "av:g4", Kind: "ghost", Title: "Gamma", StartedAt: ""},
+		{NodeKey: "av:g5", Kind: "ghost", Title: "SameTime-2", StartedAt: "2026-01-02T00:00:00Z"},
+		{NodeKey: "av:l1", Kind: "live", Title: "Middle"},
+		{NodeKey: "av:l2", Kind: "live", Title: "Alpha"},
+		{NodeKey: "av:l3", Kind: "live", Title: "alpha"},
+		{NodeKey: "av:l4", Kind: "live", Title: "proj-10"},
+		{NodeKey: "av:l5", Kind: "live", Title: "proj-2"},
+		{NodeKey: "tmux:$1:1", Kind: "live", Title: "", TmuxSessionName: "fallback-2"},
+		{NodeKey: "tmux:$2:2", Kind: "live", Title: "", TmuxSessionName: "fallback-10"},
+		{NodeKey: "av:l6", Kind: "live", Title: "任务-2"},
+		{NodeKey: "av:l7", Kind: "live", Title: "任务-10"},
+		{NodeKey: "av:l8", Kind: "live", Title: "Éclair"},
+	}
+
+	// Exhaustively check strict weak ordering axioms over all triples.
+	equiv := func(a, b *TreeNode) bool {
+		return !compareTreeNodes(a, b) && !compareTreeNodes(b, a)
+	}
+	for i, a := range nodes {
+		if compareTreeNodes(a, a) {
+			t.Fatalf("irreflexivity violated for node[%d]=%s", i, a.NodeKey)
+		}
+		for j, b := range nodes {
+			ab := compareTreeNodes(a, b)
+			ba := compareTreeNodes(b, a)
+			if ab && ba {
+				t.Fatalf("asymmetry violated for (%s, %s)", a.NodeKey, b.NodeKey)
+			}
+			for k, c := range nodes {
+				bc := compareTreeNodes(b, c)
+				ac := compareTreeNodes(a, c)
+				if ab && bc && !ac {
+					t.Fatalf("transitivity violated: %s < %s < %s but !(%s < %s)",
+						a.NodeKey, b.NodeKey, c.NodeKey, a.NodeKey, c.NodeKey)
+				}
+				if equiv(a, b) && equiv(b, c) && !equiv(a, c) {
+					t.Fatalf("equivalence transitivity violated for (%d,%d,%d)", i, j, k)
+				}
+			}
+		}
+	}
+
+	// Verify sortTreeRecursive produces identical output across different input orderings,
+	// with all live nodes partitioned before ghost nodes.
+	orderFrom := func(in []*TreeNode) []string {
+		cp := make([]*TreeNode, len(in))
+		copy(cp, in)
+		sortTreeRecursive(cp)
+		keys := make([]string, len(cp))
+		sawGhost := false
+		for idx, n := range cp {
+			if n.Kind == "ghost" {
+				sawGhost = true
+			} else if sawGhost {
+				t.Fatalf("live node %s appeared after ghost node in sorted output", n.NodeKey)
+			}
+			keys[idx] = n.NodeKey
+		}
+		return keys
+	}
+
+	baseline := orderFrom(nodes)
+	reversed := make([]*TreeNode, len(nodes))
+	for i := range nodes {
+		reversed[len(nodes)-1-i] = nodes[i]
+	}
+	rotated := append(append([]*TreeNode(nil), nodes[5:]...), nodes[:5]...)
+
+	for name, perm := range map[string][]*TreeNode{
+		"reversed": reversed,
+		"rotated":  rotated,
+	} {
+		got := orderFrom(perm)
+		if strings.Join(got, ",") != strings.Join(baseline, ",") {
+			t.Fatalf("permutation %s sorted differently:\ngot:  %v\nwant: %v", name, got, baseline)
+		}
+	}
+}
+
+func TestNaturalLessUTF8AndLargeNumbers(t *testing.T) {
+	orderedPairs := [][2]string{
+		{"proj-0", "proj-00"},
+		{"proj-0", "proj-1"},
+		{"proj-1", "proj-01"},
+		{"proj-2", "proj-10"},
+		// >19-digit numbers that overflow uint64 must still sort numerically.
+		{"id-1", "id-18446744073709551615"},
+		{"id-18446744073709551615", "id-18446744073709551616"},
+		{"id-18446744073709551616", "id-99999999999999999999"},
+		{"id-99999999999999999999", "id-100000000000000000000"},
+		{"id-100000000000000000000", "id-0100000000000000000000"},
+		// UTF-8 accented Latin must NOT be byte-folded into CJK/Hiragana leading bytes.
+		{"Éclair", "éclair"},
+		{"Éclair", "中文字"},
+		{"Übung", "あいう"},
+		{"任务-2", "任务-10"},
+		// Case-folding rune length mismatch (Kelvin U+212A is 3 UTF-8 bytes -> 'k' is 1 byte).
+		{"k", "K"},
+		{"K", "ka"},
+		{"Ka", "kb"},
+	}
+	for _, pair := range orderedPairs {
+		if !NaturalLess(pair[0], pair[1]) {
+			t.Errorf("expected NaturalLess(%q, %q) == true", pair[0], pair[1])
+		}
+		if NaturalLess(pair[1], pair[0]) {
+			t.Errorf("expected NaturalLess(%q, %q) == false", pair[1], pair[0])
+		}
+	}
+
+	corpus := []string{
+		"", "!", "-", "0", "00", "1", "01", "2", "10", ":",
+		"A", "a", "Alpha", "alpha",
+		"k", "K", "K", "ka", "Ka", "kb",
+		"i", "I", "İ", "ia", "İa",
+		"Éclair", "éclair", "Übung", "übung", "あいう", "任务-1", "任务-2", "任务-10", "中文字",
+		"id-1", "id-18446744073709551615", "id-18446744073709551616",
+		"id-99999999999999999999", "id-100000000000000000000",
+		"\xef\xbf\xbd", "\xfe", "\xff",
+	}
+	for _, a := range corpus {
+		if NaturalLess(a, a) {
+			t.Fatalf("NaturalLess(%q, %q) violated irreflexivity", a, a)
+		}
+		for _, b := range corpus {
+			ab := NaturalLess(a, b)
+			ba := NaturalLess(b, a)
+			if a != b && ab == ba {
+				t.Fatalf("NaturalLess violated strict total order for (%q, %q): ab=%v ba=%v", a, b, ab, ba)
+			}
+			for _, c := range corpus {
+				if ab && NaturalLess(b, c) && !NaturalLess(a, c) {
+					t.Fatalf("NaturalLess violated transitivity for (%q, %q, %q)", a, b, c)
+				}
+			}
+		}
+	}
+}
+
+func TestInactiveNonAgentWindowBellDoesNotLeak(t *testing.T) {
+	ctx := context.Background()
+	reg := makeTestAGYRegistry(t, map[int]string{
+		101: "cid-active-agent",
+		102: "cid-same-win-agent",
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$60", Name: "agent-plus-noisy-shell", CreatedAt: 600},
+			{ID: "$61", Name: "shell-plus-noisy-bg-shell", CreatedAt: 601},
+			{ID: "$62", Name: "same-window-split-bell", CreatedAt: 602},
+		},
+		panes: []tmux.Pane{
+			// $60: active agent in @1 (no bell), unrelated inactive shell in @2 (stale bell) -> BellFlag MUST be false
+			{SessionID: "$60", WindowID: "@1", WindowActive: true, WindowBellFlag: false, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101},
+			{SessionID: "$60", WindowID: "@2", WindowActive: false, WindowBellFlag: true, PaneID: "%2", PaneActive: true, Command: "zsh", PID: 201},
+			// $61: active shell in @3 (no bell), unrelated inactive shell in @4 (stale bell) -> BellFlag MUST be false
+			{SessionID: "$61", WindowID: "@3", WindowActive: true, WindowBellFlag: false, PaneID: "%3", PaneActive: true, Command: "zsh", PID: 202},
+			{SessionID: "$61", WindowID: "@4", WindowActive: false, WindowBellFlag: true, PaneID: "%4", PaneActive: true, Command: "zsh", PID: 203},
+			// $62: agent pane %5 in @5 shares window @5 with bell flag -> BellFlag MUST be true
+			{SessionID: "$62", WindowID: "@5", WindowActive: true, WindowBellFlag: false, PaneID: "%5", PaneActive: true, Command: "agy", PID: 102},
+			{SessionID: "$62", WindowID: "@5", WindowActive: true, WindowBellFlag: true, PaneID: "%6", PaneActive: false, Command: "zsh", PID: 204},
+		},
+	}
+
+	b := NewBuilder(tm, nil, nil, reg, &config.ProjectRegistry{}, nil)
+	res, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatalf("Build error = %v", err)
+	}
+	scanned, err := b.ScanLiveSessions(ctx)
+	if err != nil {
+		t.Fatalf("ScanLiveSessions error = %v", err)
+	}
+
+	wantBell := map[string]bool{
+		"$60": false,
+		"$61": false,
+		"$62": true,
+	}
+	for label, list := range map[string][]state.LiveSessionInfo{
+		"Build":            res.LiveSessions,
+		"ScanLiveSessions": scanned,
+	} {
+		got := make(map[string]bool, len(list))
+		for _, ls := range list {
+			got[ls.TmuxSessionID] = ls.BellFlag
+		}
+		for sid, want := range wantBell {
+			if got[sid] != want {
+				t.Errorf("%s[%s].BellFlag = %v, want %v", label, sid, got[sid], want)
+			}
+		}
+	}
+}

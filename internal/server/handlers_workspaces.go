@@ -2,7 +2,9 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/whr-pc/agentmux/internal/store"
@@ -161,12 +163,89 @@ func (s *Server) handleRemoveWorkspaceMembers(w http.ResponseWriter, r *http.Req
 		MemberKeys     []string `json:"member_keys"`
 		AVSessionIDs   []string `json:"av_session_ids"`
 		TmuxSessionIDs []string `json:"tmux_session_ids"`
+		TmuxIdentities []struct {
+			TmuxSessionID string `json:"tmux_session_id"`
+			TmuxCreatedAt int64  `json:"tmux_created_at"`
+		} `json:"tmux_identities"`
 	}
 	if err := decodeJSONBody(r, &req, 256<<10); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	ws, err := s.deps.Store.RemoveWorkspaceMembers(r.Context(), id, req.MemberKeys, req.AVSessionIDs, req.TmuxSessionIDs)
+
+	hasHint := make(map[string]bool)
+	for _, key := range req.MemberKeys {
+		key = strings.TrimSpace(key)
+		if strings.HasPrefix(key, "tmux:") {
+			parts := strings.SplitN(strings.TrimPrefix(key, "tmux:"), ":", 2)
+			if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
+				if ts, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64); err == nil && ts > 0 {
+					hasHint[strings.TrimSpace(parts[0])] = true
+				}
+			}
+		}
+	}
+
+	tmuxSpecs := make([]string, 0, len(req.TmuxSessionIDs)+len(req.TmuxIdentities))
+	for _, ident := range req.TmuxIdentities {
+		tid := strings.TrimSpace(ident.TmuxSessionID)
+		if tid == "" {
+			continue
+		}
+		if ident.TmuxCreatedAt > 0 {
+			hasHint[tid] = true
+			tmuxSpecs = append(tmuxSpecs, fmt.Sprintf("tmux:%s:%d", tid, ident.TmuxCreatedAt))
+		} else {
+			tmuxSpecs = append(tmuxSpecs, fmt.Sprintf("tmux:%s:0", tid))
+		}
+	}
+
+	for _, raw := range req.TmuxSessionIDs {
+		stripped := strings.TrimPrefix(strings.TrimSpace(raw), "tmux:")
+		if parts := strings.SplitN(stripped, ":", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
+			if ts, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64); err == nil && ts > 0 {
+				hasHint[strings.TrimSpace(parts[0])] = true
+			}
+		}
+	}
+
+	needsLiveLookup := false
+	for _, raw := range req.TmuxSessionIDs {
+		stripped := strings.TrimPrefix(strings.TrimSpace(raw), "tmux:")
+		if stripped != "" && !strings.Contains(stripped, ":") && !hasHint[stripped] {
+			needsLiveLookup = true
+			break
+		}
+	}
+
+	var liveCreatedByID map[string]int64
+	if needsLiveLookup && s.deps.Tmux != nil {
+		if sessions, err := s.deps.Tmux.ListSessions(r.Context()); err == nil {
+			liveCreatedByID = make(map[string]int64, len(sessions))
+			for _, ts := range sessions {
+				if ts.ID != "" && ts.CreatedAt > 0 {
+					liveCreatedByID[ts.ID] = ts.CreatedAt
+				}
+			}
+		}
+	}
+
+	for _, raw := range req.TmuxSessionIDs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		stripped := strings.TrimPrefix(trimmed, "tmux:")
+		if !strings.Contains(stripped, ":") && !hasHint[stripped] {
+			if createdAt, ok := liveCreatedByID[stripped]; ok && createdAt > 0 {
+				tmuxSpecs = append(tmuxSpecs, fmt.Sprintf("tmux:%s:%d", stripped, createdAt))
+				continue
+			}
+		}
+		tmuxSpecs = append(tmuxSpecs, trimmed)
+	}
+
+	ws, err := s.deps.Store.RemoveWorkspaceMembers(r.Context(), id, req.MemberKeys, req.AVSessionIDs, tmuxSpecs)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "workspace not found")

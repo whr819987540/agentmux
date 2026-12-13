@@ -211,12 +211,21 @@ func isNoServerError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no server running") ||
-		strings.Contains(msg, "no current client") ||
-		strings.Contains(msg, "error connecting to") ||
+	if strings.Contains(msg, "no server running") ||
 		strings.Contains(msg, "no sessions") ||
-		strings.Contains(msg, "server exited unexpectedly") ||
-		strings.Contains(msg, "lost server")
+		strings.Contains(msg, "can't find session") {
+		return true
+	}
+	// On modern tmux (3.x), querying a socket that has never been started yet
+	// (e.g. fresh boot before any tmux session exists) fails with ENOENT:
+	// "error connecting to /tmp/tmux-<uid>/<sock> (No such file or directory)".
+	// Other "error connecting to ..." failures (Permission denied, Connection
+	// refused, etc.), "lost server", and "server exited unexpectedly" indicate
+	// real socket/daemon errors and must NOT be treated as an empty session list.
+	if strings.Contains(msg, "error connecting to") && strings.Contains(msg, "no such file or directory") {
+		return true
+	}
+	return false
 }
 
 func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
@@ -263,7 +272,9 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 }
 
 func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
-	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{pane_current_path}"
+	// Keep #{pane_title} as the LAST column so any literal '\t' inside pane titles
+	// stays in parts[9] with SplitN(..., 10) and never shifts/corrupts CWD or prior fields.
+	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}"
 	out, err := c.runner.Run(ctx, "list-panes", "-a", "-F", format)
 	if err != nil {
 		if isNoServerError(err) {
@@ -291,8 +302,8 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 			PaneActive:     parts[5] == "1",
 			Command:        parts[6],
 			PID:            pid,
-			Title:          parts[8],
-			CWD:            parts[9],
+			CWD:            parts[8],
+			Title:          parts[9],
 		})
 	}
 	return panes, nil
@@ -358,7 +369,7 @@ func (c *ExecClient) RenameSession(ctx context.Context, tmuxID, newName string) 
 	if strings.TrimSpace(newName) == "" {
 		return errors.New("new session name cannot be empty")
 	}
-	_, err := c.runner.Run(ctx, "rename-session", "-t", formatTarget(tmuxID), newName)
+	_, err := c.runner.Run(ctx, "rename-session", "-t", formatTarget(tmuxID), "--", newName)
 	return err
 }
 
@@ -406,6 +417,6 @@ func (c *ExecClient) SetOption(ctx context.Context, tmuxID, key, value string) e
 	if strings.TrimSpace(key) == "" {
 		return errors.New("option key cannot be empty")
 	}
-	_, err := c.runner.Run(ctx, "set-option", "-t", formatTarget(tmuxID), key, value)
+	_, err := c.runner.Run(ctx, "set-option", "-t", formatTarget(tmuxID), "--", key, value)
 	return err
 }

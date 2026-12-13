@@ -514,7 +514,7 @@ func TestHooksToSSEStream(t *testing.T) {
 		t.Fatalf("unexpected state_changed payload: %+v", payload)
 	}
 
-	// Non-tmux external hook must NOT set should_notify=true
+	// Non-tmux external hook must NOT broadcast state_changed over SSE (M-01).
 	extReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/agy", strings.NewReader(`{
 		"hookEventName": "Stop",
 		"conversationId": "cid-external-subagent"
@@ -524,16 +524,31 @@ func TestHooksToSSEStream(t *testing.T) {
 		t.Fatalf("post external hook: %v", err)
 	}
 	_ = extResp.Body.Close()
+	if extResp.StatusCode != http.StatusOK {
+		t.Fatalf("external hook status = %d, want 200", extResp.StatusCode)
+	}
+
+	// Immediately follow with a live tmux session hook: the very next SSE event
+	// must be for cid-sse-1 (proving cid-external-subagent did not emit state_changed).
+	liveStopReq, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/hooks/agy", strings.NewReader(`{
+		"hookEventName": "Stop",
+		"conversationId": "cid-sse-1"
+	}`))
+	liveStopResp, err := httpSrv.Client().Do(liveStopReq)
+	if err != nil {
+		t.Fatalf("post live stop hook: %v", err)
+	}
+	_ = liveStopResp.Body.Close()
 	ev3, data3 := readEvent()
 	if ev3 != "state_changed" {
 		t.Fatalf("third SSE event = %q, want state_changed (%s)", ev3, data3)
 	}
-	var extPayload state.StateChangedPayload
-	if err := json.Unmarshal([]byte(data3), &extPayload); err != nil {
-		t.Fatalf("unmarshal external state_changed: %v", err)
+	var stopPayload state.StateChangedPayload
+	if err := json.Unmarshal([]byte(data3), &stopPayload); err != nil {
+		t.Fatalf("unmarshal live stop state_changed: %v", err)
 	}
-	if extPayload.ShouldNotify {
-		t.Fatalf("external non-tmux hook should not set should_notify=true: %+v", extPayload)
+	if stopPayload.AVSessionID != "antigravity-cli:cid-sse-1" || stopPayload.State != state.StateDone {
+		t.Fatalf("expected live cid-sse-1 done event (no orphan broadcast before it), got %+v", stopPayload)
 	}
 }
 
@@ -654,12 +669,52 @@ func TestSessionLifecycle_Derive_Revive_Rename_Collapse_Kill(t *testing.T) {
 func TestContinuations_PutAndDelete_202_And_400(t *testing.T) {
 	env := setupTestEnv(t)
 
-	// Case 1: Live tmux session without av_session_id yet -> 202 Accepted (pending_continuations)
-	recPending := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$10:1700000010", env.token, map[string]string{
+	// Case 1a (M-08): Plain shell tmux session ($10 running zsh) must be rejected with 400.
+	recShell := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$10:1700000010", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-a",
+	})
+	if recShell.Code != http.StatusBadRequest {
+		t.Fatalf("PUT live shell tmux status = %d, want 400 (%s)", recShell.Code, recShell.Body.String())
+	}
+
+	// Case 1b (M-08): Plain "other" tmux session ($12 running vim) must also be rejected with 400.
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions,
+		tmux.Session{ID: "$12", Name: "agentmux-vim", CreatedAt: 1700000012, CCProject: "agentmux"},
+		tmux.Session{ID: "$13", Name: "agentmux-agy", CreatedAt: 1700000013, CCProject: "agentmux"},
+		tmux.Session{ID: "$14", Name: "agentmux-claude", CreatedAt: 1700000014, CCProject: "agentmux"},
+	)
+	env.tmux.panes = append(env.tmux.panes,
+		tmux.Pane{SessionID: "$12", WindowID: "@12", WindowActive: true, PaneID: "%12", PaneActive: true, Command: "vim", CWD: "/tmp/proj"},
+		tmux.Pane{SessionID: "$13", WindowID: "@13", WindowActive: true, PaneID: "%13", PaneActive: true, Command: "agy", CWD: "/tmp/proj"},
+		tmux.Pane{SessionID: "$14", WindowID: "@14", WindowActive: true, PaneID: "%14", PaneActive: true, Command: "claude", CWD: "/tmp/proj"},
+	)
+	env.tmux.mu.Unlock()
+
+	recOther := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$12:1700000012", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-a",
+	})
+	if recOther.Code != http.StatusBadRequest {
+		t.Fatalf("PUT live other tmux status = %d, want 400 (%s)", recOther.Code, recOther.Body.String())
+	}
+	if pending, err := env.st.ListPendingContinuations(context.Background()); err != nil || len(pending) != 0 {
+		t.Fatalf("expected 0 pending continuations after shell/other rejections, got %+v (err=%v)", pending, err)
+	}
+
+	// Case 1c: Live agy tmux session without av_session_id yet -> 202 Accepted (pending_continuations)
+	recPending := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$13:1700000013", env.token, map[string]string{
 		"previous_session_id": "antigravity-cli:parent-a",
 	})
 	if recPending.Code != http.StatusAccepted {
-		t.Fatalf("PUT live tmux without AV ID status = %d, want 202 (%s)", recPending.Code, recPending.Body.String())
+		t.Fatalf("PUT live agy tmux without AV ID status = %d, want 202 (%s)", recPending.Code, recPending.Body.String())
+	}
+
+	// Case 1d: Live claude tmux session without av_session_id yet -> 202 Accepted
+	recClaude := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$14:1700000014", env.token, map[string]string{
+		"previous_session_id": "claude-code:parent-c",
+	})
+	if recClaude.Code != http.StatusAccepted {
+		t.Fatalf("PUT live claude tmux without AV ID status = %d, want 202 (%s)", recClaude.Code, recClaude.Body.String())
 	}
 
 	// Case 2: Live tmux session with AV ID where AV returns 404 -> 202 Accepted (pending)
@@ -1142,5 +1197,298 @@ func TestTitlePriority_DeriveCustomName_AutoName_And_Rename(t *testing.T) {
 	titlesAfterRename := getTitles()
 	if got := titlesAfterRename[autoResp.TmuxSessionID]; got != "my-priority-task" {
 		t.Fatalf("renamed session title = %q, want %q", got, "my-priority-task")
+	}
+}
+
+func TestResolveChildTarget_CreatedAtMismatch_And_ActivePanePriority(t *testing.T) {
+	env := setupTestEnv(t)
+
+	const (
+		inactiveCID = "11111111-2222-3333-4444-555555555555"
+		activeCID   = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+		agentCID    = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+	)
+
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions,
+		tmux.Session{ID: "$20", Name: "agentmux-multi", CreatedAt: 1700000020, CCProject: "agentmux"},
+		tmux.Session{ID: "$21", Name: "agentmux-mixed", CreatedAt: 1700000021, CCProject: "agentmux"},
+	)
+	env.tmux.panes = append(env.tmux.panes,
+		// $20: inactive agent pane appears first, active agent pane appears second
+		tmux.Pane{SessionID: "$20", WindowID: "@20a", WindowActive: false, PaneID: "%201", PaneActive: false, Command: "agy", Title: "--conversation=" + inactiveCID, CWD: "/tmp/proj"},
+		tmux.Pane{SessionID: "$20", WindowID: "@20b", WindowActive: true, PaneID: "%202", PaneActive: true, Command: "agy", Title: "--conversation=" + activeCID, CWD: "/tmp/proj"},
+		// $21: active shell pane vs inactive agent pane (agent pane must still win, matching rankSessionPanes)
+		tmux.Pane{SessionID: "$21", WindowID: "@21a", WindowActive: true, PaneID: "%211", PaneActive: true, Command: "zsh", CWD: "/tmp/proj"},
+		tmux.Pane{SessionID: "$21", WindowID: "@21b", WindowActive: false, PaneID: "%212", PaneActive: false, Command: "agy", Title: "--conversation=" + agentCID, CWD: "/tmp/proj"},
+	)
+	env.tmux.mu.Unlock()
+
+	ctx := context.Background()
+
+	// 1. Recycled/mismatched created_at must NOT match live $20.
+	mismatch := env.srv.resolveChildTarget(ctx, "tmux:$20:9999999")
+	if mismatch.hasLiveTmux || mismatch.avID != "" {
+		t.Fatalf("mismatched created_at should not match live session, got %+v", mismatch)
+	}
+	recMismatch := doAuthReq(t, env.handler, http.MethodPut, "/api/continuations/tmux:$20:9999999", env.token, map[string]string{
+		"previous_session_id": "antigravity-cli:parent-1",
+	})
+	if recMismatch.Code != http.StatusNotFound {
+		t.Fatalf("PUT with mismatched created_at = %d, want 404 (%s)", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// Non-numeric created_at suffix must return empty target (including empty tmuxID so DELETE cannot match).
+	badTS := env.srv.resolveChildTarget(ctx, "tmux:$20:notanumber")
+	if badTS.hasLiveTmux || badTS.avID != "" || badTS.tmuxID != "" {
+		t.Fatalf("invalid created_at suffix should return empty target, got %+v", badTS)
+	}
+
+	// 2. Matching created_at picks the active window/pane agent (%202), not the first pane (%201).
+	matched := env.srv.resolveChildTarget(ctx, "tmux:$20:1700000020")
+	if !matched.hasLiveTmux || matched.agentType != "agy" || matched.avID != "antigravity-cli:"+activeCID {
+		t.Fatalf("expected active pane agent %q, got %+v", "antigravity-cli:"+activeCID, matched)
+	}
+
+	// 3. Inactive agent pane beats active shell pane (tier 3 > tier 2).
+	mixed := env.srv.resolveChildTarget(ctx, "tmux:$21:1700000021")
+	if !mixed.hasLiveTmux || mixed.agentType != "agy" || mixed.avID != "antigravity-cli:"+agentCID {
+		t.Fatalf("expected agent pane %q over active shell, got %+v", "antigravity-cli:"+agentCID, mixed)
+	}
+}
+
+func TestPrefillWhenReady_MultilineDirectBracketedPaste_And_EmptyPaneFallback(t *testing.T) {
+	// Unit test formatPrefillForSend directly
+	if got := formatPrefillForSend("direct", "single line"); got != "single line" {
+		t.Fatalf("single-line direct = %q, want unchanged", got)
+	}
+	if got := formatPrefillForSend("shell", "'agy' -i 'line1\nline2'"); got != "'agy' -i 'line1\nline2'" {
+		t.Fatalf("shell mode = %q, want unchanged", got)
+	}
+	if got := formatPrefillForSend("direct", "line1\r\nline2\x1b[201~tail"); got != "\x1b[200~line1\nline2tail\x1b[201~" {
+		t.Fatalf("multiline direct = %q, want bracketed paste with stripped end marker", got)
+	}
+
+	// Test prefillWhenReady with paneID=="" fallback in direct mode with multiline text
+	env := setupTestEnv(t)
+	const readyCID = "12345678-1234-1234-1234-1234567890ab"
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions, tmux.Session{
+		ID: "$25", Name: "agentmux-prefill", CreatedAt: 1700000025, CCProject: "agentmux",
+	})
+	env.tmux.panes = append(env.tmux.panes,
+		tmux.Pane{SessionID: "$25", WindowID: "@25a", WindowActive: false, PaneID: "%250", PaneActive: false, Command: "zsh", CWD: "/tmp/proj"},
+		tmux.Pane{SessionID: "$25", WindowID: "@25b", WindowActive: true, PaneID: "%251", PaneActive: true, Command: "agy", Title: "--conversation=" + readyCID, CWD: "/tmp/proj"},
+	)
+	env.tmux.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.srv.prefillWhenReady("$25", "", "agy", "direct", "Line 1: context\nLine 2: next step")
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("prefillWhenReady timed out")
+	}
+
+	env.tmux.mu.Lock()
+	defer env.tmux.mu.Unlock()
+	if len(env.tmux.sendLiteral) != 1 {
+		t.Fatalf("sendLiteral calls = %+v, want 1 call", env.tmux.sendLiteral)
+	}
+	if env.tmux.sendLiteral[0][0] != "%251" {
+		t.Fatalf("prefill target pane = %q, want active pane %%251", env.tmux.sendLiteral[0][0])
+	}
+	wantText := "\x1b[200~Line 1: context\nLine 2: next step\x1b[201~"
+	if env.tmux.sendLiteral[0][1] != wantText {
+		t.Fatalf("prefill text = %q, want %q", env.tmux.sendLiteral[0][1], wantText)
+	}
+}
+
+func TestKillCollapseRestore_SyncsStateMachine(t *testing.T) {
+	env := setupTestEnv(t)
+	ctx := context.Background()
+
+	const (
+		avID    = "antigravity-cli:c-l13"
+		nodeKey = "av:" + avID
+	)
+
+	env.sm.SyncLiveSessions([]state.LiveSessionInfo{
+		{
+			NodeKey:       nodeKey,
+			TmuxSessionID: "$10",
+			TmuxCreatedAt: 1700000010,
+			AVSessionID:   avID,
+			AgentType:     "agy",
+		},
+	})
+	_ = env.sm.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: avID,
+		EventName:   "pre_tool",
+		ToolName:    "ask_question",
+		WaitingHint: true,
+		Detail:      "Proceed?",
+	})
+	if j := env.sm.JumpNext(); j == nil || j.TmuxSessionID != "$10" {
+		t.Fatalf("expected $10 in JumpNext before collapse, got %+v", j)
+	}
+
+	// Collapse -> immediately marks hidden in StateMachine (excluded from JumpNext)
+	recCol := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$10/collapse", env.token, nil)
+	if recCol.Code != http.StatusNoContent {
+		t.Fatalf("collapse status = %d, want 204 (%s)", recCol.Code, recCol.Body.String())
+	}
+	if j := env.sm.JumpNext(); j != nil {
+		t.Fatalf("expected JumpNext to skip collapsed $10, got %+v", j)
+	}
+
+	// Restore -> immediately un-hides in StateMachine (back in JumpNext)
+	recRest := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$10/restore", env.token, nil)
+	if recRest.Code != http.StatusNoContent {
+		t.Fatalf("restore status = %d, want 204 (%s)", recRest.Code, recRest.Body.String())
+	}
+	if j := env.sm.JumpNext(); j == nil || j.TmuxSessionID != "$10" {
+		t.Fatalf("expected $10 back in JumpNext after restore, got %+v", j)
+	}
+
+	// Seed runtime_state, hidden_session, and pending_continuation rows in SQLite for $10
+	_ = env.st.UpsertRuntimeState(ctx, store.RuntimeState{
+		SessionKey:    nodeKey,
+		AVSessionID:   avID,
+		TmuxSessionID: "$10",
+		AgentType:     "agy",
+		State:         state.StateWaitingInput,
+		Detail:        "Proceed?",
+	})
+	_, _ = env.st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$10",
+		TmuxSessionName:   "agentmux-1",
+		TmuxCreatedAt:     1700000010,
+		AgentType:         "agy",
+		ParentAVSessionID: "antigravity-cli:parent-l13",
+		Status:            "pending",
+	})
+
+	// Kill -> immediately removes $10 from StateMachine memory & cleans Store
+	recKill := doAuthReq(t, env.handler, http.MethodDelete, "/api/sessions/$10", env.token, nil)
+	if recKill.Code != http.StatusNoContent {
+		t.Fatalf("kill status = %d, want 204 (%s)", recKill.Code, recKill.Body.String())
+	}
+	if j := env.sm.JumpNext(); j != nil {
+		t.Fatalf("expected nil JumpNext after kill, got %+v", j)
+	}
+	if snap := env.sm.SnapshotStates(); len(snap) != 0 {
+		t.Fatalf("expected empty StateMachine snapshot after kill, got %+v", snap)
+	}
+	if st := env.sm.GetNodeState(nodeKey, "$10", avID, "agy"); st.State != state.StateIdle {
+		t.Fatalf("expected idle fallback state after kill, got %+v", st)
+	}
+	if rows, err := env.st.ListRuntimeStates(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("expected 0 runtime_states after kill, got %+v (err=%v)", rows, err)
+	}
+	if rows, err := env.st.ListPendingContinuations(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("expected 0 pending_continuations after kill, got %+v (err=%v)", rows, err)
+	}
+}
+
+func TestRename_DottedAndSpacedProjectNoPrefixDuplication(t *testing.T) {
+	env := setupTestEnv(t)
+
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions,
+		tmux.Session{ID: "$30", Name: "my-project-1", CreatedAt: 1700000030, CCProject: "my.project"},
+		tmux.Session{ID: "$31", Name: "team-app-1", CreatedAt: 1700000031, CCProject: "team app"},
+	)
+	env.tmux.mu.Unlock()
+
+	cases := []struct {
+		tmuxID string
+		input  string
+		want   string
+	}{
+		{"$30", "task", "my-project-task"},
+		{"$30", "my-project-task", "my-project-task"},
+		{"$30", "my.project-task", "my-project-task"},
+		{"$30", "my-project", "my-project"},
+		{"$31", "v2", "team-app-v2"},
+		{"$31", "team-app-v2", "team-app-v2"},
+		{"$31", "team app-v2", "team-app-v2"},
+	}
+
+	for _, tc := range cases {
+		rec := doAuthReq(t, env.handler, http.MethodPatch, "/api/sessions/"+tc.tmuxID+"/rename", env.token, map[string]any{
+			"name": tc.input,
+			"full": false,
+		})
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("rename %s -> %q status = %d (%s)", tc.tmuxID, tc.input, rec.Code, rec.Body.String())
+		}
+		env.tmux.mu.Lock()
+		got := env.tmux.renameCalls[len(env.tmux.renameCalls)-1][1]
+		env.tmux.mu.Unlock()
+		if got != tc.want {
+			t.Errorf("rename %s with input %q = %q, want %q", tc.tmuxID, tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestWorkspaceRemoveMembers_PreservesRecycledTmuxCreatedAt(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Create workspace with a recycled $10 (created_at=100) AND the live $10 (created_at=1700000010).
+	recCreate := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces", env.token, map[string]any{
+		"name": "L17 Workspace",
+		"members": []map[string]any{
+			{"member_key": "tmux:$10:100", "tmux_session_id": "$10", "tmux_created_at": 100},
+			{"member_key": "tmux:$10:1700000010", "tmux_session_id": "$10", "tmux_created_at": 1700000010},
+			{"member_key": "av:cid-live", "av_session_id": "cid-live", "tmux_session_id": "$10", "tmux_created_at": 1700000010},
+		},
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create workspace = %d (%s)", recCreate.Code, recCreate.Body.String())
+	}
+	var ws store.Workspace
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &ws); err != nil {
+		t.Fatalf("decode workspace: %v", err)
+	}
+
+	// Remove AV-backed live node using Web client's payload shape: bare tmux_session_ids: ["$10"].
+	// Handler resolves live $10 -> CreatedAt 1700000010 so recycled $10@100 is strictly preserved.
+	recRem1 := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/"+ws.ID+"/members/remove", env.token, map[string]any{
+		"member_keys":      []string{"av:cid-live"},
+		"av_session_ids":   []string{"cid-live"},
+		"tmux_session_ids": []string{"$10"},
+	})
+	if recRem1.Code != http.StatusOK {
+		t.Fatalf("remove live member = %d (%s)", recRem1.Code, recRem1.Body.String())
+	}
+	var after1 store.Workspace
+	if err := json.Unmarshal(recRem1.Body.Bytes(), &after1); err != nil {
+		t.Fatalf("decode after1: %v", err)
+	}
+	if len(after1.Members) != 1 || after1.Members[0].MemberKey != "tmux:$10:100" {
+		t.Fatalf("expected recycled tmux:$10:100 preserved after removing live $10, got %+v", after1.Members)
+	}
+
+	// Explicit tmux_identities removes the recycled $10@100 cleanly.
+	recRem2 := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/"+ws.ID+"/members/remove", env.token, map[string]any{
+		"tmux_identities": []map[string]any{
+			{"tmux_session_id": "$10", "tmux_created_at": 100},
+		},
+	})
+	if recRem2.Code != http.StatusOK {
+		t.Fatalf("remove recycled identity = %d (%s)", recRem2.Code, recRem2.Body.String())
+	}
+	var after2 store.Workspace
+	if err := json.Unmarshal(recRem2.Body.Bytes(), &after2); err != nil {
+		t.Fatalf("decode after2: %v", err)
+	}
+	if len(after2.Members) != 0 {
+		t.Fatalf("expected 0 members remaining after removing $10@100, got %+v", after2.Members)
 	}
 }
