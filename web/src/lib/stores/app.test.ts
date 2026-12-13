@@ -28,6 +28,7 @@ import {
   interpolateContextPrompt,
   isAgyProfile,
   isNodePending,
+  markUnreadOnNodeInTree,
   pickNextUrgentNode,
   pushTerminalHistory,
   resolveSelectedNode,
@@ -2533,5 +2534,275 @@ describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus 
     await store.checkForUpdates(false);
     expect(store.updateModalOpen).toBe(true);
     expect(store.toastMessage).not.toContain('已是最新版本');
+  });
+});
+
+describe('markUnreadNode, markUnreadOnNodeInTree, and jump-to-unread workflow', () => {
+  beforeEach(() => {
+    setStoredToken('tok');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('marks idle/shell/working nodes unread via markUnreadOnNodeInTree, respects tmux guard, and restores shell/working on clear', () => {
+    const idleAgy = makeNode({
+      node_key: 'av:antigravity-cli:u1',
+      av_session_id: 'antigravity-cli:u1',
+      tmux_session_id: '$31',
+      agent_type: 'agy',
+      state: 'idle',
+    });
+    const shellNode = makeNode({
+      node_key: 'tmux:$32:100',
+      tmux_session_id: '$32',
+      agent_type: 'shell',
+      profile_id: '',
+      state: 'shell',
+    });
+    const workingNode = makeNode({
+      node_key: 'av:antigravity-cli:u3',
+      av_session_id: 'antigravity-cli:u3',
+      tmux_session_id: '$33',
+      agent_type: 'agy',
+      state: 'working',
+      state_detail: 'running tests',
+    });
+    const ghostNode = makeNode({
+      node_key: 'av:antigravity-cli:ghost',
+      kind: 'ghost',
+      tmux_session_id: undefined,
+      state: 'ghost',
+    });
+
+    const initial: TreeResponse = {
+      roots: [idleAgy, shellNode, workingNode, ghostNode],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    // Mark shell terminal unread -> state=done, unread_done=true, unread_count=1
+    const afterShell = markUnreadOnNodeInTree(initial, shellNode.node_key, '$32');
+    expect(afterShell.roots[1].state).toBe('done');
+    expect(afterShell.roots[1].unread_done).toBe(true);
+    expect(afterShell.unread_count).toBe(1);
+
+    // Mark working terminal unread -> preserves state=working, sets unread_done=true, unread_count=2
+    const afterWorking = markUnreadOnNodeInTree(afterShell, workingNode.node_key, '$33');
+    expect(afterWorking.roots[2].state).toBe('working');
+    expect(afterWorking.roots[2].unread_done).toBe(true);
+    expect(afterWorking.unread_count).toBe(2);
+
+    // Tmux mismatch guard: passing $999 with idleAgy's node_key must NOT mutate $31
+    const mismatch = markUnreadOnNodeInTree(afterWorking, idleAgy.node_key, '$999');
+    expect(mismatch.roots[0].state).toBe('idle');
+    expect(mismatch.roots[0].unread_done).toBe(false);
+    expect(mismatch.unread_count).toBe(2);
+
+    // Ghost node cannot be marked unread
+    const ghostAttempt = markUnreadOnNodeInTree(afterWorking, ghostNode.node_key, '');
+    expect(ghostAttempt.roots[3].state).toBe('ghost');
+    expect(ghostAttempt.unread_count).toBe(2);
+
+    // clearDoneOnNodeInTree restores shell back to 'shell' (not 'idle') and working stays 'working'
+    const clearedShell = clearDoneOnNodeInTree(afterWorking, shellNode.node_key, '$32');
+    expect(clearedShell.roots[1].state).toBe('shell');
+    expect(clearedShell.roots[1].unread_done).toBe(false);
+    expect(clearedShell.unread_count).toBe(1);
+
+    const clearedWorking = clearPendingOnNodeInTree(clearedShell, workingNode.node_key, '$33');
+    expect(clearedWorking.roots[2].state).toBe('working');
+    expect(clearedWorking.roots[2].state_detail).toBe('running tests');
+    expect(clearedWorking.roots[2].unread_done).toBe(false);
+    expect(clearedWorking.unread_count).toBe(0);
+  });
+
+  it('marks another terminal unread (+1 pending) and jumps to it via jumpToNextUrgent across filters/workspaces', async () => {
+    const store = new AppStore();
+    const activeNode = makeNode({
+      node_key: 'av:antigravity-cli:active-a',
+      av_session_id: 'antigravity-cli:active-a',
+      tmux_session_id: '$41',
+      project: 'agentmux',
+      title: 'Active Agent',
+      state: 'idle',
+    });
+    const targetShell = makeNode({
+      node_key: 'tmux:$42:100',
+      tmux_session_id: '$42',
+      agent_type: 'shell',
+      profile_id: '',
+      project: 'infra',
+      title: 'Deploy Shell',
+      state: 'shell',
+    });
+    store.workspaces = [
+      {
+        id: 'ws_a',
+        name: 'Workspace A',
+        color: '#6e8efb',
+        description: '',
+        sort_order: 0,
+        created_at: '',
+        updated_at: '',
+        members: [
+          {
+            member_key: activeNode.node_key,
+            av_session_id: activeNode.av_session_id,
+            tmux_session_id: '$41',
+          },
+        ],
+      },
+    ];
+    store.activeWorkspaceId = 'ws_a';
+    store.typeFilter = 'agy';
+    store.selectedNodeKey = activeNode.node_key;
+    store.selectedTmuxSessionID = '$41';
+    store.tree = {
+      roots: [activeNode, targetShell],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux', 'infra'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi
+      .fn()
+      // 1. POST /api/sessions/$42/mark-unread
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            marked: true,
+            state: 'done',
+            unread_done: true,
+            unread_count: 1,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 2. jumpToNextUrgent -> selectNode($42) -> POST /api/focus
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'shell' }), { status: 200 }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const ok = await store.markUnreadNode(targetShell);
+    expect(ok).toBe(true);
+    expect(store.tree.unread_count).toBe(1);
+    expect(store.tree.roots[1].state).toBe('done');
+    expect(store.tree.roots[1].unread_done).toBe(true);
+    expect(store.toastMessage).toContain('设为未读');
+
+    const [markUrl, markInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(markUrl).toBe('./api/sessions/%2442/mark-unread');
+    expect(markInit.method).toBe('POST');
+
+    // Clicking "待处理" (jumpToNextUrgent) escapes workspace/type filter and jumps to $42
+    await store.jumpToNextUrgent();
+    expect(store.selectedTmuxSessionID).toBe('$42');
+    expect(store.selectedNodeKey).toBe('tmux:$42:100');
+    expect(store.activeWorkspaceId).toBe('');
+    expect(store.typeFilter).toBe('all');
+    expect(store.tree.unread_count).toBe(0);
+    expect(store.tree.roots[1].state).toBe('shell');
+    expect(store.tree.roots[1].unread_done).toBe(false);
+  });
+
+  it('preserves manual unread on currently selected terminal across window refocus until switching and jumping back', async () => {
+    const store = new AppStore();
+    const nodeA = makeNode({
+      node_key: 'av:antigravity-cli:sel-a',
+      av_session_id: 'antigravity-cli:sel-a',
+      tmux_session_id: '$51',
+      title: 'Term A',
+      state: 'idle',
+    });
+    const nodeB = makeNode({
+      node_key: 'av:antigravity-cli:sel-b',
+      av_session_id: 'antigravity-cli:sel-b',
+      tmux_session_id: '$52',
+      title: 'Term B',
+      state: 'idle',
+    });
+    store.tree = {
+      roots: [nodeA, nodeB],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi
+      .fn()
+      // 1. selectNode(A) -> POST /api/focus
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      )
+      // 2. markUnreadNode(A) -> POST /api/sessions/$51/mark-unread
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            marked: true,
+            state: 'done',
+            unread_done: true,
+            unread_count: 1,
+          }),
+          { status: 200 },
+        ),
+      )
+      // 3. handleWindowFocusChange(false) -> POST /api/focus { clear: true }
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 1, state: '' }), { status: 200 }),
+      )
+      // 4. selectNode(B) -> POST /api/focus (for B; A remains unread)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 1, state: 'idle' }), { status: 200 }),
+      )
+      // 5. jumpToNextUrgent() -> selectNode(A) -> POST /api/focus (clears A unread)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await store.selectNode(nodeA);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Mark currently selected Term A as unread
+    const marked = await store.markUnreadNode(nodeA);
+    expect(marked).toBe(true);
+    expect(store.tree.unread_count).toBe(1);
+    expect(store.tree.roots[0].state).toBe('done');
+    expect(store.tree.roots[0].unread_done).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Window blurs and regains focus -> must NOT clear manual unread on Term A!
+    await store.handleWindowFocusChange(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await store.handleWindowFocusChange(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3); // no POST /api/focus sent for guarded A
+    expect(store.tree.unread_count).toBe(1);
+    expect(store.tree.roots[0].state).toBe('done');
+    expect(store.tree.roots[0].unread_done).toBe(true);
+
+    // Switch to Term B -> Term A remains unread
+    await store.selectNode(nodeB);
+    expect(store.selectedTmuxSessionID).toBe('$52');
+    expect(store.tree.unread_count).toBe(1);
+    expect(store.tree.roots[0].unread_done).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // Click "待处理" -> jumps back to Term A and marks it read
+    await store.jumpToNextUrgent();
+    expect(store.selectedTmuxSessionID).toBe('$51');
+    expect(store.tree.unread_count).toBe(0);
+    expect(store.tree.roots[0].state).toBe('idle');
+    expect(store.tree.roots[0].unread_done).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 });

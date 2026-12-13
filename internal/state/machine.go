@@ -1431,12 +1431,12 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 		} else {
 			newState = StateWorking
 			newDetail = ""
-			newUnread = false
+			newUnread = rec.unreadDone
 		}
 	case "post_tool", "post_invocation":
 		newState = StateWorking
 		newDetail = ""
-		newUnread = false
+		newUnread = rec.unreadDone
 	case "stop":
 		switch {
 		case sig.Canceled:
@@ -1458,7 +1458,7 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			// session is NOT finished yet, so keep working and suppress completion notification.
 			newState = StateWorking
 			newDetail = ""
-			newUnread = false
+			newUnread = rec.unreadDone
 		case m.isFocusedLocked(rec):
 			rec.lastStopAt = m.now()
 			newState = StateIdle
@@ -1569,11 +1569,13 @@ func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
 	rec := m.resolveRecordLocked("", tmuxID, "")
 	if rec != nil && rec.paste.feed(data, now) {
 		rec.lastOutputAt = now
-		switch rec.state {
-		case StateWaitingInput:
+		switch {
+		case rec.state == StateWaitingInput:
 			evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
-		case StateDone:
-			evt = m.applyTransitionLocked(rec, StateIdle, "", false, false)
+		case rec.state == StateDone:
+			evt = m.applyTransitionLocked(rec, defaultStateForAgent(rec.agentType), "", false, false)
+		case rec.unreadDone:
+			evt = m.applyTransitionLocked(rec, rec.state, rec.detail, false, false)
 		}
 	}
 	m.mu.Unlock()
@@ -1637,12 +1639,14 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 	m.focusClients[clientID] = target
 
 	if rec != nil {
-		if rec.state == StateDone || rec.unreadDone {
+		if rec.state != StateWaitingInput && (rec.state == StateDone || rec.unreadDone) {
 			nextState := rec.state
+			nextDetail := rec.detail
 			if nextState == StateDone {
-				nextState = StateIdle
+				nextState = defaultStateForAgent(rec.agentType)
+				nextDetail = ""
 			}
-			evt = m.applyTransitionLocked(rec, nextState, "", false, false)
+			evt = m.applyTransitionLocked(rec, nextState, nextDetail, false, false)
 		}
 		currentState = rec.state
 	}
@@ -1656,7 +1660,8 @@ func (m *Machine) SetFocus(_ context.Context, clientID, nodeKey, tmuxID string) 
 }
 
 // ClearPending manually dismisses waiting_input / done / unread_done on a session,
-// resetting it back to its default idle/shell/other state and broadcasting the change.
+// resetting done/waiting_input back to its default idle/shell/other state (or preserving
+// working while clearing unread_done) and broadcasting the change.
 func (m *Machine) ClearPending(_ context.Context, nodeKey, tmuxID string) (unreadCount int, currentState string, cleared bool) {
 	nodeKey = strings.TrimSpace(nodeKey)
 	tmuxID = strings.TrimSpace(tmuxID)
@@ -1664,10 +1669,18 @@ func (m *Machine) ClearPending(_ context.Context, nodeKey, tmuxID string) (unrea
 	var evt *SSEEvent
 	m.mu.Lock()
 	rec := m.resolveRecordLocked(nodeKey, tmuxID, "")
+	if rec != nil && tmuxID != "" && rec.tmuxSessionID != tmuxID {
+		rec = nil
+	}
 	if rec != nil {
 		if isPendingRecord(rec) {
 			nextState := defaultStateForAgent(rec.agentType)
-			evt = m.applyTransitionLocked(rec, nextState, "", false, false)
+			nextDetail := ""
+			if rec.state == StateWorking {
+				nextState = StateWorking
+				nextDetail = rec.detail
+			}
+			evt = m.applyTransitionLocked(rec, nextState, nextDetail, false, false)
 			cleared = true
 		}
 		currentState = rec.state
@@ -1679,6 +1692,56 @@ func (m *Machine) ClearPending(_ context.Context, nodeKey, tmuxID string) (unrea
 		m.Broadcast(*evt)
 	}
 	return unreadCount, currentState, cleared
+}
+
+// MarkUnread manually marks a canonical live session as unread/pending so it increments
+// UnreadCount and is reachable via JumpNext without triggering toast notifications.
+// Active focus leases targeting this session are cleared so subsequent completion hooks
+// do not treat the session as already attended.
+func (m *Machine) MarkUnread(_ context.Context, nodeKey, tmuxID string) (unreadCount int, currentState string, unreadDone bool, marked bool, found bool) {
+	nodeKey = strings.TrimSpace(nodeKey)
+	tmuxID = strings.TrimSpace(tmuxID)
+
+	var evt *SSEEvent
+	m.mu.Lock()
+	rec := m.resolveRecordLocked(nodeKey, tmuxID, "")
+	if rec != nil && tmuxID != "" && rec.tmuxSessionID != tmuxID {
+		rec = nil
+	}
+	if rec == nil || !m.isCanonicalLiveLocked(rec) {
+		unreadCount = m.unreadCountLocked()
+		m.mu.Unlock()
+		return unreadCount, "", false, false, false
+	}
+
+	found = true
+	for cid, ft := range m.focusClients {
+		if focusTargetsTmux(ft, rec.tmuxSessionID) {
+			delete(m.focusClients, cid)
+		}
+	}
+
+	if !isPendingRecord(rec) {
+		if rec.state == StateWorking {
+			evt = m.applyTransitionLocked(rec, StateWorking, rec.detail, true, false)
+		} else {
+			evt = m.applyTransitionLocked(rec, StateDone, "", true, false)
+		}
+		marked = true
+	} else if rec.state == StateDone && !rec.unreadDone {
+		evt = m.applyTransitionLocked(rec, StateDone, rec.detail, true, false)
+		marked = true
+	}
+
+	currentState = rec.state
+	unreadDone = rec.unreadDone
+	unreadCount = m.unreadCountLocked()
+	m.mu.Unlock()
+
+	if evt != nil {
+		m.Broadcast(*evt)
+	}
+	return unreadCount, currentState, unreadDone, marked, found
 }
 
 func (m *Machine) ClearFocus(clientID string) {

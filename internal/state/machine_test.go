@@ -2009,3 +2009,199 @@ func TestClaudeHooks_Lifecycle_PaneFallback_TransientPoll_SubagentIsolation_And_
 		t.Fatalf("expected single persisted SQLite row for av:%s, got %+v", cid2, rows)
 	}
 }
+
+func TestMarkUnread_IdleShellWorking_JumpFocusAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Unix(1700010000, 0).UTC()
+	m := NewMachine(st)
+	m.SetNowFunc(func() time.Time { return now })
+	runCtx, cancel := context.WithCancel(ctx)
+	m.Start(runCtx)
+
+	_, subCh, unsub := m.Subscribe()
+	defer unsub()
+
+	drainStateEvents := func() []StateChangedPayload {
+		var out []StateChangedPayload
+		for {
+			select {
+			case evt := <-subCh:
+				if evt.Event == "state_changed" {
+					if p, ok := evt.Data.(StateChangedPayload); ok {
+						out = append(out, p)
+					}
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "av:antigravity-cli:idle-1",
+			TmuxSessionID: "$201",
+			TmuxCreatedAt: 1000,
+			AgentType:     "agy",
+			ProfileID:     "agy",
+			AVSessionID:   "antigravity-cli:idle-1",
+			Title:         "Idle Agent",
+			Project:       "agentmux",
+		},
+		{
+			NodeKey:       "tmux:$202:1000",
+			TmuxSessionID: "$202",
+			TmuxCreatedAt: 1000,
+			AgentType:     "shell",
+			Title:         "Shell Terminal",
+			Project:       "agentmux",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:work-3",
+			TmuxSessionID: "$203",
+			TmuxCreatedAt: 1000,
+			AgentType:     "agy",
+			ProfileID:     "agy",
+			AVSessionID:   "antigravity-cli:work-3",
+			Title:         "Working Agent",
+			Project:       "agentmux",
+		},
+		{
+			NodeKey:       "tmux:$204:1000",
+			TmuxSessionID: "$204",
+			TmuxCreatedAt: 1000,
+			AgentType:     "shell",
+			Title:         "Hidden Shell",
+			Hidden:        true,
+		},
+	})
+
+	// 1. Focus $201 first, then manually mark $201 as unread.
+	m.SetFocus(ctx, "web-1", "av:antigravity-cli:idle-1", "$201")
+	drainStateEvents()
+
+	now = now.Add(time.Second)
+	unread, st1, unreadDone, marked, found := m.MarkUnread(ctx, "av:antigravity-cli:idle-1", "$201")
+	if !found || !marked || st1 != StateDone || !unreadDone || unread != 1 {
+		t.Fatalf("MarkUnread($201) = (unread=%d, state=%q, unreadDone=%v, marked=%v, found=%v), want (1, done, true, true, true)", unread, st1, unreadDone, marked, found)
+	}
+	evts := drainStateEvents()
+	if len(evts) != 1 || evts[0].TmuxSessionID != "$201" || evts[0].State != StateDone || !evts[0].UnreadDone || evts[0].UnreadCount != 1 || evts[0].ShouldNotify {
+		t.Fatalf("unexpected MarkUnread SSE event for $201: %+v", evts)
+	}
+	if jt := m.JumpNext(); jt == nil || jt.TmuxSessionID != "$201" || jt.State != StateDone {
+		t.Fatalf("JumpNext after MarkUnread($201) = %+v, want $201/done", jt)
+	}
+
+	// Idempotent second call does not double-count or emit duplicate SSE event.
+	unread, st1, unreadDone, marked, found = m.MarkUnread(ctx, "av:antigravity-cli:idle-1", "$201")
+	if !found || marked || st1 != StateDone || !unreadDone || unread != 1 {
+		t.Fatalf("repeat MarkUnread($201) = (unread=%d, state=%q, unreadDone=%v, marked=%v, found=%v)", unread, st1, unreadDone, marked, found)
+	}
+	if evts := drainStateEvents(); len(evts) != 0 {
+		t.Fatalf("expected no SSE event on idempotent MarkUnread, got %+v", evts)
+	}
+
+	// 2. Mark shell terminal $202 as unread -> unread_count becomes 2; JumpNext picks newer $202.
+	now = now.Add(time.Second)
+	unread, st2, unreadDone, marked, found := m.MarkUnread(ctx, "tmux:$202:1000", "$202")
+	if !found || !marked || st2 != StateDone || !unreadDone || unread != 2 {
+		t.Fatalf("MarkUnread($202) = (unread=%d, state=%q, unreadDone=%v, marked=%v, found=%v), want (2, done, true, true, true)", unread, st2, unreadDone, marked, found)
+	}
+	drainStateEvents()
+	if jt := m.JumpNext(); jt == nil || jt.TmuxSessionID != "$202" {
+		t.Fatalf("JumpNext after MarkUnread($202) = %+v, want $202", jt)
+	}
+
+	// Focusing $202 restores shell state (not idle) and decrements unread_count back to 1.
+	unread, focusedState := m.SetFocus(ctx, "web-1", "tmux:$202:1000", "$202")
+	if unread != 1 || focusedState != StateShell {
+		t.Fatalf("SetFocus($202) = (unread=%d, state=%q), want (1, shell)", unread, focusedState)
+	}
+
+	// Mark $202 unread again and verify PTY Enter input also restores shell state.
+	now = now.Add(time.Second)
+	m.MarkUnread(ctx, "tmux:$202:1000", "$202")
+	if m.UnreadCount() != 2 {
+		t.Fatalf("expected UnreadCount = 2, got %d", m.UnreadCount())
+	}
+	m.HandlePTYInput("$202", []byte("\r"))
+	if got := m.GetNodeState("tmux:$202:1000", "$202", "", "shell"); got.State != StateShell || got.UnreadDone {
+		t.Fatalf("expected shell state after PTY Enter, got %+v", got)
+	}
+	if m.UnreadCount() != 1 {
+		t.Fatalf("expected UnreadCount = 1 after PTY Enter on $202, got %d", m.UnreadCount())
+	}
+
+	// 3. Working session $203 marked unread keeps state=working with unread_done=true,
+	// survives tool hooks, stays unread on stop (since focus lease was cleared),
+	// and ClearPending preserves working while clearing unread_done.
+	m.SetFocus(ctx, "web-2", "av:antigravity-cli:work-3", "$203")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:work-3",
+		EventName:   "pre_invocation",
+	})
+	drainStateEvents()
+
+	now = now.Add(time.Second)
+	unread, st3, unreadDone, marked, found := m.MarkUnread(ctx, "av:antigravity-cli:work-3", "$203")
+	if !found || !marked || st3 != StateWorking || !unreadDone || unread != 2 {
+		t.Fatalf("MarkUnread($203 working) = (unread=%d, state=%q, unreadDone=%v, marked=%v, found=%v), want (2, working, true, true, true)", unread, st3, unreadDone, marked, found)
+	}
+	if jt := m.JumpNext(); jt == nil || jt.TmuxSessionID != "$203" {
+		t.Fatalf("JumpNext should include working+unread $203, got %+v", jt)
+	}
+
+	// Tool hook while working preserves unread_done=true.
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:work-3",
+		EventName:   "post_tool",
+	})
+	if got := m.GetNodeState("av:antigravity-cli:work-3", "$203", "antigravity-cli:work-3", "agy"); got.State != StateWorking || !got.UnreadDone {
+		t.Fatalf("expected post_tool to preserve working+unread_done, got %+v", got)
+	}
+
+	// ClearPending on working+unread_done clears unread_done while keeping state=working.
+	unread, clearedState, cleared := m.ClearPending(ctx, "av:antigravity-cli:work-3", "$203")
+	if !cleared || clearedState != StateWorking || unread != 1 {
+		t.Fatalf("ClearPending($203 working+unread) = (unread=%d, state=%q, cleared=%v), want (1, working, true)", unread, clearedState, cleared)
+	}
+
+	// Re-mark $203 working as unread (also clears focus lease) -> stop hook transitions to done/unread (not idle).
+	m.SetFocus(ctx, "web-2", "av:antigravity-cli:work-3", "$203")
+	now = now.Add(time.Second)
+	m.MarkUnread(ctx, "av:antigravity-cli:work-3", "$203")
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:work-3",
+		EventName:   "stop",
+	})
+	if got := m.GetNodeState("av:antigravity-cli:work-3", "$203", "antigravity-cli:work-3", "agy"); got.State != StateDone || !got.UnreadDone {
+		t.Fatalf("expected stop after MarkUnread to remain done+unread, got %+v", got)
+	}
+
+	// 4. Hidden session or mismatched tmuxID cannot be marked unread.
+	if _, _, _, _, found := m.MarkUnread(ctx, "tmux:$204:1000", "$204"); found {
+		t.Fatal("expected hidden session $204 MarkUnread to return found=false")
+	}
+	if _, _, _, _, found := m.MarkUnread(ctx, "av:antigravity-cli:idle-1", "$999"); found {
+		t.Fatal("expected mismatched tmuxID $999 MarkUnread to return found=false")
+	}
+
+	// 5. Verify SQLite persistence survives machine reload.
+	cancel()
+	m.Wait()
+
+	reloaded := NewMachine(st)
+	if got := reloaded.GetNodeState("av:antigravity-cli:idle-1", "$201", "antigravity-cli:idle-1", "agy"); got.State != StateDone || !got.UnreadDone {
+		t.Fatalf("expected persisted unread state for $201 after reload, got %+v", got)
+	}
+}

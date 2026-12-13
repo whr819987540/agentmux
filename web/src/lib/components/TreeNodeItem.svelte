@@ -74,17 +74,21 @@
   function stateLabel(n: TreeNode): string {
     switch (n.state) {
       case 'working':
-        return '运行中';
+        return n.unread_done ? '运行中（未读）' : '运行中';
       case 'waiting_input':
         return '待审批或输入';
       case 'done':
-        return '已完成（未读）';
+        return '未读';
       case 'idle':
-        return '空闲';
+        return n.unread_done ? '未读' : '空闲';
+      case 'shell':
+        return n.unread_done ? 'Shell（未读）' : 'Shell';
+      case 'other':
+        return n.unread_done ? '未读' : '终端';
       case 'ghost':
         return '历史骨架';
       default:
-        return n.state;
+        return n.unread_done ? `${n.state}（未读）` : n.state;
     }
   }
 
@@ -183,6 +187,8 @@
 
     {#if node.kind === 'live' && node.state === 'waiting_input'}
       <span class="urgent-tag">待处理</span>
+    {:else if node.kind === 'live' && (node.state === 'done' || node.unread_done)}
+      <span class="unread-tag">未读</span>
     {/if}
 
     {#if showProjectBadge}
@@ -207,6 +213,19 @@
           }}
         >
           <Icon name="check" size={13} strokeWidth={2.2} />
+        </button>
+      {:else if node.kind === 'live' && node.tmux_session_id}
+        <button
+          type="button"
+          class="quick-btn mark-unread-quick"
+          title="设为未读"
+          aria-label="设为未读"
+          onclick={(e) => {
+            e.stopPropagation();
+            void appStore.markUnreadNode(node);
+          }}
+        >
+          <Icon name="mail-unread" size={13} />
         </button>
       {/if}
       <button
@@ -242,6 +261,16 @@
           >
             <Icon name="check" size={13} strokeWidth={2.2} />
             <span>清除待处理</span>
+          </button>
+          <div class="menu-sep"></div>
+        {:else if node.kind === 'live' && node.tmux_session_id}
+          <button
+            type="button"
+            class="menu-item mark-unread-item"
+            onclick={() => runAction(() => void appStore.markUnreadNode(node))}
+          >
+            <Icon name="mail-unread" size={13} />
+            <span>设为未读</span>
           </button>
           <div class="menu-sep"></div>
         {/if}
@@ -477,6 +506,11 @@
     background: var(--signal-done-bg);
   }
 
+  .tree-row.done.selected {
+    background: color-mix(in srgb, var(--signal-done) 16%, transparent);
+    box-shadow: inset 2px 0 0 var(--signal-done);
+  }
+
   .tree-row.ghost {
     color: var(--ink-muted);
   }
@@ -632,6 +666,17 @@
     flex-shrink: 0;
   }
 
+  .unread-tag {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--signal-done);
+    background: var(--signal-done-bg);
+    border: 1px solid var(--signal-done-border);
+    border-radius: 4px;
+    padding: 0 4px;
+    flex-shrink: 0;
+  }
+
   .project-tag {
     display: inline-flex;
     align-items: center;
@@ -703,6 +748,11 @@
     color: var(--signal-waiting);
   }
 
+  .quick-btn.mark-unread-quick:hover {
+    background: var(--signal-done-bg);
+    color: var(--signal-done);
+  }
+
   .node-menu {
     position: absolute;
     right: 6px;
@@ -754,6 +804,15 @@
 
   .menu-item.clear-pending-item:hover {
     background: var(--signal-waiting-bg);
+  }
+
+  .menu-item.mark-unread-item {
+    color: var(--signal-done);
+    font-weight: 500;
+  }
+
+  .menu-item.mark-unread-item:hover {
+    background: var(--signal-done-bg);
   }
 
   .ws-toggle-item {

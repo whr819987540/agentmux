@@ -104,6 +104,45 @@ func (s *Server) handleClearPendingSession(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) handleMarkUnreadSession(w http.ResponseWriter, r *http.Request) {
+	if s.deps.StateMachine == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "state machine unavailable")
+		return
+	}
+	tmuxID := strings.TrimSpace(r.PathValue("tmuxID"))
+	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		NodeKey string `json:"node_key"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req, 64<<10); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+	unread, curState, unreadDone, marked, found := s.deps.StateMachine.MarkUnread(r.Context(), req.NodeKey, tmuxID)
+	if !found && s.deps.Builder != nil {
+		if live, err := s.deps.Builder.ScanLiveSessions(r.Context()); err == nil {
+			s.deps.StateMachine.SyncLiveSessions(live)
+			unread, curState, unreadDone, marked, found = s.deps.StateMachine.MarkUnread(r.Context(), req.NodeKey, tmuxID)
+		}
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "live session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"marked":       marked,
+		"state":        curState,
+		"unread_done":  unreadDone,
+		"unread_count": unread,
+	})
+}
+
 func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 	agent := strings.TrimSpace(r.PathValue("agent"))
 	if agent == "" || s.deps.Registry == nil {

@@ -1948,3 +1948,116 @@ func TestClaudeE2E_ChainC_GhostRevivalMergeAndLegacyNormalization(t *testing.T) 
 		t.Fatalf("legacy revive command = %q, want claude --resume with bare %s", legacyCmd, legacyUUID)
 	}
 }
+
+func TestMarkUnreadSessionEndpoint_AndJumpNextFlow(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Add a shell session ($20) and an agy session ($10) in fake tmux; do NOT pre-sync $20
+	// so we also verify the ScanLiveSessions fallback in handleMarkUnreadSession.
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions, tmux.Session{
+		ID:        "$20",
+		Name:      "agentmux-shell",
+		CreatedAt: 2000,
+	})
+	env.tmux.panes = append(env.tmux.panes, tmux.Pane{
+		SessionID:    "$20",
+		WindowID:     "@20",
+		WindowActive: true,
+		PaneID:       "%20",
+		PaneActive:   true,
+		Command:      "bash",
+		CWD:          "/tmp/proj",
+		PID:          2020,
+	})
+	env.tmux.mu.Unlock()
+
+	// Invalid tmux ID -> 400
+	recBad := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/bad-id/mark-unread", env.token, map[string]any{})
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("mark-unread bad id = %d %s, want 400", recBad.Code, recBad.Body.String())
+	}
+
+	// Nonexistent live session -> 404
+	recMissing := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$999/mark-unread", env.token, map[string]any{})
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("mark-unread missing = %d %s, want 404", recMissing.Code, recMissing.Body.String())
+	}
+
+	// Mark $20 unread before any GET /api/tree call (exercises ScanLiveSessions fallback)
+	recMark := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$20/mark-unread", env.token, map[string]any{
+		"node_key": "tmux:$20:2000",
+	})
+	if recMark.Code != http.StatusOK {
+		t.Fatalf("mark-unread $20 = %d %s", recMark.Code, recMark.Body.String())
+	}
+	var markResp struct {
+		OK          bool   `json:"ok"`
+		Marked      bool   `json:"marked"`
+		State       string `json:"state"`
+		UnreadDone  bool   `json:"unread_done"`
+		UnreadCount int    `json:"unread_count"`
+	}
+	if err := json.Unmarshal(recMark.Body.Bytes(), &markResp); err != nil {
+		t.Fatalf("decode mark-unread resp: %v", err)
+	}
+	if !markResp.OK || !markResp.Marked || markResp.State != state.StateDone || !markResp.UnreadDone || markResp.UnreadCount != 1 {
+		t.Fatalf("unexpected mark-unread response: %+v", markResp)
+	}
+
+	// GET /api/jump-next returns $20
+	recJump := doAuthReq(t, env.handler, http.MethodGet, "/api/jump-next", env.token, nil)
+	if recJump.Code != http.StatusOK {
+		t.Fatalf("jump-next = %d %s", recJump.Code, recJump.Body.String())
+	}
+	var jumpResp state.JumpTarget
+	if err := json.Unmarshal(recJump.Body.Bytes(), &jumpResp); err != nil {
+		t.Fatalf("decode jump-next: %v", err)
+	}
+	if jumpResp.TmuxSessionID != "$20" || jumpResp.State != state.StateDone {
+		t.Fatalf("jump-next = %+v, want $20/done", jumpResp)
+	}
+
+	// GET /api/tree reflects unread_count = 1 and unread_done = true on $20
+	recTree := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+	if recTree.Code != http.StatusOK {
+		t.Fatalf("GET /api/tree = %d %s", recTree.Code, recTree.Body.String())
+	}
+	var treeResp tree.TreeResponse
+	if err := json.Unmarshal(recTree.Body.Bytes(), &treeResp); err != nil {
+		t.Fatalf("decode tree: %v", err)
+	}
+	if treeResp.UnreadCount != 1 {
+		t.Fatalf("tree.UnreadCount = %d, want 1", treeResp.UnreadCount)
+	}
+	var foundShell *tree.TreeNode
+	for _, r := range treeResp.Roots {
+		if r.TmuxSessionID == "$20" {
+			foundShell = r
+			break
+		}
+	}
+	if foundShell == nil || foundShell.State != state.StateDone || !foundShell.UnreadDone {
+		t.Fatalf("expected $20 node to be done+unread in tree, got %+v", foundShell)
+	}
+
+	// Focusing $20 clears unread and restores shell state
+	recFocus := doAuthReq(t, env.handler, http.MethodPost, "/api/focus", env.token, map[string]any{
+		"client_id":       "web-1",
+		"node_key":        foundShell.NodeKey,
+		"tmux_session_id": "$20",
+	})
+	if recFocus.Code != http.StatusOK {
+		t.Fatalf("POST /api/focus = %d %s", recFocus.Code, recFocus.Body.String())
+	}
+	var focusResp struct {
+		UnreadCount int    `json:"unread_count"`
+		State       string `json:"state"`
+	}
+	if err := json.Unmarshal(recFocus.Body.Bytes(), &focusResp); err != nil {
+		t.Fatalf("decode focus resp: %v", err)
+	}
+	if focusResp.UnreadCount != 0 || focusResp.State != state.StateShell {
+		t.Fatalf("focus resp = %+v, want unread_count=0 state=shell", focusResp)
+	}
+}
