@@ -123,6 +123,210 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the check_for_updates command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-check-for-updates",
+          "markdownDescription": "Enables the check_for_updates command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_settings_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-settings-window",
+          "markdownDescription": "Enables the close_settings_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dismiss_update_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dismiss-update-window",
+          "markdownDescription": "Enables the dismiss_update_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_app_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-app-version",
+          "markdownDescription": "Enables the get_app_version command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_desktop_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-desktop-config",
+          "markdownDescription": "Enables the get_desktop_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-notification-status",
+          "markdownDescription": "Enables the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_update_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-update-status",
+          "markdownDescription": "Enables the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_external_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-external-url",
+          "markdownDescription": "Enables the open_external_url command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-main-window",
+          "markdownDescription": "Enables the open_main_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_release_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-release-page",
+          "markdownDescription": "Enables the open_release_page command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_settings_dialog command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-settings-dialog",
+          "markdownDescription": "Enables the open_settings_dialog command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_update_dialog command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-update-dialog",
+          "markdownDescription": "Enables the open_update_dialog command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_desktop_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-desktop-config",
+          "markdownDescription": "Enables the save_desktop_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the send_test_notification command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-send-test-notification",
+          "markdownDescription": "Enables the send_test_notification command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_active_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-active-session",
+          "markdownDescription": "Enables the set_active_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skip_update_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skip-update-version",
+          "markdownDescription": "Enables the skip_update_version command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_desktop_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-desktop-update",
+          "markdownDescription": "Enables the start_desktop_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check_for_updates command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-check-for-updates",
+          "markdownDescription": "Denies the check_for_updates command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_settings_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-settings-window",
+          "markdownDescription": "Denies the close_settings_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dismiss_update_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dismiss-update-window",
+          "markdownDescription": "Denies the dismiss_update_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_app_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-app-version",
+          "markdownDescription": "Denies the get_app_version command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_desktop_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-desktop-config",
+          "markdownDescription": "Denies the get_desktop_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_notification_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-notification-status",
+          "markdownDescription": "Denies the get_notification_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_update_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-update-status",
+          "markdownDescription": "Denies the get_update_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_external_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-external-url",
+          "markdownDescription": "Denies the open_external_url command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-main-window",
+          "markdownDescription": "Denies the open_main_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_release_page command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-release-page",
+          "markdownDescription": "Denies the open_release_page command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_settings_dialog command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-settings-dialog",
+          "markdownDescription": "Denies the open_settings_dialog command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_update_dialog command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-update-dialog",
+          "markdownDescription": "Denies the open_update_dialog command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_desktop_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-desktop-config",
+          "markdownDescription": "Denies the save_desktop_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the send_test_notification command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-send-test-notification",
+          "markdownDescription": "Denies the send_test_notification command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_active_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-active-session",
+          "markdownDescription": "Denies the set_active_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skip_update_version command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skip-update-version",
+          "markdownDescription": "Denies the skip_update_version command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_desktop_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-desktop-update",
+          "markdownDescription": "Denies the start_desktop_update command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

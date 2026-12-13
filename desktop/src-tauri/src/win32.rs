@@ -19,7 +19,9 @@ mod imp {
     use std::sync::{mpsc, Once, OnceLock};
     use std::time::Duration;
     use tauri::AppHandle;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller4, ICoreWebView2Settings3,
+    };
     use windows::core::{Interface, HRESULT, HSTRING, PCWSTR};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
@@ -414,6 +416,14 @@ mod imp {
     pub fn configure_webview2(window: &tauri::WebviewWindow) {
         let _ = window.with_webview(|webview| unsafe {
             let controller = webview.controller();
+            // `"main"` is built with `disable_drag_drop_handler()` so in-page HTML5 drag & drop
+            // works; that leaves WebView2 at its default `AllowExternalDrop = true`, where
+            // dropping a link/file from outside performs a top-level navigation (R2-M-09).
+            // Turning it off only affects drops coming from outside the webview — drag & drop
+            // within the page keeps working. (wry does the same when a drop handler is set.)
+            if let Ok(controller4) = controller.cast::<ICoreWebView2Controller4>() {
+                let _ = controller4.SetAllowExternalDrop(false);
+            }
             if let Ok(core) = controller.CoreWebView2() {
                 if let Ok(settings) = core.Settings() {
                     if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {

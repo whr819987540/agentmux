@@ -14,8 +14,13 @@ const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const SSE_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const SSE_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const SSE_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
-const SSE_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+// Response headers / first chunk may legitimately take a while: the server builds the full
+// tree snapshot (AgentsView round-trips) before its first write. Timing out too early turns
+// a slow-but-healthy server into an endless reconnect loop where every attempt triggers
+// another full build (R2-M-01, client side). Dead connections are still caught by the
+// connect timeout, TCP/HTTP2 keepalive and the idle heartbeat watchdog.
+const SSE_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const SSE_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_IDLE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +93,33 @@ where
     }
 }
 
+/// Waits for a config update that changes connection-relevant fields
+/// ([`DesktopConfig::sse_connection_changed`]) relative to `active`. Updates that only touch
+/// notification toggles, tray or updater preferences are consumed without returning, so the
+/// running SSE connection is not interrupted (R2-L-16) — those settings are read live per
+/// event instead. Returns `false` once the config channel is closed. Cancel-safe.
+async fn wait_for_sse_reconfigure(
+    config_rx: &mut watch::Receiver<DesktopConfig>,
+    active: &DesktopConfig,
+) -> bool {
+    loop {
+        if config_rx.changed().await.is_err() {
+            return false;
+        }
+        if active.sse_connection_changed(&config_rx.borrow_and_update()) {
+            return true;
+        }
+    }
+}
+
+/// Latest notification preferences for routing an event: read from `AppState` at event time
+/// so toggles saved while connected take effect without reconnecting.
+fn live_notification_config(app: &AppHandle, fallback: &DesktopConfig) -> DesktopConfig {
+    app.try_state::<AppState>()
+        .and_then(|state| state.config.read().ok().map(|guard| guard.clone()))
+        .unwrap_or_else(|| fallback.clone())
+}
+
 pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<DesktopConfig>) {
     tauri::async_runtime::spawn(async move {
         let mut router = NotificationRouter::new();
@@ -111,26 +143,25 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
                 continue;
             }
 
-            let cancelled = tokio::select! {
-                _ = run_single_connection(&app, &cfg, &mut router, &mut backoff) => false,
-                res = config_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    true
-                }
+            let reconfigured = tokio::select! {
+                _ = run_single_connection(&app, &cfg, &mut router, &mut backoff) => None,
+                changed = wait_for_sse_reconfigure(&mut config_rx, &cfg) => Some(changed),
             };
 
-            if cancelled {
-                backoff.reset();
-                continue;
+            match reconfigured {
+                Some(false) => break,
+                Some(true) => {
+                    backoff.reset();
+                    continue;
+                }
+                None => {}
             }
 
             let delay = backoff.next_delay();
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
-                res = config_rx.changed() => {
-                    if res.is_err() {
+                changed = wait_for_sse_reconfigure(&mut config_rx, &cfg) => {
+                    if !changed {
                         break;
                     }
                     backoff.reset();
@@ -350,9 +381,10 @@ async fn run_single_connection(
                                 .read()
                                 .ok()
                                 .and_then(|g| g.clone());
+                            let notify_cfg = live_notification_config(app, cfg);
 
                             if let Some(action) =
-                                router.evaluate(&ev, cfg, focused, active_session.as_ref())
+                                router.evaluate(&ev, &notify_cfg, focused, active_session.as_ref())
                             {
                                 if action.flash_taskbar {
                                     if let Some(win) = app.get_webview_window("main") {
@@ -441,6 +473,57 @@ async fn run_single_connection(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test]
+    async fn sse_reconfigure_ignores_notification_toggles_but_reacts_to_connection_fields() {
+        let initial = DesktopConfig {
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = watch::channel(initial.clone());
+        let _ = rx.borrow_and_update();
+        let active = initial.clone();
+
+        // Toggle-only updates must not end the wait (i.e. must not drop the connection).
+        let toggles = DesktopConfig {
+            notify_on_done: false,
+            notify_on_waiting: false,
+            flash_taskbar: false,
+            close_to_tray: false,
+            skipped_update_version: Some("v9.9.9".to_string()),
+            ..initial.clone()
+        };
+        tx.send(toggles.clone()).unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_sse_reconfigure(&mut rx, &active),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "toggle-only change must not trigger a reconnect"
+        );
+
+        // A connection-relevant change (here: CA bundle path) must end the wait.
+        let waiter = tokio::spawn(async move {
+            let changed = wait_for_sse_reconfigure(&mut rx, &active).await;
+            (changed, rx)
+        });
+        tx.send(DesktopConfig {
+            ca_cert_path: Some("C:/certs/lan.pem".to_string()),
+            ..toggles
+        })
+        .unwrap();
+        let (changed, mut rx) = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("connection-relevant change must end the wait promptly")
+            .unwrap();
+        assert!(changed);
+
+        // Closing the channel reports `false` so the subscriber loop can exit.
+        drop(tx);
+        assert!(!wait_for_sse_reconfigure(&mut rx, &initial).await);
+    }
 
     #[test]
     fn build_http_client_succeeds_with_timeouts_and_keepalive() {

@@ -626,9 +626,21 @@
         const saved = await tauriInvoke('save_desktop_config', { config: readForm() });
         els.remote_url.value = saved.remote_url;
         preservedSkippedVersion = saved.skipped_update_version || null;
-        setStatus('配置已保存', false);
+        if (saved.main_window_warning) {
+          // Config is persisted; only the main window rebuild failed (retrying in background).
+          setStatus(saved.main_window_warning, true);
+        } else {
+          setStatus('配置已保存', false);
+        }
         if (andOpenMain) {
-          await tauriInvoke('open_main_window');
+          try {
+            await tauriInvoke('open_main_window');
+            if (saved.main_window_warning) {
+              setStatus('配置已保存，主窗口已打开', false);
+            }
+          } catch (err) {
+            setStatus('配置已保存，但打开工作台失败: ' + err, true);
+          }
         }
       } catch (err) {
         setStatus('保存失败: ' + err, true);
