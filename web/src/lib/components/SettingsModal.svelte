@@ -3,6 +3,7 @@
   import Icon from './Icon.svelte';
   import { checkAuth, clearStoredToken, getStoredToken, setStoredToken } from '../api';
   import { appStore } from '../stores/app.svelte';
+  import { isModalEscapeKey } from '../utils/modalKeys';
   import type { Preferences, ShortcutActionId } from '../types';
   import {
     classifyDesktopUpdateBadge,
@@ -434,7 +435,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (appStore.authLocked) return;
-    if (e.key === 'Escape' && !recordingActionId) {
+    if (isModalEscapeKey(e) && !recordingActionId) {
       appStore.settingsModalOpen = false;
     }
   }}

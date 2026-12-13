@@ -108,12 +108,19 @@
     void submitForm();
   }
 
+  // R2-L-25: no closing while the revive request is in flight, otherwise its error
+  // would land in an unmounted modal and vanish.
+  function close(): void {
+    if (submitting) return;
+    appStore.closeReviveModal();
+  }
+
   function handleWindowKeyDown(e: KeyboardEvent): void {
     if (appStore.authLocked) return;
     const action = decideDeriveModalKeyAction(e, { submitting });
     if (action === 'close') {
       e.preventDefault();
-      appStore.closeReviveModal();
+      close();
       return;
     }
     if (action === 'prevent') {
@@ -129,7 +136,7 @@
 
 <svelte:window onkeydown={handleWindowKeyDown} />
 
-<div class="modal-backdrop" onclick={() => appStore.closeReviveModal()} role="presentation">
+<div class="modal-backdrop" onclick={close} role="presentation">
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -153,7 +160,8 @@
           class="close-btn"
           aria-label="关闭"
           data-enter-native="true"
-          onclick={() => appStore.closeReviveModal()}
+          disabled={submitting}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -294,7 +302,7 @@
             type="button"
             class="btn"
             data-enter-native="true"
-            onclick={() => appStore.closeReviveModal()}
+            onclick={close}
             disabled={submitting}
           >
             取消

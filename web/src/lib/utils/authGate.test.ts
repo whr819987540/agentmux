@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { extractAuthUrlParams, parseFocusFromHash, safeDecodeURIComponent } from './authGate';
+import {
+  extractAuthUrlParams,
+  hrefWithoutFocusHash,
+  parseFocusFromHash,
+  resolveStartupTokenCandidates,
+  safeDecodeURIComponent,
+} from './authGate';
 
 describe('authGate URL & hash parsing helpers (M-10)', () => {
   it('safely decodes valid URI components and returns empty string on malformed percent sequences', () => {
@@ -33,17 +39,50 @@ describe('authGate URL & hash parsing helpers (M-10)', () => {
     expect(withQuery.focusKey).toBe('av:c1');
     expect(withQuery.sanitizedHref).toBe('https://av.whrpc/term/?keep=1#section');
 
+    // R2-L-23: a consumed #focus= hash is stripped so reloads do not jump again
     const withHashFocus = extractAuthUrlParams('https://av.whrpc/term/#focus=tmux%3A%245%3A100');
     expect(withHashFocus.urlToken).toBe('');
     expect(withHashFocus.focusKey).toBe('tmux:$5:100');
-    expect(withHashFocus.sanitizedHref).toBeNull();
+    expect(withHashFocus.sanitizedHref).toBe('https://av.whrpc/term/');
 
     const withMalformedHash = extractAuthUrlParams('https://av.whrpc/term/#focus=%zz');
     expect(withMalformedHash.urlToken).toBe('');
     expect(withMalformedHash.focusKey).toBe('');
-    expect(withMalformedHash.sanitizedHref).toBeNull();
+    expect(withMalformedHash.sanitizedHref).toBe('https://av.whrpc/term/');
+
+    const queryAndHashFocus = extractAuthUrlParams(
+      'https://av.whrpc/term/?focus=av%3Aq&keep=1#focus=av%3Ah',
+    );
+    expect(queryAndHashFocus.focusKey).toBe('av:q');
+    expect(queryAndHashFocus.sanitizedHref).toBe('https://av.whrpc/term/?keep=1');
+
+    const unrelated = extractAuthUrlParams('https://av.whrpc/term/#section');
+    expect(unrelated.sanitizedHref).toBeNull();
 
     const invalidHref = extractAuthUrlParams('not-a-valid-url');
     expect(invalidHref).toEqual({ urlToken: '', focusKey: '', sanitizedHref: null });
+  });
+
+  it('R2-L-23: hrefWithoutFocusHash strips only #focus= fragments', () => {
+    expect(hrefWithoutFocusHash('https://av.whrpc/term/?a=1#focus=av%3Ax')).toBe(
+      'https://av.whrpc/term/?a=1',
+    );
+    expect(hrefWithoutFocusHash('https://av.whrpc/term/#section')).toBeNull();
+    expect(hrefWithoutFocusHash('https://av.whrpc/term/')).toBeNull();
+    expect(hrefWithoutFocusHash('not a url')).toBeNull();
+  });
+
+  it('R2-L-26: orders URL token before the stored token and skips duplicates / blanks', () => {
+    expect(resolveStartupTokenCandidates(' url-tok ', 'stored-tok')).toEqual([
+      { source: 'url', token: 'url-tok' },
+      { source: 'stored', token: 'stored-tok' },
+    ]);
+    expect(resolveStartupTokenCandidates('same', ' same ')).toEqual([
+      { source: 'url', token: 'same' },
+    ]);
+    expect(resolveStartupTokenCandidates('', 'stored-tok')).toEqual([
+      { source: 'stored', token: 'stored-tok' },
+    ]);
+    expect(resolveStartupTokenCandidates('  ', null)).toEqual([]);
   });
 });

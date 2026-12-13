@@ -195,6 +195,71 @@ describe('GhostCard + ReviveModal UI integration', () => {
     expect(appStore.reviveTargetNode).toBeNull();
   });
 
+  it('R2-L-25: cannot be closed while the revive request is in flight and shows the failure afterwards', async () => {
+    const ghost = makeGhostNode();
+    appStore.reviveTargetNode = ghost;
+    appStore.actionError = '';
+
+    let rejectRevive: (err: Error) => void = () => {};
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes('/api/sessions/revive')) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectRevive = reject;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    mountComponent(ReviveModal, { node: ghost });
+    target.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+    flushSync();
+    expect(appStore.reviveSubmitting).toBe(true);
+
+    // Escape, backdrop click, close and cancel buttons are all ignored while submitting
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    target.querySelector<HTMLElement>('.modal-backdrop')!.click();
+    target.querySelector<HTMLButtonElement>('.close-btn')!.click();
+    appStore.closeReviveModal();
+    flushSync();
+    expect(appStore.reviveTargetNode?.node_key).toBe(ghost.node_key);
+    expect(target.querySelector<HTMLButtonElement>('.close-btn')!.disabled).toBe(true);
+
+    rejectRevive(new Error('tmux new-session failed'));
+    await flushPromises();
+    await flushPromises();
+
+    // Still open, error visible inside the modal, and closable again
+    expect(appStore.reviveSubmitting).toBe(false);
+    expect(appStore.reviveTargetNode?.node_key).toBe(ghost.node_key);
+    expect(target.querySelector('.modal-card')?.textContent).toContain('tmux new-session failed');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    flushSync();
+    expect(appStore.reviveTargetNode).toBeNull();
+  });
+
+  it('R2-L-25: reports a revive failure globally when the modal no longer shows that node', async () => {
+    const ghost = makeGhostNode();
+    appStore.reviveTargetNode = null;
+    appStore.actionError = '';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 })),
+    );
+
+    await expect(
+      appStore.submitRevive({
+        node: ghost,
+        agentType: 'agy',
+        profileId: 'agy4',
+        launchMode: 'direct',
+        command: 'agy4 --resume x',
+      }),
+    ).rejects.toThrow();
+    expect(appStore.actionError).toContain('复活终端失败');
+    expect(appStore.reviveSubmitting).toBe(false);
+  });
+
   it('shows warning notice when local conversations/<cid>.db is not found on disk', () => {
     const ghost = makeGhostNode({
       profile_id: 'agy',

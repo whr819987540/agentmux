@@ -223,11 +223,25 @@ export interface PastePayload {
   text?: string;
 }
 
+/** Clipboard text counts as present only when it has non-whitespace content. */
+function hasPasteableText(text: string | null | undefined): text is string {
+  return typeof text === 'string' && text.trim() !== '';
+}
+
 /**
- * Extracts either an image File or plain text from a DataTransfer / paste event.
+ * Extracts either plain text or an image File from a DataTransfer / paste event.
+ *
+ * R2-L-20: non-empty `text/plain` wins. Office suites, spreadsheets and chat apps put a
+ * rendered bitmap next to the copied text; uploading that PNG instead of pasting the
+ * text is never what the user wants. An image is uploaded only when there is no text.
  */
 export function extractPastePayload(data: ClipboardDataLike | null | undefined): PastePayload {
   if (!data) return { kind: 'empty' };
+
+  const text = data.getData ? data.getData('text/plain') : '';
+  if (hasPasteableText(text)) {
+    return { kind: 'text', text };
+  }
 
   if (data.items) {
     for (let i = 0; i < data.items.length; i++) {
@@ -250,9 +264,58 @@ export function extractPastePayload(data: ClipboardDataLike | null | undefined):
     }
   }
 
-  const text = data.getData ? data.getData('text/plain') : '';
   if (text) {
     return { kind: 'text', text };
+  }
+  return { kind: 'empty' };
+}
+
+export interface ClipboardItemLike {
+  types: ReadonlyArray<string>;
+  getType(type: string): Promise<Blob>;
+}
+
+export type AsyncClipboardPayload =
+  | { kind: 'text'; text: string }
+  | { kind: 'image'; blob: Blob; type: string }
+  | { kind: 'empty' };
+
+async function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob.text === 'function') return blob.text();
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
+  }
+  return new Response(blob).text();
+}
+
+/**
+ * R2-L-20: Same priority as `extractPastePayload` for the async Clipboard API
+ * (`navigator.clipboard.read()`), used when a paste event carried no data.
+ */
+export async function extractClipboardItemsPayload(
+  items: ReadonlyArray<ClipboardItemLike>,
+): Promise<AsyncClipboardPayload> {
+  for (const item of items) {
+    if (!item.types.includes('text/plain')) continue;
+    try {
+      const text = await readBlobText(await item.getType('text/plain'));
+      if (hasPasteableText(text)) {
+        return { kind: 'text', text };
+      }
+    } catch {
+      // unreadable text flavor: fall through to images
+    }
+  }
+  for (const item of items) {
+    const imgType = item.types.find((t) => t.startsWith('image/'));
+    if (imgType) {
+      return { kind: 'image', blob: await item.getType(imgType), type: imgType };
+    }
   }
   return { kind: 'empty' };
 }

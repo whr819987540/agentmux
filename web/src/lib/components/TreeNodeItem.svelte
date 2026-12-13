@@ -4,6 +4,7 @@
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { canReparentNode } from '../utils/modalsTreeHelpers';
+  import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
 
   let {
@@ -190,7 +191,8 @@
     aria-selected={isSelected}
     tabindex="0"
     onkeydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
+      // Keys on inline buttons / menu items keep their native activation (R2-L-19).
+      if (shouldActivateRowFromKey(e)) {
         e.preventDefault();
         handleSelect();
       }

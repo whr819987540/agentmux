@@ -3,6 +3,7 @@ import {
   CSI_U_SHIFT_ENTER,
   CTRL_C_SEQ,
   decideCtrlC,
+  extractClipboardItemsPayload,
   extractPastePayload,
   formatUploadedPathForTerminal,
   getFontZoomDelta,
@@ -149,7 +150,7 @@ describe('terminalKeys', () => {
           getAsFile: () => mockFile,
         },
       ],
-      getData: () => 'ignored text',
+      getData: () => '',
     });
     expect(imagePaste).toEqual({ kind: 'image', file: mockFile });
 
@@ -158,6 +159,80 @@ describe('terminalKeys', () => {
       getData: (fmt) => (fmt === 'text/plain' ? 'ls -la' : ''),
     });
     expect(textPaste).toEqual({ kind: 'text', text: 'ls -la' });
+  });
+
+  it('R2-L-20: prefers non-empty text/plain over an accompanying bitmap and uploads images only without text', () => {
+    const bitmap = new File(['png-bytes'], 'image.png', { type: 'image/png' });
+    // Word / Excel / Feishu put a rendered bitmap next to the copied text
+    const officeCopy = extractPastePayload({
+      items: [
+        { type: 'text/plain', getAsFile: () => null },
+        { type: 'image/png', getAsFile: () => bitmap },
+      ],
+      files: [bitmap],
+      getData: (fmt) => (fmt === 'text/plain' ? 'A1\tB1\nA2\tB2' : ''),
+    });
+    expect(officeCopy).toEqual({ kind: 'text', text: 'A1\tB1\nA2\tB2' });
+
+    // Whitespace-only text does not count as text when an image is present
+    const screenshotWithNewline = extractPastePayload({
+      items: [{ type: 'image/png', getAsFile: () => bitmap }],
+      getData: () => '\n',
+    });
+    expect(screenshotWithNewline).toEqual({ kind: 'image', file: bitmap });
+
+    // ...but is still pasted when it is all there is
+    expect(extractPastePayload({ items: [], getData: () => '  ' })).toEqual({
+      kind: 'text',
+      text: '  ',
+    });
+
+    // Image only via files
+    expect(extractPastePayload({ files: [bitmap], getData: () => '' })).toEqual({
+      kind: 'image',
+      file: bitmap,
+    });
+    expect(extractPastePayload({ items: [], getData: () => '' })).toEqual({ kind: 'empty' });
+  });
+
+  it('R2-L-20: async Clipboard API items also prefer text over images', async () => {
+    const png = new Blob(['png'], { type: 'image/png' });
+    const textBlob = (t: string) => new Blob([t], { type: 'text/plain' });
+
+    const both = await extractClipboardItemsPayload([
+      {
+        types: ['image/png', 'text/plain'],
+        getType: async (t) => (t === 'text/plain' ? textBlob('copied cell') : png),
+      },
+    ]);
+    expect(both).toEqual({ kind: 'text', text: 'copied cell' });
+
+    const imageOnly = await extractClipboardItemsPayload([
+      { types: ['image/png'], getType: async () => png },
+    ]);
+    expect(imageOnly.kind).toBe('image');
+    expect(imageOnly.kind === 'image' && imageOnly.type).toBe('image/png');
+
+    const blankTextAndImage = await extractClipboardItemsPayload([
+      {
+        types: ['text/plain', 'image/png'],
+        getType: async (t) => (t === 'text/plain' ? textBlob('   ') : png),
+      },
+    ]);
+    expect(blankTextAndImage.kind).toBe('image');
+
+    const unreadableText = await extractClipboardItemsPayload([
+      {
+        types: ['text/plain', 'image/png'],
+        getType: async (t) => {
+          if (t === 'text/plain') throw new Error('denied');
+          return png;
+        },
+      },
+    ]);
+    expect(unreadableText.kind).toBe('image');
+
+    expect(await extractClipboardItemsPayload([])).toEqual({ kind: 'empty' });
   });
 
   it('formats uploaded image path safely for terminal insertion', () => {

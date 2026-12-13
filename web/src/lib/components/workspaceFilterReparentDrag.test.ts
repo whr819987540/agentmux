@@ -406,6 +406,11 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     expect(spy).not.toHaveBeenCalled();
     expect(target.querySelector('.error-box')?.textContent).toContain('2 个匹配');
 
+    // No cursor until the user navigates; the first ArrowDown lands on the top item
+    expect(target.querySelector('.result-item.active')).toBeNull();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    flushSync();
+    expect(target.querySelector('.result-item.active')?.textContent).toContain('Alpha one');
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
     flushSync();
     expect(target.querySelector('.result-item.active')?.textContent).toContain('Alpha two');
@@ -420,6 +425,67 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     flushSync();
     await Promise.resolve();
     expect(spy).toHaveBeenCalledWith(child, 'antigravity-cli:p1');
+  });
+
+  it('R2-L-24: ReparentModal never submits the default first candidate on Enter, honours IME / repeat, and submits an arrow-key choice', async () => {
+    const p1 = makeNode({ node_key: 'av:antigravity-cli:p1', av_session_id: 'antigravity-cli:p1', tmux_session_id: '$11', title: 'Alpha one' });
+    const p2 = makeNode({ node_key: 'av:antigravity-cli:p2', av_session_id: 'antigravity-cli:p2', tmux_session_id: '$12', title: 'Alpha two' });
+    const child = makeNode({ node_key: 'av:antigravity-cli:ch', av_session_id: 'antigravity-cli:ch', tmux_session_id: '$13', title: 'Child' });
+    appStore.tree = makeTree([p1, p2, child]);
+    let resolveReparent: () => void = () => {};
+    const spy = vi
+      .spyOn(appStore, 'reparentNode')
+      .mockImplementation(() => new Promise<void>((resolve) => (resolveReparent = resolve)));
+
+    mountComponent(ReparentModal, { childNode: child });
+    const input = target.querySelector<HTMLInputElement>('#reparent-search')!;
+    const press = (init: KeyboardEventInit) =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+
+    // Accidental Enter right after opening (empty query): prompt instead of submitting
+    press({ key: 'Enter' });
+    flushSync();
+    await Promise.resolve();
+    expect(spy).not.toHaveBeenCalled();
+    expect(target.querySelector('.error-box')?.textContent).toContain('请选择');
+
+    // Enter while an IME candidate list is open, or held down, does nothing
+    press({ key: 'ArrowDown' });
+    flushSync();
+    press({ key: 'Enter', isComposing: true });
+    press({ key: 'Enter', keyCode: 229 });
+    press({ key: 'Enter', repeat: true });
+    flushSync();
+    await Promise.resolve();
+    expect(spy).not.toHaveBeenCalled();
+
+    // Arrow-key choice + Enter submits that item, and a second Enter while saving is ignored
+    press({ key: 'ArrowDown' });
+    flushSync();
+    press({ key: 'Enter' });
+    flushSync();
+    await Promise.resolve();
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(child, 'antigravity-cli:p2');
+    press({ key: 'Enter' });
+    flushSync();
+    await Promise.resolve();
+    expect(spy).toHaveBeenCalledTimes(1);
+    resolveReparent();
+  });
+
+  it('R2-L-22: ReparentModal Escape that cancels an IME candidate list keeps the modal open', () => {
+    const child = makeNode({ node_key: 'av:antigravity-cli:ch', av_session_id: 'antigravity-cli:ch', tmux_session_id: '$13', title: 'Child' });
+    appStore.tree = makeTree([child]);
+    appStore.reparentTargetNode = child;
+    mountComponent(ReparentModal, { childNode: child });
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229 }));
+    expect(appStore.reparentTargetNode).not.toBeNull();
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(appStore.reparentTargetNode).toBeNull();
   });
 
   it('dragging one terminal onto another opens the relation dialog, which saves the chosen parent', async () => {

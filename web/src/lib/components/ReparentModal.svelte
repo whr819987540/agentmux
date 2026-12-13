@@ -12,11 +12,15 @@
     resolveReparentQuery,
     type ReparentSearchItem,
   } from '../utils/reparentSearch';
+  import { decideReparentEnterAction, isModalEscapeKey } from '../utils/modalKeys';
 
   let { childNode }: { childNode: TreeNode } = $props();
 
   let query = $state('');
   let activeIndex = $state(0);
+  // R2-L-24: the default highlight is only a cursor; Enter submits it only after the
+  // user moved it with the arrow keys (or clicked an item).
+  let navigated = $state(false);
   let selectedItem = $state<ReparentSearchItem | null>(null);
   let submitting = $state(false);
   let errorText = $state('');
@@ -43,6 +47,7 @@
   function onQueryInput(): void {
     selectedItem = null;
     activeIndex = 0;
+    navigated = false;
     errorText = '';
   }
 
@@ -65,28 +70,49 @@
     const count = search.items.length;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (count > 0) activeIndex = (activeIndex + 1) % count;
+      if (count > 0) {
+        // The first press reveals the cursor on the top item instead of skipping it.
+        activeIndex = navigated ? (activeIndex + 1) % count : 0;
+        navigated = true;
+      }
       void scrollActiveIntoView();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (count > 0) activeIndex = (activeIndex - 1 + count) % count;
+      if (count > 0) {
+        activeIndex = navigated ? (activeIndex - 1 + count) % count : count - 1;
+        navigated = true;
+      }
       void scrollActiveIntoView();
     } else if (e.key === 'Enter') {
+      // Never let Enter fall through to implicit form submission.
       e.preventDefault();
-      if (e.isComposing) return;
-      const item = search.items[activeIndex];
-      if (!selectedItem && item) {
-        if (item.disabledReason) {
-          errorText = item.disabledReason;
+      const action = decideReparentEnterAction(e, {
+        submitting,
+        hasSelectedItem: Boolean(selectedItem),
+        navigated,
+        activeIndex,
+        items: search.items,
+      });
+      switch (action.kind) {
+        case 'error':
+          errorText = action.message;
           return;
-        }
-        selectedItem = item;
+        case 'choose-and-submit':
+          selectedItem = search.items[action.index];
+          void submit();
+          return;
+        case 'submit-selected':
+        case 'submit-query':
+          void submit();
+          return;
+        default:
+          return;
       }
-      void submit();
     }
   }
 
   async function submit(): Promise<void> {
+    if (submitting) return;
     let targetId = '';
     if (selectedItem) {
       targetId = selectedItem.avId;
@@ -129,7 +155,7 @@
 <svelte:window
   onkeydown={(e) => {
     if (appStore.authLocked) return;
-    if (e.key === 'Escape') appStore.reparentTargetNode = null;
+    if (isModalEscapeKey(e)) appStore.reparentTargetNode = null;
   }}
 />
 
@@ -180,7 +206,7 @@
             aria-expanded="true"
             aria-controls="reparent-results"
             aria-autocomplete="list"
-            aria-activedescendant={search.items[activeIndex]
+            aria-activedescendant={navigated && search.items[activeIndex]
               ? `reparent-opt-${activeIndex}`
               : undefined}
           />
@@ -204,7 +230,7 @@
               <div
                 id="reparent-opt-{i}"
                 class="result-item"
-                class:active={i === activeIndex}
+                class:active={navigated && i === activeIndex}
                 class:selected={selectedItem?.key === item.key}
                 class:disabled={Boolean(item.disabledReason)}
                 class:manual={item.source === 'manual'}
@@ -215,7 +241,10 @@
                 data-index={i}
                 title={item.disabledReason || item.avId}
                 onmousedown={(e) => e.preventDefault()}
-                onmouseenter={() => (activeIndex = i)}
+                onmouseenter={() => {
+                  // Hover only moves an arrow-key cursor that is already showing.
+                  if (navigated) activeIndex = i;
+                }}
                 onclick={() => chooseItem(item)}
                 onkeydown={() => {}}
               >
@@ -416,6 +445,7 @@
     border: 1px solid transparent;
   }
 
+  .result-item:hover,
   .result-item.active {
     background: var(--surface-hover);
   }

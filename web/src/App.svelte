@@ -18,6 +18,7 @@
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { handleGlobalShortcut } from './lib/utils/shortcuts';
+  import { shouldBlockStrayDrop } from './lib/utils/strayDrop';
 
   let sidebarWidth = $state(320);
   let killConfirmNode = $state<TreeNode | null>(null);
@@ -53,11 +54,11 @@
     }
   }
 
-  // Dropping a file anywhere outside a handler would navigate the page (or the desktop
-  // webview, whose native drop handler is disabled to allow tree drag & drop) away.
+  // Dropping a file or a link anywhere outside a handler would navigate the page (or the
+  // desktop webview, whose native drop handler is disabled to allow tree drag & drop)
+  // away. Links dropped into a text field keep their default (inserting the URL).
   function blockStrayFileDrop(ev: DragEvent): void {
-    const types = ev.dataTransfer?.types;
-    if (types && Array.from(types).includes('Files')) {
+    if (shouldBlockStrayDrop(ev.dataTransfer?.types, ev.target)) {
       ev.preventDefault();
     }
   }

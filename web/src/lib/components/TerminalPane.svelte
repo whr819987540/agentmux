@@ -13,6 +13,7 @@
     CSI_U_SHIFT_ENTER,
     CTRL_C_SEQ,
     decideCtrlC,
+    extractClipboardItemsPayload,
     extractPastePayload,
     formatUploadedPathForTerminal,
     isCtrlV,
@@ -30,6 +31,7 @@
     type TerminalSyncCoalescer,
   } from '../utils/terminalSyncCoalescer';
   import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
+  import { shouldAutoFocusTerminal } from '../utils/terminalFocus';
   import {
     MAX_WS_INPUT_CHUNK_BYTES,
     chunkBinaryBytes,
@@ -63,6 +65,10 @@
   let reconnectAttempt = 0;
   let lastAuthGeneration = appStore.authGeneration;
   let pausedForAuth = false;
+  // R2-M-10: the pane is keyed on the selected session, so mounting it means the user
+  // (or a notification jump) just selected this node. That intent covers the first
+  // connection attempt only; later reconnects must not pull focus away from the user.
+  let explicitFocusIntent = true;
 
   const textEncoder = new TextEncoder();
 
@@ -106,6 +112,24 @@
     }, 50);
   }
 
+  /**
+   * R2-M-10: Focus xterm only when it cannot steal keystrokes from somewhere else:
+   * never behind a blocking modal, and never away from an input outside the terminal.
+   */
+  function maybeAutoFocusTerminal(explicitIntent: boolean): void {
+    if (!term || destroyed) return;
+    if (
+      shouldAutoFocusTerminal({
+        blockingModalOpen: appStore.hasBlockingModalOpen,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        container: containerEl,
+        explicitIntent,
+      })
+    ) {
+      term.focus();
+    }
+  }
+
   async function uploadAndInsertImage(blob: Blob, filename = 'clipboard.png'): Promise<void> {
     uploadingImage = true;
     try {
@@ -121,7 +145,7 @@
       );
     } finally {
       uploadingImage = false;
-      term?.focus();
+      maybeAutoFocusTerminal(false);
     }
   }
 
@@ -129,14 +153,18 @@
     if (!navigator.clipboard) return;
     try {
       if (typeof navigator.clipboard.read === 'function') {
-        const items = await navigator.clipboard.read();
-        for (const item of items) {
-          const imgType = item.types.find((t) => t.startsWith('image/'));
-          if (imgType) {
-            const blob = await item.getType(imgType);
-            await uploadAndInsertImage(blob, `clipboard.${imgType.split('/')[1] || 'png'}`);
-            return;
-          }
+        // R2-L-20: non-empty text wins over an accompanying bitmap.
+        const payload = await extractClipboardItemsPayload(await navigator.clipboard.read());
+        if (payload.kind === 'text') {
+          term?.paste(payload.text);
+          return;
+        }
+        if (payload.kind === 'image') {
+          await uploadAndInsertImage(
+            payload.blob,
+            `clipboard.${payload.type.split('/')[1] || 'png'}`,
+          );
+          return;
         }
       }
       if (typeof navigator.clipboard.readText === 'function') {
@@ -201,6 +229,8 @@
     }
     closedKind = 'none';
     reconnectAttempt = 0;
+    // Clicking 重新连接 is an explicit request to use this terminal again.
+    explicitFocusIntent = true;
     if (ws) {
       const prev = ws;
       ws = null;
@@ -248,7 +278,9 @@
       syncCoalescer?.reset();
       appStore.wsStatus = 'connected';
       fitAndResize();
-      term?.focus();
+      const explicitIntent = explicitFocusIntent;
+      explicitFocusIntent = false;
+      maybeAutoFocusTerminal(explicitIntent);
 
       if (pingTimer) clearInterval(pingTimer);
       pingTimer = setInterval(() => {
@@ -307,6 +339,8 @@
         pingTimer = null;
       }
       ws = null;
+      // A failed first attempt ends the selection intent: the retry is a background reconnect.
+      explicitFocusIntent = false;
       if (!appStore.authAuthenticated) {
         pausedForAuth = true;
         appStore.wsStatus = 'disconnected';
