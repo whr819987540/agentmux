@@ -1,6 +1,6 @@
 [package]
 name = "agentmux-desktop"
-version = "0.5.2"
+version = "0.5.3"
 description = "Windows Tauri v2 thin client for AgentMux active session terminal cockpit"
 authors = ["whr-pc"]
 edition = "2021"
