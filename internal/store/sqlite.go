@@ -21,20 +21,21 @@ type Store struct {
 }
 
 type PendingContinuation struct {
-	ID                 int64  `json:"id"`
-	TmuxSessionID      string `json:"tmux_session_id"`
-	TmuxSessionName    string `json:"tmux_session_name"`
-	TmuxCreatedAt      int64  `json:"tmux_created_at"`
-	AgentType          string `json:"agent_type"`
-	ProfileID          string `json:"profile_id"`
-	ChildCID           string `json:"child_cid"`
-	ChildAVSessionID   string `json:"child_av_session_id"`
-	ParentAVSessionID  string `json:"parent_av_session_id"`
-	Status             string `json:"status"` // "pending" | "synced" | "failed"
-	ErrorMessage       string `json:"error_message"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
-	SyncedAt           string `json:"synced_at,omitempty"`
+	ID                int64  `json:"id"`
+	TmuxSessionID     string `json:"tmux_session_id"`
+	TmuxSessionName   string `json:"tmux_session_name"`
+	TmuxCreatedAt     int64  `json:"tmux_created_at"`
+	AgentType         string `json:"agent_type"`
+	ProfileID         string `json:"profile_id"`
+	ChildCID          string `json:"child_cid"`
+	ChildAVSessionID  string `json:"child_av_session_id"`
+	ChildDetectedAt   string `json:"child_detected_at,omitempty"`
+	ParentAVSessionID string `json:"parent_av_session_id"`
+	Status            string `json:"status"` // "pending" | "synced" | "failed"
+	ErrorMessage      string `json:"error_message"`
+	CreatedAt         string `json:"created_at"`
+	UpdatedAt         string `json:"updated_at"`
+	SyncedAt          string `json:"synced_at,omitempty"`
 }
 
 type HiddenSession struct {
@@ -196,6 +197,7 @@ CREATE TABLE IF NOT EXISTS pending_continuations (
     profile_id            TEXT NOT NULL DEFAULT '',
     child_cid             TEXT NOT NULL DEFAULT '',
     child_av_session_id   TEXT NOT NULL DEFAULT '',
+    child_detected_at     TEXT NOT NULL DEFAULT '',
     parent_av_session_id  TEXT NOT NULL,
     status                TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','synced','failed')),
     error_message         TEXT NOT NULL DEFAULT '',
@@ -257,6 +259,49 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
+	if err := s.migratePendingContinuationsChildDetectedAt(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(pending_continuations)`)
+	if err != nil {
+		return fmt.Errorf("inspect pending_continuations columns: %w", err)
+	}
+	hasCol := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan pending_continuations table_info: %w", err)
+		}
+		if name == "child_detected_at" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate pending_continuations table_info: %w", err)
+	}
+	_ = rows.Close()
+
+	if !hasCol {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE pending_continuations ADD COLUMN child_detected_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add pending_continuations.child_detected_at: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE pending_continuations SET child_detected_at = updated_at WHERE child_av_session_id <> '' AND child_detected_at = ''`); err != nil {
+			return fmt.Errorf("backfill pending_continuations.child_detected_at: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -266,14 +311,24 @@ func (s *Store) UpsertPendingContinuation(ctx context.Context, p PendingContinua
 	if p.Status == "" {
 		p.Status = "pending"
 	}
+	childDetectedAt := strings.TrimSpace(p.ChildDetectedAt)
+	if p.ChildAVSessionID == "" {
+		childDetectedAt = ""
+	}
 	const q = `
 INSERT INTO pending_continuations (
     tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
-    child_cid, child_av_session_id, parent_av_session_id, status, error_message,
+    child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
     created_at, updated_at, synced_at
 ) VALUES (
     ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?,
+    ?, ?,
+    CASE
+        WHEN ? <> '' THEN ?
+        WHEN ? <> '' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        ELSE ''
+    END,
+    ?, ?, ?,
     strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL
 )
 ON CONFLICT(tmux_session_id) DO UPDATE SET
@@ -283,6 +338,7 @@ ON CONFLICT(tmux_session_id) DO UPDATE SET
     profile_id = excluded.profile_id,
     child_cid = excluded.child_cid,
     child_av_session_id = excluded.child_av_session_id,
+    child_detected_at = excluded.child_detected_at,
     parent_av_session_id = excluded.parent_av_session_id,
     status = excluded.status,
     error_message = excluded.error_message,
@@ -293,7 +349,9 @@ RETURNING id;`
 	var id int64
 	if err := s.db.QueryRowContext(ctx, q,
 		p.TmuxSessionID, p.TmuxSessionName, p.TmuxCreatedAt, p.AgentType, p.ProfileID,
-		p.ChildCID, p.ChildAVSessionID, p.ParentAVSessionID, p.Status, p.ErrorMessage,
+		p.ChildCID, p.ChildAVSessionID,
+		childDetectedAt, childDetectedAt, p.ChildAVSessionID,
+		p.ParentAVSessionID, p.Status, p.ErrorMessage,
 	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("upsert pending_continuation: %w", err)
 	}
@@ -304,7 +362,7 @@ func (s *Store) ListPendingContinuations(ctx context.Context, statuses ...string
 	var args []any
 	var sb strings.Builder
 	sb.WriteString(`SELECT id, tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
-       child_cid, child_av_session_id, parent_av_session_id, status, error_message,
+       child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
        created_at, updated_at, COALESCE(synced_at, '')
 FROM pending_continuations`)
 	if len(statuses) > 0 {
@@ -332,7 +390,7 @@ FROM pending_continuations`)
 		if err := rows.Scan(
 			&item.ID, &item.TmuxSessionID, &item.TmuxSessionName, &item.TmuxCreatedAt,
 			&item.AgentType, &item.ProfileID, &item.ChildCID, &item.ChildAVSessionID,
-			&item.ParentAVSessionID, &item.Status, &item.ErrorMessage,
+			&item.ChildDetectedAt, &item.ParentAVSessionID, &item.Status, &item.ErrorMessage,
 			&item.CreatedAt, &item.UpdatedAt, &item.SyncedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan pending_continuation: %w", err)
@@ -343,11 +401,30 @@ FROM pending_continuations`)
 }
 
 func (s *Store) UpdatePendingContinuationChild(ctx context.Context, id int64, childCID, childAVSessionID string) error {
+	return s.UpdatePendingContinuationChildAt(ctx, id, childCID, childAVSessionID, time.Time{})
+}
+
+func (s *Store) UpdatePendingContinuationChildAt(ctx context.Context, id int64, childCID, childAVSessionID string, detectedAt time.Time) error {
+	var ts string
+	if childAVSessionID != "" {
+		if detectedAt.IsZero() {
+			ts = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+		} else {
+			ts = detectedAt.UTC().Format(time.RFC3339Nano)
+		}
+	}
 	const q = `
 UPDATE pending_continuations
-SET child_cid = ?, child_av_session_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+SET child_detected_at = CASE
+        WHEN ? = '' THEN ''
+        WHEN child_av_session_id <> ? OR child_detected_at = '' THEN ?
+        ELSE child_detected_at
+    END,
+    child_cid = ?,
+    child_av_session_id = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?;`
-	_, err := s.db.ExecContext(ctx, q, childCID, childAVSessionID, id)
+	_, err := s.db.ExecContext(ctx, q, childAVSessionID, childAVSessionID, ts, childCID, childAVSessionID, id)
 	if err != nil {
 		return fmt.Errorf("update pending_continuation child: %w", err)
 	}
