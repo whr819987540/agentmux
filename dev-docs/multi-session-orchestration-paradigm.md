@@ -26,14 +26,14 @@
         │  多轮独立复核 + 本地测试基线验证
         ▼
 [Phase 2: 拆解批次 & 落盘 dev-docs 清单]
-        │  按子系统/文件边界划分为 Batch 1..N（PR 合并进 main）
+        │  按子系统/文件边界划分为 Batch 1..N（纯文档 PR 自动跳过重型 CI 秒级合并）
         ▼
-[Phase 3: 主会话定时监控 + 串行驱动子会话]
-        │  Batch 1 ──(三重门禁通过)──▶ Batch 2 ──▶ ... ──▶ Batch N
+[Phase 3: 后台脚本零 Token 监控 + 事件唤醒主会话串行推进]
+        │  Batch 1 ──(后台脚本触发唤醒 + 三重门禁通过)──▶ Batch 2 ──▶ ... ──▶ Batch N
         │  (每批独立 tmux 会话，运行 agy4 -i "/boost ..." 或 "/swarm ...")
         ▼
 [Phase 4: 终局发版 & Release 绿灯验收]
-           统一升级全部版本号文件 → PR/CI/Merge → wt.sh tag vX.Y.Z → 盯完 Release 产物
+           统一升级全部版本号文件 → PR/CI/Merge → wt.sh tag vX.Y.Z → 后台 gh run watch 盯完 Release 产物
 ```
 
 ### Phase 1：主会话 `/boost` 全量排查与交叉复核
@@ -80,10 +80,16 @@ tmux set-option -t "agentmux-batch2" @cc_project "agentmux"
 3. 交互式 TUI 原生支持 `/boost` 子代理异步回传与 `/swarm` 协调器多轮休眠唤醒，且保留完整终端输出供事后复盘；
 4. 自动纳入 AgentMux 会话树，用户可随时点击查看 `/swarm board` 或接管对话。
 
-#### 3.3 主会话定时监控机制（内置 `schedule`）
-- 主会话通过内置 `schedule` 工具注册周期巡检（例如 `CronExpression: "*/3 * * * *"`），**严禁使用 shell `sleep` 阻塞轮询**。
-- 休眠期间不消耗上下文与模型 token；每次定时唤醒后执行一次轻量的只读巡检脚本，根据状态机决定「继续等待 / 暂停告警 / 放行下一批次」。
-- 全部批次与发版验收完成后，主会话调用 `manage_task(Action="kill", TaskId=...)` 主动注销定时器并输出最终汇总。
+#### 3.3 零 Token 后台脚本监控与事件唤醒机制（禁止定时刷新主会话）
+- **反模式警告**：不要使用 `schedule` cron 每隔几分钟周期唤醒主会话去“看一下跑完没”——每次定时唤醒都会重传主会话的完整上下文（数十万 tokens），在子会话长达 15–40 分钟的运行期内造成严重 token 浪费。
+- **推荐做法（事件驱动后台脚本）**：
+  - 主会话在启动子会话后，仅拉起一个轻量的纯本地 Python 监控脚本（例如 `wait_for_session.py`）作为**后台任务**运行，随后主会话立即结束当前轮次进入完全休眠（**等待期间 LLM 消耗为 0 token**）。
+  - 后台脚本每隔 20 秒在本地静默检查 tmux pane 画面、`ConversationService` 递归对话树与 `origin/main` / `gh pr list`，仅在命中以下任一终态或异常事件时输出 JSON 摘要并退出进程，从而触发 Antigravity 运行时**自动唤醒主会话一次**：
+    1. `COMPLETED_AND_MERGED`：`origin/main` 相对基线出现新合并提交、无未关闭 PR，且 TUI 与对话树均稳定空闲（例如连续 40s 无活跃 spinner / 子代理）；
+    2. `SESSION_EXITED`：tmux 会话或 `agy4` 进程退出；
+    3. `IDLE_UNMERGED_OR_BLOCKED`：TUI 与对话树完全空闲超过 3 分钟，但尚未合并或仍有未关闭 PR（疑似等待人工输入、CI 失败或忘记合 PR）；
+    4. `STALLED_TIMEOUT`：连续 15 分钟 TUI 输出、对话 `updateTime` 与 PR 均无任何变化（疑似卡死）。
+  - 主会话被唤醒后，执行一次严谨的三重门禁终检：确认无误即启动下一批次子会话并挂起下一轮后台脚本；若命中异常则暂停自动推进并第一时间向用户告警。
 
 #### 3.4 三重门禁校验（判断子会话真正结束且可放行下一批次）
 实践证明，当父会话启动了 `/boost` 子代理或 `/swarm` worker 时，父会话的 `ConversationService.GetConversation().state.runState` 可能已显示 `RUN_STATE_IDLE`，而深层子代理仍在运行。因此必须同时通过以下三层校验：
@@ -110,14 +116,14 @@ tmux set-option -t "agentmux-batch2" @cc_project "agentmux"
    - 同步更新全部版本号文件；
    - 完成 PR + CI + squash-merge；
    - 待 `origin/main` 的 `ci.yml` 绿灯后执行 `./scripts/wt.sh tag vX.Y.Z` 推送带注释 tag。
-2. 主会话在最后一个批次通过三重门禁后，追加校验 `gh run list --workflow release.yml` 与 `gh release view vX.Y.Z`，确认 Linux（amd64/arm64）、Windows（Portable/NSIS/MSI）及 `SHA256SUMS.txt` 全部构建发布成功且 `Latest` 指针正确，随后注销 `schedule` 定时器并向用户交付全流程战报。
+2. 主会话在最后一个批次通过三重门禁后，通过后台运行 `gh run watch <release-run-id>`（同样零 token 等待）盯完 `.github/workflows/release.yml`，确认 Linux（amd64/arm64）、Windows（Portable/NSIS/MSI）及 `SHA256SUMS.txt` 全部构建发布成功且 `Latest` 指针正确，被唤醒后向用户交付全流程战报。
 
 ---
 
 ## 三、快速自检清单（新建编排任务时对照）
 
-- [ ] 主会话已完成全量排查并把问题清单提交到 `dev-docs/`？
+- [ ] 主会话已完成全量排查并把问题清单提交到 `dev-docs/`？（纯文档 PR 自动触发 `Detect Changes` 跳过重型 CI，数秒合并）
 - [ ] 各批次之间文件修改范围已尽量解耦，且中间批次 Prompt 未夹带发版版本号？
 - [ ] 启动前已检查 `git worktree list` 与 `gh pr list --state open`，确保无冲突并行改动？
 - [ ] 已确认子会话使用的 CLI profile（如 `agy4`）配置了正确模型、`trustedWorkspaces` 与 `toolPermission`？
-- [ ] 巡检定时器已绑定三重门禁与异常 Fail-Closed 保护，并在全部完成后自动注销？
+- [ ] 已使用零 token 后台脚本（而非高频 `schedule` cron）监听子会话终态与异常 Fail-Closed 唤醒？
