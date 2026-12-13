@@ -30,7 +30,11 @@ Perform **all** file edits, local checks, and commits inside `.worktrees/<slug>`
 
 ### Step 2: Run Local Verification Before Pushing
 
-Run the checks matching the areas you touched:
+- **Docs-Only Exemption (纯文档修改免跑 CI 与本地测试)**:
+  - When a change **only** touches Markdown files (`*.md`, e.g. `README.md`, `AGENTS.md`, `CLAUDE.md`) or `dev-docs/**`, you do **not** need to run local Go / Web / Rust verification, and `.github/workflows/ci.yml` (`Detect Changes`) automatically skips the heavy `Go Test & Vet`, `Web Check, Test & Build`, and `Rust Core (agentmux-core)` jobs so the PR can merge immediately once `Detect Changes` finishes.
+  - Because `main` is protected by a GitHub Ruleset, docs-only changes still arrive via worktree + PR + squash-merge (never direct push to `main`).
+
+For any code, config, or workflow change, run the checks matching the areas you touched:
 
 - **Go (`cmd/`, `internal/`)**:
   ```bash

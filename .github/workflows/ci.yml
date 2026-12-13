@@ -7,13 +7,98 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "Manual workflow_dispatch: running full CI."
+            echo "docs_only=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          python3 - <<'PY' > /tmp/docs_only.env
+          import json
+          import os
+          import subprocess
+          import sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def is_doc_path(path: str) -> bool:
+              p = path.strip()
+              return p.lower().endswith(".md") or p.startswith("dev-docs/")
+
+          files = []
+          try:
+              if event == "pull_request":
+                  pr = os.environ["PR_NUMBER"]
+                  out = subprocess.check_output(
+                      ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr}/files", "--jq", ".[].filename"],
+                      text=True,
+                  )
+                  files = [line.strip() for line in out.splitlines() if line.strip()]
+              elif event == "push":
+                  before = os.environ.get("BEFORE_SHA", "")
+                  after = os.environ.get("AFTER_SHA", "")
+                  if not before or set(before) == {"0"} or not after:
+                      print("docs_only=false")
+                      sys.exit(0)
+                  out = subprocess.check_output(
+                      ["gh", "api", f"repos/{repo}/compare/{before}...{after}"],
+                      text=True,
+                  )
+                  data = json.loads(out)
+                  raw_files = data.get("files") or []
+                  # Compare API truncates at 300 files; fail safe to full CI.
+                  if len(raw_files) >= 300:
+                      print("docs_only=false")
+                      sys.exit(0)
+                  files = [f["filename"] for f in raw_files if isinstance(f, dict) and f.get("filename")]
+              else:
+                  print("docs_only=false")
+                  sys.exit(0)
+          except Exception as exc:
+              print(f"Failed to determine changed files ({exc}); running full CI.", file=sys.stderr)
+              print("docs_only=false")
+              sys.exit(0)
+
+          docs_only = bool(files) and all(is_doc_path(f) for f in files)
+          print(f"Changed files ({len(files)}): {files}", file=sys.stderr)
+          print(f"docs_only={str(docs_only).lower()}", file=sys.stderr)
+          print(f"docs_only={str(docs_only).lower()}")
+          PY
+
+          cat /tmp/docs_only.env >> "${GITHUB_OUTPUT}"
+
   go:
     name: Go Test & Vet
+    needs: detect-changes
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +117,8 @@ jobs:
 
   web:
     name: Web Check, Test & Build
+    needs: detect-changes
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -54,6 +141,8 @@ jobs:
 
   rust-core:
     name: Rust Core (agentmux-core)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
