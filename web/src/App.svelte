@@ -5,6 +5,7 @@
   import GhostCard from './lib/components/GhostCard.svelte';
   import Icon from './lib/components/Icon.svelte';
   import RenameModal from './lib/components/RenameModal.svelte';
+  import ProjectModal from './lib/components/ProjectModal.svelte';
   import RelationDropModal from './lib/components/RelationDropModal.svelte';
   import ReparentModal from './lib/components/ReparentModal.svelte';
   import ReviveModal from './lib/components/ReviveModal.svelte';
@@ -268,6 +269,10 @@
 
   {#if appStore.renameTargetNode}
     <RenameModal node={appStore.renameTargetNode} />
+  {/if}
+
+  {#if appStore.projectTargetNode}
+    <ProjectModal node={appStore.projectTargetNode} />
   {/if}
 
   {#if appStore.reviveTargetNode}

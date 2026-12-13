@@ -441,6 +441,14 @@
             <Icon name="edit" size={13} />
             <span>重命名会话...</span>
           </button>
+          <button
+            type="button"
+            class="menu-item"
+            onclick={() => runAction(() => (appStore.projectTargetNode = node))}
+          >
+            <Icon name="tag" size={13} />
+            <span>修改所属项目...</span>
+          </button>
         {/if}
 
         {#if node.av_session_id}
