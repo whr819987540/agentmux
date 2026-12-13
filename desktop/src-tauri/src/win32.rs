@@ -287,10 +287,7 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn ensure_toast_icon_file() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+    pub(crate) fn ensure_toast_icon_in_dir(base: &std::path::Path) -> Option<PathBuf> {
         let dir = base.join("agentmux");
         std::fs::create_dir_all(&dir).ok()?;
         let icon_path = dir.join("toast-icon.png");
@@ -299,9 +296,16 @@ mod imp {
             Err(_) => true,
         };
         if needs_write {
-            std::fs::write(&icon_path, TOAST_ICON_PNG).ok()?;
+            agentmux_core::atomic_write_file(&icon_path, TOAST_ICON_PNG, false).ok()?;
         }
         Some(icon_path)
+    }
+
+    fn ensure_toast_icon_file() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        ensure_toast_icon_in_dir(&base)
     }
 
     unsafe fn reg_set_sz(hkey: HKEY, name: &str, value: &str) {
@@ -438,21 +442,6 @@ mod imp {
         }
     }
 
-    fn xml_escape(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        for ch in raw.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&apos;"),
-                _ => out.push(ch),
-            }
-        }
-        out
-    }
-
     fn dispatch_toast_on_worker(
         app: &AppHandle,
         title: &str,
@@ -467,12 +456,7 @@ mod imp {
         } else {
             node_key
         };
-        let xml = format!(
-            "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-            xml_escape(launch_arg),
-            xml_escape(title),
-            xml_escape(body)
-        );
+        let xml = agentmux_core::build_toast_xml(launch_arg, title, body);
 
         let doc = XmlDocument::new().map_err(|e| format!("创建 Toast XML 文档失败: {e}"))?;
         doc.LoadXml(&HSTRING::from(xml))
@@ -776,5 +760,50 @@ mod tests {
             reacquired.is_some(),
             "after primary releases the mutex, a subsequent launch must acquire it cleanly"
         );
+    }
+
+    #[test]
+    fn toast_xml_with_illegal_control_chars_loads_in_winrt_xml_document() {
+        use windows::core::HSTRING;
+        use windows::Data::Xml::Dom::XmlDocument;
+
+        let mut dirty = String::new();
+        for cp in 0x00u32..=0x1F {
+            dirty.push(char::from_u32(cp).unwrap());
+        }
+        dirty.push_str("Title <&> \"quoted\" 'apos' 中文🚀\u{FFFE}\u{FFFF}");
+
+        let xml = agentmux_core::build_toast_xml(&dirty, &dirty, &dirty);
+        let doc = XmlDocument::new().expect("XmlDocument::new should succeed");
+        doc.LoadXml(&HSTRING::from(xml))
+            .expect("sanitized Toast XML must be accepted by WinRT XmlDocument::LoadXml");
+    }
+
+    #[test]
+    fn ensure_toast_icon_writes_atomically_without_temp_leftovers() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "agentmux-toast-icon-test-{}-{nonce}",
+            std::process::id()
+        ));
+
+        let icon_path = imp::ensure_toast_icon_in_dir(&base)
+            .expect("ensure_toast_icon_in_dir should create icon file");
+        assert!(icon_path.exists());
+        let written = std::fs::read(&icon_path).expect("icon file should be readable");
+        assert!(!written.is_empty());
+
+        let entries: Vec<_> = std::fs::read_dir(icon_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["toast-icon.png".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
