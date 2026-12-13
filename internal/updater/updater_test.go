@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -662,5 +663,74 @@ func TestManagerCheckDoesNotOverwriteActiveApply(t *testing.T) {
 				t.Fatalf("unexpected OnStatusChange notifications after active transition: %v", gotNotified)
 			}
 		})
+	}
+}
+
+// R2-L-01: a stalled GitHub API must not keep the manager in "checking"
+// (which rejects StartApply with ErrUpdateInProgress and skips periodic
+// checks) for longer than the check budget, whatever the caller's context.
+func TestManagerCheckIsBoundedWhenAPIStalls(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "agentmux")
+	_ = os.WriteFile(exePath, []byte{0x7f, 'E', 'L', 'F'}, 0o755)
+
+	stall := make(chan struct{})
+	defer close(stall)
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			select { // never answer the first request
+			case <-stall:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.1.2"})
+	}))
+	defer ts.Close()
+
+	mgr := NewManager(Options{
+		CurrentVersion: "v0.1.2",
+		Repo:           "owner/repo",
+		APIBaseURL:     ts.URL,
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		ExecutablePath: exePath,
+		CheckTimeout:   200 * time.Millisecond,
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := mgr.Check(context.Background()) // no caller deadline
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected stalled check to fail")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Check did not honour its own timeout")
+	}
+	if st := mgr.Status(); st.State != StateError || st.LastError == "" {
+		t.Fatalf("expected error state after stalled check, got %+v", st)
+	}
+	if _, err := mgr.StartApply(""); errors.Is(err, ErrUpdateInProgress) {
+		t.Fatal("StartApply still blocked by a finished (timed-out) check")
+	}
+	st, err := mgr.Check(context.Background())
+	if err != nil || st.State != StateUpToDate {
+		t.Fatalf("follow-up check = (%+v, %v), want up_to_date", st, err)
+	}
+}
+
+func TestDefaultHTTPClientBoundsResponseHeaders(t *testing.T) {
+	mgr := NewManager(Options{CurrentVersion: "v0.1.2", Repo: "owner/repo"})
+	tr, ok := mgr.opts.HTTPClient.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("default HTTP client must set ResponseHeaderTimeout, got transport %#v", mgr.opts.HTTPClient.Transport)
+	}
+	if mgr.opts.HTTPClient.Timeout != 0 {
+		t.Fatalf("client-wide Timeout would cut large archive downloads short: %v", mgr.opts.HTTPClient.Timeout)
 	}
 }
