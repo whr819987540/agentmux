@@ -38,6 +38,7 @@
 
 <svelte:window
   onkeydown={(e) => {
+    if (appStore.authLocked) return;
     if (e.key === 'Escape') appStore.renameTargetNode = null;
   }}
 />

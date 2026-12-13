@@ -26,6 +26,9 @@
   });
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
+    if (appStore.authLocked) {
+      return;
+    }
     if (ev.key === 'Escape' && killConfirmNode) {
       killConfirmNode = null;
       return;

@@ -3,10 +3,12 @@ import {
   ApiError,
   buildEventsUrl,
   buildWsUrl,
+  checkAuth,
   fetchTree,
   listDirectories,
   setStoredToken,
   setUnauthorizedHandler,
+  triggerUnauthorized,
   uploadClipboardImage,
 } from './api';
 
@@ -94,5 +96,27 @@ describe('api URL builders and auth handling', () => {
 
     await listDirectories('~/projects', true);
     expect(fetchMock.mock.calls[0][0]).toBe('./api/fs/dirs?path=%7E%2Fprojects&show_hidden=1');
+  });
+
+  it('exposes triggerUnauthorized and distinguishes 401 vs transient errors in checkAuth', async () => {
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+
+    triggerUnauthorized();
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ authenticated: true }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockRejectedValueOnce(new Error('network offline'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(checkAuth('tok-good')).resolves.toBe(true);
+    // 401 returns false without automatically firing unauthorizedHandler (skipUnauthorizedHook)
+    await expect(checkAuth('tok-bad')).resolves.toBe(false);
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+    // Transient network errors propagate so callers (like SSE error probe) do not misclassify as 401
+    await expect(checkAuth('tok-good')).rejects.toThrow('network offline');
   });
 });

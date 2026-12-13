@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -40,6 +40,9 @@
   } from '../utils/terminalTransport';
 
   let { tmuxSessionId }: { tmuxSessionId: string } = $props();
+  // Capture an immutable snapshot of this pane's session ID at init so Svelte 5's
+  // reactive prop getter cannot change out from under us during {#key} swaps (M-11).
+  const paneTmuxSessionId = untrack(() => tmuxSessionId);
 
   let containerEl: HTMLDivElement | undefined = $state();
   let uploadingImage = $state(false);
@@ -55,8 +58,11 @@
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let destroyed = false;
+  let mounted = false;
   let pendingResizeAfterComposition = false;
   let reconnectAttempt = 0;
+  let lastAuthGeneration = appStore.authGeneration;
+  let pausedForAuth = false;
 
   const textEncoder = new TextEncoder();
 
@@ -163,8 +169,32 @@
     void fallbackNavigatorClipboardPaste();
   }
 
+  function suspendWebSocketForAuthLock(): void {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (ws) {
+      const prev = ws;
+      ws = null;
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+    reconnectAttempt = 0;
+    if (!destroyed) {
+      appStore.wsStatus = 'disconnected';
+    }
+  }
+
   function handleManualReconnect(): void {
-    if (destroyed || !term || !tmuxSessionId) return;
+    if (destroyed || !term || !paneTmuxSessionId || !appStore.authAuthenticated) return;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -184,14 +214,19 @@
   }
 
   function connectWebSocket(): void {
-    if (destroyed || !term || !tmuxSessionId) return;
+    if (destroyed || !term || !paneTmuxSessionId) return;
+    if (!appStore.authAuthenticated) {
+      pausedForAuth = true;
+      appStore.wsStatus = 'disconnected';
+      return;
+    }
     const token = getStoredToken();
     if (!token) {
       appStore.wsStatus = 'disconnected';
       return;
     }
 
-    const url = buildWsUrl(tmuxSessionId, token, term.cols || 120, term.rows || 40);
+    const url = buildWsUrl(paneTmuxSessionId, token, term.cols || 120, term.rows || 40);
     appStore.wsStatus = reconnectAttempt > 0 ? 'reconnecting' : 'disconnected';
 
     const socket = new WebSocket(url);
@@ -199,8 +234,13 @@
     ws = socket;
 
     socket.onopen = () => {
-      if (ws !== socket || destroyed) {
+      if (destroyed || ws !== socket) {
         socket.close();
+        return;
+      }
+      if (!appStore.authAuthenticated) {
+        pausedForAuth = true;
+        suspendWebSocketForAuthLock();
         return;
       }
       closedKind = 'none';
@@ -219,7 +259,7 @@
     };
 
     socket.onmessage = (ev: MessageEvent) => {
-      if (ws !== socket || destroyed || !term) return;
+      if (destroyed || ws !== socket || !term) return;
       if (ev.data instanceof ArrayBuffer) {
         const chunk = new Uint8Array(ev.data);
         if (syncCoalescer) {
@@ -253,11 +293,12 @@
     };
 
     socket.onerror = () => {
+      if (destroyed || ws !== socket) return;
       // onclose will handle reconnect
     };
 
     socket.onclose = () => {
-      if (ws !== socket) {
+      if (destroyed || ws !== socket) {
         return;
       }
       syncCoalescer?.flush();
@@ -266,7 +307,9 @@
         pingTimer = null;
       }
       ws = null;
-      if (destroyed) {
+      if (!appStore.authAuthenticated) {
+        pausedForAuth = true;
+        appStore.wsStatus = 'disconnected';
         return;
       }
       if (!shouldScheduleAutoReconnect(destroyed, closedKind)) {
@@ -278,6 +321,13 @@
       reconnectAttempt += 1;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
+        if (
+          destroyed ||
+          !appStore.authAuthenticated ||
+          !shouldScheduleAutoReconnect(destroyed, closedKind)
+        ) {
+          return;
+        }
         connectWebSocket();
       }, delay);
     };
@@ -433,7 +483,56 @@
     });
     resizeObserver.observe(containerEl);
 
+    mounted = true;
     connectWebSocket();
+  });
+
+  $effect(() => {
+    const authed = appStore.authAuthenticated;
+    const generation = appStore.authGeneration;
+    if (!mounted || destroyed) {
+      lastAuthGeneration = generation;
+      if (!authed) {
+        pausedForAuth = true;
+      }
+      return;
+    }
+
+    if (!authed) {
+      pausedForAuth = true;
+      lastAuthGeneration = generation;
+      suspendWebSocketForAuthLock();
+      return;
+    }
+
+    const generationChanged = generation !== lastAuthGeneration;
+    lastAuthGeneration = generation;
+
+    if (pausedForAuth || generationChanged) {
+      pausedForAuth = false;
+      if (!shouldScheduleAutoReconnect(destroyed, closedKind)) {
+        return;
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (ws) {
+        const prev = ws;
+        ws = null;
+        try {
+          prev.close();
+        } catch {
+          // ignore
+        }
+      }
+      reconnectAttempt = 0;
+      connectWebSocket();
+    }
   });
 
   $effect(() => {
@@ -455,6 +554,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    mounted = false;
     if (resizeTimer) clearTimeout(resizeTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (pingTimer) clearInterval(pingTimer);
@@ -479,7 +579,9 @@
     }
     term?.dispose();
     term = null;
-    appStore.wsStatus = 'disconnected';
+    if (!appStore.selectedTmuxSessionID || appStore.selectedTmuxSessionID === paneTmuxSessionId) {
+      appStore.wsStatus = 'disconnected';
+    }
   });
 </script>
 

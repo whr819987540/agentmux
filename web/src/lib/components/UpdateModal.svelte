@@ -1,8 +1,11 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { appStore, formatByteSize } from '../stores/app.svelte';
+  import { classifyServerUpdateModalView } from '../utils/modalsTreeHelpers';
 
   const status = $derived(appStore.updateStatus);
+  const modalView = $derived(classifyServerUpdateModalView(status, appStore.checkingUpdates));
+  const isChecking = $derived(appStore.checkingUpdates || status?.state === 'checking');
   const busy = $derived(
     appStore.applyingUpdate ||
       appStore.restartingAfterUpdate ||
@@ -48,13 +51,16 @@
   }
 
   function stateLabel(): string {
-    if (!status) return '';
+    if (!status) {
+      return appStore.checkingUpdates ? '正在检查 GitHub Releases 最新版本...' : '';
+    }
     if (appStore.restartingAfterUpdate || status.state === 'restarting') {
       return `更新完成，服务端正在重启至 ${status.latest_version || '新版本'}，稍后自动刷新页面...`;
     }
+    if (appStore.checkingUpdates || status.state === 'checking') {
+      return '正在检查 GitHub Releases 最新版本...';
+    }
     switch (status.state) {
-      case 'checking':
-        return '正在检查 GitHub Releases 最新版本...';
       case 'downloading': {
         const total = status.total_bytes || status.asset_size || 0;
         const done = status.download_bytes || 0;
@@ -73,6 +79,7 @@
 
 <svelte:window
   onkeydown={(e) => {
+    if (appStore.authLocked) return;
     if (e.key === 'Escape' && !busy) {
       appStore.closeUpdateModal();
     }
@@ -128,7 +135,7 @@
             <span class="ver-label">最新版本</span>
             <code class="ver-tag accent">{status.latest_version}</code>
           </div>
-        {:else if status.latest_version}
+        {:else if status.latest_version && modalView === 'up_to_date'}
           <span class="ver-arrow">·</span>
           <div class="ver-box">
             <span class="ver-label">远端最新</span>
@@ -137,7 +144,7 @@
         {/if}
       </div>
 
-      {#if status.update_available}
+      {#if modalView === 'available'}
         <div class="meta-row">
           {#if status.release_name}
             <span>{status.release_name}</span>
@@ -167,23 +174,29 @@
             当前运行环境不支持一键自动替换：{status.self_update_reason}。请前往 GitHub Release 手动下载更新。
           </div>
         {/if}
-      {:else}
+      {:else if modalView === 'up_to_date'}
         <div class="uptodate-box">
           <Icon name="check" size={16} />
           <span>当前服务端已是最新版本（{status.current_version}）。</span>
         </div>
+      {:else if modalView === 'idle'}
+        <div class="neutral-box">
+          <span>尚未检查更新，点击下方「重新检查」获取最新版本信息。</span>
+        </div>
       {/if}
 
-      {#if busy || status.state === 'checking'}
+      {#if busy || isChecking}
         <div class="progress-section">
           <div class="progress-text">{stateLabel()}</div>
           <div class="progress-track">
             <div
               class="progress-bar"
               class:indeterminate={appStore.restartingAfterUpdate ||
+                isChecking ||
                 status.state !== 'downloading' ||
                 progressPercent === 0}
               style={!appStore.restartingAfterUpdate &&
+              !isChecking &&
               status.state === 'downloading' &&
               progressPercent > 0
                 ? `width: ${progressPercent}%`
@@ -193,9 +206,9 @@
         </div>
       {/if}
 
-      {#if appStore.updateActionError || (status.state === 'error' && status.last_error)}
+      {#if appStore.updateActionError || status.state === 'error'}
         <div class="error-box" role="alert">
-          {appStore.updateActionError || status.last_error}
+          {appStore.updateActionError || status.last_error || '检查更新失败，请稍后重试'}
         </div>
       {/if}
 
@@ -254,10 +267,10 @@
             <button
               type="button"
               class="btn"
-              disabled={appStore.checkingUpdates}
+              disabled={isChecking || busy}
               onclick={() => void appStore.checkForUpdates(false)}
             >
-              {appStore.checkingUpdates ? '检查中...' : '重新检查'}
+              {isChecking ? '检查中...' : '重新检查'}
             </button>
             <button
               type="button"
@@ -270,9 +283,21 @@
         </div>
       </div>
     {:else}
-      <div class="uptodate-box">
-        <span>尚未获取版本信息，点击下方按钮检查更新。</span>
-      </div>
+      {#if appStore.checkingUpdates}
+        <div class="progress-section">
+          <div class="progress-text">正在检查 GitHub Releases 最新版本...</div>
+          <div class="progress-track">
+            <div class="progress-bar indeterminate"></div>
+          </div>
+        </div>
+      {:else}
+        <div class="neutral-box">
+          <span>尚未获取版本信息，点击下方按钮检查更新。</span>
+        </div>
+      {/if}
+      {#if appStore.updateActionError}
+        <div class="error-box" role="alert">{appStore.updateActionError}</div>
+      {/if}
       <div class="modal-footer">
         <span></span>
         <div class="footer-actions">
@@ -486,6 +511,18 @@
     color: var(--signal-done);
     background: var(--signal-done-bg);
     border: 1px solid var(--signal-done-border);
+    border-radius: var(--radius-sm);
+    padding: 11px 13px;
+  }
+
+  .neutral-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ink-secondary);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
     border-radius: var(--radius-sm);
     padding: 11px 13px;
   }

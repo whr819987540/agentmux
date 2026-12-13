@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import {
     WORKSPACE_COLORS,
@@ -29,34 +30,42 @@
   let errorText = $state('');
 
   $effect(() => {
-    const ws = editingWorkspace;
-    const preselect = appStore.workspacePreselectNode;
-    if (ws) {
-      name = ws.name;
-      color = ws.color || WORKSPACE_COLORS[0];
-      description = ws.description || '';
-      const next = new Set<string>();
-      for (const root of appStore.tree.roots) {
-        if (treeContainsMember(root, ws.members)) {
+    const isOpen = appStore.workspaceModalOpen;
+    const targetWorkspaceId = appStore.editingWorkspaceId;
+    if (!isOpen) return;
+
+    untrack(() => {
+      const ws = targetWorkspaceId
+        ? (appStore.workspaces.find((w) => w.id === targetWorkspaceId) ?? null)
+        : null;
+      const preselect = appStore.workspacePreselectNode;
+      if (ws) {
+        name = ws.name;
+        color = ws.color || WORKSPACE_COLORS[0];
+        description = ws.description || '';
+        const next = new Set<string>();
+        for (const root of appStore.tree.roots) {
+          if (treeContainsMember(root, ws.members)) {
+            next.add(root.node_key);
+          }
+        }
+        selectedRootKeys = next;
+      } else {
+        name = '';
+        color = WORKSPACE_COLORS[appStore.workspaces.length % WORKSPACE_COLORS.length];
+        description = '';
+        const next = new Set<string>();
+        if (preselect) {
+          const root = findContainingRoot(appStore.tree.roots, preselect) ?? preselect;
           next.add(root.node_key);
         }
+        selectedRootKeys = next;
       }
-      selectedRootKeys = next;
-    } else {
-      name = '';
-      color = WORKSPACE_COLORS[appStore.workspaces.length % WORKSPACE_COLORS.length];
-      description = '';
-      const next = new Set<string>();
-      if (preselect) {
-        const root = findContainingRoot(appStore.tree.roots, preselect) ?? preselect;
-        next.add(root.node_key);
-      }
-      selectedRootKeys = next;
-    }
-    searchQuery = '';
-    pickerProject = '';
-    confirmDelete = false;
-    errorText = '';
+      searchQuery = '';
+      pickerProject = '';
+      confirmDelete = false;
+      errorText = '';
+    });
   });
 
   interface TreeEntry {
@@ -195,6 +204,7 @@
 
 <svelte:window
   onkeydown={(e) => {
+    if (appStore.authLocked) return;
     if (e.key === 'Escape') appStore.closeWorkspaceModal();
   }}
 />

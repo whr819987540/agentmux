@@ -1,7 +1,11 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import { appStore, flattenTree } from '../stores/app.svelte';
+  import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
+  import {
+    collectExcludedReparentSets,
+    filterReparentCandidates,
+  } from '../utils/modalsTreeHelpers';
 
   let { childNode }: { childNode: TreeNode } = $props();
 
@@ -10,10 +14,12 @@
   let submitting = $state(false);
   let errorText = $state('');
 
+  const excludedSets = $derived.by(() =>
+    collectExcludedReparentSets(appStore.tree.roots, childNode),
+  );
+
   const candidateParents = $derived.by(() =>
-    flattenTree(appStore.tree.roots).filter(
-      (n) => Boolean(n.av_session_id) && n.node_key !== childNode.node_key,
-    ),
+    filterReparentCandidates(appStore.tree.roots, childNode),
   );
 
   async function handleSubmit(e: Event): Promise<void> {
@@ -21,6 +27,10 @@
     const targetId = (customParentAvId.trim() || selectedParentAvId).trim();
     if (!targetId) {
       errorText = '请选择或输入目标父节点 AgentsView 会话 ID';
+      return;
+    }
+    if (excludedSets.avIds.has(targetId)) {
+      errorText = '不能将当前会话或其子孙会话设为父节点';
       return;
     }
     submitting = true;
@@ -37,6 +47,7 @@
 
 <svelte:window
   onkeydown={(e) => {
+    if (appStore.authLocked) return;
     if (e.key === 'Escape') appStore.reparentTargetNode = null;
   }}
 />

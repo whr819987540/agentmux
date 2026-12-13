@@ -34,10 +34,11 @@ func (p *ClaudeProvider) Type() string { return "claude" }
 func (p *ClaudeProvider) Profiles() []Profile {
 	return []Profile{
 		{
-			ID:     "claude",
-			Label:  "claude",
-			Color:  "#D97706",
-			Binary: p.binary,
+			ID:        "claude",
+			Label:     "claude",
+			AgentType: "claude",
+			Color:     "#D97706",
+			Binary:    p.binary,
 		},
 	}
 }

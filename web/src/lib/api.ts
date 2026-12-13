@@ -42,6 +42,12 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
+export function triggerUnauthorized(): void {
+  if (unauthorizedHandler) {
+    unauthorizedHandler();
+  }
+}
+
 export function getStoredToken(): string {
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
@@ -120,8 +126,8 @@ async function request<T>(
   });
 
   if (res.status === 401) {
-    if (!options.skipUnauthorizedHook && unauthorizedHandler) {
-      unauthorizedHandler();
+    if (!options.skipUnauthorizedHook) {
+      triggerUnauthorized();
     }
     throw new ApiError(401, 'Unauthorized');
   }

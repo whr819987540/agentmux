@@ -8,6 +8,7 @@
     setUnauthorizedHandler,
   } from '../api';
   import { appStore } from '../stores/app.svelte';
+  import { extractAuthUrlParams, parseFocusFromHash } from '../utils/authGate';
 
   let { children }: { children: Snippet } = $props();
 
@@ -19,60 +20,47 @@
   let errorText = $state('');
   let submitting = $state(false);
 
+  appStore.setAuthState({ checking: true, authenticated: false });
+
   function extractUrlParams(): { urlToken: string; focusKey: string } {
-    const url = new URL(window.location.href);
-    const urlToken = url.searchParams.get('token') ?? '';
-    let focusKey = url.searchParams.get('focus') ?? '';
-
-    let changed = false;
-    if (urlToken) {
-      url.searchParams.delete('token');
-      changed = true;
-    }
-    if (focusKey) {
-      url.searchParams.delete('focus');
-      changed = true;
-    }
-
-    if (!focusKey && url.hash) {
-      const hash = url.hash.replace(/^#/, '');
-      if (hash.startsWith('focus=')) {
-        focusKey = decodeURIComponent(hash.slice('focus='.length));
-      }
-    }
-
-    if (changed) {
-      window.history.replaceState({}, document.title, url.toString());
+    const { urlToken, focusKey, sanitizedHref } = extractAuthUrlParams(window.location.href);
+    if (sanitizedHref) {
+      window.history.replaceState({}, document.title, sanitizedHref);
     }
     return { urlToken, focusKey };
   }
 
   function handleHashChange(): void {
-    const hash = window.location.hash.replace(/^#/, '');
-    if (hash.startsWith('focus=')) {
-      const key = decodeURIComponent(hash.slice('focus='.length));
-      if (key) {
-        void appStore.focusNodeByKey(key);
-      }
+    const key = parseFocusFromHash(window.location.hash);
+    if (!key) return;
+    if (!authenticated) {
+      appStore.pendingFocusTarget = key;
+      return;
     }
+    void appStore.focusNodeByKey(key);
   }
 
   function handleCustomFocusEvent(ev: Event): void {
     const detail = (ev as CustomEvent<string | { node_key?: string }>).detail;
     const key = typeof detail === 'string' ? detail : detail?.node_key;
-    if (key) {
-      void appStore.focusNodeByKey(key);
+    if (!key) return;
+    if (!authenticated) {
+      appStore.pendingFocusTarget = key;
+      return;
     }
+    void appStore.focusNodeByKey(key);
   }
 
   async function verifyToken(candidate: string): Promise<boolean> {
-    if (!candidate.trim()) return false;
-    const ok = await checkAuth(candidate.trim());
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    const ok = await checkAuth(trimmed);
     if (ok) {
-      setStoredToken(candidate.trim());
+      setStoredToken(trimmed);
       authenticated = true;
       hasMountedApp = true;
       errorText = '';
+      appStore.setAuthState({ authenticated: true, bumpGeneration: true });
       await appStore.bootstrap();
       return true;
     }
@@ -124,15 +112,20 @@
 
   onMount(async () => {
     setUnauthorizedHandler(() => {
-      appStore.disconnectSSE();
       authenticated = false;
+      checking = false;
+      appStore.setAuthState({ checking: false, authenticated: false });
+      appStore.disconnectSSE();
       errorText = '会话鉴权已失效，请重新输入访问令牌';
     });
 
     (window as unknown as Record<string, unknown>).__agentmuxFocusNode = (nodeKey: string) => {
-      if (nodeKey) {
-        void appStore.focusNodeByKey(nodeKey);
+      if (!nodeKey) return;
+      if (!authenticated) {
+        appStore.pendingFocusTarget = nodeKey;
+        return;
       }
+      void appStore.focusNodeByKey(nodeKey);
     };
     (window as unknown as Record<string, unknown>).__agentmuxWindowFocusChanged = (
       focused: boolean,
@@ -166,9 +159,12 @@
         tauriUnlisten = await w.__TAURI__.event.listen('agentmux://focus-node', (ev) => {
           const payload = ev?.payload as string | { node_key?: string } | undefined;
           const key = typeof payload === 'string' ? payload : payload?.node_key;
-          if (key) {
-            void appStore.focusNodeByKey(key);
+          if (!key) return;
+          if (!authenticated) {
+            appStore.pendingFocusTarget = key;
+            return;
           }
+          void appStore.focusNodeByKey(key);
         });
         tauriFocusUnlisten = await w.__TAURI__.event.listen('agentmux://window-focus', (ev) => {
           const payload = ev?.payload;
@@ -181,28 +177,32 @@
       }
     }
 
-    const { urlToken, focusKey } = extractUrlParams();
-    if (focusKey) {
-      appStore.pendingFocusTarget = focusKey;
-    }
-
-    const candidate = urlToken || getStoredToken();
-    if (urlToken) {
-      setStoredToken(urlToken);
-    }
-
-    if (candidate) {
-      tokenInput = candidate;
-      try {
-        const ok = await verifyToken(candidate);
-        if (!ok) {
-          errorText = '令牌验证失败，请核对后重新输入';
-        }
-      } catch (err) {
-        errorText = err instanceof Error ? err.message : '无法连接到 AgentMux 服务';
+    try {
+      const { urlToken, focusKey } = extractUrlParams();
+      if (focusKey) {
+        appStore.pendingFocusTarget = focusKey;
       }
+
+      const trimmedUrlToken = urlToken.trim();
+      const candidate = trimmedUrlToken || getStoredToken().trim();
+
+      if (candidate) {
+        tokenInput = candidate;
+        try {
+          const ok = await verifyToken(candidate);
+          if (!ok) {
+            errorText = trimmedUrlToken
+              ? 'URL 中的访问令牌无效，请核对后重新输入'
+              : '令牌验证失败，请核对后重新输入';
+          }
+        } catch (err) {
+          errorText = err instanceof Error ? err.message : '无法连接到 AgentMux 服务';
+        }
+      }
+    } finally {
+      checking = false;
+      appStore.setAuthState({ checking: false });
     }
-    checking = false;
   });
 
   onDestroy(() => {
@@ -227,7 +227,7 @@
 {/if}
 
 {#if checking}
-  <div class="auth-backdrop">
+  <div class="auth-backdrop" role="presentation" onkeydown={(e) => e.stopPropagation()}>
     <div class="auth-shell checking-shell">
       <div class="brand-mark">
         <Icon name="logo" size={24} strokeWidth={1.7} />
@@ -237,7 +237,12 @@
     </div>
   </div>
 {:else if !authenticated}
-  <div class="auth-backdrop" class:auth-overlay={hasMountedApp}>
+  <div
+    class="auth-backdrop"
+    class:auth-overlay={hasMountedApp}
+    role="presentation"
+    onkeydown={(e) => e.stopPropagation()}
+  >
     <form class="auth-shell" onsubmit={handleSubmit}>
       <div class="brand-row">
         <div class="brand-mark">

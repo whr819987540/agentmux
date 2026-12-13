@@ -7,11 +7,12 @@ import (
 )
 
 type Profile struct {
-	ID      string `json:"id"`    // "agy", "agy2", "agy3", "agy4"
-	Label   string `json:"label"` // "agy", "agy2", ...
-	Color   string `json:"color"` // "#1565C0", "#E65100", "#8E24AA", "#00838F"
-	DataDir string `json:"-"`
-	Binary  string `json:"-"`
+	ID        string `json:"id"`                   // "agy", "agy2", "agy3", "agy4", "claude"
+	Label     string `json:"label"`                // "agy", "agy2", ...
+	AgentType string `json:"agent_type,omitempty"` // "agy", "claude", ...
+	Color     string `json:"color"`                // "#1565C0", "#E65100", "#8E24AA", "#00838F"
+	DataDir   string `json:"-"`
+	Binary    string `json:"-"`
 }
 
 type DetectedSession struct {
@@ -106,7 +107,13 @@ func (r *Registry) AllProfiles() []Profile {
 	defer r.mu.RUnlock()
 	var out []Profile
 	for _, p := range r.providers {
-		out = append(out, p.Profiles()...)
+		agentType := p.Type()
+		for _, prof := range p.Profiles() {
+			if strings.TrimSpace(prof.AgentType) == "" {
+				prof.AgentType = agentType
+			}
+			out = append(out, prof)
+		}
 	}
 	return out
 }
@@ -118,9 +125,13 @@ func (r *Registry) FindProfile(profileID string) (*Profile, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, p := range r.providers {
+		agentType := p.Type()
 		for _, prof := range p.Profiles() {
 			if prof.ID == profileID {
 				cp := prof
+				if strings.TrimSpace(cp.AgentType) == "" {
+					cp.AgentType = agentType
+				}
 				return &cp, true
 			}
 		}
@@ -163,6 +174,11 @@ func (r *Registry) InspectPane(paneCmd string, panePID int, paneTitle string) (*
 		if p.MatchCommand(paneCmd, panePID) {
 			det, err := p.InspectPane(paneCmd, panePID, paneTitle)
 			if err == nil && det != nil {
+				if det.Profile != nil && strings.TrimSpace(det.Profile.AgentType) == "" {
+					cp := *det.Profile
+					cp.AgentType = p.Type()
+					det.Profile = &cp
+				}
 				return det, nil
 			}
 		}
