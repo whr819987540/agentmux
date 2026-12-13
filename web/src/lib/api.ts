@@ -8,6 +8,7 @@ import type {
   FsDirsResponse,
   HealthResponse,
   JumpNextResponse,
+  MarkUnreadResponse,
   Preferences,
   PreferencesResponse,
   RemoveWorkspaceMembersRequest,
@@ -212,6 +213,13 @@ export function restoreSession(tmuxId: string): Promise<void> {
 
 export function clearPendingSession(tmuxId: string, nodeKey = ''): Promise<ClearPendingResponse> {
   return request<ClearPendingResponse>(`./api/sessions/${encodeURIComponent(tmuxId)}/clear-pending`, {
+    method: 'POST',
+    body: JSON.stringify(nodeKey ? { node_key: nodeKey } : {}),
+  });
+}
+
+export function markUnreadSession(tmuxId: string, nodeKey = ''): Promise<MarkUnreadResponse> {
+  return request<MarkUnreadResponse>(`./api/sessions/${encodeURIComponent(tmuxId)}/mark-unread`, {
     method: 'POST',
     body: JSON.stringify(nodeKey ? { node_key: nodeKey } : {}),
   });

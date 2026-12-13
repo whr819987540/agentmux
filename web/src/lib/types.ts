@@ -229,6 +229,14 @@ export interface ClearPendingResponse {
   unread_count: number;
 }
 
+export interface MarkUnreadResponse {
+  ok: boolean;
+  marked: boolean;
+  state: NodeState | string;
+  unread_done: boolean;
+  unread_count: number;
+}
+
 export interface JumpNextResponse {
   node_key?: string;
   tmux_session_id?: string;

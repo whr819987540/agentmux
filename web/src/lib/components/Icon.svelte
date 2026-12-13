@@ -40,7 +40,8 @@
     | 'keyboard'
     | 'alert-triangle'
     | 'tag'
-    | 'tag-off';
+    | 'tag-off'
+    | 'mail-unread';
 
   let {
     name,
@@ -225,5 +226,9 @@
     <path d="M15.5 18.5l-2.79 2.79a2.426 2.426 0 0 1-3.42 0l-6.58-6.58a2.426 2.426 0 0 1 0-3.42L5.5 8.5" />
     <circle cx="16.5" cy="7.5" r="1.35" fill="currentColor" stroke="none" />
     <path d="M2 2l20 20" />
+  {:else if name === 'mail-unread'}
+    <path d="M21 11.5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h9.5" />
+    <path d="M3.5 7.5L11.2 12.6a1.5 1.5 0 0 0 1.6 0l2.7-1.8" />
+    <circle cx="19" cy="6" r="2.6" fill="currentColor" stroke="none" />
   {/if}
 </svg>

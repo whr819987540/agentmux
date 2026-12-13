@@ -220,6 +220,16 @@
           <Icon name="check" size={13} strokeWidth={2.1} />
           <span>清除待处理</span>
         </button>
+      {:else}
+        <button
+          type="button"
+          class="tool-btn mark-unread-btn"
+          onclick={() => void appStore.markUnreadNode(active)}
+          title="将当前终端设为未读（待处理 +1）"
+        >
+          <Icon name="mail-unread" size={13} />
+          <span>设为未读</span>
+        </button>
       {/if}
       <button
         type="button"
@@ -605,6 +615,12 @@
     background: color-mix(in srgb, var(--signal-waiting) 20%, transparent);
     border-color: var(--signal-waiting);
     color: var(--signal-waiting);
+  }
+
+  .tool-btn.mark-unread-btn:hover {
+    background: var(--signal-done-bg);
+    border-color: var(--signal-done-border);
+    color: var(--signal-done);
   }
 
   @media (max-width: 960px) {

@@ -18,6 +18,7 @@ import {
   getJumpNext,
   getStoredToken,
   killSession,
+  markUnreadSession,
   postFocus,
   removeWorkspaceMembers,
   renameSession,
@@ -881,10 +882,12 @@ export function clearPendingOnNodeInTree(
           : Boolean(nodeKey && node.node_key === nodeKey));
       const children = node.children?.length ? clearList(node.children) : [];
       if (isMatch && isNodePending(node)) {
+        const nextState =
+          resolvedState || (node.state === 'working' ? 'working' : defaultClearedStateForNode(node));
         return {
           ...node,
-          state: resolvedState || defaultClearedStateForNode(node),
-          state_detail: '',
+          state: nextState,
+          state_detail: nextState === 'working' ? node.state_detail : '',
           unread_done: false,
           children,
         };
@@ -893,6 +896,46 @@ export function clearPendingOnNodeInTree(
     });
 
   const roots = clearList(tree.roots);
+  return {
+    ...tree,
+    roots,
+    unread_count: countUnreadNodes(roots),
+  };
+}
+
+export function markUnreadOnNodeInTree(
+  tree: TreeResponse,
+  nodeKey: string,
+  tmuxSessionID: string,
+  resolvedState?: TreeNode['state'],
+  unreadDone = true,
+): TreeResponse {
+  const targetTmux = (tmuxSessionID ?? '').trim();
+  const markList = (nodes: TreeNode[]): TreeNode[] =>
+    nodes.map((node) => {
+      const nodeTmux = (node.tmux_session_id ?? '').trim();
+      const isMatch =
+        node.kind === 'live' &&
+        (nodeTmux && targetTmux
+          ? nodeTmux === targetTmux
+          : Boolean(nodeKey && node.node_key === nodeKey));
+      const children = node.children?.length ? markList(node.children) : [];
+      if (isMatch) {
+        const nextState =
+          resolvedState ||
+          (node.state === 'waiting_input' || node.state === 'working' ? node.state : 'done');
+        const nextUnreadDone = nextState === 'waiting_input' ? false : unreadDone;
+        return {
+          ...node,
+          state: nextState,
+          unread_done: nextUnreadDone,
+          children,
+        };
+      }
+      return children !== node.children ? { ...node, children } : node;
+    });
+
+  const roots = markList(tree.roots);
   return {
     ...tree,
     roots,
@@ -914,10 +957,10 @@ export function clearDoneOnNodeInTree(
           ? nodeTmux === targetTmux
           : Boolean(nodeKey && node.node_key === nodeKey);
       const children = node.children?.length ? clearList(node.children) : [];
-      if (isMatch && (node.state === 'done' || node.unread_done)) {
+      if (isMatch && node.state !== 'waiting_input' && (node.state === 'done' || node.unread_done)) {
         return {
           ...node,
-          state: node.state === 'done' ? 'idle' : node.state,
+          state: node.state === 'done' ? defaultClearedStateForNode(node) : node.state,
           unread_done: false,
           children,
         };
@@ -1075,6 +1118,8 @@ export class AppStore {
   private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private windowFocusedOverride: boolean | null = null;
   private focusLifecycleActive = false;
+  private manualUnreadSelectedTmux = '';
+  private manualUnreadSelectedNodeKey = '';
   private desktopHasActiveSession = false;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
@@ -1821,6 +1866,7 @@ export class AppStore {
     if (this.selectedNodeKey || this.selectedTmuxSessionID || this.desktopHasActiveSession) {
       this.selectedNodeKey = '';
       this.selectedTmuxSessionID = '';
+      this.clearManualUnreadSelectionGuard();
       this.stopFocusHeartbeat();
       this.syncDesktopActiveSession(null);
       void this.clearServerFocus();
@@ -1915,6 +1961,37 @@ export class AppStore {
     }
   }
 
+  private isSelectedLiveNode(node: Pick<TreeNode, 'kind' | 'node_key' | 'tmux_session_id'>): boolean {
+    if (node.kind !== 'live') return false;
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    const selTmux = (this.selectedTmuxSessionID ?? '').trim();
+    if (nodeTmux && selTmux) {
+      return nodeTmux === selTmux;
+    }
+    return Boolean(node.node_key && this.selectedNodeKey && node.node_key === this.selectedNodeKey);
+  }
+
+  private isSuppressedManualUnreadSelected(
+    node: Pick<TreeNode, 'kind' | 'node_key' | 'tmux_session_id'> | null | undefined,
+  ): boolean {
+    if (!node || node.kind !== 'live') return false;
+    if (!this.manualUnreadSelectedTmux && !this.manualUnreadSelectedNodeKey) return false;
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    if (this.manualUnreadSelectedTmux && nodeTmux) {
+      return this.manualUnreadSelectedTmux === nodeTmux;
+    }
+    return Boolean(
+      this.manualUnreadSelectedNodeKey &&
+        node.node_key &&
+        this.manualUnreadSelectedNodeKey === node.node_key,
+    );
+  }
+
+  private clearManualUnreadSelectionGuard(): void {
+    this.manualUnreadSelectedTmux = '';
+    this.manualUnreadSelectedNodeKey = '';
+  }
+
   private async syncServerFocusForSelected(opts: { silent?: boolean } = {}): Promise<void> {
     if (!this.authAuthenticated || !getStoredToken()) return;
     const node = this.selectedNode;
@@ -1924,7 +2001,13 @@ export class AppStore {
       }
       return;
     }
-    const wasDone = node.state === 'done' || node.unread_done;
+    if (this.isSuppressedManualUnreadSelected(node)) {
+      if (isNodePending(node)) {
+        return;
+      }
+      this.clearManualUnreadSelectionGuard();
+    }
+    const wasDone = node.state !== 'waiting_input' && (node.state === 'done' || node.unread_done);
     if (wasDone) {
       this.tree = clearDoneOnNodeInTree(
         this.tree,
@@ -1962,13 +2045,14 @@ export class AppStore {
       await this.clearServerFocus(opts);
       return;
     }
-    if (this.focusLifecycleActive) {
+    if (this.focusLifecycleActive && !this.isSuppressedManualUnreadSelected(this.selectedNode)) {
       this.startFocusHeartbeat();
     }
     await this.syncServerFocusForSelected();
   }
 
   async selectNode(node: TreeNode, options?: { recordHistory?: boolean }): Promise<void> {
+    this.clearManualUnreadSelectionGuard();
     this.selectedNodeKey = node.node_key;
     this.selectedTmuxSessionID = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
     this.hasAutoSelectedInitial = true;
@@ -1988,7 +2072,7 @@ export class AppStore {
       if (!this.isWindowForegroundFocused() || !this.authAuthenticated) {
         return;
       }
-      const wasDone = node.state === 'done' || node.unread_done;
+      const wasDone = node.state !== 'waiting_input' && (node.state === 'done' || node.unread_done);
       if (wasDone) {
         this.tree = clearDoneOnNodeInTree(
           this.tree,
@@ -2184,6 +2268,15 @@ export class AppStore {
         const { tree, matched } = applyStateChangedToTree(this.tree, payload);
         if (matched) {
           this.tree = tree;
+          if (
+            this.isSuppressedManualUnreadSelected(this.selectedNode) &&
+            !isNodePending(this.selectedNode)
+          ) {
+            this.clearManualUnreadSelectionGuard();
+            if (this.focusLifecycleActive && this.isWindowForegroundFocused()) {
+              this.startFocusHeartbeat();
+            }
+          }
         } else if (payload.tmux_session_id?.trim()) {
           this.scheduleUnmatchedStateRefresh();
         }
@@ -2241,6 +2334,7 @@ export class AppStore {
 
   disconnectSSE(): void {
     this.focusLifecycleActive = false;
+    this.clearManualUnreadSelectionGuard();
     this.stopFocusHeartbeat();
     this.stopUpdateProgressPolling();
     this.applyingUpdate = false;
@@ -2308,6 +2402,7 @@ export class AppStore {
     const payload = buildDerivePayload(values);
     const res = await deriveSession(payload);
     this.closeDeriveModal();
+    this.clearManualUnreadSelectionGuard();
     this.selectedTmuxSessionID = res.tmux_session_id;
     this.selectedNodeKey = res.node_key;
     this.hasAutoSelectedInitial = true;
@@ -2394,6 +2489,7 @@ export class AppStore {
         project: node.project,
       });
       this.actionError = '';
+      this.clearManualUnreadSelectionGuard();
       this.selectedTmuxSessionID = res.tmux_session_id;
       this.selectedNodeKey = res.node_key;
       this.hasAutoSelectedInitial = true;
@@ -2437,6 +2533,7 @@ export class AppStore {
       if (wasSelected) {
         this.selectedTmuxSessionID = '';
         this.selectedNodeKey = '';
+        this.clearManualUnreadSelectionGuard();
         this.stopFocusHeartbeat();
         this.syncDesktopActiveSession(null);
         void this.clearServerFocus();
@@ -2481,6 +2578,7 @@ export class AppStore {
       if (wasSelected) {
         this.selectedTmuxSessionID = '';
         this.selectedNodeKey = '';
+        this.clearManualUnreadSelectionGuard();
         this.stopFocusHeartbeat();
         this.syncDesktopActiveSession(null);
         void this.clearServerFocus();
@@ -2515,11 +2613,57 @@ export class AppStore {
         unread_count:
           typeof res?.unread_count === 'number' ? res.unread_count : nextTree.unread_count,
       };
+      if (this.isSuppressedManualUnreadSelected(node)) {
+        this.clearManualUnreadSelectionGuard();
+        if (this.isSelectedLiveNode(node) && this.isWindowForegroundFocused() && this.authAuthenticated) {
+          if (this.focusLifecycleActive) {
+            this.startFocusHeartbeat();
+          }
+          void this.syncServerFocusForSelected({ silent: true });
+        }
+      }
       const label = node.title || node.tmux_session_name || node.tmux_session_id;
       this.showToast(`已清除「${label}」的待处理状态`, 1800);
       return true;
     } catch (err) {
       this.reportActionError('清除待处理状态失败', err);
+      return false;
+    }
+  }
+
+  async markUnreadNode(node: TreeNode): Promise<boolean> {
+    if (node.kind !== 'live' || !node.tmux_session_id) return false;
+    try {
+      const res = await markUnreadSession(node.tmux_session_id, node.node_key);
+      this.actionError = '';
+      const validStates = new Set(['working', 'waiting_input', 'done', 'idle', 'shell', 'other', 'ghost']);
+      const resolvedState =
+        typeof res?.state === 'string' && validStates.has(res.state)
+          ? (res.state as TreeNode['state'])
+          : undefined;
+      const resolvedUnreadDone = typeof res?.unread_done === 'boolean' ? res.unread_done : true;
+      const nextTree = markUnreadOnNodeInTree(
+        this.tree,
+        node.node_key,
+        node.tmux_session_id,
+        resolvedState,
+        resolvedUnreadDone,
+      );
+      this.tree = {
+        ...nextTree,
+        unread_count:
+          typeof res?.unread_count === 'number' ? res.unread_count : nextTree.unread_count,
+      };
+      if (this.isSelectedLiveNode(node)) {
+        this.manualUnreadSelectedTmux = node.tmux_session_id;
+        this.manualUnreadSelectedNodeKey = node.node_key;
+        this.stopFocusHeartbeat();
+      }
+      const label = node.title || node.tmux_session_name || node.tmux_session_id;
+      this.showToast(`已将「${label}」设为未读`, 1800);
+      return true;
+    } catch (err) {
+      this.reportActionError('设为未读失败', err);
       return false;
     }
   }
