@@ -9,6 +9,7 @@
   } from '../stores/app.svelte';
   import type { FsDirEntry, FsDirsResponse, ProjectInfo, TreeNode } from '../types';
   import { decideDeriveModalKeyAction } from '../utils/deriveModalKeys';
+  import { resolveDeriveProfileSelection } from '../utils/modalsTreeHelpers';
 
   let { parent }: { parent: TreeNode | null } = $props();
 
@@ -18,6 +19,7 @@
   let cwd = $state('');
   let agentType = $state('agy');
   let profileId = $state('agy');
+  let lastAgyProfileId = $state('agy');
   let launchMode = $state<'direct' | 'shell'>('direct');
   let name = $state('');
   let injectContext = $state(false);
@@ -119,8 +121,17 @@
     lastAutoProject = initProj;
     lastAutoCwd = initCwd;
 
-    agentType = p?.agent_type === 'claude' ? 'claude' : 'agy';
-    profileId = chooseDefaultProfile(p, prefs, appStore.profiles);
+    const agyProfiles = appStore.agyProfiles;
+    const defaultAgyProfile = chooseDefaultProfile(p, prefs, agyProfiles);
+    lastAgyProfileId = defaultAgyProfile;
+
+    if (p?.agent_type === 'claude') {
+      agentType = 'claude';
+      profileId = 'claude';
+    } else {
+      agentType = 'agy';
+      profileId = defaultAgyProfile;
+    }
     launchMode = prefs.launch_mode || 'direct';
     name = '';
 
@@ -137,6 +148,17 @@
   onMount(() => {
     initForm();
     modalCardEl?.focus({ preventScroll: true });
+  });
+
+  $effect(() => {
+    const agyList = appStore.agyProfiles;
+    if (agentType === 'agy' && agyList.length > 0 && !agyList.some((p) => p.id === profileId)) {
+      const fallback =
+        (lastAgyProfileId && agyList.some((p) => p.id === lastAgyProfileId) && lastAgyProfileId) ||
+        agyList[0].id;
+      profileId = fallback;
+      lastAgyProfileId = fallback;
+    }
   });
 
   function handleProjectInput(nextProj: string): void {
@@ -278,6 +300,7 @@
   }
 
   function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (appStore.authLocked) return;
     const action = decideDeriveModalKeyAction(e, { submitting });
     if (action === 'close') {
       e.preventDefault();
@@ -560,16 +583,17 @@
             id="derive-profile"
             value={agentType === 'agy' ? profileId : agentType}
             onchange={(e) => {
-              const val = (e.target as HTMLSelectElement).value;
-              if (val === 'claude' || val === 'shell') {
-                agentType = val;
-              } else {
-                agentType = 'agy';
-                profileId = val;
-              }
+              const next = resolveDeriveProfileSelection(
+                (e.target as HTMLSelectElement).value,
+                lastAgyProfileId,
+                appStore.agyProfiles,
+              );
+              agentType = next.agentType;
+              profileId = next.profileId;
+              lastAgyProfileId = next.lastAgyProfileId;
             }}
           >
-            {#each appStore.profiles as prof (prof.id)}
+            {#each appStore.agyProfiles as prof (prof.id)}
               <option value={prof.id}>{prof.label} (AGY)</option>
             {/each}
             <option value="claude">claude</option>

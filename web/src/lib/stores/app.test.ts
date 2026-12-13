@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setStoredToken } from '../api';
-import type { TreeNode, TreeResponse, UpdateStatus, Workspace } from '../types';
+import { setStoredToken, setUnauthorizedHandler } from '../api';
+import type { Profile, TreeNode, TreeResponse, UpdateStatus, Workspace } from '../types';
 import {
   AppStore,
   DEFAULT_FONT_SIZE,
@@ -8,6 +8,7 @@ import {
   DEFAULT_PROFILES,
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
+  UNMATCHED_STATE_REFRESH_DEBOUNCE_MS,
   applyStateChangedToTree,
   buildAgentsViewSessionUrl,
   buildDerivePayload,
@@ -19,16 +20,20 @@ import {
   clearPendingOnNodeInTree,
   collectTreeRemovalPayload,
   countWorkspaceUnread,
+  filterAgyProfiles,
   filterRootsByWorkspace,
   filterTreeNodes,
   findNavHistoryTarget,
   formatByteSize,
   interpolateContextPrompt,
+  isAgyProfile,
   isNodePending,
   pickNextUrgentNode,
   pushTerminalHistory,
   resolveSelectedNode,
   shouldShowUpdateBanner,
+  stateEventMatchesNode,
+  stateEventMatchesSelection,
 } from './app.svelte';
 
 function makeNode(overrides: Partial<TreeNode>): TreeNode {
@@ -947,7 +952,11 @@ describe('live terminal navigation history and same-project quick terminal creat
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ workspaces: store.workspaces }), { status: 200 }),
       )
-      // navigateBack focus POST
+      // submitDerive -> M-12 focus POST for newly created $11
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
+      )
+      // navigateBack focus POST for $10
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
       );
@@ -966,6 +975,15 @@ describe('live terminal navigation history and same-project quick terminal creat
     expect(created?.tmux_session_id).toBe('$11');
     expect(store.selectedTmuxSessionID).toBe('$11');
     expect(store.toastMessage).toContain('agentmux-2');
+
+    // Verify M-12 focus POST was sent for the newly created $11 session
+    const newFocusCall = fetchMock.mock.calls[4] as [string, RequestInit];
+    expect(newFocusCall[0]).toBe('./api/focus');
+    expect(JSON.parse(String(newFocusCall[1].body))).toEqual({
+      client_id: store.clientId,
+      node_key: 'tmux:$11:1700000111',
+      tmux_session_id: '$11',
+    });
 
     // Verify derive POST payload had no parent and included workspace_id
     const deriveCall = fetchMock.mock.calls[1] as [string, RequestInit];
@@ -1328,6 +1346,13 @@ describe('server self-update restart polling and modal close lifecycle', () => {
         }
         return new Response(JSON.stringify({ status: 'ok', version: 'v0.2.7' }), { status: 200 });
       }
+      if (String(input).includes('/api/auth/check')) {
+        // Server is down while restarting; once back up it confirms authenticated.
+        if (healthCalls <= 2) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+      }
       return new Response(JSON.stringify({}), { status: 200 });
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -1606,5 +1631,907 @@ describe('buildAgentsViewSessionUrl & openInAgentsView', () => {
     expect(openMock).not.toHaveBeenCalled();
     expect(store.actionError).toContain('打开外部链接失败');
     expect(store.toastMessage).toContain('ShellExecuteW');
+  });
+});
+
+describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus sync, M-14 profiles, L-09 update toasts', () => {
+  class MockEventSource {
+    static instances: MockEventSource[] = [];
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    closed = false;
+    listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+
+    constructor(public url: string) {
+      MockEventSource.instances.push(this);
+    }
+
+    addEventListener(type: string, cb: (ev: MessageEvent) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(cb);
+      this.listeners.set(type, list);
+    }
+
+    emit(type: string, data: unknown): void {
+      const list = this.listeners.get(type) ?? [];
+      for (const cb of list) {
+        cb({ data: JSON.stringify(data) } as MessageEvent);
+      }
+    }
+
+    close(): void {
+      this.closed = true;
+    }
+  }
+
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    setStoredToken('tok-initial');
+    setUnauthorizedHandler(null);
+  });
+
+  afterEach(() => {
+    setUnauthorizedHandler(null);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('H-06: never falls through to av_session_id or node_key when both tmux_session_id values are non-empty and unequal', () => {
+    const primary = makeNode({
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$1',
+      state: 'working',
+    });
+    const duplicate = makeNode({
+      node_key: 'tmux:$2:200',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$2',
+      state: 'idle',
+    });
+
+    // Event for $2 carrying the same av_session_id AND even same node_key must NOT match $1
+    expect(
+      stateEventMatchesNode(primary, {
+        node_key: 'av:antigravity-cli:shared-av',
+        av_session_id: 'antigravity-cli:shared-av',
+        tmux_session_id: '$2',
+      }),
+    ).toBe(false);
+    expect(
+      stateEventMatchesNode(duplicate, {
+        node_key: 'av:antigravity-cli:shared-av',
+        av_session_id: 'antigravity-cli:shared-av',
+        tmux_session_id: '$2',
+      }),
+    ).toBe(true);
+
+    // Fallback to av_session_id / node_key is allowed ONLY when at least one tmux_session_id is empty
+    expect(
+      stateEventMatchesNode(primary, {
+        node_key: 'av:antigravity-cli:shared-av',
+        av_session_id: 'antigravity-cli:shared-av',
+        tmux_session_id: '',
+      }),
+    ).toBe(true);
+
+    const tree: TreeResponse = {
+      roots: [primary, duplicate],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    // Event for $2 updates ONLY $2 and leaves $1 untouched
+    const patched = applyStateChangedToTree(tree, {
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$2',
+      state: 'waiting_input',
+      detail: 'Approve?',
+      unread_done: false,
+      unread_count: 1,
+      should_notify: true,
+      timestamp: '2026-12-13T00:00:00Z',
+    });
+    expect(patched.matched).toBe(true);
+    expect(patched.tree.roots[0].state).toBe('working');
+    expect(patched.tree.roots[1].state).toBe('waiting_input');
+
+    // Event for an unknown $99 with the same av_session_id and node_key must NOT match either node
+    const unmatched = applyStateChangedToTree(tree, {
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$99',
+      state: 'done',
+      unread_done: true,
+      unread_count: 1,
+      should_notify: true,
+      timestamp: '2026-12-13T00:00:00Z',
+    });
+    expect(unmatched.matched).toBe(false);
+    // M-01: unmatched returns exact original tree reference
+    expect(unmatched.tree).toBe(tree);
+    expect(unmatched.tree.roots).toBe(tree.roots);
+    expect(unmatched.tree.collapsed).toBe(tree.collapsed);
+
+    // Selection matching (isEventForSelectedNode / stateEventMatchesSelection)
+    expect(
+      stateEventMatchesSelection(primary, '$1', primary.node_key, {
+        node_key: primary.node_key,
+        av_session_id: primary.av_session_id,
+        tmux_session_id: '$2',
+      }),
+    ).toBe(false);
+    expect(
+      stateEventMatchesSelection(null, '$1', primary.node_key, {
+        node_key: primary.node_key,
+        av_session_id: primary.av_session_id,
+        tmux_session_id: '$2',
+      }),
+    ).toBe(false);
+    expect(
+      stateEventMatchesSelection(primary, '$1', primary.node_key, {
+        node_key: 'tmux:$1:100',
+        av_session_id: 'other',
+        tmux_session_id: '$1',
+      }),
+    ).toBe(true);
+    expect(
+      stateEventMatchesSelection(primary, '$1', primary.node_key, {
+        node_key: primary.node_key,
+        av_session_id: primary.av_session_id,
+        tmux_session_id: '',
+      }),
+    ).toBe(true);
+
+    // Ghost selection must NEVER match a live/collapsed state_changed event via av_session_id or node_key
+    const ghostSameAv = makeNode({
+      node_key: 'av:antigravity-cli:shared-av',
+      kind: 'ghost',
+      state: 'ghost',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: undefined,
+    });
+    expect(
+      stateEventMatchesSelection(ghostSameAv, '', ghostSameAv.node_key, {
+        node_key: 'av:antigravity-cli:shared-av',
+        av_session_id: 'antigravity-cli:shared-av',
+        tmux_session_id: '$2',
+      }),
+    ).toBe(false);
+
+    // clearPendingOnNodeInTree & clearDoneOnNodeInTree also enforce tmux mismatch guard
+    const donePrimary = makeNode({
+      node_key: 'av:antigravity-cli:shared-av',
+      tmux_session_id: '$1',
+      state: 'done',
+      unread_done: true,
+    });
+    const treeWithDone: TreeResponse = {
+      roots: [donePrimary],
+      collapsed: [],
+      unread_count: 1,
+      projects: [],
+      synced_at: '',
+    };
+    const notClearedPending = clearPendingOnNodeInTree(
+      treeWithDone,
+      'av:antigravity-cli:shared-av',
+      '$2',
+    );
+    expect(notClearedPending.roots[0].state).toBe('done');
+    const notClearedDone = clearDoneOnNodeInTree(
+      treeWithDone,
+      'av:antigravity-cli:shared-av',
+      '$2',
+    );
+    expect(notClearedDone.roots[0].state).toBe('done');
+  });
+
+  it('H-06: web notification is NOT suppressed when another tmux session shares av_session_id with selected node', async () => {
+    const notifications: Array<{ title: string; opts?: NotificationOptions }> = [];
+    class FakeNotification {
+      static permission = 'granted';
+      onclick: (() => void) | null = null;
+      constructor(title: string, opts?: NotificationOptions) {
+        notifications.push({ title, opts });
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('Notification', FakeNotification);
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal('window', {
+      location: { href: 'http://127.0.0.1:22180/' },
+      focus: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: false });
+
+    const store = new AppStore();
+    const selected = makeNode({
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$1',
+      state: 'working',
+    });
+    const sibling = makeNode({
+      node_key: 'tmux:$2:200',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$2',
+      state: 'working',
+    });
+    store.tree = {
+      roots: [selected, sibling],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    store.selectedNodeKey = selected.node_key;
+    store.selectedTmuxSessionID = '$1';
+
+    store.connectSSE();
+    MockEventSource.instances[0].emit('state_changed', {
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$2',
+      title: 'sibling-session',
+      state: 'waiting_input',
+      detail: 'Need approval',
+      unread_done: false,
+      unread_count: 1,
+      should_notify: true,
+      timestamp: '2026-12-13T00:00:00Z',
+    });
+
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].title).toContain('sibling-session');
+
+    // Selecting a ghost node sharing av_session_id must also NOT suppress notifications for a live tmux session
+    const ghostSelected = makeNode({
+      node_key: 'av:antigravity-cli:shared-av',
+      kind: 'ghost',
+      state: 'ghost',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: undefined,
+    });
+    store.tree = {
+      roots: [ghostSelected],
+      collapsed: [sibling],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    store.selectedNodeKey = ghostSelected.node_key;
+    store.selectedTmuxSessionID = '';
+
+    MockEventSource.instances[0].emit('state_changed', {
+      node_key: 'av:antigravity-cli:shared-av',
+      av_session_id: 'antigravity-cli:shared-av',
+      tmux_session_id: '$2',
+      title: 'collapsed-live-session',
+      state: 'done',
+      detail: 'Finished turn',
+      unread_done: true,
+      unread_count: 1,
+      should_notify: true,
+      timestamp: '2026-12-13T00:00:01Z',
+    });
+
+    expect(notifications).toHaveLength(2);
+    expect(notifications[1].title).toContain('collapsed-live-session');
+    store.disconnectSSE();
+  });
+
+  it('M-01: ignores unmatched empty-tmux state_changed without mutating tree or refetching, and coalesces unmatched live-tmux bursts', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:22180/' } });
+
+    const existingNode = makeNode({
+      node_key: 'tmux:$1:100',
+      tmux_session_id: '$1',
+      state: 'idle',
+    });
+    const initialTree: TreeResponse = {
+      roots: [existingNode],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '2026-12-13T00:00:00Z',
+    };
+    const refreshedTree: TreeResponse = {
+      roots: [
+        existingNode,
+        makeNode({ node_key: 'tmux:$9:900', tmux_session_id: '$9', state: 'working' }),
+      ],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '2026-12-13T00:00:01Z',
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(refreshedTree), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    store.tree = initialTree;
+    const treeRefBefore = store.tree;
+    store.connectSSE();
+    const es = MockEventSource.instances[0];
+
+    // 1. Unmatched external non-tmux Hook event (empty tmux_session_id)
+    es.emit('state_changed', {
+      node_key: 'av:antigravity-cli:external-orphan',
+      av_session_id: 'antigravity-cli:external-orphan',
+      tmux_session_id: '',
+      state: 'working',
+      unread_done: false,
+      unread_count: 0,
+      should_notify: false,
+      timestamp: '2026-12-13T00:00:00Z',
+    });
+
+    expect(store.tree).toBe(treeRefBefore);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Burst of unmatched events WITH non-empty tmux_session_id -> coalesced to ONE refreshTree(false)
+    for (let i = 0; i < 5; i += 1) {
+      es.emit('state_changed', {
+        node_key: `tmux:$9:900`,
+        tmux_session_id: '$9',
+        state: 'working',
+        unread_done: false,
+        unread_count: 0,
+        should_notify: false,
+        timestamp: '2026-12-13T00:00:01Z',
+      });
+    }
+    // Tree reference still preserved before debounced refresh completes
+    expect(store.tree).toBe(treeRefBefore);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(UNMATCHED_STATE_REFRESH_DEBOUNCE_MS + 10);
+    const treeFetches = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/tree'));
+    expect(treeFetches).toHaveLength(1);
+    expect(treeFetches[0][0]).toBe('./api/tree');
+    expect(store.tree.roots).toHaveLength(2);
+
+    // 3. disconnectSSE() cancels a pending unmatchedStateRefreshTimer before it fires
+    fetchMock.mockClear();
+    es.emit('state_changed', {
+      node_key: 'tmux:$99:9900',
+      tmux_session_id: '$99',
+      state: 'working',
+      unread_done: false,
+      unread_count: 0,
+      should_notify: false,
+      timestamp: '2026-12-13T00:00:02Z',
+    });
+    store.disconnectSSE();
+    await vi.advanceTimersByTimeAsync(UNMATCHED_STATE_REFRESH_DEBOUNCE_MS + 1000);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/tree'))).toHaveLength(0);
+  });
+
+  it('M-10: SSE onerror probes checkAuth, locks UI & stops reconnecting on 401, reconnects on transient errors, and cancels stale probes on disconnect', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('EventSource', MockEventSource);
+    vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:22180/' } });
+
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+
+    // Case 1: 401 Unauthorized -> locks store, invokes unauthorized handler, stops reconnecting
+    const fetch401 = vi.fn().mockResolvedValue(new Response('unauthorized', { status: 401 }));
+    vi.stubGlobal('fetch', fetch401);
+
+    const store1 = new AppStore();
+    expect(store1.authAuthenticated).toBe(true);
+    expect(store1.hasBlockingModalOpen).toBe(false);
+
+    store1.connectSSE();
+    expect(MockEventSource.instances).toHaveLength(1);
+    MockEventSource.instances[0].onerror?.();
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(fetch401).toHaveBeenCalledTimes(1);
+    expect(fetch401.mock.calls[0][0]).toBe('./api/auth/check');
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(store1.authAuthenticated).toBe(false);
+    expect(store1.authLocked).toBe(true);
+    expect(store1.hasBlockingModalOpen).toBe(true);
+    // Must NEVER schedule another EventSource while locked
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // Re-authenticating bumps authGeneration and unlocks hasBlockingModalOpen
+    const prevGen = store1.authGeneration;
+    store1.setAuthState({ checking: false, authenticated: true });
+    expect(store1.authAuthenticated).toBe(true);
+    expect(store1.authLocked).toBe(false);
+    expect(store1.hasBlockingModalOpen).toBe(false);
+    expect(store1.authGeneration).toBe(prevGen + 1);
+
+    // Case 2: Transient network outage -> does NOT lock UI and reconnects after 3s
+    MockEventSource.instances = [];
+    onUnauthorized.mockClear();
+    const fetchOffline = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+    vi.stubGlobal('fetch', fetchOffline);
+
+    const store2 = new AppStore();
+    store2.connectSSE();
+    expect(MockEventSource.instances).toHaveLength(1);
+    MockEventSource.instances[0].onerror?.();
+    await vi.advanceTimersByTimeAsync(3100);
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(store2.authAuthenticated).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(2);
+    store2.disconnectSSE();
+
+    // Case 3: disconnectSSE() while checkAuth probe is in-flight cancels stale probe result
+    MockEventSource.instances = [];
+    onUnauthorized.mockClear();
+    let resolveProbe!: (res: Response) => void;
+    const pendingProbe = new Promise<Response>((r) => {
+      resolveProbe = r;
+    });
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(pendingProbe));
+
+    const store3 = new AppStore();
+    store3.connectSSE();
+    MockEventSource.instances[0].onerror?.();
+    store3.disconnectSSE();
+
+    resolveProbe(new Response('unauthorized', { status: 401 }));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it('M-12: syncs server & desktop focus after submitDerive and reviveGhostNode, and clears both on collapseNode, killNode, and ghost downgrade', async () => {
+    const invokeMock = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('window', {
+      __TAURI__: { core: { invoke: invokeMock } },
+    });
+
+    const nodeA = makeNode({
+      node_key: 'av:antigravity-cli:a',
+      av_session_id: 'antigravity-cli:a',
+      tmux_session_id: '$1',
+      title: 'node-a',
+      state: 'working',
+    });
+    const nodeDerived = makeNode({
+      node_key: 'tmux:$2:200',
+      tmux_session_id: '$2',
+      title: 'derived-b',
+      state: 'idle',
+    });
+    const ghostNode = makeNode({
+      node_key: 'av:antigravity-cli:g1',
+      kind: 'ghost',
+      state: 'ghost',
+      av_session_id: 'antigravity-cli:g1',
+      raw_cid: 'g1',
+      tmux_session_id: undefined,
+      title: 'ghost-1',
+    });
+    const revivedNode = makeNode({
+      node_key: 'av:antigravity-cli:g1',
+      kind: 'live',
+      state: 'idle',
+      av_session_id: 'antigravity-cli:g1',
+      raw_cid: 'g1',
+      tmux_session_id: '$3',
+      title: 'ghost-1',
+    });
+
+    const focusPosts: Array<Record<string, unknown>> = [];
+    let nextTree: TreeResponse = {
+      roots: [nodeA, nodeDerived],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/sessions/derive')) {
+        return new Response(
+          JSON.stringify({
+            node_key: 'tmux:$2:200',
+            tmux_session_id: '$2',
+            tmux_session_name: 'derived-b',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/sessions/revive')) {
+        return new Response(
+          JSON.stringify({
+            node_key: 'av:antigravity-cli:g1',
+            tmux_session_id: '$3',
+            tmux_session_name: 'revived-g1',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/tree')) {
+        return new Response(JSON.stringify(nextTree), { status: 200 });
+      }
+      if (url.includes('/api/focus')) {
+        focusPosts.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    store.tree = {
+      roots: [nodeA, ghostNode],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+
+    // 1. submitDerive -> switches selection to $2, updates desktop active session & posts /api/focus
+    await store.submitDerive({
+      parent: nodeA,
+      project: 'agentmux',
+      cwd: '/tmp/work',
+      agentType: 'agy',
+      profileId: 'agy',
+      launchMode: 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+    });
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('$2');
+    expect(focusPosts.at(-1)).toEqual({
+      client_id: store.clientId,
+      node_key: 'tmux:$2:200',
+      tmux_session_id: '$2',
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('set_active_session', {
+      nodeKey: 'tmux:$2:200',
+      tmuxSessionId: '$2',
+      avSessionId: '',
+    });
+
+    // 2. collapseNode on currently selected $2 -> clears desktop active session & posts clear focus
+    nextTree = {
+      roots: [nodeA, ghostNode],
+      collapsed: [nodeDerived],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    expect(await store.collapseNode(nodeDerived)).toBe(true);
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('');
+    expect(invokeMock).toHaveBeenCalledWith('set_active_session', {
+      nodeKey: '',
+      tmuxSessionId: '',
+      avSessionId: '',
+    });
+    expect(focusPosts).toContainEqual({
+      client_id: store.clientId,
+      clear: true,
+    });
+
+    // 3. reviveGhostNode -> switches selection to $3, updates desktop active session & posts /api/focus
+    nextTree = {
+      roots: [nodeA, revivedNode],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    const revived = await store.reviveGhostNode(ghostNode);
+    await Promise.resolve();
+    expect(revived?.tmux_session_id).toBe('$3');
+    expect(store.selectedTmuxSessionID).toBe('$3');
+    expect(focusPosts.at(-1)).toEqual({
+      client_id: store.clientId,
+      node_key: 'av:antigravity-cli:g1',
+      tmux_session_id: '$3',
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('set_active_session', {
+      nodeKey: 'av:antigravity-cli:g1',
+      tmuxSessionId: '$3',
+      avSessionId: 'antigravity-cli:g1',
+    });
+
+    // 4. killNode on currently selected $3 -> clears desktop active session & posts clear focus
+    nextTree = {
+      roots: [nodeA],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    expect(await store.killNode(revivedNode)).toBe(true);
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('');
+    expect(invokeMock).toHaveBeenCalledWith('set_active_session', {
+      nodeKey: '',
+      tmuxSessionId: '',
+      avSessionId: '',
+    });
+    expect(focusPosts).toContainEqual({
+      client_id: store.clientId,
+      clear: true,
+    });
+
+    // 5. collapseNode & killNode on NON-selected nodes must NOT clear selectedTmuxSessionID, desktop active session, or server focus
+    const nonSelectedB = makeNode({
+      node_key: 'tmux:$20:2000',
+      tmux_session_id: '$20',
+      title: 'other-b',
+      state: 'idle',
+    });
+    const nonSelectedC = makeNode({
+      node_key: 'tmux:$21:2100',
+      tmux_session_id: '$21',
+      title: 'other-c',
+      state: 'idle',
+    });
+    store.tree = {
+      roots: [nodeA, nonSelectedB, nonSelectedC],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    await store.selectNode(nodeA);
+    expect(store.selectedTmuxSessionID).toBe('$1');
+
+    nextTree = {
+      roots: [nodeA, nonSelectedC],
+      collapsed: [nonSelectedB],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    expect(await store.collapseNode(nonSelectedB)).toBe(true);
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('$1');
+    expect(focusPosts).toHaveLength(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('set_active_session', {
+      nodeKey: '',
+      tmuxSessionId: '',
+      avSessionId: '',
+    });
+
+    nextTree = {
+      roots: [nodeA],
+      collapsed: [nonSelectedB],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    expect(await store.killNode(nonSelectedC)).toBe(true);
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('$1');
+    expect(focusPosts).toHaveLength(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('set_active_session', {
+      nodeKey: '',
+      tmuxSessionId: '',
+      avSessionId: '',
+    });
+
+    // 6. applyTreeSnapshot: selected live node $1 downgrades to ghost ancestor -> clears live selection & focus
+    invokeMock.mockClear();
+    focusPosts.length = 0;
+    nextTree = {
+      roots: [
+        makeNode({
+          ...nodeA,
+          kind: 'ghost',
+          state: 'ghost',
+          tmux_session_id: undefined,
+        }),
+      ],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['agentmux'],
+      synced_at: '',
+    };
+    await store.refreshTree(false);
+    await Promise.resolve();
+    expect(store.selectedTmuxSessionID).toBe('');
+    expect(invokeMock).toHaveBeenCalledWith('set_active_session', {
+      nodeKey: '',
+      tmuxSessionId: '',
+      avSessionId: '',
+    });
+    expect(focusPosts).toContainEqual({
+      client_id: store.clientId,
+      clear: true,
+    });
+  });
+
+  it('M-14: filters AGY profiles cleanly, prevents claude default profile, and normalizes derive payload profile_id', () => {
+    const mixedProfiles: Profile[] = [
+      { id: 'agy', label: 'agy', color: '#4f86f7', agent_type: 'agy' },
+      { id: 'agy2', label: 'agy2', color: '#e67e22', agent_type: 'agy' },
+      { id: 'claude', label: 'claude', color: '#d97757', agent_type: 'claude' },
+      { id: 'legacy-claude', label: 'legacy', color: '#888', agent_type: 'claude' },
+      { id: 'claude', label: 'claude-no-type', color: '#d97757' },
+      { id: 'agy3', label: 'agy3-no-type', color: '#a774e8' },
+    ];
+
+    expect(isAgyProfile(mixedProfiles[0])).toBe(true);
+    expect(isAgyProfile(mixedProfiles[2])).toBe(false);
+    expect(isAgyProfile(mixedProfiles[3])).toBe(false);
+    expect(isAgyProfile(mixedProfiles[4])).toBe(false);
+    expect(isAgyProfile(mixedProfiles[5])).toBe(true);
+
+    const agyOnly = filterAgyProfiles(mixedProfiles);
+    expect(agyOnly.map((p) => p.id)).toEqual(['agy', 'agy2', 'agy3']);
+
+    const store = new AppStore();
+    store.profiles = mixedProfiles;
+    expect(store.agyProfiles.map((p) => p.id)).toEqual(['agy', 'agy2', 'agy3']);
+
+    // chooseDefaultProfile must NEVER return 'claude'
+    const claudeParent = makeNode({ agent_type: 'claude', profile_id: 'claude' });
+    expect(
+      chooseDefaultProfile(
+        claudeParent,
+        { ...DEFAULT_PREFERENCES, profile_strategy: 'inherit', default_profile: 'claude' },
+        mixedProfiles,
+      ),
+    ).toBe('agy');
+    expect(
+      chooseDefaultProfile(
+        claudeParent,
+        { ...DEFAULT_PREFERENCES, profile_strategy: 'inherit', default_profile: 'claude' },
+        [],
+      ),
+    ).toBe('agy');
+
+    // buildDerivePayload normalizes profile_id by agent_type
+    const claudePayload = buildDerivePayload({
+      parent: null,
+      project: 'demo',
+      cwd: '/tmp',
+      agentType: 'claude',
+      profileId: 'agy2',
+      launchMode: 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+    });
+    expect(claudePayload.agent_type).toBe('claude');
+    expect(claudePayload.profile_id).toBe('claude');
+
+    const shellPayload = buildDerivePayload({
+      parent: null,
+      project: 'demo',
+      cwd: '/tmp',
+      agentType: 'shell',
+      profileId: 'agy2',
+      launchMode: 'shell',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+    });
+    expect(shellPayload.agent_type).toBe('shell');
+    expect(shellPayload.profile_id).toBe('');
+
+    const agyWithClaudeStale = buildDerivePayload({
+      parent: null,
+      project: 'demo',
+      cwd: '/tmp',
+      agentType: 'agy',
+      profileId: 'claude',
+      launchMode: 'direct',
+      name: '',
+      injectContext: false,
+      contextPrompt: '',
+      initialTask: '',
+    });
+    expect(agyWithClaudeStale.agent_type).toBe('agy');
+    expect(agyWithClaudeStale.profile_id).toBe('agy');
+  });
+
+  it('L-09: checkForUpdates never toasts up-to-date on error, checking, or busy states', async () => {
+    const responses: UpdateStatus[] = [
+      {
+        current_version: 'v0.2.8',
+        latest_version: 'v0.2.9',
+        update_available: true,
+        state: 'error',
+        last_error: 'GitHub rate limit exceeded',
+        can_self_update: true,
+      },
+      {
+        current_version: 'v0.2.8',
+        update_available: false,
+        state: 'checking',
+        can_self_update: true,
+      },
+      {
+        current_version: 'v0.2.8',
+        update_available: false,
+        state: 'downloading',
+        can_self_update: true,
+      },
+      {
+        current_version: 'v0.2.8',
+        latest_version: 'v0.2.8',
+        update_available: false,
+        state: 'up_to_date',
+        can_self_update: true,
+      },
+      {
+        current_version: 'v0.2.8',
+        latest_version: 'v0.2.9',
+        update_available: true,
+        state: 'available',
+        can_self_update: true,
+      },
+    ];
+
+    let idx = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async () => {
+        const body = responses[idx++] ?? responses[responses.length - 1];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+
+    const store = new AppStore();
+
+    // 1. error -> toasts failure, does NOT toast up-to-date or open modal
+    await store.checkForUpdates(false);
+    expect(store.toastMessage).toBe('检查更新失败: GitHub rate limit exceeded');
+    expect(store.updateModalOpen).toBe(false);
+
+    // 2. checking -> toasts in-progress, NEVER up-to-date
+    store.toastMessage = '';
+    await store.checkForUpdates(false);
+    expect(store.toastMessage).toBe('正在检查更新，请稍候...');
+
+    // 3. busy (downloading without update_available) -> NEVER falsely toasts up-to-date
+    store.toastMessage = '';
+    await store.checkForUpdates(false);
+    expect(store.toastMessage).not.toContain('已是最新版本');
+    store.disconnectSSE();
+
+    // 4. up_to_date -> toasts current version
+    store.toastMessage = '';
+    await store.checkForUpdates(false);
+    expect(store.toastMessage).toBe('当前已是最新版本 (v0.2.8)');
+
+    // 5. available -> opens update modal
+    store.toastMessage = '';
+    await store.checkForUpdates(false);
+    expect(store.updateModalOpen).toBe(true);
+    expect(store.toastMessage).not.toContain('已是最新版本');
   });
 });

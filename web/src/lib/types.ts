@@ -96,6 +96,7 @@ export interface Profile {
   id: string;
   label: string;
   color: string;
+  agent_type?: string;
 }
 
 export interface ProjectInfo {

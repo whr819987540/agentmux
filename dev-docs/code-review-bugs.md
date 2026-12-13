@@ -63,7 +63,7 @@
 - **根因**：`tmux attach-session` 退出导致 `sess.Read` EOF 时，服务端不区分“tmux 会话已结束”与“当前 attach 客户端被其他客户端踢掉（如开启 `detach_other_clients` 或 SSH 中运行 `tmux attach -d`）”，一律发送 `{"type":"closed","reason":"session_ended"}`。前端置 `sessionEnded = true` 停用自动重连，且 `#key selectedTmuxSessionID` 未变、界面无重连按钮，用户必须切去其他会话再切回。
 - **修复方向**：服务端在 `sess.Wait()` 后检查目标 `tmuxID` 是否仍存在于活跃 tmux 会话中：若仍存活则发送 `reason: "detached"`（不广播 `session_ended`）；前端收到 `detached` 时展示明确提示与「重新连接」按钮（不自动死循环抢占，也不永久锁死）。
 
-### - [ ] `H-06` [Batch 2 + Batch 4] [Go + Web + Desktop] 多会话共享同一 `av_session_id` 时触发 Svelte 崩溃、Hook 劫持、误删主会话 SQLite、三端焦点/事件误匹配（Go 部分已于 PR #29 修复；Web/Desktop 部分待 Batch 4）
+### - [x] `H-06` [Batch 2 + Batch 4] [Go + Web + Desktop] 多会话共享同一 `av_session_id` 时触发 Svelte 崩溃、Hook 劫持、误删主会话 SQLite、三端焦点/事件误匹配 — PR #29 (Go) + PR #31 (Web/Desktop)
 - **位置**：
   - Go：`internal/tree/projection.go:108-130` (`ScanLiveSessions`)、`projection.go:310-334` (`Build`)、`internal/state/machine.go:424-435` (`syncLiveSessions`)、`machine.go:635-684` (`upsertLiveRecordLocked`)、`machine.go:810-830` (`SnapshotStates`)、`machine.go:861-866` (`isFocusedLocked`)
   - Web：`web/src/lib/components/TreeSidebar.svelte:341`、`web/src/lib/stores/app.svelte.ts:730-735` (`applyStateChangedToTree`)、`app.svelte.ts:1709-1728` (`isEventForSelectedNode`)
@@ -84,7 +84,7 @@
   2. BFS（L276-282）按 `s.ParentSessionID` → `logicalParent` → `collapsedPendingParent` 解析父节点，而建树 `ensureAncestorChain`（L550-566）优先 `pendingByTmux`（即 `collapsedPendingParent`）覆盖 AV 原父节点。若已收起节点已有旧 AV parent 又在本地被 reparent 到新 parent，BFS 只拉旧 parent 不拉新 parent，导致新祖先链断链或缺失元数据。
 - **修复方向**：BFS 使用独立的 `batch := frontier; frontier = nil; frontierSet = make(...)` 消费当前层，并在 BFS 与建树两处保持完全一致的父节点解析优先级（`collapsedPendingParent` 优先于 AV 原父节点）。
 
-### - [ ] `H-08` [Batch 4] [Web] `WorkspaceModal` 的 `$effect` 响应式追踪 `appStore.tree.roots` 与 `appStore.workspaces`，后台任意 SSE 事件瞬间清空正在填写的表单
+### - [x] `H-08` [Batch 4] [Web] `WorkspaceModal` 的 `$effect` 响应式追踪 `appStore.tree.roots` 与 `appStore.workspaces`，后台任意 SSE 事件瞬间清空正在填写的表单 — PR #31
 - **位置**：`web/src/lib/components/WorkspaceModal.svelte:14-60`、`web/src/lib/stores/app.svelte.ts:1630-1631, 1971-1997`
 - **根因**：表单初始化 `$effect` 未使用 `untrack()`，同步读取了 `appStore.tree.roots`、`editingWorkspace`（派生自 `appStore.workspaces`）和 `appStore.workspaces.length`。弹窗打开期间任意 Agent 触发 SSE `state_changed`/`tree_updated` 都会重跑 `$effect`，瞬间重置名称、备注、颜色、勾选项、搜索词与删除确认状态。
 - **修复方向**：仅追踪弹窗打开状态与 `editingWorkspaceId`（或用 `untrack()` 包裹初始化表单字段的读取），避免后台树或工作区刷新重置用户输入。
@@ -111,7 +111,7 @@
 
 ## 二、Medium 严重度（14 项）
 
-### - [ ] `M-01` [Batch 2 + Batch 4] [Go + Web] 外部（非 tmux）Hook 广播未匹配 `state_changed`，持续引发 `/api/tree` 刷新风暴与表单重置（Go 部分已于 PR #29 修复；Web 部分待 Batch 4）
+### - [x] `M-01` [Batch 2 + Batch 4] [Go + Web] 外部（非 tmux）Hook 广播未匹配 `state_changed`，持续引发 `/api/tree` 刷新风暴与表单重置 — PR #29 (Go) + PR #31 (Web)
 - **位置**：`internal/state/machine.go:882-978, 1389-1406`、`web/src/lib/stores/app.svelte.ts:1971-1979`
 - **根因**：在 tmux 外运行的 `agy`（或孤儿 Hook）到达 `HandleHook` 时虽置 `ShouldNotify = false`，但仍广播 `state_changed`（`tmuxSessionID == ""`）。前端收到后无论 `matched` 是否为真都执行 `this.tree = tree`（破坏对象引用）且 `!matched` 时立即触发全量 `GET /api/tree`。
 - **修复方向**：后端对无 `tmuxSessionID` 的非托管孤儿记录不广播无意义的 `state_changed`（仅保留在内存供短期 `syncLiveSessions` 合并）；前端仅在 `matched === true` 时更新 `this.tree`，对未匹配且 `tmux_session_id` 为空的事件不做无脑全量刷树（有 `tmux_session_id` 的新会话可防抖刷新）。
@@ -151,7 +151,7 @@
 - **根因**：仅当 `a.Kind == "ghost" && b.Kind == "ghost"` 时按 `StartedAt` 比较，其余组合（`ghost` vs `live`、`live` vs `live`）回退按 `Title` 比较，可构造非传递环 `G1 < G2 < L1 < G1`，违反 `sort.SliceStable` 前提导致列表顺序跳动。
 - **修复方向**：对所有节点建立满足严格弱序的总排序键（例如先按组别/类型分区再各自按既定规则排序，或统一排序字段）。
 
-### - [ ] `M-08` [Batch 2] [Go + Web] 对普通 `shell`/`other` 会话执行「设为子会话」会写入永不超时的 `pending_continuation`（Go 部分已于 PR #29 修复；Web 部分待 Batch 4）
+### - [x] `M-08` [Batch 2 + Batch 4] [Go + Web] 对普通 `shell`/`other` 会话执行「设为子会话」会写入永不超时的 `pending_continuation` — PR #29 (Go) + PR #31 (Web)
 - **位置**：`web/src/lib/components/TreeNodeItem.svelte:317-324`、`internal/server/handlers_tree.go:529-532` (`handlePutContinuation`)、`internal/tree/continuation_sync.go:153-187` (`SyncOnce`)
 - **根因**：`handlePutContinuation` 未像 `handleDeriveSession`（L163）一样校验 `agentType == "agy" || agentType == "claude"`，直接对 `shell`/`other` 入队 `pending_continuations`；而 `SyncOnce` 在 `ChildAVSessionID == ""` 时 L153 直接 `continue` 绕过超时逻辑，节点永久旋转 `↻`。
 - **修复方向**：后端 `handlePutContinuation` 拒绝无法产生 AgentsView 会话的 `shell`/`other` 节点（返回 400），同时给 `SyncOnce` 中长期未检出 `ChildAVSessionID` 的记录也加上超时退出；前端（Batch 4）在非 Agent 节点隐藏或禁用该菜单项。
@@ -161,7 +161,7 @@
 - **根因**：`Check()` 发起网络请求期间无互斥标志，并发 `Check()` 会污染 `prev.State == StateChecking`；请求返回写回 `m.status`/`assetURL`/`checksumsURL` 前不检查 `m.active`，可能覆写进行中的 `downloading`/`installing`/`restarting` 并中断前端重启轮询。此外 `handlers_update.go:47` 在 409 时未返回 `{"error": ...}` 字段导致前端 toast 打印原始 JSON。
 - **修复方向**：增加 `checking` 互斥保护与写回前 `m.active` 检查，并规范 409 错误响应结构。
 
-### - [ ] `M-10` [Batch 4] [Web] `AuthGate` 未捕获 `decodeURIComponent` 的 `URIError` 卡死启动屏，且 401 锁屏下快捷键穿透、SSE/WS 死循环重连、坏 URL Token 覆盖本地有效令牌
+### - [x] `M-10` [Batch 4] [Web] `AuthGate` 未捕获 `decodeURIComponent` 的 `URIError` 卡死启动屏，且 401 锁屏下快捷键穿透、SSE/WS 死循环重连、坏 URL Token 覆盖本地有效令牌 — PR #31
 - **位置**：`web/src/lib/components/AuthGate.svelte:37-42, 50-58, 126-130, 189-192, 225-240`、`web/src/App.svelte:28-36`、`web/src/lib/stores/app.svelte.ts:2014-2024` (`connectSSE`)、`web/src/lib/components/TerminalPane.svelte:154-160, 219-239`
 - **根因**：
   1. 畸形锚点（如 `#focus=%zz`）使 `extractUrlParams()` 在 `onMount` 抛未捕获 `URIError`，永远走不到 `checking = false`；
@@ -170,12 +170,12 @@
   4. L191 在 `verifyToken` 校验通过前即调用 `setStoredToken(urlToken)`，URL 带坏 token 会直接覆写原有有效 token。
 - **修复方向**：安全包裹 `decodeURIComponent`；将认证锁屏态纳入 `hasBlockingModalOpen`（或 401 时停止 WS/SSE 重连并在重新登录成功后恢复）；仅在 `verifyToken` 成功后持久化 `urlToken`；`connectSSE` 失败时探测鉴权状态遇到 401 触发 `unauthorizedHandler` 停止重连。
 
-### - [ ] `M-11` [Batch 4] [Web] 切换终端时旧 `TerminalPane` 的异步 `ws.onclose` 将全局 `appStore.wsStatus` 覆写为 `'disconnected'`
+### - [x] `M-11` [Batch 4] [Web] 切换终端时旧 `TerminalPane` 的异步 `ws.onclose` 将全局 `appStore.wsStatus` 覆写为 `'disconnected'` — PR #31
 - **位置**：`web/src/lib/components/TerminalPane.svelte:219-231, 409-436`
 - **根因**：`onDestroy` 设 `destroyed = true` 并调用异步 `ws.close()`；新 `TerminalPane` 建立连接置 `appStore.wsStatus = 'connected'` 后，旧 socket 异步触发 `onclose` 命中 `if (destroyed || sessionEnded)` 将全局 `wsStatus` 改回 `'disconnected'`。
 - **修复方向**：在 `onclose` 中 `if (destroyed) return;` 提前返回，不再修改全局 `appStore.wsStatus`。
 
-### - [ ] `M-12` [Batch 4] [Web + Desktop] 派生、复活、收起、销毁会话后焦点同步缺失，服务端最长抑制 90s、桌面端无限期抑制通知
+### - [x] `M-12` [Batch 4] [Web + Desktop] 派生、复活、收起、销毁会话后焦点同步缺失，服务端最长抑制 90s、桌面端无限期抑制通知 — PR #31
 - **位置**：`web/src/lib/stores/app.svelte.ts:1630-1682` (`applyTreeSnapshot`)、`app.svelte.ts:1771-1800`、`app.svelte.ts:2089-2113` (`submitDerive`)、`app.svelte.ts:2153-2233` (`reviveGhostNode`, `collapseNode`, `killNode`)、`desktop/src-tauri/src/lib.rs:95, 408-426`
 - **根因**：
   1. `submitDerive`/`reviveGhostNode`/`quickCreateTerminalInCurrentProject` 切选新节点刷新树后，`applyTreeSnapshot` 未调用 `syncServerFocusForSelected()`，最长 30s 焦点仍留在旧会话；
@@ -189,7 +189,7 @@
   2. `settings.html` 仅首次加载调用 `loadConfig()`，在更新窗口跳过版本后再打开隐藏设置页保存配置，旧的 `preservedSkippedVersion` 会静默抹掉 `skipped_update_version`。
 - **修复方向**：`main` 在 `close_to_tray == false` 关闭时显式 `app.exit(0)`（并清理 `active_session`）；`settings` 窗口重新显示时主动重载最新配置（或让 `save_desktop_config` 保留后端当前的 `skipped_update_version` 而非依赖前端回传）。
 
-### - [ ] `M-14` [Batch 4] [Web + Go] `appStore.profiles` 混入 `claude`，导致 `DeriveModal` 重复 `"claude (AGY)"` 选项、`SettingsModal` 可误设默认 AGY 账号、`buildDerivePayload` 携带脏 `profile_id`
+### - [x] `M-14` [Batch 4] [Web + Go] `appStore.profiles` 混入 `claude`，导致 `DeriveModal` 重复 `"claude (AGY)"` 选项、`SettingsModal` 可误设默认 AGY 账号、`buildDerivePayload` 携带脏 `profile_id` — PR #31
 - **位置**：`internal/provider/provider.go:104-112`、`web/src/lib/components/DeriveModal.svelte:122-123, 559-577`、`web/src/lib/components/SettingsModal.svelte:644-650`、`web/src/lib/stores/app.svelte.ts:665-680, 704-716`
 - **根因**：`AllProfiles()` 返回了 AGY 账号列表 + `claude`，前端未按 provider 过滤，导致 `DeriveModal` 渲染出重复的 `claude (AGY)` 与 `claude`、`SettingsModal` 允许将默认 AGY 账号设为 `claude`，且 `buildDerivePayload` 在选择 `claude`/`shell` 时仍提交残留 AGY `profile_id`。
 - **修复方向**：前端过滤 AGY 专属 profiles（或在 `Profile` 结构补充 `agent_type` 字段），并在 `buildDerivePayload` 中按 `agent_type` 规范 `profile_id`（`claude` 用 `'claude'`，`shell`/`other` 置空）。
@@ -215,9 +215,9 @@
 - [x] **`L-08` [Batch 3] [CI / Scripts] `release.yml` 手动触发未检出目标 tag + Rust 缓存不保存；`wt.sh merge` 可误删其他 worktree 分支 + `cmd_tag` 允许四段版本号** — PR #30
   - `.github/workflows/release.yml:95, 168, 181`：`workflow_dispatch` 传 `tag` 时 `actions/checkout` 未设 `ref: ${{ needs.prepare.outputs.tag }}`，会误编 `main` HEAD；`save-if` 仅限 `refs/heads/main` 使 tag 发布不回写 Windows Rust 缓存。
   - `scripts/wt.sh:101-149, 202`：在 worktree A 中执行 `./scripts/wt.sh merge <另一 PR>` 未校验 `branch == pr_branch`，会误删当前 worktree A 并强删未合并分支 A；`cmd_tag` 正则放行四段版本号。
-- [ ] **`L-09` [Batch 1 + Batch 4] [Desktop + Web] 更新弹窗与设置页在 `error` 或并发 `checking` 态误报「已是最新版本」**（Desktop 部分已于 PR #24 修复；Web 部分待 Batch 4）
+- [x] **`L-09` [Batch 1 + Batch 4] [Desktop + Web] 更新弹窗与设置页在 `error` 或并发 `checking` 态误报「已是最新版本」** — PR #24 (Desktop) + PR #31 (Web)
   - `web/src/lib/components/UpdateModal.svelte:170-175`、`desktop/src-tauri/ui/update.html:469-472`、`desktop/src-tauri/src/updater.rs:171-180`、`desktop/src-tauri/ui/settings.html:635-641`、`web/src/lib/components/SettingsModal.svelte:297-305`。
-- [ ] **`L-10` [Batch 4] [Web] `TreeSidebar` 拖拽缩放宽度期间折叠卸载组件会泄漏 `window` 事件监听并残留 `col-resize` 光标**
+- [x] **`L-10` [Batch 4] [Web] `TreeSidebar` 拖拽缩放宽度期间折叠卸载组件会泄漏 `window` 事件监听并残留 `col-resize` 光标** — PR #31
   - `web/src/lib/components/TreeSidebar.svelte:78-93`：`onDestroy` 未移除 `mousemove`/`mouseup` 监听并恢复 `document.body.style.cursor`。
 - [x] **`L-11` [Batch 1] [Desktop / Rust] `desktop.toml` 与 `toast-icon.png` 非原子写入** — PR #24
   - `desktop/crates/agentmux-core/src/config.rs:117`、`desktop/src-tauri/src/win32.rs:302`：直接 `fs::write` 异常崩溃可能截断配置文件，应改为同目录临时文件 + `rename`。
@@ -225,7 +225,7 @@
   - `internal/server/handlers_pty.go:132-149`、`internal/agentsview/client.go:250-257`：长期运行会持续占用磁盘/内存。
 - [x] **`L-13` [Batch 2] [Go] `handleKillSession`/`handleCollapseSession` 未同步更新内存 `StateMachine` 且与 `persistLoop` 存在写入竞态** — PR #29
   - `internal/server/handlers_tree.go:406-465`。
-- [ ] **`L-14` [Batch 4] [Web] `SettingsModal` 整表单回写可能覆盖期间变更的 `theme`/`skipped_update_version`，且修改本地 Token 未校验即覆写；`ReparentModal` 未过滤自身子孙及副本节点**
+- [x] **`L-14` [Batch 4] [Web] `SettingsModal` 整表单回写可能覆盖期间变更的 `theme`/`skipped_update_version`，且修改本地 Token 未校验即覆写；`ReparentModal` 未过滤自身子孙及副本节点** — PR #31
   - `web/src/lib/components/SettingsModal.svelte:46-75, 375-379`、`web/src/lib/components/ReparentModal.svelte:13-17`。
 - [x] **`L-15` [Batch 1] [Desktop / Rust] `focus_main_and_select_node` 与 `notify_main_webview_focus` 同时 `win.eval` + `app.emit`，每次焦点切换触发 2–3 次重复请求** — PR #24
   - `desktop/src-tauri/src/lib.rs:172-195`、`web/src/lib/components/AuthGate.svelte:132-181`。
@@ -235,7 +235,7 @@
   - `internal/store/workspaces.go:353-361`、`internal/provider/agy.go:36, 111-114, 256-284`、`internal/state/machine.go:205-218`、`internal/server/handlers_tree.go:353-355`。
 - [x] **`L-18` [Batch 3] [Go] `agentsview/client.go` 批量拉取 `chunkSize = 100` 且 `limit = 100` + `include_children = true` 存在潜在截断边界** — PR #30
   - `internal/agentsview/client.go:221-233`：单批传入 100 个 ID 时，若带回子会话可能超出 `limit=100`，建议调小 `chunkSize`（如 25–50）或增大 `limit`。
-- [ ] **`L-19` [Batch 4] [Web] `TreeNodeItem` 对普通 `shell`/`other` 节点仍展示「设为某节点的子会话」菜单入口**
+- [x] **`L-19` [Batch 4] [Web] `TreeNodeItem` 对普通 `shell`/`other` 节点仍展示「设为某节点的子会话」菜单入口** — PR #31
   - `web/src/lib/components/TreeNodeItem.svelte:317-324`（配合 `M-08` 一并收敛）。
 
 ---

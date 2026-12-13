@@ -1,9 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
-  import { clearStoredToken, getStoredToken, setStoredToken } from '../api';
+  import { checkAuth, clearStoredToken, getStoredToken, setStoredToken } from '../api';
   import { appStore } from '../stores/app.svelte';
   import type { Preferences, ShortcutActionId } from '../types';
+  import {
+    classifyDesktopUpdateBadge,
+    classifyServerUpdateBadge,
+    formatDesktopCheckUpdateToast,
+    normalizeDefaultAgyProfile,
+    saveSettingsChanges,
+    type DesktopUpdateSnapshot,
+  } from '../utils/modalsTreeHelpers';
   import {
     DEFAULT_SHORTCUTS,
     SHORTCUT_ACTIONS,
@@ -22,15 +30,6 @@
 
   type SettingsTab = 'general' | 'shortcuts';
 
-  interface DesktopUpdateSnapshot {
-    current_version?: string;
-    latest_version?: string | null;
-    update_available?: boolean;
-    phase?: string;
-    can_auto_install?: boolean;
-    last_error?: string | null;
-  }
-
   type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
   function getTauriInvoke(): TauriInvokeFn | null {
@@ -43,12 +42,24 @@
   }
 
   let activeTab = $state<SettingsTab>('general');
-  let form = $state<Preferences>({
+  const initialPreferences: Preferences = {
     ...appStore.preferences,
     shortcuts: mergeShortcuts(appStore.preferences.shortcuts),
+  };
+  const baseline: Preferences = {
+    ...initialPreferences,
+    shortcuts: { ...initialPreferences.shortcuts },
+  };
+  let form = $state<Preferences>({
+    ...initialPreferences,
+    default_profile: normalizeDefaultAgyProfile(
+      initialPreferences.default_profile,
+      appStore.agyProfiles,
+    ),
+    shortcuts: { ...initialPreferences.shortcuts },
   });
-  let syncedFontSize = appStore.preferences.font_size;
-  let syncedShowProjectTags = appStore.preferences.show_project_tags;
+  let syncedFontSize = initialPreferences.font_size;
+  let syncedShowProjectTags = initialPreferences.show_project_tags;
   let localToken = $state(getStoredToken());
 
   // Shortcut recording state
@@ -61,6 +72,7 @@
     const latest = appStore.preferences.font_size;
     if (latest !== syncedFontSize) {
       syncedFontSize = latest;
+      baseline.font_size = latest;
       form.font_size = latest;
     }
   });
@@ -69,7 +81,21 @@
     const latest = appStore.preferences.show_project_tags;
     if (latest !== syncedShowProjectTags) {
       syncedShowProjectTags = latest;
+      baseline.show_project_tags = latest;
       form.show_project_tags = latest;
+    }
+  });
+
+  $effect(() => {
+    const normalized = normalizeDefaultAgyProfile(form.default_profile, appStore.agyProfiles);
+    if (normalized !== form.default_profile) {
+      form.default_profile = normalized;
+    }
+  });
+
+  $effect(() => {
+    if (appStore.authLocked && recordingActionId !== null) {
+      stopRecording();
     }
   });
 
@@ -97,6 +123,17 @@
       appStore.updateStatus?.state === 'installing' ||
       appStore.updateStatus?.state === 'restarting',
   );
+
+  const serverUpdateBadge = $derived(
+    classifyServerUpdateBadge(
+      appStore.updateStatus,
+      appStore.checkingUpdates,
+      serverBusy,
+      appStore.hasAvailableUpdate,
+    ),
+  );
+
+  const desktopUpdateBadge = $derived(classifyDesktopUpdateBadge(desktopUpdate, checkingDesktop));
 
   const appConflicts = $derived.by(() => findAppConflicts(form.shortcuts));
   const conflictCount = $derived(appConflicts.size);
@@ -191,7 +228,7 @@
   }
 
   function handleRecordKeyDown(ev: KeyboardEvent): void {
-    if (!recordingActionId) return;
+    if (!recordingActionId || appStore.authLocked) return;
     ev.preventDefault();
     ev.stopPropagation();
     handledShortcutEvents.add(ev);
@@ -223,7 +260,7 @@
   }
 
   function handleRecordKeyUp(ev: KeyboardEvent): void {
-    if (!recordingActionId) return;
+    if (!recordingActionId || appStore.authLocked) return;
     recordingPreview = formatHeldModifiers(ev);
   }
 
@@ -298,10 +335,9 @@
         openDialogIfAvailable: false,
       })) as DesktopUpdateSnapshot;
       desktopUpdate = snap;
-      if (snap?.update_available && snap?.latest_version) {
-        appStore.showToast(`发现桌面客户端新版本 ${snap.latest_version}`);
-      } else {
-        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.8'})`);
+      const toastMsg = formatDesktopCheckUpdateToast(snap);
+      if (toastMsg) {
+        appStore.showToast(toastMsg);
       }
     } catch (err) {
       appStore.showToast(
@@ -372,11 +408,23 @@
     saving = true;
     errorText = '';
     try {
-      await appStore.savePreferences(form);
-      if (localToken.trim() && localToken.trim() !== getStoredToken()) {
-        setStoredToken(localToken.trim());
-        appStore.connectSSE();
+      const result = await saveSettingsChanges({
+        baseline,
+        draft: { ...form, shortcuts: { ...form.shortcuts } },
+        agyProfiles: appStore.agyProfiles,
+        localToken,
+        getStoredToken,
+        setStoredToken,
+        checkAuth,
+        onTokenUpdated: () => appStore.setAuthState({ authenticated: true, bumpGeneration: true }),
+        connectSSE: () => appStore.connectSSE(),
+        savePreferences: (patch) => appStore.savePreferences(patch),
+      });
+      if (!result.ok) {
+        errorText = result.error;
+        return;
       }
+
       appStore.settingsModalOpen = false;
       appStore.showToast('设置已保存');
     } catch (err) {
@@ -395,6 +443,7 @@
 
 <svelte:window
   onkeydown={(e) => {
+    if (appStore.authLocked) return;
     if (e.key === 'Escape' && !recordingActionId) {
       appStore.settingsModalOpen = false;
     }
@@ -474,14 +523,17 @@
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
                     <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.8'}</code>
-                    {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
-                      <span class="version-badge available"
-                        >可更新至 {appStore.updateStatus.latest_version}</span
+                    {#if serverUpdateBadge}
+                      <span
+                        class="version-badge"
+                        class:available={serverUpdateBadge.variant === 'available'}
+                        class:ok={serverUpdateBadge.variant === 'ok'}
+                        class:error={serverUpdateBadge.variant === 'error'}
+                        class:checking={serverUpdateBadge.variant === 'checking'}
+                        title={serverUpdateBadge.title || undefined}
                       >
-                    {:else if appStore.updateStatus?.state === 'up_to_date'}
-                      <span class="version-badge ok">已是最新</span>
-                    {:else if serverBusy}
-                      <span class="version-badge available">更新中...</span>
+                        {serverUpdateBadge.label}
+                      </span>
                     {/if}
                   </div>
                   <div class="update-actions">
@@ -519,12 +571,17 @@
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
                       <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.8'}</code>
-                      {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
-                        <span class="version-badge available"
-                          >可更新至 {desktopUpdate.latest_version}</span
+                      {#if desktopUpdateBadge}
+                        <span
+                          class="version-badge"
+                          class:available={desktopUpdateBadge.variant === 'available'}
+                          class:ok={desktopUpdateBadge.variant === 'ok'}
+                          class:error={desktopUpdateBadge.variant === 'error'}
+                          class:checking={desktopUpdateBadge.variant === 'checking'}
+                          title={desktopUpdateBadge.title || undefined}
                         >
-                      {:else if desktopUpdate?.phase === 'up_to_date'}
-                        <span class="version-badge ok">已是最新</span>
+                          {desktopUpdateBadge.label}
+                        </span>
                       {/if}
                     </div>
                     <div class="update-actions">
@@ -643,7 +700,7 @@
                   <div class="field">
                     <label for="pref-default-profile">默认 AGY 账号</label>
                     <select id="pref-default-profile" bind:value={form.default_profile}>
-                      {#each appStore.profiles as prof (prof.id)}
+                      {#each appStore.agyProfiles as prof (prof.id)}
                         <option value={prof.id}>{prof.label}</option>
                       {/each}
                     </select>
@@ -1257,6 +1314,18 @@
     color: var(--signal-done);
     background: var(--signal-done-bg);
     border: 1px solid var(--signal-done-border);
+  }
+
+  .version-badge.error {
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+  }
+
+  .version-badge.checking {
+    color: var(--ink-secondary);
+    background: var(--surface-chip);
+    border: 1px solid var(--border-strong);
   }
 
   .token-row {

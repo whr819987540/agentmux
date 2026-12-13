@@ -3,6 +3,7 @@
   import TreeNodeItem from './TreeNodeItem.svelte';
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
+  import { canReparentNode } from '../utils/modalsTreeHelpers';
 
   let {
     node,
@@ -312,16 +313,20 @@
           <span>新建工作区并拉入整棵树</span>
         </button>
 
-        <div class="menu-sep"></div>
+        {#if canReparentNode(node) || node.parent_node_key || node.pending_sync || (node.kind === 'live' && node.tmux_session_id) || node.av_session_id}
+          <div class="menu-sep"></div>
+        {/if}
 
-        <button
-          type="button"
-          class="menu-item"
-          onclick={() => runAction(() => (appStore.reparentTargetNode = node))}
-        >
-          <Icon name="link" size={13} />
-          <span>设为某节点的子会话...</span>
-        </button>
+        {#if canReparentNode(node)}
+          <button
+            type="button"
+            class="menu-item"
+            onclick={() => runAction(() => (appStore.reparentTargetNode = node))}
+          >
+            <Icon name="link" size={13} />
+            <span>设为某节点的子会话...</span>
+          </button>
+        {/if}
 
         {#if node.parent_node_key || node.pending_sync}
           <button

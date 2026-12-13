@@ -73,8 +73,8 @@ impl ActiveSession {
     pub fn matches_event(&self, event: &StateChangedEvent) -> bool {
         let tmux_a = self.tmux_session_id.trim();
         let tmux_b = event.tmux_session_id.trim();
-        if !tmux_a.is_empty() && !tmux_b.is_empty() && tmux_a == tmux_b {
-            return true;
+        if !tmux_a.is_empty() && !tmux_b.is_empty() {
+            return tmux_a == tmux_b;
         }
         let av_a = self.av_session_id.trim();
         let av_b = event.av_session_id.trim();
@@ -460,5 +460,120 @@ mod tests {
         let action2 = router.evaluate(&ev2, &cfg, false, None).unwrap();
         assert_eq!(action2.title, "任务完成 · Build OK");
         assert_eq!(action2.body, "[agentmux] Exit code 0[0m");
+    }
+
+    #[test]
+    fn matches_event_rejects_different_tmux_with_same_av_and_does_not_suppress_toast() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+
+        // Active session is tmux $12; event comes from duplicate tmux $13 sharing the same av_session_id.
+        let active = ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:abc".to_string(),
+        };
+        let mut ev = sample_event("waiting_input", "2026-12-11T10:20:00Z");
+        ev.node_key = "tmux:$13:1700000000".to_string();
+        ev.tmux_session_id = "$13".to_string();
+        ev.av_session_id = "antigravity-cli:abc".to_string();
+
+        assert!(!active.matches_event(&ev));
+
+        // Even while the desktop window is focused on $12, notification for $13 MUST NOT be suppressed.
+        let action = router.evaluate(&ev, &cfg, true, Some(&active)).unwrap();
+        assert!(action.show_toast);
+        assert!(!action.flash_taskbar);
+        assert_eq!(action.node_key, "tmux:$13:1700000000");
+    }
+
+    #[test]
+    fn matches_event_rejects_different_tmux_even_with_same_node_key_and_av() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+
+        let active = ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:abc".to_string(),
+        };
+        let mut ev = sample_event("done", "2026-12-11T10:21:00Z");
+        ev.node_key = "av:antigravity-cli:abc".to_string();
+        ev.tmux_session_id = "$14".to_string();
+        ev.av_session_id = "antigravity-cli:abc".to_string();
+
+        assert!(!active.matches_event(&ev));
+        let action = router.evaluate(&ev, &cfg, true, Some(&active)).unwrap();
+        assert!(action.show_toast);
+    }
+
+    #[test]
+    fn matches_event_accepts_equal_non_empty_tmux_regardless_of_other_fields() {
+        let active = ActiveSession {
+            node_key: "tmux:$12:1700000000".to_string(),
+            tmux_session_id: " $12 ".to_string(),
+            av_session_id: "antigravity-cli:old".to_string(),
+        };
+        let mut ev = sample_event("done", "2026-12-11T10:22:00Z");
+        ev.node_key = "av:antigravity-cli:new".to_string();
+        ev.tmux_session_id = "$12".to_string();
+        ev.av_session_id = "antigravity-cli:new".to_string();
+
+        assert!(active.matches_event(&ev));
+    }
+
+    #[test]
+    fn matches_event_falls_back_to_av_or_node_key_only_when_tmux_empty() {
+        // Case 1: self.tmux_session_id is empty (or whitespace) while event has tmux_session_id.
+        let ev_with_tmux = sample_event("done", "2026-12-11T10:23:00Z");
+        assert!(ActiveSession {
+            node_key: "other".to_string(),
+            tmux_session_id: "   ".to_string(),
+            av_session_id: "antigravity-cli:abc".to_string(),
+        }
+        .matches_event(&ev_with_tmux));
+        assert!(ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: String::new(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+        .matches_event(&ev_with_tmux));
+        assert!(!ActiveSession {
+            node_key: "av:antigravity-cli:other".to_string(),
+            tmux_session_id: String::new(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+        .matches_event(&ev_with_tmux));
+
+        // Case 2: event.tmux_session_id is empty (or whitespace) while self has tmux_session_id.
+        let mut ev_no_tmux = sample_event("done", "2026-12-11T10:24:00Z");
+        ev_no_tmux.tmux_session_id = "  ".to_string();
+        assert!(ActiveSession {
+            node_key: "other".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:abc".to_string(),
+        }
+        .matches_event(&ev_no_tmux));
+        assert!(ActiveSession {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+        .matches_event(&ev_no_tmux));
+        assert!(!ActiveSession {
+            node_key: "av:antigravity-cli:other".to_string(),
+            tmux_session_id: "$12".to_string(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+        .matches_event(&ev_no_tmux));
+
+        // Case 3: both tmux_session_id are empty; different av_session_id and node_key -> false.
+        assert!(!ActiveSession {
+            node_key: "av:antigravity-cli:other".to_string(),
+            tmux_session_id: String::new(),
+            av_session_id: "antigravity-cli:other".to_string(),
+        }
+        .matches_event(&ev_no_tmux));
+        assert!(!ActiveSession::default().matches_event(&ev_no_tmux));
     }
 }

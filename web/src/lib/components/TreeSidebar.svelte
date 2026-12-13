@@ -4,6 +4,7 @@
   import TreeNodeItem from './TreeNodeItem.svelte';
   import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
+  import { collapsedItemKey, createSidebarResizeController } from '../utils/modalsTreeHelpers';
 
   let {
     width = 304,
@@ -75,28 +76,29 @@
     openMenuKey = openMenuKey === nodeKey ? '' : nodeKey;
   }
 
+  const resizeController = createSidebarResizeController({
+    onResizeWidth: (w) => onResizeWidth(w),
+    onResizingChange: (active) => {
+      resizing = active;
+    },
+  });
+
   function startResize(e: MouseEvent): void {
-    e.preventDefault();
-    resizing = true;
-    const onMove = (moveEv: MouseEvent) => {
-      // Subtract 52px WorkspaceRail width
-      const clamped = Math.min(520, Math.max(230, moveEv.clientX - 52));
-      onResizeWidth(clamped);
-    };
-    const onUp = () => {
-      resizing = false;
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    resizeController.start(e);
   }
+
+  $effect(() => {
+    if (collapsed) {
+      resizeController.stop();
+    }
+  });
 
   onMount(() => {
     window.addEventListener('click', handleWindowClick);
   });
 
   onDestroy(() => {
+    resizeController.stop();
     window.removeEventListener('click', handleWindowClick);
   });
 </script>
@@ -338,7 +340,7 @@
           {#if appStore.filteredCollapsed.length === 0}
             <div class="collapsed-empty">暂无已收起的终端</div>
           {:else}
-            {#each appStore.filteredCollapsed as item (item.node_key)}
+            {#each appStore.filteredCollapsed as item (collapsedItemKey(item))}
               <div class="collapsed-item">
                 <div class="collapsed-info">
                   <span class="collapsed-title" title={item.title || item.tmux_session_name}>

@@ -153,11 +153,12 @@ func (p *AGYProvider) Profiles() []Profile {
 func (p *AGYProvider) discoverProfiles() []Profile {
 	profiles := []Profile{
 		{
-			ID:      "agy",
-			Label:   "agy",
-			Color:   AGYColors[0],
-			DataDir: p.mainDir,
-			Binary:  filepath.Join(p.binDir, "agy"),
+			ID:        "agy",
+			Label:     "agy",
+			AgentType: "agy",
+			Color:     AGYColors[0],
+			DataDir:   p.mainDir,
+			Binary:    filepath.Join(p.binDir, "agy"),
 		},
 	}
 
@@ -208,11 +209,12 @@ func (p *AGYProvider) discoverProfiles() []Profile {
 		id := accNumToProfileID(item.num)
 		color := AGYColors[(item.num-1)%len(AGYColors)]
 		profiles = append(profiles, Profile{
-			ID:      id,
-			Label:   id,
-			Color:   color,
-			DataDir: filepath.Clean(item.dir),
-			Binary:  filepath.Join(p.binDir, id),
+			ID:        id,
+			Label:     id,
+			AgentType: "agy",
+			Color:     color,
+			DataDir:   filepath.Clean(item.dir),
+			Binary:    filepath.Join(p.binDir, id),
 		})
 	}
 	return profiles
@@ -388,11 +390,12 @@ func (p *AGYProvider) profileForAccNumber(n int, accDir string) *Profile {
 		return prof
 	}
 	return &Profile{
-		ID:      id,
-		Label:   id,
-		Color:   AGYColors[(n-1)%len(AGYColors)],
-		DataDir: filepath.Clean(accDir),
-		Binary:  filepath.Join(p.binDir, id),
+		ID:        id,
+		Label:     id,
+		AgentType: "agy",
+		Color:     AGYColors[(n-1)%len(AGYColors)],
+		DataDir:   filepath.Clean(accDir),
+		Binary:    filepath.Join(p.binDir, id),
 	}
 }
 

@@ -2,6 +2,7 @@ import {
   addWorkspaceMembers,
   applyServerUpdate,
   buildEventsUrl,
+  checkAuth,
   checkForUpdates,
   clearPendingSession,
   collapseSession,
@@ -24,6 +25,7 @@ import {
   reviveSession,
   setContinuation,
   skipUpdateVersion,
+  triggerUnauthorized,
   updatePreferences,
   updateWorkspace,
 } from '../api';
@@ -74,6 +76,7 @@ export const MAX_FONT_SIZE = 24;
 export const DEFAULT_FONT_SIZE = 14;
 const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
 const FOCUS_HEARTBEAT_INTERVAL_MS = 30_000;
+export const UNMATCHED_STATE_REFRESH_DEBOUNCE_MS = 150;
 const RESTART_HEALTH_POLL_INTERVAL_MS = 1200;
 const RESTART_HEALTH_INITIAL_DELAY_MS = 800;
 const RESTART_HEALTH_FORCE_RELOAD_MS = 12_000;
@@ -275,14 +278,16 @@ export function buildQuickProjectDeriveValues(
     let profileId = '';
     if (selectedNode.agent_type === 'claude') {
       agentType = 'claude';
-      profileId = selectedNode.profile_id || 'claude';
+      profileId = 'claude';
     } else if (selectedNode.agent_type === 'shell' || selectedNode.agent_type === 'other') {
       agentType = 'shell';
       profileId = '';
     } else {
       agentType = 'agy';
       profileId =
-        selectedNode.profile_id || chooseDefaultProfile(selectedNode, prefs, availableProfiles);
+        selectedNode.profile_id && selectedNode.profile_id !== 'claude'
+          ? selectedNode.profile_id
+          : chooseDefaultProfile(selectedNode, prefs, availableProfiles);
     }
 
     return {
@@ -355,6 +360,14 @@ export const DEFAULT_PROFILES: Profile[] = [
   { id: 'agy3', label: 'agy3', color: '#a774e8' },
   { id: 'agy4', label: 'agy4', color: '#26a69a' },
 ];
+
+export function isAgyProfile(profile: Profile): boolean {
+  return profile.agent_type ? profile.agent_type === 'agy' : profile.id !== 'claude';
+}
+
+export function filterAgyProfiles(profiles: Profile[]): Profile[] {
+  return profiles.filter(isAgyProfile);
+}
 
 export function matchesNodeFilter(
   node: TreeNode,
@@ -667,16 +680,21 @@ export function chooseDefaultProfile(
   prefs: Preferences,
   availableProfiles: Profile[],
 ): string {
-  const validIds = new Set(availableProfiles.map((p) => p.id));
-  if (prefs.profile_strategy === 'inherit' && parent?.profile_id) {
-    if (validIds.size === 0 || validIds.has(parent.profile_id)) {
-      return parent.profile_id;
-    }
+  const agyProfiles = filterAgyProfiles(availableProfiles);
+  const validIds = new Set(agyProfiles.map((p) => p.id));
+  const isAllowedAgyId = (id: string | undefined): id is string => {
+    const trimmed = (id ?? '').trim();
+    if (!trimmed || trimmed === 'claude') return false;
+    return validIds.size === 0 || validIds.has(trimmed);
+  };
+
+  if (prefs.profile_strategy === 'inherit' && isAllowedAgyId(parent?.profile_id)) {
+    return parent!.profile_id.trim();
   }
-  if (prefs.default_profile && (validIds.size === 0 || validIds.has(prefs.default_profile))) {
-    return prefs.default_profile;
+  if (isAllowedAgyId(prefs.default_profile)) {
+    return prefs.default_profile.trim();
   }
-  return availableProfiles[0]?.id ?? 'agy';
+  return agyProfiles[0]?.id ?? 'agy';
 }
 
 export interface DeriveFormValues {
@@ -701,13 +719,24 @@ export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
   const trimmedContext = values.contextPrompt.trim();
   const trimmedWs = values.workspaceId?.trim();
 
+  const agentType = values.agentType || 'agy';
+  let profileId = '';
+  if (agentType === 'claude') {
+    profileId = 'claude';
+  } else if (agentType === 'agy') {
+    const trimmedProfile = (values.profileId ?? '').trim();
+    profileId = trimmedProfile && trimmedProfile !== 'claude' ? trimmedProfile : 'agy';
+  } else {
+    profileId = '';
+  }
+
   const req: DeriveRequest = {
     parent_node_key: parentNodeKey,
     parent_av_session_id: parentAvId,
     project: values.project.trim(),
     cwd: values.cwd.trim(),
-    agent_type: values.agentType || 'agy',
-    profile_id: values.profileId || 'agy',
+    agent_type: agentType,
+    profile_id: profileId,
     launch_mode: values.launchMode,
     name: trimmedName || undefined,
     inject_context: values.injectContext && Boolean(parentAvId),
@@ -720,37 +749,106 @@ export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
   return req;
 }
 
+/**
+ * Matches an SSE `state_changed` event against a live TreeNode.
+ * Whenever both sides carry non-empty `tmux_session_id` values, tmux identity is
+ * authoritative and mismatches return `false` immediately without falling through
+ * to `av_session_id` or `node_key` (H-06).
+ */
+export function stateEventMatchesNode(
+  node: Pick<TreeNode, 'kind' | 'node_key' | 'tmux_session_id' | 'av_session_id'>,
+  evt: Pick<SseStateChangedEvent, 'node_key' | 'tmux_session_id' | 'av_session_id'>,
+): boolean {
+  if (node.kind !== 'live') return false;
+  const nodeTmux = (node.tmux_session_id ?? '').trim();
+  const evtTmux = (evt.tmux_session_id ?? '').trim();
+  if (nodeTmux && evtTmux) {
+    return nodeTmux === evtTmux;
+  }
+  return Boolean(
+    (evt.node_key && node.node_key === evt.node_key) ||
+      (evt.av_session_id && node.av_session_id === evt.av_session_id),
+  );
+}
+
+/**
+ * Matches an SSE `state_changed` event against the active selection (`selectedNode`
+ * + `selectedTmuxSessionID` + `selectedNodeKey`), enforcing the H-06 tmux mismatch guard.
+ */
+export function stateEventMatchesSelection(
+  selected: TreeNode | null,
+  selectedTmuxSessionID: string,
+  selectedNodeKey: string,
+  evt: Pick<SseStateChangedEvent, 'node_key' | 'tmux_session_id' | 'av_session_id'>,
+): boolean {
+  if (selected && selected.kind !== 'live') {
+    return false;
+  }
+  const evtTmux = (evt.tmux_session_id ?? '').trim();
+  const selectedTmux = (selected?.tmux_session_id ?? '').trim();
+  const fallbackTmux = (selectedTmuxSessionID ?? '').trim();
+  const targetTmux = selectedTmux || fallbackTmux;
+
+  if (targetTmux && evtTmux) {
+    return targetTmux === evtTmux;
+  }
+
+  if (selected) {
+    if (selected.av_session_id && evt.av_session_id && selected.av_session_id === evt.av_session_id) {
+      return true;
+    }
+    if (selected.node_key && evt.node_key && selected.node_key === evt.node_key) {
+      return true;
+    }
+  }
+
+  if (selectedNodeKey && evt.node_key && selectedNodeKey === evt.node_key) {
+    return true;
+  }
+
+  return false;
+}
+
 export function applyStateChangedToTree(
   tree: TreeResponse,
   evt: SseStateChangedEvent,
 ): { tree: TreeResponse; matched: boolean } {
   let matched = false;
-  const patchList = (nodes: TreeNode[]): TreeNode[] =>
-    nodes.map((node) => {
-      const isMatch =
-        node.kind === 'live' &&
-        ((evt.node_key && node.node_key === evt.node_key) ||
-          (evt.tmux_session_id && node.tmux_session_id === evt.tmux_session_id) ||
-          (evt.av_session_id && node.av_session_id === evt.av_session_id));
-
-      const children = node.children?.length ? patchList(node.children) : [];
+  const patchList = (nodes: TreeNode[]): TreeNode[] => {
+    let listChanged = false;
+    const nextNodes = nodes.map((node) => {
+      const isMatch = stateEventMatchesNode(node, evt);
+      const children = node.children?.length ? patchList(node.children) : node.children;
       if (isMatch) {
         matched = true;
+        listChanged = true;
         return {
           ...node,
           state: evt.state,
           state_detail: evt.detail ?? node.state_detail,
           unread_done: evt.unread_done,
-          children,
+          children: children ?? [],
         };
       }
-      return children !== node.children ? { ...node, children } : node;
+      if (children !== node.children) {
+        listChanged = true;
+        return { ...node, children };
+      }
+      return node;
     });
+    return listChanged ? nextNodes : nodes;
+  };
 
   const roots = patchList(tree.roots);
   const collapsed = patchList(tree.collapsed);
+  if (!matched) {
+    return {
+      matched: false,
+      tree,
+    };
+  }
   return {
-    matched,
+    matched: true,
     tree: {
       ...tree,
       roots,
@@ -772,12 +870,15 @@ export function clearPendingOnNodeInTree(
   tmuxSessionID: string,
   resolvedState?: TreeNode['state'],
 ): TreeResponse {
+  const targetTmux = (tmuxSessionID ?? '').trim();
   const clearList = (nodes: TreeNode[]): TreeNode[] =>
     nodes.map((node) => {
+      const nodeTmux = (node.tmux_session_id ?? '').trim();
       const isMatch =
         node.kind === 'live' &&
-        ((tmuxSessionID && node.tmux_session_id === tmuxSessionID) ||
-          (nodeKey && node.node_key === nodeKey));
+        (nodeTmux && targetTmux
+          ? nodeTmux === targetTmux
+          : Boolean(nodeKey && node.node_key === nodeKey));
       const children = node.children?.length ? clearList(node.children) : [];
       if (isMatch && isNodePending(node)) {
         return {
@@ -804,11 +905,14 @@ export function clearDoneOnNodeInTree(
   nodeKey: string,
   tmuxSessionID: string,
 ): TreeResponse {
+  const targetTmux = (tmuxSessionID ?? '').trim();
   const clearList = (nodes: TreeNode[]): TreeNode[] =>
     nodes.map((node) => {
+      const nodeTmux = (node.tmux_session_id ?? '').trim();
       const isMatch =
-        (tmuxSessionID && node.tmux_session_id === tmuxSessionID) ||
-        (nodeKey && node.node_key === nodeKey);
+        nodeTmux && targetTmux
+          ? nodeTmux === targetTmux
+          : Boolean(nodeKey && node.node_key === nodeKey);
       const children = node.children?.length ? clearList(node.children) : [];
       if (isMatch && (node.state === 'done' || node.unread_done)) {
         return {
@@ -952,9 +1056,16 @@ export class AppStore {
   // Pending focus target from URL (?focus= / #focus=) or Tauri notification click
   pendingFocusTarget = $state<string>('');
 
+  // AuthGate state synchronized into the store (M-10)
+  authChecking = $state<boolean>(false);
+  authAuthenticated = $state<boolean>(true);
+  authGeneration = $state<number>(0);
+
   readonly clientId = createClientId();
   private eventSource: EventSource | null = null;
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseConnectionSeq = 0;
+  private unmatchedStateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -964,6 +1075,7 @@ export class AppStore {
   private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private windowFocusedOverride: boolean | null = null;
   private focusLifecycleActive = false;
+  private desktopHasActiveSession = false;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
   private activeTreeRefreshes = 0;
@@ -971,6 +1083,10 @@ export class AppStore {
   activeWorkspace = $derived.by(
     () => this.workspaces.find((w) => w.id === this.activeWorkspaceId) ?? null,
   );
+
+  get agyProfiles(): Profile[] {
+    return filterAgyProfiles(this.profiles);
+  }
 
   workspaceScopedRoots = $derived.by(() =>
     filterRootsByWorkspace(this.tree.roots, this.activeWorkspace),
@@ -1052,8 +1168,11 @@ export class AppStore {
 
   shortcuts = $derived.by<ShortcutMap>(() => mergeShortcuts(this.preferences.shortcuts));
 
+  authLocked = $derived.by(() => this.authChecking || !this.authAuthenticated);
+
   hasBlockingModalOpen = $derived.by(
     () =>
+      this.authLocked ||
       this.settingsModalOpen ||
       this.deriveModalOpen ||
       this.workspaceModalOpen ||
@@ -1063,6 +1182,23 @@ export class AppStore {
       this.killConfirmOpen ||
       this.shortcutRecordingActive,
   );
+
+  setAuthState(next: {
+    checking?: boolean;
+    authenticated?: boolean;
+    bumpGeneration?: boolean;
+  }): void {
+    const prevAuthenticated = this.authAuthenticated;
+    if (typeof next.checking === 'boolean') {
+      this.authChecking = next.checking;
+    }
+    if (typeof next.authenticated === 'boolean') {
+      this.authAuthenticated = next.authenticated;
+    }
+    if (next.bumpGeneration || (!prevAuthenticated && this.authAuthenticated)) {
+      this.authGeneration += 1;
+    }
+  }
 
   backHistoryTarget = $derived.by(() =>
     findNavHistoryTarget(
@@ -1238,17 +1374,28 @@ export class AppStore {
   }
 
   async checkForUpdates(silent = false): Promise<UpdateStatus | null> {
-    if (this.checkingUpdates) return this.updateStatus;
+    if (this.checkingUpdates) {
+      if (!silent) {
+        this.showToast('正在检查更新，请稍候...');
+      }
+      return this.updateStatus;
+    }
     this.checkingUpdates = true;
     this.updateActionError = '';
     try {
       const status = await checkForUpdates();
       this.handleUpdateStatusEvent(status);
       if (!silent) {
-        if (status.update_available && status.latest_version) {
+        if (status.state === 'error') {
+          const detail = status.last_error?.trim() || '未知错误';
+          this.updateActionError = detail;
+          this.showToast(`检查更新失败: ${detail}`);
+        } else if (status.state === 'checking') {
+          this.showToast('正在检查更新，请稍候...');
+        } else if (status.update_available && status.latest_version) {
           this.updateBannerDismissed = false;
           this.updateModalOpen = true;
-        } else {
+        } else if (status.state === 'up_to_date') {
           this.showToast(`当前已是最新版本 (${status.current_version})`);
         }
       }
@@ -1606,6 +1753,10 @@ export class AppStore {
   }
 
   async refreshTree(forceRefresh = false): Promise<void> {
+    if (this.unmatchedStateRefreshTimer) {
+      clearTimeout(this.unmatchedStateRefreshTimer);
+      this.unmatchedStateRefreshTimer = null;
+    }
     const seq = ++this.treeRefreshSeq;
     this.activeTreeRefreshes += 1;
     this.loadingTree = true;
@@ -1651,18 +1802,26 @@ export class AppStore {
       this.selectedNodeKey,
     );
     if (resolved) {
+      const hadLiveSelection = Boolean(this.selectedTmuxSessionID);
       this.selectedNodeKey = resolved.node_key;
       if (resolved.kind === 'live' && resolved.tmux_session_id) {
         this.selectedTmuxSessionID = resolved.tmux_session_id;
+      } else {
+        this.selectedTmuxSessionID = '';
       }
       this.syncDesktopActiveSession(resolved);
+      if (hadLiveSelection && resolved.kind !== 'live') {
+        this.stopFocusHeartbeat();
+        void this.clearServerFocus();
+      }
       this.hasAutoSelectedInitial = true;
       return;
     }
 
-    if (this.selectedNodeKey || this.selectedTmuxSessionID) {
+    if (this.selectedNodeKey || this.selectedTmuxSessionID || this.desktopHasActiveSession) {
       this.selectedNodeKey = '';
       this.selectedTmuxSessionID = '';
+      this.stopFocusHeartbeat();
       this.syncDesktopActiveSession(null);
       void this.clearServerFocus();
     }
@@ -1707,31 +1866,19 @@ export class AppStore {
   }
 
   private isEventForSelectedNode(evt: SseStateChangedEvent): boolean {
-    const sel = this.selectedNode;
-    if (sel) {
-      if (sel.tmux_session_id && evt.tmux_session_id && sel.tmux_session_id === evt.tmux_session_id) {
-        return true;
-      }
-      if (sel.av_session_id && evt.av_session_id && sel.av_session_id === evt.av_session_id) {
-        return true;
-      }
-      if (sel.node_key && evt.node_key && sel.node_key === evt.node_key) {
-        return true;
-      }
-    }
-    if (this.selectedTmuxSessionID && evt.tmux_session_id && this.selectedTmuxSessionID === evt.tmux_session_id) {
-      return true;
-    }
-    if (this.selectedNodeKey && evt.node_key && this.selectedNodeKey === evt.node_key) {
-      return true;
-    }
-    return false;
+    return stateEventMatchesSelection(
+      this.selectedNode,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+      evt,
+    );
   }
 
   private syncDesktopActiveSession(node: TreeNode | null): void {
+    const isLive = Boolean(node && node.kind === 'live');
+    this.desktopHasActiveSession = isLive;
     const invoke = getTauriInvoke();
     if (!invoke) return;
-    const isLive = Boolean(node && node.kind === 'live');
     void invoke('set_active_session', {
       nodeKey: isLive ? (node?.node_key ?? '') : '',
       tmuxSessionId: isLive ? (node?.tmux_session_id ?? '') : '',
@@ -1744,7 +1891,7 @@ export class AppStore {
   private startFocusHeartbeat(): void {
     if (this.focusHeartbeatTimer || typeof setInterval === 'undefined') return;
     this.focusHeartbeatTimer = setInterval(() => {
-      if (!this.isWindowForegroundFocused()) {
+      if (!this.isWindowForegroundFocused() || !this.authAuthenticated) {
         this.stopFocusHeartbeat();
         return;
       }
@@ -1760,7 +1907,7 @@ export class AppStore {
   }
 
   private async clearServerFocus(opts: { keepalive?: boolean } = {}): Promise<void> {
-    if (!getStoredToken()) return;
+    if (!this.authAuthenticated || !getStoredToken()) return;
     try {
       await postFocus({ client_id: this.clientId, clear: true }, opts);
     } catch {
@@ -1769,7 +1916,7 @@ export class AppStore {
   }
 
   private async syncServerFocusForSelected(opts: { silent?: boolean } = {}): Promise<void> {
-    if (!getStoredToken()) return;
+    if (!this.authAuthenticated || !getStoredToken()) return;
     const node = this.selectedNode;
     if (!node || node.kind !== 'live') {
       if (!opts.silent) {
@@ -1804,6 +1951,12 @@ export class AppStore {
     opts: { keepalive?: boolean } = {},
   ): Promise<void> {
     this.windowFocusedOverride = focused;
+    if (!this.authAuthenticated) {
+      if (!focused) {
+        this.stopFocusHeartbeat();
+      }
+      return;
+    }
     if (!focused) {
       this.stopFocusHeartbeat();
       await this.clearServerFocus(opts);
@@ -1832,7 +1985,7 @@ export class AppStore {
     }
 
     if (node.kind === 'live') {
-      if (!this.isWindowForegroundFocused()) {
+      if (!this.isWindowForegroundFocused() || !this.authAuthenticated) {
         return;
       }
       const wasDone = node.state === 'done' || node.unread_done;
@@ -1933,9 +2086,14 @@ export class AppStore {
   }
 
   private closeSSEStream(): void {
+    this.sseConnectionSeq += 1;
     if (this.sseReconnectTimer) {
       clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;
+    }
+    if (this.unmatchedStateRefreshTimer) {
+      clearTimeout(this.unmatchedStateRefreshTimer);
+      this.unmatchedStateRefreshTimer = null;
     }
     if (this.eventSource) {
       this.eventSource.close();
@@ -1944,19 +2102,70 @@ export class AppStore {
     this.sseConnected = false;
   }
 
+  private scheduleUnmatchedStateRefresh(): void {
+    if (this.unmatchedStateRefreshTimer || !this.authAuthenticated) {
+      return;
+    }
+    this.unmatchedStateRefreshTimer = setTimeout(() => {
+      this.unmatchedStateRefreshTimer = null;
+      if (!this.authAuthenticated) return;
+      void this.refreshTree(false);
+    }, UNMATCHED_STATE_REFRESH_DEBOUNCE_MS);
+  }
+
+  private async handleSSEErrorProbe(connSeq: number): Promise<void> {
+    const activeToken = getStoredToken();
+    let authValid: boolean | null = null;
+    if (!activeToken) {
+      authValid = false;
+    } else {
+      try {
+        authValid = await checkAuth(activeToken);
+      } catch {
+        // Transient network / 5xx / server restart error — not a 401.
+        authValid = null;
+      }
+    }
+
+    if (this.sseConnectionSeq !== connSeq) {
+      return;
+    }
+
+    if (authValid === false) {
+      this.setAuthState({ checking: false, authenticated: false });
+      this.disconnectSSE();
+      triggerUnauthorized();
+      return;
+    }
+
+    if (!this.authAuthenticated) {
+      return;
+    }
+
+    if (this.sseReconnectTimer) clearTimeout(this.sseReconnectTimer);
+    this.sseReconnectTimer = setTimeout(() => {
+      if (this.sseConnectionSeq !== connSeq || !this.authAuthenticated) return;
+      this.connectSSE();
+    }, 3000);
+  }
+
   connectSSE(): void {
     this.closeSSEStream();
+    if (!this.authAuthenticated) return;
     const token = getStoredToken();
     if (!token || typeof EventSource === 'undefined') return;
 
+    const connSeq = this.sseConnectionSeq;
     const es = new EventSource(buildEventsUrl(token));
     this.eventSource = es;
 
     es.onopen = () => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       this.sseConnected = true;
     };
 
     es.addEventListener('snapshot', (ev: MessageEvent) => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       this.sseConnected = true;
       try {
         const payload = JSON.parse(ev.data) as SseSnapshotEvent;
@@ -1969,12 +2178,14 @@ export class AppStore {
     });
 
     es.addEventListener('state_changed', (ev: MessageEvent) => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       try {
         const payload = JSON.parse(ev.data) as SseStateChangedEvent;
         const { tree, matched } = applyStateChangedToTree(this.tree, payload);
-        this.tree = tree;
-        if (!matched) {
-          void this.refreshTree(false);
+        if (matched) {
+          this.tree = tree;
+        } else if (payload.tmux_session_id?.trim()) {
+          this.scheduleUnmatchedStateRefresh();
         }
         this.maybeNotifyWeb(payload);
       } catch {
@@ -1983,6 +2194,7 @@ export class AppStore {
     });
 
     es.addEventListener('tree_updated', (ev: MessageEvent) => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       try {
         const parsed = JSON.parse(ev.data) as { reason?: string };
         if (parsed?.reason === 'workspaces_updated') {
@@ -1997,10 +2209,12 @@ export class AppStore {
     });
 
     es.addEventListener('heartbeat', () => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       this.sseConnected = true;
     });
 
     es.addEventListener('update_status', (ev: MessageEvent) => {
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
       try {
         const payload = JSON.parse(ev.data) as UpdateStatus;
         if (payload && payload.current_version) {
@@ -2014,13 +2228,14 @@ export class AppStore {
     es.onerror = () => {
       this.sseConnected = false;
       es.close();
-      if (this.eventSource === es) {
-        this.eventSource = null;
-        if (this.sseReconnectTimer) clearTimeout(this.sseReconnectTimer);
-        this.sseReconnectTimer = setTimeout(() => {
-          this.connectSSE();
-        }, 3000);
+      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) {
+        return;
       }
+      this.eventSource = null;
+      if (!this.authAuthenticated) {
+        return;
+      }
+      void this.handleSSEErrorProbe(connSeq);
     };
   }
 
@@ -2106,6 +2321,15 @@ export class AppStore {
       this.refreshTree(true),
       payload.workspace_id ? this.loadWorkspaces() : Promise.resolve(),
     ]);
+    if (this.selectedNode?.kind === 'live') {
+      this.syncDesktopActiveSession(this.selectedNode);
+      if (this.isWindowForegroundFocused()) {
+        if (this.focusLifecycleActive) {
+          this.startFocusHeartbeat();
+        }
+        void this.syncServerFocusForSelected();
+      }
+    }
     this.showToast(
       options?.toastMessage ? options.toastMessage(res) : `已创建会话 ${res.tmux_session_name}`,
     );
@@ -2121,7 +2345,7 @@ export class AppStore {
       this.projectFilter,
       this.configuredProjects,
       this.preferences,
-      this.profiles,
+      this.agyProfiles,
     );
     if (!values) {
       this.showToast('请先选择一个终端以确定所属项目', 2200);
@@ -2155,17 +2379,24 @@ export class AppStore {
       this.showToast('缺少会话 CID，无法复活');
       return null;
     }
+    const resolvedProfileId =
+      node.agent_type === 'claude'
+        ? node.profile_id || 'claude'
+        : node.profile_id && node.profile_id !== 'claude'
+          ? node.profile_id
+          : chooseDefaultProfile(node, this.preferences, this.agyProfiles);
     try {
       const res = await reviveSession({
         av_session_id: node.av_session_id,
         raw_cid: node.raw_cid,
-        profile_id: node.profile_id || this.preferences.default_profile || 'agy',
+        profile_id: resolvedProfileId,
         cwd: node.cwd,
         project: node.project,
       });
       this.actionError = '';
       this.selectedTmuxSessionID = res.tmux_session_id;
       this.selectedNodeKey = res.node_key;
+      this.hasAutoSelectedInitial = true;
       this.recordLiveHistoryEntry({
         tmuxSessionId: res.tmux_session_id,
         nodeKey: res.node_key,
@@ -2173,6 +2404,15 @@ export class AppStore {
         project: node.project || '',
       });
       await this.refreshTree(true);
+      if (this.selectedNode?.kind === 'live') {
+        this.syncDesktopActiveSession(this.selectedNode);
+        if (this.isWindowForegroundFocused()) {
+          if (this.focusLifecycleActive) {
+            this.startFocusHeartbeat();
+          }
+          void this.syncServerFocusForSelected();
+        }
+      }
       this.showToast(`已复活终端 ${res.tmux_session_name}`);
       return res;
     } catch (err) {
@@ -2186,9 +2426,20 @@ export class AppStore {
     try {
       await collapseSession(node.tmux_session_id);
       this.actionError = '';
-      if (this.selectedTmuxSessionID === node.tmux_session_id) {
+      const wasSelected =
+        Boolean(this.selectedTmuxSessionID && this.selectedTmuxSessionID === node.tmux_session_id) ||
+        Boolean(
+          this.selectedNode?.tmux_session_id &&
+            this.selectedNode.tmux_session_id === node.tmux_session_id,
+        ) ||
+        (!this.selectedTmuxSessionID &&
+          Boolean(node.node_key && this.selectedNodeKey === node.node_key));
+      if (wasSelected) {
         this.selectedTmuxSessionID = '';
         this.selectedNodeKey = '';
+        this.stopFocusHeartbeat();
+        this.syncDesktopActiveSession(null);
+        void this.clearServerFocus();
       }
       await this.refreshTree(true);
       this.showToast(`已收起 ${node.title || node.tmux_session_name}`);
@@ -2219,9 +2470,20 @@ export class AppStore {
     try {
       await killSession(node.tmux_session_id);
       this.actionError = '';
-      if (this.selectedTmuxSessionID === node.tmux_session_id) {
+      const wasSelected =
+        Boolean(this.selectedTmuxSessionID && this.selectedTmuxSessionID === node.tmux_session_id) ||
+        Boolean(
+          this.selectedNode?.tmux_session_id &&
+            this.selectedNode.tmux_session_id === node.tmux_session_id,
+        ) ||
+        (!this.selectedTmuxSessionID &&
+          Boolean(node.node_key && this.selectedNodeKey === node.node_key));
+      if (wasSelected) {
         this.selectedTmuxSessionID = '';
         this.selectedNodeKey = '';
+        this.stopFocusHeartbeat();
+        this.syncDesktopActiveSession(null);
+        void this.clearServerFocus();
       }
       await this.refreshTree(true);
       this.showToast(`已销毁终端 ${node.tmux_session_name || node.title}`);
