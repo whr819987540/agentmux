@@ -70,6 +70,7 @@
   - 服务端：先 `WriteHeader` + flush（或先写一行 `: ok` 注释，或先发只含 states 的 snapshot），再 `Build` 并补发 tree；同时给 `Build` 加总超时。
   - 桌面端（Batch 3，可选）：放宽响应头超时，交给首包 / 心跳 watchdog 处理。
 - **修复说明（PR #42）**：服务端已修复：先写响应头和 `: connected` 注释行并 flush，`Build` 最多 10s，超时或失败时退化为只含 states 的 snapshot。桌面端放宽超时仍是 Batch 3 的可选项。
+- **桌面端补充（PR #41）**：`SSE_RESPONSE_HEADER_TIMEOUT` 与 `SSE_FIRST_CHUNK_TIMEOUT` 已从 20s 放宽到 60s（兼容未升级的旧服务端），死连接仍由连接超时、TCP/HTTP2 keepalive 与 45s 心跳 watchdog 兜底。
 
 ### - [ ] `R2-M-02` [Batch 1] [Ops + Go + Web] AgentMux 与 AgentsView 同源部署，且 token 存在 `localStorage`、WS 不校验 Origin：AgentsView 的任何 XSS 都可升级为交互式 shell
 - **位置**：
@@ -136,7 +137,7 @@
 - **触发与影响**：打开终端时的首屏重绘、状态栏时钟每分钟重绘（实测约 82 个可打印字节），都会让无 Hook 的 claude/other 会话从 idle/done 翻成 working，5s 后变为 done 并标未读，未读计数、JumpNext 和角标随之误报。浏览器或桌面端失焦后 WS 不断开，所以会持续发生。
 - **修复方向**：活动检测只用 `capture-pane` 内容 diff；或者先剥离转义序列，并忽略 attach / resize 之后一段时间内的重绘。
 
-### - [ ] `R2-M-08` [Batch 3] [Desktop] `start_watcher` 早于 `app.manage` 和初始建窗：二次启动唤醒会导致 task panic 丢失激活，或出现重复 / 孤儿窗口
+### - [x] `R2-M-08` [Batch 3] [Desktop] `start_watcher` 早于 `app.manage` 和初始建窗：二次启动唤醒会导致 task panic 丢失激活，或出现重复 / 孤儿窗口 — PR #41
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:1074-1083`：先启动 watcher，回调用 `tauri::async_runtime::spawn`
   - `desktop/src-tauri/src/lib.rs:1085`：之后才 `app.manage(AppState)`
@@ -148,7 +149,7 @@
   - 已 manage 但初始窗口未建好：可能同时出现 main 与 settings，或出现重复 / 孤儿 `main` 窗口。孤儿窗口日后销毁时，会把仍然存活的 `"main"` 条目从注册表中移除。
 - **修复方向**：先 `manage` 并建好初始窗口，再 `start_watcher`；或者在回调中等待 ready 标志；初始建窗也走同一把锁。AppState 不存在时直接 return。
 
-### - [ ] `R2-M-09` [Batch 3] [Desktop + Web] #36 关闭原生拖放后，把外部链接拖进 main 窗口会跳转到外站，并把 auth token 写入外站的 localStorage
+### - [x] `R2-M-09` [Batch 3] [Desktop + Web] #36 关闭原生拖放后，把外部链接拖进 main 窗口会跳转到外站，并把 auth token 写入外站的 localStorage — PR #41
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:509`：`.disable_drag_drop_handler()`
   - `web/src/App.svelte:58-63`：`blockStrayFileDrop` 只拦截 `Files`
@@ -234,19 +235,20 @@
   - 修复：这两处改为传 `rec.unreadDone`。
 
 ### Batch 3：桌面端
-- [ ] **`R2-L-15` [Batch 3] [Desktop] `save_desktop_config` 已落盘并广播后才重建主窗口，重建失败时整体返回 Err**
+- [x] **`R2-L-15` [Batch 3] [Desktop] `save_desktop_config` 已落盘并广播后才重建主窗口，重建失败时整体返回 Err** — PR #41
   - `desktop/src-tauri/src/lib.rs:756-758`：例如等待旧窗口销毁超过 5s，UI 显示“保存失败”，但配置已保存、SSE 已重连，旧 main 已销毁，新 main 却没有建出来。
   - 再点一次“保存并打开”可以自愈。
   - 修复：重建失败不传播为保存失败，单独返回 warning，并在后台补建 main。
-- [ ] **`R2-L-16` [Batch 3] [Desktop] 任何配置写入都会中断并重建 SSE 连接**
+- [x] **`R2-L-16` [Batch 3] [Desktop] 任何配置写入都会中断并重建 SSE 连接** — PR #41
   - `desktop/src-tauri/src/sse_client.rs:114-127` 对 `config_rx.changed()` 无条件取消当前连接；`lib.rs:749, 924` 每次保存（包括只改通知开关）和“跳过此版本”都会 `config_tx.send`。
   - 断开期间的 `state_changed` 会丢失（服务端不重放），每次重连还会触发一次服务端完整 `Build`，与 `R2-M-01` 叠加。
   - 修复：只在 `remote_url` / `auth_token` / `ca_cert_path` 变化时重连；通知开关在每个事件发生时实时读取。
-- [ ] **`R2-L-17` [Batch 3] [Desktop] 动态授予的 remote origin 权限永不回收，main 窗口无导航白名单**
+- [x] **`R2-L-17` [Batch 3] [Desktop] 动态授予的 remote origin 权限永不回收，main 窗口无导航白名单** — PR #41
   - `desktop/src-tauri/src/lib.rs:284-310` 只增不减：`remote_url` 从 A 改为 B 后，A 在进程生命周期内仍对 main 保留 `start_desktop_update`、`open_external_url` 等权限。
   - main builder（`lib.rs:497-511`）没有 `on_navigation`。
   - 与 `R2-M-09` 一并修复：按标识移除旧 capability，或改 URL 后重启生效。
-- [ ] **`R2-L-18` [Batch 3] [Desktop / Repo] `desktop/src-tauri/gen/schemas` 自 M4 提交后从未更新**
+  - 实现说明：Tauri 2.13 的 `RuntimeAuthority` 只有 `add_capability`，无法在运行时移除；改为由 main 的 `on_navigation` 白名单（当前 remote origin + 静态可信 origin）保证旧 origin 无法再载入 main，旧授权因此不可达，进程重启后彻底消失。
+- [x] **`R2-L-18` [Batch 3] [Desktop / Repo] `desktop/src-tauri/gen/schemas` 自 M4 提交后从未更新** — PR #41
   - 构建后 `acl-manifests.json`、`capabilities.json`、`desktop-schema.json`、`windows-schema.json` 4 个文件出现修改。已提交的 `capabilities.json` 仍是旧版 `default` 能力（main + remote URL + 全量权限），与实际 `capabilities/*.json` 不一致，容易误导审阅者。
   - 修复：提交重新生成的文件，或将该目录加入 `.gitignore`。
 
