@@ -156,7 +156,7 @@
   - 初始化脚本只在 `location.origin` 属于允许列表时写 token。
   - `blockStrayFileDrop` 同时拦截 `text/uri-list`。
 
-### - [ ] `R2-M-10` [Batch 4] [Web] 终端 WS 每次连上都抢焦点：弹窗中输入的字符被送进背后的 Agent 会话
+### - [x] `R2-M-10` [Batch 4] [Web] 终端 WS 每次连上都抢焦点：弹窗中输入的字符被送进背后的 Agent 会话 — PR #40
 - **位置**：
   - `web/src/lib/components/TerminalPane.svelte:251`：`onopen` 中无条件 `term?.focus()`
   - `web/src/lib/components/TerminalPane.svelte:124`：图片上传 `finally` 中同样抢焦点
@@ -245,32 +245,32 @@
   - 修复：提交重新生成的文件，或将该目录加入 `.gitignore`。
 
 ### Batch 4：Web 前端
-- [ ] **`R2-L-19` [Batch 4] [Web] 树节点行的 Enter/Space 处理吞掉了行内按钮与菜单项的键盘激活**
+- [x] **`R2-L-19` [Batch 4] [Web] 树节点行的 Enter/Space 处理吞掉了行内按钮与菜单项的键盘激活** — PR #40
   - `web/src/lib/components/TreeNodeItem.svelte:192-197`：菜单 DOM（`:317`）、“设为未读”快捷按钮（`:280-291`）等都是行的后代。在这些按钮上按 Enter 不会激活按钮，只会选中节点。
   - 修复：处理函数开头加 `if (e.target !== e.currentTarget) return;`。
-- [ ] **`R2-L-20` [Batch 4] [Web] 粘贴时图片优先于文本**
+- [x] **`R2-L-20` [Batch 4] [Web] 粘贴时图片优先于文本** — PR #40
   - `web/src/lib/utils/terminalKeys.ts:232-251` 先找 `image/*` 再找文本。从 Word、Excel、飞书等复制文本时（剪贴板同时带有位图），会变成上传 PNG 并插入路径。
   - 修复：`text/plain` 非空时优先文本，只有没有文本时才走图片上传。
-- [ ] **`R2-L-21` [Batch 4] [Web] 更新下载期间一次状态轮询失败，12s 后即强制刷新页面**
+- [x] **`R2-L-21` [Batch 4] [Web] 更新下载期间一次状态轮询失败，12s 后即强制刷新页面** — PR #40
   - `web/src/lib/stores/app.svelte.ts:1640-1650` 一次失败就进入 `beginRestartWait`；健康检查正常但版本未变时，在 `:1686-1691` 执行 `location.reload()`，所有终端断开。
   - 修复：要求连续 N 次失败或健康检查确认离线才进入重启等待；重启等待期间收到 `downloading` 时回退到进度轮询。
-- [ ] **`R2-L-22` [Batch 4] [Web] 4 个弹窗的 Esc 处理未检查输入法组字状态**
+- [x] **`R2-L-22` [Batch 4] [Web] 4 个弹窗的 Esc 处理未检查输入法组字状态** — PR #40
   - `RenameModal.svelte:42`、`ReparentModal.svelte:132`、`WorkspaceModal.svelte:208`、`SettingsModal.svelte:447` 缺少 `isComposing` / `keyCode === 229` 判断。
   - 用中文输入法按 Esc 取消候选词会直接关闭弹窗、丢失内容。ReparentModal 现在主打中文标题搜索，触发概率更高。
   - 修复：参照 `deriveModalKeys.ts` 的防护方式。
-- [ ] **`R2-L-23` [Batch 4] [Web] 通知点击定位与待聚焦目标残留**
+- [x] **`R2-L-23` [Batch 4] [Web] 通知点击定位与待聚焦目标残留** — PR #40
   - (a) `web/src/lib/stores/app.svelte.ts:2421` 的 `focusNodeByKey` 只传 node_key，没有 tmux 回退，节点 key 从 `tmux:` 升级为 `av:` 后无法跳转。
   - (b) `pendingFocusTarget`（`:2177` 写入，`:1885-1897` 只有命中时清除）永不过期，且存的是会被 tmux server 重启复用的 `$N`；之后出现同 id 的新会话会被自动选中，并切换工作区、把筛选重置为 all。
   - (c) `authGate.ts:52-60` 不清理 `#focus=` hash，每次 reload 都会重新跳到旧目标。
   - 修复：传入 tmux 回退参数；`pendingFocusTarget` 加 TTL；跳转后清理 hash。
-- [ ] **`R2-L-24` [Batch 4] [Web] ReparentModal 空查询时按 Enter 直接提交第一个候选**
+- [x] **`R2-L-24` [Batch 4] [Web] ReparentModal 空查询时按 Enter 直接提交第一个候选** — PR #40
   - `web/src/lib/components/ReparentModal.svelte:74-86`：`activeIndex` 默认为 0，`!selectedItem && item` 成立即选中并提交；同时不检查 `submitting` 和 `e.repeat`。
   - 打开弹窗后误按 Enter，会把节点挂到树中第一个、通常毫不相关的会话下（旧版在空查询时会提示用户选择）。
   - 修复：要求显式点选或用方向键移动过才提交，并补上 `submitting` / `repeat` 判断。
-- [ ] **`R2-L-25` [Batch 4] [Web] ReviveModal 提交中可被关闭，失败被静默吞掉**
+- [x] **`R2-L-25` [Batch 4] [Web] ReviveModal 提交中可被关闭，失败被静默吞掉** — PR #40
   - `web/src/lib/components/ReviveModal.svelte:113-117`：Esc 在提交中仍返回 `close`；`:132` 点击背景也可关闭。弹窗关闭后，`executeRevive` 的错误只写进已卸载组件的 `errorText`，用户看不到任何提示。
   - 修复：提交中禁止关闭（参照 RelationDropModal），或在 store 层调用 `reportActionError`。
-- [ ] **`R2-L-26` [Batch 4] [Web] URL 中的 token 无效时不回退到本地已存的有效 token**
+- [x] **`R2-L-26` [Batch 4] [Web] URL 中的 token 无效时不回退到本地已存的有效 token** — PR #40
   - `web/src/lib/components/AuthGate.svelte:187`：`candidate = urlToken || stored`，URL token 校验失败后不会再尝试本地 token。打开带过期 token 的旧链接会卡在登录页，输入框还预填了坏 token。
   - 修复：URL token 校验失败时，再用本地存储的 token 校验一次。
 
