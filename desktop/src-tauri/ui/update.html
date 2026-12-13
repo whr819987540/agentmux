@@ -460,15 +460,24 @@
         setHidden(els.latestWrap, true);
       }
 
+      const installingActive =
+        phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+
       if (snap.update_available) {
         els.titleText.textContent = '发现 AgentMux 新版本';
         els.subtitleText.textContent = '是否立即下载并更新客户端？您也可以稍后提醒或跳过此版本。';
       } else if (phase === 'checking') {
         els.titleText.textContent = '正在检查版本更新';
         els.subtitleText.textContent = '正在连接 GitHub Releases 获取最新发布信息...';
-      } else {
+      } else if (phase === 'error') {
+        els.titleText.textContent = '检查更新失败';
+        els.subtitleText.textContent = '无法获取最新版本信息，请查看下方错误提示后重试';
+      } else if (phase === 'up_to_date') {
         els.titleText.textContent = 'AgentMux 客户端版本检测';
         els.subtitleText.textContent = '当前已是最新稳定版本';
+      } else {
+        els.titleText.textContent = 'AgentMux 客户端版本检测';
+        els.subtitleText.textContent = '准备检测 GitHub Releases 最新版本...';
       }
 
       // Metadata line
@@ -570,7 +579,7 @@
         setHidden(els.recheckBtn, false);
         setHidden(els.closeBtn, false);
         els.recheckBtn.disabled = busy;
-        els.closeBtn.disabled = busy;
+        els.closeBtn.disabled = installingActive;
         els.recheckBtn.textContent = phase === 'checking' ? '检查中...' : '重新检查';
       }
     }
@@ -601,7 +610,13 @@
     });
 
     els.recheckBtn.addEventListener('click', () => {
-      tauriInvoke('check_for_updates', { openDialogIfAvailable: false }).catch((err) => {
+      tauriInvoke('check_for_updates', { openDialogIfAvailable: false }).catch(async (err) => {
+        try {
+          const snap = await tauriInvoke('get_update_status');
+          if (snap) render(snap);
+        } catch (_) {
+          // ignore secondary status fetch failure
+        }
         els.errorBox.textContent = String(err);
         setHidden(els.errorBox, false);
       });
@@ -630,15 +645,29 @@
         }
       });
 
+      let snap = null;
       try {
-        const snap = await tauriInvoke('get_update_status');
+        snap = await tauriInvoke('get_update_status');
         render(snap);
-        if (snap.phase === 'idle') {
-          await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
-        }
       } catch (err) {
         els.errorBox.textContent = '获取版本状态失败: ' + err;
         setHidden(els.errorBox, false);
+        return;
+      }
+
+      if (snap && snap.phase === 'idle') {
+        try {
+          await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
+        } catch (err) {
+          try {
+            const latest = await tauriInvoke('get_update_status');
+            if (latest) render(latest);
+          } catch (_) {
+            // ignore secondary status fetch failure
+          }
+          els.errorBox.textContent = String(err);
+          setHidden(els.errorBox, false);
+        }
       }
     }
 

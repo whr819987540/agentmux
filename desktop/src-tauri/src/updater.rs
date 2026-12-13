@@ -4,17 +4,16 @@ use agentmux_core::{
     InstallKind, SelectedWindowsAssets, UpdatePhase, UpdateStatusSnapshot,
     DEFAULT_GITHUB_API_BASE, DEFAULT_UPDATE_REPO,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::{open_update_window, AppState};
+use crate::{open_update_window_async, AppState};
 
 const UPDATE_EVENT_NAME: &str = "agentmux://update-status";
 const INITIAL_AUTO_CHECK_DELAY_SECS: u64 = 4;
@@ -23,11 +22,33 @@ const MAX_DOWNLOAD_BYTES: u64 = 160 * 1024 * 1024; // 160 MiB safety cap
 const MAX_API_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024; // 256 KiB
 
-struct BusyGuard(Arc<AtomicBool>);
+const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const GITHUB_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CHECKSUMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSET_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const ASSET_TOTAL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-impl Drop for BusyGuard {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdaterOp {
+    Idle,
+    Checking,
+    Installing,
+}
+
+#[derive(Debug)]
+struct OpGuard {
+    op: Arc<Mutex<UpdaterOp>>,
+}
+
+impl Drop for OpGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        let mut guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = UpdaterOp::Idle;
     }
 }
 
@@ -35,8 +56,7 @@ pub struct DesktopUpdater {
     status: RwLock<UpdateStatusSnapshot>,
     selected: RwLock<Option<SelectedWindowsAssets>>,
     session_dismissed: RwLock<Option<String>>,
-    checking: Arc<AtomicBool>,
-    busy: Arc<AtomicBool>,
+    op: Arc<Mutex<UpdaterOp>>,
 }
 
 impl DesktopUpdater {
@@ -50,8 +70,7 @@ impl DesktopUpdater {
             )),
             selected: RwLock::new(None),
             session_dismissed: RwLock::new(None),
-            checking: Arc::new(AtomicBool::new(false)),
-            busy: Arc::new(AtomicBool::new(false)),
+            op: Arc::new(Mutex::new(UpdaterOp::Idle)),
         }
     }
 
@@ -97,6 +116,149 @@ impl DesktopUpdater {
         }
         let _ = app.emit(UPDATE_EVENT_NAME, &next);
     }
+
+    /// Atomically transitions from `Idle` -> `Checking` and updates `status.phase` to
+    /// `UpdatePhase::Checking` before releasing the operation lock so concurrent callers
+    /// never observe a stale pre-check snapshot or race with `try_begin_install`.
+    fn try_begin_check(
+        &self,
+        current_version: &str,
+        install_kind: InstallKind,
+        skipped: Option<String>,
+    ) -> Result<(OpGuard, UpdateStatusSnapshot, UpdateStatusSnapshot), UpdateStatusSnapshot> {
+        let mut op_guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *op_guard != UpdaterOp::Idle {
+            drop(op_guard);
+            return Err(self.snapshot());
+        }
+
+        let mut status_guard = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = status_guard.clone();
+        let mut checking = prev.clone();
+        checking.current_version = current_version.to_string();
+        checking.install_kind = install_kind;
+        checking.skipped_version = skipped;
+        checking.phase = UpdatePhase::Checking;
+        checking.last_error = None;
+        *status_guard = checking.clone();
+        *op_guard = UpdaterOp::Checking;
+
+        Ok((
+            OpGuard {
+                op: self.op.clone(),
+            },
+            prev,
+            checking,
+        ))
+    }
+
+    fn record_check_success(
+        &self,
+        selected: Option<SelectedWindowsAssets>,
+        snapshot: UpdateStatusSnapshot,
+    ) -> UpdateStatusSnapshot {
+        {
+            let mut sel_guard = self
+                .selected
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *sel_guard = selected;
+        }
+        {
+            let mut status_guard = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *status_guard = snapshot.clone();
+        }
+        snapshot
+    }
+
+    fn record_check_error(
+        &self,
+        mut prev: UpdateStatusSnapshot,
+        current_version: String,
+        install_kind: InstallKind,
+        skipped: Option<String>,
+        err_msg: String,
+    ) -> UpdateStatusSnapshot {
+        prev.current_version = current_version;
+        prev.install_kind = install_kind;
+        prev.skipped_version = skipped;
+        prev.phase = UpdatePhase::Error;
+        prev.last_error = Some(err_msg);
+        {
+            let mut status_guard = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *status_guard = prev.clone();
+        }
+        prev
+    }
+
+    /// Atomically transitions from `Idle` -> `Installing` while validating that a
+    /// verified asset is selected and auto-installable. Rejects overlapping checks
+    /// or installs to eliminate check/install TOCTOU races.
+    fn try_begin_install(
+        &self,
+    ) -> Result<(OpGuard, SelectedWindowsAssets, UpdateStatusSnapshot), String> {
+        let mut op_guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *op_guard {
+            UpdaterOp::Checking => {
+                return Err("正在检查更新，请稍候完成后再安装".to_string());
+            }
+            UpdaterOp::Installing => {
+                return Err("更新正在进行中，请稍候".to_string());
+            }
+            UpdaterOp::Idle => {}
+        }
+
+        let selected = self
+            .selected
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(selected) = selected else {
+            return Err("当前没有可自动安装的更新包".to_string());
+        };
+
+        let mut status_guard = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !status_guard.update_available || !status_guard.can_auto_install {
+            return Err(status_guard
+                .auto_install_reason
+                .clone()
+                .unwrap_or_else(|| "当前没有可用的自动更新".to_string()));
+        }
+
+        let mut dl_snap = status_guard.clone();
+        dl_snap.phase = UpdatePhase::Downloading;
+        dl_snap.downloaded_bytes = 0;
+        dl_snap.total_bytes = selected.asset.size;
+        dl_snap.last_error = None;
+        *status_guard = dl_snap.clone();
+        *op_guard = UpdaterOp::Installing;
+
+        Ok((
+            OpGuard {
+                op: self.op.clone(),
+            },
+            selected,
+            dl_snap,
+        ))
+    }
 }
 
 pub fn current_app_version(app: &AppHandle) -> String {
@@ -128,7 +290,8 @@ fn build_github_client() -> Result<reqwest::Client, String> {
     });
 
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(GITHUB_CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(GITHUB_TCP_KEEPALIVE))
         .redirect(policy)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
@@ -153,7 +316,7 @@ pub fn spawn_auto_update_checker(app: AppHandle) {
                         .updater
                         .session_dismissed_version();
                     if should_prompt_user(&snapshot, skipped.as_deref(), dismissed.as_deref()) {
-                        let _ = open_update_window(&app);
+                        let _ = open_update_window_async(app.clone()).await;
                     }
                 }
             }
@@ -163,23 +326,75 @@ pub fn spawn_auto_update_checker(app: AppHandle) {
     });
 }
 
+async fn fetch_latest_release(current_version: &str) -> Result<GitHubRelease, String> {
+    let client = build_github_client()?;
+    let endpoint = format!(
+        "{DEFAULT_GITHUB_API_BASE}/repos/{DEFAULT_UPDATE_REPO}/releases/latest"
+    );
+
+    let resp = tokio::time::timeout(
+        API_REQUEST_TIMEOUT,
+        client
+            .get(&endpoint)
+            .timeout(API_REQUEST_TIMEOUT)
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "连接 GitHub Releases 超时（{} 秒未收到响应）",
+            API_REQUEST_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|err| format!("连接 GitHub Releases 失败: {err}"))?;
+
+    if resp.status() == reqwest::StatusCode::FORBIDDEN
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+    {
+        return Err("GitHub API 访问频率受限，请稍后再试".to_string());
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub Releases API 返回 HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len > MAX_API_BYTES as u64 {
+            return Err("GitHub Releases 响应过大".to_string());
+        }
+    }
+
+    let bytes = tokio::time::timeout(API_REQUEST_TIMEOUT, resp.bytes())
+        .await
+        .map_err(|_| {
+            format!(
+                "读取 GitHub Releases 响应超时（{} 秒未完成）",
+                API_REQUEST_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("读取 GitHub Releases 响应失败: {e}"))?;
+    if bytes.len() > MAX_API_BYTES {
+        return Err("GitHub Releases 响应过大".to_string());
+    }
+
+    serde_json::from_slice(&bytes).map_err(|e| format!("解析发布信息失败: {e}"))
+}
+
 pub async fn check_for_updates_impl(
     app: &AppHandle,
     open_dialog_if_available: bool,
 ) -> Result<UpdateStatusSnapshot, String> {
     let updater = app.state::<AppState>().updater.clone();
-    if updater.busy.load(Ordering::SeqCst) {
-        return Ok(updater.snapshot());
-    }
-    if updater
-        .checking
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(updater.snapshot());
-    }
-    let _check_guard = BusyGuard(updater.checking.clone());
-
     let current_version = current_app_version(app);
     let install_kind = detect_current_install_kind();
     let skipped = app
@@ -189,122 +404,45 @@ pub async fn check_for_updates_impl(
         .ok()
         .and_then(|c| c.skipped_update_version.clone());
 
-    let prev = updater.snapshot();
-    let mut checking = prev.clone();
-    checking.current_version = current_version.clone();
-    checking.install_kind = install_kind;
-    checking.skipped_version = skipped.clone();
-    checking.phase = UpdatePhase::Checking;
-    checking.last_error = None;
-    updater.set_status_and_emit(app, checking);
+    let (_op_guard, prev, checking_snap) =
+        match updater.try_begin_check(&current_version, install_kind, skipped.clone()) {
+            Ok(started) => started,
+            Err(active_snap) => return Ok(active_snap),
+        };
+    let _ = app.emit(UPDATE_EVENT_NAME, &checking_snap);
 
-    let client = build_github_client()?;
-    let endpoint = format!(
-        "{DEFAULT_GITHUB_API_BASE}/repos/{DEFAULT_UPDATE_REPO}/releases/latest"
-    );
+    match fetch_latest_release(&current_version).await {
+        Ok(release) => {
+            let evaluated = evaluate_release(&current_version, &release, install_kind, skipped);
+            let snapshot = updater.record_check_success(evaluated.selected, evaluated.snapshot);
+            let _ = app.emit(UPDATE_EVENT_NAME, &snapshot);
 
-    let resp = match client
-        .get(&endpoint)
-        .timeout(Duration::from_secs(20))
-        .header(ACCEPT, "application/vnd.github+json")
-        .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            let msg = format!("连接 GitHub Releases 失败: {err}");
-            let mut err_snap = prev;
-            err_snap.current_version = current_version;
-            err_snap.install_kind = install_kind;
-            err_snap.skipped_version = skipped;
-            err_snap.phase = UpdatePhase::Error;
-            err_snap.last_error = Some(msg.clone());
-            updater.set_status_and_emit(app, err_snap);
-            return Err(msg);
+            if open_dialog_if_available && snapshot.update_available {
+                let _ = open_update_window_async(app.clone()).await;
+            }
+            Ok(snapshot)
         }
-    };
-
-    if resp.status() == reqwest::StatusCode::FORBIDDEN
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            == Some("0")
-    {
-        let msg = "GitHub API 访问频率受限，请稍后再试".to_string();
-        let mut err_snap = prev;
-        err_snap.phase = UpdatePhase::Error;
-        err_snap.last_error = Some(msg.clone());
-        updater.set_status_and_emit(app, err_snap);
-        return Err(msg);
+        Err(msg) => {
+            let err_snap = updater.record_check_error(
+                prev,
+                current_version,
+                install_kind,
+                skipped,
+                msg.clone(),
+            );
+            let _ = app.emit(UPDATE_EVENT_NAME, &err_snap);
+            Err(msg)
+        }
     }
-
-    if !resp.status().is_success() {
-        let msg = format!("GitHub Releases API 返回 HTTP {}", resp.status().as_u16());
-        let mut err_snap = prev;
-        err_snap.phase = UpdatePhase::Error;
-        err_snap.last_error = Some(msg.clone());
-        updater.set_status_and_emit(app, err_snap);
-        return Err(msg);
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 GitHub Releases 响应失败: {e}"))?;
-    if bytes.len() > MAX_API_BYTES {
-        return Err("GitHub Releases 响应过大".to_string());
-    }
-
-    let release: GitHubRelease =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析发布信息失败: {e}"))?;
-
-    let evaluated = evaluate_release(&current_version, &release, install_kind, skipped);
-    if let Ok(mut sel_guard) = updater.selected.write() {
-        *sel_guard = evaluated.selected;
-    }
-    updater.set_status_and_emit(app, evaluated.snapshot.clone());
-
-    if open_dialog_if_available && evaluated.snapshot.update_available {
-        let _ = open_update_window(app);
-    }
-
-    Ok(evaluated.snapshot)
 }
 
 pub fn start_install_impl(app: AppHandle) -> Result<(), String> {
     let updater = app.state::<AppState>().updater.clone();
-    if updater
-        .busy
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("更新正在进行中，请稍候".to_string());
-    }
+    let (op_guard, selected, dl_snap) = updater.try_begin_install()?;
+    let _ = app.emit(UPDATE_EVENT_NAME, &dl_snap);
 
-    let selected = updater
-        .selected
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    let Some(selected) = selected else {
-        updater.busy.store(false, Ordering::SeqCst);
-        return Err("当前没有可自动安装的更新包".to_string());
-    };
-
-    let current_snap = updater.snapshot();
-    if !current_snap.update_available || !current_snap.can_auto_install {
-        updater.busy.store(false, Ordering::SeqCst);
-        return Err(current_snap
-            .auto_install_reason
-            .unwrap_or_else(|| "当前没有可用的自动更新".to_string()));
-    }
-
-    let busy_guard = BusyGuard(updater.busy.clone());
     tauri::async_runtime::spawn(async move {
-        let _guard = busy_guard;
+        let _guard = op_guard;
         if let Err(err) = run_install_task(&app, &updater, selected).await {
             let mut fail_snap = updater.snapshot();
             fail_snap.phase = UpdatePhase::Error;
@@ -314,6 +452,93 @@ pub fn start_install_impl(app: AppHandle) -> Result<(), String> {
     });
 
     Ok(())
+}
+
+async fn download_stream_to_file<S, B, E, F>(
+    stream: S,
+    dest_path: &Path,
+    max_bytes: u64,
+    chunk_idle_timeout: Duration,
+    total_timeout: Duration,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+    F: FnMut(u64),
+{
+    let file = File::create(dest_path)
+        .map_err(|e| format!("无法写入更新临时文件 ({}): {e}", dest_path.display()))?;
+    let mut writer = BufWriter::new(file);
+
+    let mut stream = std::pin::pin!(stream);
+    let mut downloaded: u64 = 0;
+    let total_deadline = tokio::time::Instant::now() + total_timeout;
+
+    let res: Result<(), String> = loop {
+        let now = tokio::time::Instant::now();
+        if now >= total_deadline {
+            break Err(format!(
+                "下载更新包超时（超过 {} 秒未完成），请检查网络后重试",
+                total_timeout.as_secs()
+            ));
+        }
+        let remaining_total = total_deadline.saturating_duration_since(now);
+        let step_timeout = chunk_idle_timeout.min(remaining_total);
+
+        let next_item = match tokio::time::timeout(step_timeout, stream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                if tokio::time::Instant::now() >= total_deadline {
+                    break Err(format!(
+                        "下载更新包超时（超过 {} 秒未完成），请检查网络后重试",
+                        total_timeout.as_secs()
+                    ));
+                }
+                break Err(format!(
+                    "下载更新包超时（{} 秒未收到数据），请检查网络后重试",
+                    chunk_idle_timeout.as_secs()
+                ));
+            }
+        };
+
+        let Some(chunk_res) = next_item else {
+            break Ok(());
+        };
+
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => break Err(format!("下载中断: {e}")),
+        };
+        let bytes = chunk.as_ref();
+        if bytes.is_empty() {
+            continue;
+        }
+        downloaded = downloaded.saturating_add(bytes.len() as u64);
+        if downloaded > max_bytes {
+            break Err("更新包体积超出安全上限".to_string());
+        }
+        if let Err(e) = writer.write_all(bytes) {
+            break Err(format!("写入更新包失败: {e}"));
+        }
+        on_progress(downloaded);
+    };
+
+    if let Err(err) = res {
+        drop(writer);
+        let _ = fs::remove_file(dest_path);
+        return Err(err);
+    }
+
+    if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = fs::remove_file(dest_path);
+        return Err(format!("落盘更新包失败: {e}"));
+    }
+    drop(writer);
+
+    Ok(downloaded)
 }
 
 async fn run_install_task(
@@ -331,20 +556,22 @@ async fn run_install_task(
     let client = build_github_client()?;
 
     // 1. Download SHA256SUMS.txt first
-    let mut dl_snap = updater.snapshot();
-    dl_snap.phase = UpdatePhase::Downloading;
-    dl_snap.downloaded_bytes = 0;
-    dl_snap.total_bytes = selected.asset.size;
-    dl_snap.last_error = None;
-    updater.set_status_and_emit(app, dl_snap);
-
-    let sums_resp = client
-        .get(&selected.checksums.browser_download_url)
-        .timeout(Duration::from_secs(30))
-        .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
-        .send()
-        .await
-        .map_err(|e| format!("下载 SHA256SUMS.txt 失败: {e}"))?;
+    let sums_resp = tokio::time::timeout(
+        CHECKSUMS_REQUEST_TIMEOUT,
+        client
+            .get(&selected.checksums.browser_download_url)
+            .timeout(CHECKSUMS_REQUEST_TIMEOUT)
+            .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "下载 SHA256SUMS.txt 超时（{} 秒未收到响应）",
+            CHECKSUMS_REQUEST_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("下载 SHA256SUMS.txt 失败: {e}"))?;
 
     if !sums_resp.status().is_success() {
         return Err(format!(
@@ -352,9 +579,19 @@ async fn run_install_task(
             sums_resp.status().as_u16()
         ));
     }
-    let sums_bytes = sums_resp
-        .bytes()
+    if let Some(len) = sums_resp.content_length() {
+        if len > MAX_CHECKSUMS_BYTES as u64 {
+            return Err("SHA256SUMS.txt 文件异常过大".to_string());
+        }
+    }
+    let sums_bytes = tokio::time::timeout(CHECKSUMS_REQUEST_TIMEOUT, sums_resp.bytes())
         .await
+        .map_err(|_| {
+            format!(
+                "读取 SHA256SUMS.txt 超时（{} 秒未完成）",
+                CHECKSUMS_REQUEST_TIMEOUT.as_secs()
+            )
+        })?
         .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
     if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
         return Err("SHA256SUMS.txt 文件异常过大".to_string());
@@ -369,13 +606,22 @@ async fn run_install_task(
     // 2. Prepare destination file path
     let (dest_path, current_exe_opt) = prepare_download_path(&selected)?;
 
-    // 3. Stream download asset
-    let asset_resp = client
-        .get(&selected.asset.browser_download_url)
-        .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
-        .send()
-        .await
-        .map_err(|e| format!("下载更新包失败: {e}"))?;
+    // 3. Stream download asset with response, per-chunk idle, and total duration timeouts
+    let asset_resp = tokio::time::timeout(
+        ASSET_RESPONSE_TIMEOUT,
+        client
+            .get(&selected.asset.browser_download_url)
+            .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "下载更新包超时（{} 秒未收到服务端响应），请检查网络后重试",
+            ASSET_RESPONSE_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("下载更新包失败: {e}"))?;
 
     if !asset_resp.status().is_success() {
         return Err(format!(
@@ -388,55 +634,29 @@ async fn run_install_task(
         return Err("更新包体积超出安全上限".to_string());
     }
 
-    let file = File::create(&dest_path)
-        .map_err(|e| format!("无法写入更新临时文件 ({}): {e}", dest_path.display()))?;
-    let mut writer = BufWriter::new(file);
-
-    let mut stream = asset_resp.bytes_stream();
-    let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     let mut last_bytes: u64 = 0;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(writer);
-                let _ = fs::remove_file(&dest_path);
-                return Err(format!("下载中断: {e}"));
+    let downloaded = download_stream_to_file(
+        asset_resp.bytes_stream(),
+        &dest_path,
+        MAX_DOWNLOAD_BYTES,
+        ASSET_CHUNK_IDLE_TIMEOUT,
+        ASSET_TOTAL_DOWNLOAD_TIMEOUT,
+        |bytes_done| {
+            if bytes_done.saturating_sub(last_bytes) >= 256 * 1024
+                || last_emit.elapsed() >= Duration::from_millis(150)
+            {
+                let mut prog = updater.snapshot();
+                prog.phase = UpdatePhase::Downloading;
+                prog.downloaded_bytes = bytes_done;
+                prog.total_bytes = total_bytes.max(bytes_done);
+                updater.set_status_and_emit(app, prog);
+                last_bytes = bytes_done;
+                last_emit = Instant::now();
             }
-        };
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_DOWNLOAD_BYTES {
-            drop(writer);
-            let _ = fs::remove_file(&dest_path);
-            return Err("更新包体积超出安全上限".to_string());
-        }
-        if let Err(e) = writer.write_all(&chunk) {
-            drop(writer);
-            let _ = fs::remove_file(&dest_path);
-            return Err(format!("写入更新包失败: {e}"));
-        }
-
-        if downloaded.saturating_sub(last_bytes) >= 256 * 1024
-            || last_emit.elapsed() >= Duration::from_millis(150)
-        {
-            let mut prog = updater.snapshot();
-            prog.phase = UpdatePhase::Downloading;
-            prog.downloaded_bytes = downloaded;
-            prog.total_bytes = total_bytes.max(downloaded);
-            updater.set_status_and_emit(app, prog);
-            last_bytes = downloaded;
-            last_emit = Instant::now();
-        }
-    }
-
-    if let Err(e) = writer.flush() {
-        drop(writer);
-        let _ = fs::remove_file(&dest_path);
-        return Err(format!("落盘更新包失败: {e}"));
-    }
-    drop(writer);
+        },
+    )
+    .await?;
 
     // 4. Verify SHA-256
     let mut verifying = updater.snapshot();
@@ -592,4 +812,231 @@ pub fn open_release_page_url(raw_url: &str) -> Result<(), String> {
     }
     let validated = agentmux_core::normalize_external_http_url(trimmed)?;
     crate::win32::open_external_url(&validated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentmux_core::GitHubAsset;
+    use futures_util::stream;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_file(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "agentmux-updater-test-{label}-{}-{nonce}.bin",
+            std::process::id()
+        ))
+    }
+
+    fn sample_selected_and_available() -> (SelectedWindowsAssets, UpdateStatusSnapshot) {
+        let asset = GitHubAsset {
+            name: "AgentMux_0.2.9_x64_portable.exe".to_string(),
+            size: 1024,
+            browser_download_url:
+                "https://github.com/whr819987540/agentmux/releases/download/v0.2.9/AgentMux_0.2.9_x64_portable.exe"
+                    .to_string(),
+        };
+        let checksums = GitHubAsset {
+            name: "SHA256SUMS.txt".to_string(),
+            size: 128,
+            browser_download_url:
+                "https://github.com/whr819987540/agentmux/releases/download/v0.2.9/SHA256SUMS.txt"
+                    .to_string(),
+        };
+        let mut snap = UpdateStatusSnapshot::idle("v0.2.8", InstallKind::Portable, None);
+        snap.latest_version = Some("v0.2.9".to_string());
+        snap.update_available = true;
+        snap.phase = UpdatePhase::Available;
+        snap.can_auto_install = true;
+        snap.asset_name = Some(asset.name.clone());
+        snap.asset_size = Some(asset.size);
+        (
+            SelectedWindowsAssets {
+                asset,
+                checksums,
+                effective_kind: InstallKind::Portable,
+            },
+            snap,
+        )
+    }
+
+    #[test]
+    fn updater_prevents_check_and_install_toctou_overlap() {
+        let updater = DesktopUpdater::new("v0.2.8", None);
+        let (selected, avail_snap) = sample_selected_and_available();
+        updater.record_check_success(Some(selected), avail_snap);
+
+        // Start a check: concurrent check and concurrent install must both be blocked.
+        let (check_guard, prev, checking_snap) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect("first check must acquire op lock");
+        assert_eq!(checking_snap.phase, UpdatePhase::Checking);
+
+        let concurrent_check = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect_err("concurrent check must return active Checking snapshot");
+        assert_eq!(concurrent_check.phase, UpdatePhase::Checking);
+
+        let install_during_check = updater
+            .try_begin_install()
+            .expect_err("install must be rejected while check is in flight");
+        assert!(install_during_check.contains("检查更新"));
+
+        // Simulating a check error must transition phase out of Checking into Error.
+        let err_snap = updater.record_check_error(
+            prev,
+            "v0.2.8".to_string(),
+            InstallKind::Portable,
+            None,
+            "network timeout".to_string(),
+        );
+        assert_eq!(err_snap.phase, UpdatePhase::Error);
+        assert_eq!(err_snap.last_error.as_deref(), Some("network timeout"));
+        drop(check_guard);
+
+        // Now start install: concurrent check must see Downloading and must not mutate state.
+        let (install_guard, _sel, dl_snap) = updater
+            .try_begin_install()
+            .expect("install must succeed once check guard drops");
+        assert_eq!(dl_snap.phase, UpdatePhase::Downloading);
+
+        let check_during_install = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect_err("check during install must be rejected with active Downloading snapshot");
+        assert_eq!(check_during_install.phase, UpdatePhase::Downloading);
+
+        let double_install = updater
+            .try_begin_install()
+            .expect_err("duplicate install must be rejected");
+        assert!(double_install.contains("进行中"));
+
+        drop(install_guard);
+
+        // After install finishes/drops, a subsequent check can acquire cleanly.
+        let (next_check, _, next_snap) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .expect("check must succeed after install guard drops");
+        assert_eq!(next_snap.phase, UpdatePhase::Checking);
+        drop(next_check);
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_writes_all_chunks_and_reports_progress() {
+        let dest = unique_temp_file("ok");
+        let s = stream::iter(vec![
+            Ok::<Vec<u8>, &'static str>(b"hello ".to_vec()),
+            Ok(Vec::new()),
+            Ok(b"agentmux".to_vec()),
+        ]);
+        let mut progress = Vec::new();
+        let total = download_stream_to_file(
+            s,
+            &dest,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            |done| progress.push(done),
+        )
+        .await
+        .expect("download should succeed");
+
+        assert_eq!(total, 14);
+        assert_eq!(progress, vec![6, 14]);
+        assert_eq!(fs::read(&dest).unwrap(), b"hello agentmux");
+        let _ = fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_aborts_on_chunk_idle_timeout_and_removes_partial_file() {
+        let dest = unique_temp_file("idle-timeout");
+        let s = stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok::<Vec<u8>, &'static str>(b"partial".to_vec()), 1)),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    None
+                }
+            }
+        });
+
+        let err = download_stream_to_file(
+            s,
+            &dest,
+            1024,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .expect_err("stalled download must fail on chunk idle timeout");
+
+        assert!(err.contains("未收到数据"), "unexpected error: {err}");
+        assert!(!dest.exists(), "partial file must be cleaned up on idle timeout");
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_aborts_on_total_timeout_under_slow_drip() {
+        let dest = unique_temp_file("total-timeout");
+        let s = stream::unfold(0u32, |step| async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some((Ok::<Vec<u8>, &'static str>(vec![b'x']), step + 1))
+        });
+
+        let err = download_stream_to_file(
+            s,
+            &dest,
+            1024,
+            Duration::from_millis(500),
+            Duration::from_millis(75),
+            |_| {},
+        )
+        .await
+        .expect_err("slow-drip download must fail on total duration timeout");
+
+        assert!(err.contains("超时"), "unexpected error: {err}");
+        assert!(!dest.exists(), "partial file must be cleaned up on total timeout");
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_rejects_oversize_and_stream_errors() {
+        let dest_big = unique_temp_file("oversize");
+        let s_big = stream::iter(vec![
+            Ok::<Vec<u8>, &'static str>(vec![1u8; 8]),
+            Ok(vec![2u8; 8]),
+        ]);
+        let err = download_stream_to_file(
+            s_big,
+            &dest_big,
+            10,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .expect_err("oversize payload must be rejected");
+        assert!(err.contains("安全上限"));
+        assert!(!dest_big.exists());
+
+        let dest_err = unique_temp_file("stream-err");
+        let s_err = stream::iter(vec![
+            Ok::<Vec<u8>, &'static str>(b"abc".to_vec()),
+            Err("reset by peer"),
+        ]);
+        let err = download_stream_to_file(
+            s_err,
+            &dest_err,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .expect_err("stream error must abort download");
+        assert!(err.contains("reset by peer"));
+        assert!(!dest_err.exists());
+    }
 }

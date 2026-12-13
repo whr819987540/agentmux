@@ -7,8 +7,9 @@ use agentmux_core::{
     NotificationStatusSnapshot, UpdateStatusSnapshot,
 };
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -16,10 +17,15 @@ use tauri::webview::NewWindowResponse;
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 const NOTIFICATION_STATUS_EVENT: &str = "agentmux://notification-status";
 const WINDOW_FOCUS_EVENT: &str = "agentmux://window-focus";
+const FOCUS_NODE_EVENT: &str = "agentmux://focus-node";
+const SETTINGS_RELOAD_EVENT: &str = "agentmux://settings-reload";
+
+const MAIN_WINDOW_DESTROY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAIN_WINDOW_DESTROY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const STATIC_REMOTE_ORIGINS: &[&str] = &[
     "https://av.whrpc/*",
@@ -42,38 +48,37 @@ const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
 ];
 
 pub(crate) struct WindowOpenGate {
-    opening: AtomicBool,
+    opening: Arc<AtomicBool>,
 }
 
 impl WindowOpenGate {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            opening: AtomicBool::new(false),
+            opening: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub(crate) fn try_begin(&self) -> Option<WindowOpenGuard<'_>> {
+    pub(crate) fn try_begin(&self) -> Option<WindowOpenGuard> {
         self.opening
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
             .map(|_| WindowOpenGuard {
-                flag: &self.opening,
+                flag: self.opening.clone(),
             })
     }
 }
 
-pub(crate) struct WindowOpenGuard<'a> {
-    flag: &'a AtomicBool,
+pub(crate) struct WindowOpenGuard {
+    flag: Arc<AtomicBool>,
 }
 
-impl Drop for WindowOpenGuard<'_> {
+impl Drop for WindowOpenGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
     }
 }
 
 pub(crate) struct WindowOpenGates {
-    pub(crate) main: WindowOpenGate,
     pub(crate) settings: WindowOpenGate,
     pub(crate) update: WindowOpenGate,
 }
@@ -81,21 +86,179 @@ pub(crate) struct WindowOpenGates {
 impl Default for WindowOpenGates {
     fn default() -> Self {
         Self {
-            main: WindowOpenGate::new(),
             settings: WindowOpenGate::new(),
             update: WindowOpenGate::new(),
         }
     }
 }
 
+pub(crate) struct WindowDestroySignal {
+    tx: watch::Sender<u64>,
+}
+
+impl WindowDestroySignal {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self { tx }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.borrow_and_update();
+        rx
+    }
+
+    fn notify_destroyed(&self) {
+        self.tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+}
+
+pub(crate) struct RecreateCounter {
+    active: Arc<AtomicUsize>,
+}
+
+impl RecreateCounter {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn enter(&self) -> RecreateGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        RecreateGuard {
+            active: self.active.clone(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0
+    }
+}
+
+struct RecreateGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for RecreateGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FocusDeduplicator {
+    last: Mutex<Option<bool>>,
+}
+
+impl FocusDeduplicator {
+    fn should_emit(&self, focused: bool) -> bool {
+        let mut guard = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == Some(focused) {
+            return false;
+        }
+        *guard = Some(focused);
+        true
+    }
+
+    fn reset(&self) {
+        let mut guard = self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowCloseDecision {
+    HideToTray,
+    ExitApp,
+    AllowClose,
+}
+
+fn decide_window_close(label: &str, close_to_tray: bool, main_exists: bool) -> WindowCloseDecision {
+    match label {
+        "main" => {
+            if close_to_tray {
+                WindowCloseDecision::HideToTray
+            } else {
+                WindowCloseDecision::ExitApp
+            }
+        }
+        "settings" => {
+            if main_exists || close_to_tray {
+                WindowCloseDecision::HideToTray
+            } else {
+                WindowCloseDecision::ExitApp
+            }
+        }
+        _ => WindowCloseDecision::AllowClose,
+    }
+}
+
+fn dispatch_once_with_fallback<E>(
+    primary: impl FnOnce() -> Result<(), E>,
+    fallback: impl FnOnce(),
+) {
+    if primary().is_err() {
+        fallback();
+    }
+}
+
+async fn wait_for_window_destroyed<F>(
+    mut destroyed_rx: watch::Receiver<u64>,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut is_gone: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if is_gone() {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("等待旧主窗口销毁超时，请重试".to_string());
+        }
+        let step = poll_interval.min(deadline.saturating_duration_since(now));
+        match tokio::time::timeout(step, destroyed_rx.changed()).await {
+            Ok(Ok(())) => {
+                // WindowEvent::Destroyed fired; re-check `is_gone()` on next iteration.
+            }
+            Ok(Err(_)) => {
+                return if is_gone() {
+                    Ok(())
+                } else {
+                    Err("旧主窗口销毁通知通道已关闭".to_string())
+                };
+            }
+            Err(_) => {
+                // Periodic fallback poll tick; re-check `is_gone()`.
+            }
+        }
+    }
+}
+
 pub(crate) struct AppState {
     pub(crate) config: RwLock<DesktopConfig>,
+    pub(crate) config_write_lock: Mutex<()>,
     pub(crate) config_tx: watch::Sender<DesktopConfig>,
     pub(crate) updater: Arc<updater::DesktopUpdater>,
     pub(crate) active_session: RwLock<Option<ActiveSession>>,
     pub(crate) notif_status: RwLock<NotificationStatusSnapshot>,
     pub(crate) granted_remote_origins: RwLock<HashSet<String>>,
     pub(crate) window_gates: WindowOpenGates,
+    pub(crate) main_window_lock: AsyncMutex<()>,
+    pub(crate) main_destroyed: WindowDestroySignal,
+    pub(crate) main_recreating: RecreateCounter,
+    pub(crate) main_focus_dedup: FocusDeduplicator,
     pub(crate) single_instance: Mutex<Option<win32::SingleInstanceGuard>>,
 }
 
@@ -161,11 +324,37 @@ pub fn record_toast_async_failure(app: &AppHandle, err: String) {
     });
 }
 
+fn clear_active_session(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut guard = state
+            .active_session
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+fn reset_notified_main_focus(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.main_focus_dedup.reset();
+    }
+}
+
+fn is_recreating_main(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .map(|state| state.main_recreating.is_active())
+        .unwrap_or(false)
+}
+
 pub fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    } else if let Some(settings) = app.get_webview_window("settings") {
+        let _ = settings.show();
+        let _ = settings.unminimize();
+        let _ = settings.set_focus();
     }
 }
 
@@ -174,24 +363,38 @@ pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
-        if let Ok(json_key) = serde_json::to_string(node_key) {
-            let js = format!(
-                "window.__agentmuxFocusNode && window.__agentmuxFocusNode({json_key});"
-            );
-            let _ = win.eval(&js);
-        }
+        dispatch_once_with_fallback(
+            || {
+                let json_key = serde_json::to_string(node_key).map_err(|_| ())?;
+                let js = format!(
+                    "window.__agentmuxFocusNode && window.__agentmuxFocusNode({json_key});"
+                );
+                win.eval(&js).map_err(|_| ())
+            },
+            || {
+                let _ = app.emit_to("main", FOCUS_NODE_EVENT, node_key.to_string());
+            },
+        );
     }
-    let _ = app.emit("agentmux://focus-node", node_key.to_string());
 }
 
 fn notify_main_webview_focus(app: &AppHandle, focused: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if !state.main_focus_dedup.should_emit(focused) {
+            return;
+        }
+    }
     if let Some(win) = app.get_webview_window("main") {
         let js = format!(
             "window.__agentmuxWindowFocusChanged && window.__agentmuxWindowFocusChanged({focused});"
         );
-        let _ = win.eval(&js);
+        dispatch_once_with_fallback(
+            || win.eval(&js),
+            || {
+                let _ = app.emit_to("main", WINDOW_FOCUS_EVENT, focused);
+            },
+        );
     }
-    let _ = app.emit(WINDOW_FOCUS_EVENT, focused);
 }
 
 fn handle_new_window_request_with(
@@ -222,7 +425,7 @@ pub(crate) fn release_single_instance(app: &AppHandle) {
     }
 }
 
-pub(crate) fn activate_existing_instance(app: &AppHandle) {
+pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -235,42 +438,21 @@ pub(crate) fn activate_existing_instance(app: &AppHandle) {
         .and_then(|st| st.config.read().ok().map(|g| g.clone()));
     if let Some(cfg) = cfg {
         if cfg.auth_token.trim().is_empty() {
-            let _ = open_settings_window(app);
+            let _ = open_settings_window_async(app).await;
         } else {
-            let _ = ensure_main_window(app, &cfg, false);
+            let _ = ensure_main_window_async(app, cfg).await;
         }
     } else {
-        let _ = open_settings_window(app);
+        let _ = open_settings_window_async(app).await;
     }
 }
 
-fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> Result<(), String> {
+fn build_main_window_blocking(
+    app: &AppHandle,
+    cfg: &DesktopConfig,
+    visible: bool,
+) -> Result<(), String> {
     grant_remote_origin_capability(app, cfg)?;
-    if !recreate {
-        if let Some(existing) = app.get_webview_window("main") {
-            let _ = existing.show();
-            let _ = existing.unminimize();
-            let _ = existing.set_focus();
-            return Ok(());
-        }
-    }
-
-    let state = app.state::<AppState>();
-    let Some(_gate) = state.window_gates.main.try_begin() else {
-        return Ok(());
-    };
-
-    if recreate {
-        if let Some(existing) = app.get_webview_window("main") {
-            let _ = existing.destroy();
-        }
-    } else if let Some(existing) = app.get_webview_window("main") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
     let url = cfg.webview_url().map_err(|e| e.to_string())?;
     let init_script = build_init_script(&cfg.auth_token);
 
@@ -279,37 +461,21 @@ fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> R
         .inner_size(1360.0, 860.0)
         .min_inner_size(900.0, 600.0)
         .center()
+        .visible(visible)
         .initialization_script(&init_script)
         .on_new_window(|url, _features| handle_new_window_request(url))
         .build()
         .map_err(|e| e.to_string())?;
 
     win32::configure_webview2(&win);
-    let _ = win.show();
-    let _ = win.set_focus();
+    if visible {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
     Ok(())
 }
 
-fn open_settings_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("settings") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let state = app.state::<AppState>();
-    let Some(_gate) = state.window_gates.settings.try_begin() else {
-        return Ok(());
-    };
-
-    if let Some(existing) = app.get_webview_window("settings") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
+fn build_settings_window_blocking(app: &AppHandle) -> Result<(), String> {
     let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AgentMux 设置")
         .inner_size(580.0, 780.0)
@@ -323,26 +489,7 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn open_update_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("update") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let state = app.state::<AppState>();
-    let Some(_gate) = state.window_gates.update.try_begin() else {
-        return Ok(());
-    };
-
-    if let Some(existing) = app.get_webview_window("update") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
+fn build_update_window_blocking(app: &AppHandle) -> Result<(), String> {
     let win = WebviewWindowBuilder::new(app, "update", WebviewUrl::App("update.html".into()))
         .title("AgentMux 版本更新")
         .inner_size(560.0, 560.0)
@@ -356,6 +503,133 @@ pub(crate) fn open_update_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensures the `"main"` window exists and is focused. Always executes
+/// `WebviewWindowBuilder::build()` on a blocking worker thread off the Windows
+/// WebView2/UI thread to avoid wry#583 reentrancy deadlocks.
+pub(crate) async fn ensure_main_window_async(
+    app: AppHandle,
+    cfg: DesktopConfig,
+) -> Result<(), String> {
+    grant_remote_origin_capability(&app, &cfg)?;
+    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
+
+    let state = app.state::<AppState>();
+    let _op_lock = state.main_window_lock.lock().await;
+
+    if let Some(existing) = app.get_webview_window("main") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let app_for_build = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_main_window_blocking(&app_for_build, &cfg, true)
+    })
+    .await
+    .map_err(|e| format!("创建主窗口任务异常: {e}"))?
+}
+
+/// Safely recreates `"main"` when it currently exists (e.g. after `remote_url`
+/// or `auth_token` changes). Waits for the old `"main"` window to emit
+/// `WindowEvent::Destroyed` and disappear from Tauri's window registry before
+/// building the replacement window, preventing `WindowLabelAlreadyExists("main")`.
+pub(crate) async fn recreate_main_window_if_exists_async(
+    app: AppHandle,
+    cfg: DesktopConfig,
+) -> Result<(), String> {
+    grant_remote_origin_capability(&app, &cfg)?;
+    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
+
+    let state = app.state::<AppState>();
+    let _op_lock = state.main_window_lock.lock().await;
+
+    let Some(existing) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let was_visible = existing.is_visible().unwrap_or(false);
+
+    let _recreate_guard = state.main_recreating.enter();
+    let destroyed_rx = state.main_destroyed.subscribe();
+
+    if let Err(err) = existing.destroy() {
+        if app.get_webview_window("main").is_some() {
+            return Err(format!("销毁旧主窗口失败: {err}"));
+        }
+    }
+
+    wait_for_window_destroyed(
+        destroyed_rx,
+        MAIN_WINDOW_DESTROY_TIMEOUT,
+        MAIN_WINDOW_DESTROY_POLL_INTERVAL,
+        || app.get_webview_window("main").is_none(),
+    )
+    .await?;
+
+    clear_active_session(&app);
+    reset_notified_main_focus(&app);
+
+    let app_for_build = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_main_window_blocking(&app_for_build, &cfg, was_visible)
+    })
+    .await
+    .map_err(|e| format!("重建主窗口任务异常: {e}"))?
+}
+
+pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("settings") {
+        let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let Some(_gate) = app.state::<AppState>().window_gates.settings.try_begin() else {
+        return Ok(());
+    };
+
+    if let Some(existing) = app.get_webview_window("settings") {
+        let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let app_for_build = app.clone();
+    tauri::async_runtime::spawn_blocking(move || build_settings_window_blocking(&app_for_build))
+        .await
+        .map_err(|e| format!("创建设置窗口任务异常: {e}"))?
+}
+
+pub(crate) async fn open_update_window_async(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("update") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let Some(_gate) = app.state::<AppState>().window_gates.update.try_begin() else {
+        return Ok(());
+    };
+
+    if let Some(existing) = app.get_webview_window("update") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let app_for_build = app.clone();
+    tauri::async_runtime::spawn_blocking(move || build_update_window_blocking(&app_for_build))
+        .await
+        .map_err(|e| format!("创建更新窗口任务异常: {e}"))?
+}
+
 #[tauri::command]
 fn get_desktop_config(state: State<'_, AppState>) -> Result<DesktopConfig, String> {
     state
@@ -366,39 +640,50 @@ fn get_desktop_config(state: State<'_, AppState>) -> Result<DesktopConfig, Strin
 }
 
 #[tauri::command]
-fn save_desktop_config(
+async fn save_desktop_config(
     app: AppHandle,
-    state: State<'_, AppState>,
     config: DesktopConfig,
 ) -> Result<DesktopConfig, String> {
-    let normalized = config.normalized().map_err(|e| e.to_string())?;
-    agentmux_core::config::save(&normalized).map_err(|e| e.to_string())?;
-    grant_remote_origin_capability(&app, &normalized)?;
+    let app_for_save = app.clone();
+    let (normalized, url_or_token_changed) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(DesktopConfig, bool), String> {
+            let state = app_for_save.state::<AppState>();
+            let _write_lock = state
+                .config_write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let (url_or_token_changed, main_exists) = {
-        let mut guard = state.config.write().map_err(|e| e.to_string())?;
-        let changed =
-            guard.remote_url != normalized.remote_url || guard.auth_token != normalized.auth_token;
-        *guard = normalized.clone();
-        (changed, app.get_webview_window("main").is_some())
-    };
+            let current = state
+                .config
+                .read()
+                .map_err(|e| e.to_string())?
+                .clone();
+            let merged = current
+                .merge_user_settings(config)
+                .map_err(|e| e.to_string())?;
+            let _ = merged.webview_url().map_err(|e| e.to_string())?;
+            grant_remote_origin_capability(&app_for_save, &merged)?;
+            agentmux_core::config::save(&merged).map_err(|e| e.to_string())?;
 
-    state
-        .updater
-        .set_skipped_version(normalized.skipped_update_version.clone());
-    let _ = state.config_tx.send(normalized.clone());
-
-    if main_exists && url_or_token_changed {
-        let was_visible = app
-            .get_webview_window("main")
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false);
-        ensure_main_window(&app, &normalized, true)?;
-        if !was_visible {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.hide();
+            let changed =
+                current.remote_url != merged.remote_url || current.auth_token != merged.auth_token;
+            {
+                let mut guard = state.config.write().map_err(|e| e.to_string())?;
+                *guard = merged.clone();
             }
-        }
+
+            state
+                .updater
+                .set_skipped_version(merged.skipped_update_version.clone());
+            let _ = state.config_tx.send(merged.clone());
+
+            Ok((merged, changed))
+        })
+        .await
+        .map_err(|e| format!("保存配置任务异常: {e}"))??;
+
+    if url_or_token_changed {
+        recreate_main_window_if_exists_async(app, normalized.clone()).await?;
     }
 
     Ok(normalized)
@@ -476,18 +761,19 @@ async fn send_test_notification(app: AppHandle) -> Result<NotificationStatusSnap
 }
 
 #[tauri::command]
-fn open_settings_dialog(app: AppHandle) -> Result<(), String> {
-    open_settings_window(&app)
+async fn open_settings_dialog(app: AppHandle) -> Result<(), String> {
+    open_settings_window_async(app).await
 }
 
 #[tauri::command]
-fn open_main_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let cfg = state
+async fn open_main_window(app: AppHandle) -> Result<(), String> {
+    let cfg = app
+        .state::<AppState>()
         .config
         .read()
         .map(|guard| guard.clone())
         .map_err(|e| e.to_string())?;
-    ensure_main_window(&app, &cfg, false)?;
+    ensure_main_window_async(app.clone(), cfg).await?;
     if let Some(settings) = app.get_webview_window("settings") {
         let _ = settings.hide();
     }
@@ -495,9 +781,22 @@ fn open_main_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
-fn close_settings_window(app: AppHandle) -> Result<(), String> {
-    if let Some(settings) = app.get_webview_window("settings") {
-        let _ = settings.hide();
+fn close_settings_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let close_to_tray = state
+        .config
+        .read()
+        .map(|c| c.close_to_tray)
+        .unwrap_or(true);
+    let main_exists = app.get_webview_window("main").is_some();
+    match decide_window_close("settings", close_to_tray, main_exists) {
+        WindowCloseDecision::ExitApp => {
+            app.exit(0);
+        }
+        WindowCloseDecision::HideToTray | WindowCloseDecision::AllowClose => {
+            if let Some(settings) = app.get_webview_window("settings") {
+                let _ = settings.hide();
+            }
+        }
     }
     Ok(())
 }
@@ -539,12 +838,24 @@ fn skip_update_version(
     };
 
     let updated = {
-        let mut guard = state.config.write().map_err(|e| e.to_string())?;
-        guard.skipped_update_version = skipped.clone();
-        guard.clone()
+        let _write_lock = state
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut candidate = state
+            .config
+            .read()
+            .map_err(|e| e.to_string())?
+            .clone();
+        candidate.skipped_update_version = skipped.clone();
+        agentmux_core::config::save(&candidate).map_err(|e| e.to_string())?;
+        {
+            let mut guard = state.config.write().map_err(|e| e.to_string())?;
+            *guard = candidate.clone();
+        }
+        candidate
     };
 
-    agentmux_core::config::save(&updated).map_err(|e| e.to_string())?;
     state.updater.set_skipped_version(skipped);
     state.updater.mark_session_dismissed();
     let _ = state.config_tx.send(updated.clone());
@@ -566,8 +877,8 @@ fn dismiss_update_window(app: AppHandle, state: State<'_, AppState>) -> Result<(
 }
 
 #[tauri::command]
-fn open_update_dialog(app: AppHandle) -> Result<(), String> {
-    open_update_window(&app)
+async fn open_update_dialog(app: AppHandle) -> Result<(), String> {
+    open_update_window_async(app).await
 }
 
 #[tauri::command]
@@ -599,23 +910,29 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => {
-                let cfg = app
-                    .state::<AppState>()
-                    .config
-                    .read()
-                    .ok()
-                    .map(|g| g.clone());
-                if let Some(cfg) = cfg {
-                    let _ = ensure_main_window(app, &cfg, false);
-                }
-            }
-            "settings" => {
-                let _ = open_settings_window(app);
-            }
-            "check_update" => {
-                let _ = open_update_window(app);
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    let cfg = handle
+                        .state::<AppState>()
+                        .config
+                        .read()
+                        .ok()
+                        .map(|g| g.clone());
+                    if let Some(cfg) = cfg {
+                        let _ = ensure_main_window_async(handle, cfg).await;
+                    }
+                });
+            }
+            "settings" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_settings_window_async(handle).await;
+                });
+            }
+            "check_update" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_update_window_async(handle.clone()).await;
                     let _ = updater::check_for_updates_impl(&handle, false).await;
                 });
             }
@@ -631,16 +948,18 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                let cfg = app
-                    .state::<AppState>()
-                    .config
-                    .read()
-                    .ok()
-                    .map(|g| g.clone());
-                if let Some(cfg) = cfg {
-                    let _ = ensure_main_window(app, &cfg, false);
-                }
+                let handle = tray.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let cfg = handle
+                        .state::<AppState>()
+                        .config
+                        .read()
+                        .ok()
+                        .map(|g| g.clone());
+                    if let Some(cfg) = cfg {
+                        let _ = ensure_main_window_async(handle, cfg).await;
+                    }
+                });
             }
         });
 
@@ -705,21 +1024,26 @@ pub fn run() {
             {
                 let activate_handle = handle.clone();
                 single_instance.start_watcher(move || {
-                    let main_handle = activate_handle.clone();
-                    let _ = activate_handle.run_on_main_thread(move || {
-                        activate_existing_instance(&main_handle);
+                    let target = activate_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        activate_existing_instance_async(target).await;
                     });
                 });
             }
 
             app.manage(AppState {
                 config: RwLock::new(initial_config.clone()),
+                config_write_lock: Mutex::new(()),
                 config_tx,
                 updater: desktop_updater,
                 active_session: RwLock::new(None),
                 notif_status: RwLock::new(initial_notif_status),
                 granted_remote_origins: RwLock::new(initial_granted_origins),
                 window_gates: WindowOpenGates::default(),
+                main_window_lock: AsyncMutex::new(()),
+                main_destroyed: WindowDestroySignal::new(),
+                main_recreating: RecreateCounter::new(),
+                main_focus_dedup: FocusDeduplicator::default(),
                 single_instance: Mutex::new(Some(single_instance)),
             });
 
@@ -741,10 +1065,10 @@ pub fn run() {
             }
 
             if initial_config.auth_token.trim().is_empty() {
-                open_settings_window(&handle)
+                build_settings_window_blocking(&handle)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             } else {
-                ensure_main_window(&handle, &initial_config, false)
+                build_main_window_blocking(&handle, &initial_config, true)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             }
 
@@ -756,29 +1080,47 @@ pub fn run() {
                 WindowEvent::Focused(focused) if label == "main" => {
                     notify_main_webview_focus(window.app_handle(), *focused);
                 }
+                WindowEvent::Destroyed if label == "main" => {
+                    clear_active_session(window.app_handle());
+                    reset_notified_main_focus(window.app_handle());
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.main_destroyed.notify_destroyed();
+                    }
+                }
                 WindowEvent::CloseRequested { api, .. } => {
-                    if label == "main" {
-                        let close_to_tray = window
-                            .app_handle()
-                            .state::<AppState>()
-                            .config
-                            .read()
-                            .map(|c| c.close_to_tray)
-                            .unwrap_or(true);
-                        if close_to_tray {
-                            notify_main_webview_focus(window.app_handle(), false);
+                    let app_handle = window.app_handle();
+                    let close_to_tray = app_handle
+                        .state::<AppState>()
+                        .config
+                        .read()
+                        .map(|c| c.close_to_tray)
+                        .unwrap_or(true);
+                    let main_exists = app_handle.get_webview_window("main").is_some();
+
+                    match decide_window_close(label, close_to_tray, main_exists) {
+                        WindowCloseDecision::HideToTray => {
+                            if label == "main" {
+                                notify_main_webview_focus(app_handle, false);
+                            }
                             api.prevent_close();
                             let _ = window.hide();
                         }
-                    } else if label == "settings" {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    } else if label == "update" {
-                        window
-                            .app_handle()
-                            .state::<AppState>()
-                            .updater
-                            .mark_session_dismissed();
+                        WindowCloseDecision::ExitApp => {
+                            if label == "main" {
+                                clear_active_session(app_handle);
+                                notify_main_webview_focus(app_handle, false);
+                            }
+                            api.prevent_close();
+                            app_handle.exit(0);
+                        }
+                        WindowCloseDecision::AllowClose => {
+                            if label == "update" {
+                                app_handle
+                                    .state::<AppState>()
+                                    .updater
+                                    .mark_session_dismissed();
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -787,10 +1129,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building AgentMux desktop client");
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::Exit) {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() && is_recreating_main(app_handle) {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             release_single_instance(app_handle);
         }
+        _ => {}
     });
 }
 
@@ -1021,5 +1369,116 @@ mod tests {
             gates.update.try_begin().is_some(),
             "update gate must unlock automatically once guard is dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_destroyed_wakes_promptly_on_signal() {
+        let signal = Arc::new(WindowDestroySignal::new());
+        let rx = signal.subscribe();
+        let gone = Arc::new(AtomicBool::new(false));
+
+        let sig_task = signal.clone();
+        let gone_task = gone.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            gone_task.store(true, Ordering::SeqCst);
+            sig_task.notify_destroyed();
+        });
+
+        wait_for_window_destroyed(
+            rx,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            || gone.load(Ordering::SeqCst),
+        )
+        .await
+        .expect("waiter should complete once WindowEvent::Destroyed fires");
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_destroyed_times_out_when_window_never_disappears() {
+        let signal = WindowDestroySignal::new();
+        let rx = signal.subscribe();
+
+        let err = wait_for_window_destroyed(
+            rx,
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            || false,
+        )
+        .await
+        .expect_err("waiter must fail with timeout if window stays alive");
+        assert!(err.contains("超时"));
+    }
+
+    #[test]
+    fn recreate_counter_tracks_guards_and_clears_on_drop() {
+        let counter = RecreateCounter::new();
+        assert!(!counter.is_active());
+        let g1 = counter.enter();
+        assert!(counter.is_active());
+        let g2 = counter.enter();
+        assert!(counter.is_active());
+        drop(g1);
+        assert!(counter.is_active());
+        drop(g2);
+        assert!(!counter.is_active());
+    }
+
+    #[test]
+    fn decide_window_close_exits_when_close_to_tray_is_disabled() {
+        assert_eq!(
+            decide_window_close("main", false, true),
+            WindowCloseDecision::ExitApp
+        );
+        assert_eq!(
+            decide_window_close("main", true, true),
+            WindowCloseDecision::HideToTray
+        );
+        // Settings window hides when main exists or close_to_tray is enabled.
+        assert_eq!(
+            decide_window_close("settings", false, true),
+            WindowCloseDecision::HideToTray
+        );
+        assert_eq!(
+            decide_window_close("settings", true, false),
+            WindowCloseDecision::HideToTray
+        );
+        // Closing settings when no main window exists and close_to_tray is false exits cleanly.
+        assert_eq!(
+            decide_window_close("settings", false, false),
+            WindowCloseDecision::ExitApp
+        );
+        assert_eq!(
+            decide_window_close("update", false, true),
+            WindowCloseDecision::AllowClose
+        );
+    }
+
+    #[test]
+    fn dispatch_once_with_fallback_never_invokes_both_eval_and_emit() {
+        let mut fallback_calls = 0usize;
+        dispatch_once_with_fallback(|| Ok::<(), &str>(()), || fallback_calls += 1);
+        assert_eq!(
+            fallback_calls, 0,
+            "fallback emit must not run when primary eval succeeds"
+        );
+
+        dispatch_once_with_fallback(|| Err("eval failed"), || fallback_calls += 1);
+        assert_eq!(
+            fallback_calls, 1,
+            "fallback emit must run exactly once when primary eval fails"
+        );
+    }
+
+    #[test]
+    fn focus_deduplicator_suppresses_consecutive_identical_states_and_resets() {
+        let dedup = FocusDeduplicator::default();
+        assert!(dedup.should_emit(true));
+        assert!(!dedup.should_emit(true));
+        assert!(dedup.should_emit(false));
+        assert!(!dedup.should_emit(false));
+        dedup.reset();
+        assert!(dedup.should_emit(false));
     }
 }

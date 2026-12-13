@@ -5,6 +5,54 @@ use std::collections::{HashSet, VecDeque};
 
 const MAX_DEDUP_ENTRIES: usize = 512;
 
+/// Returns `true` if `ch` is permitted by the W3C XML 1.0 `Char` production:
+/// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+///
+/// WinRT's `XmlDocument::LoadXml` strictly rejects characters outside this set
+/// (such as NUL, BEL `0x07`, ESC `0x1B`, VT/FF, `0xFFFE`, `0xFFFF`), which would
+/// otherwise cause Toast notifications containing raw terminal output to be dropped.
+pub fn is_valid_xml_1_0_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+/// Strips XML 1.0 illegal control characters and non-characters from notification text.
+pub fn sanitize_notification_text(raw: &str) -> String {
+    raw.chars().filter(|&ch| is_valid_xml_1_0_char(ch)).collect()
+}
+
+/// Escapes XML special characters while filtering out all XML 1.0 illegal characters.
+pub fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if !is_valid_xml_1_0_char(ch) {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a WinRT ToastGeneric XML payload with all fields sanitized and XML-escaped.
+pub fn build_toast_xml(launch_arg: &str, title: &str, body: &str) -> String {
+    format!(
+        "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(launch_arg),
+        xml_escape(title),
+        xml_escape(body)
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSession {
     #[serde(default)]
@@ -132,12 +180,19 @@ impl NotificationRouter {
             self.record_seen(dedup_key);
         }
 
-        let display_name = if !event.title.trim().is_empty() {
-            event.title.trim()
-        } else if !event.project.trim().is_empty() {
-            event.project.trim()
+        let clean_title = sanitize_notification_text(&event.title);
+        let clean_project = sanitize_notification_text(&event.project);
+        let clean_node_key = sanitize_notification_text(&event.node_key);
+        let clean_detail = sanitize_notification_text(&event.detail);
+
+        let title_trimmed = clean_title.trim();
+        let project_trimmed = clean_project.trim();
+        let display_name = if !title_trimmed.is_empty() {
+            title_trimmed
+        } else if !project_trimmed.is_empty() {
+            project_trimmed
         } else {
-            event.node_key.as_str()
+            clean_node_key.trim()
         };
 
         let (title, fallback_body) = match event.state.as_str() {
@@ -152,15 +207,15 @@ impl NotificationRouter {
             _ => return None,
         };
 
-        let detail = event.detail.trim();
+        let detail = clean_detail.trim();
         let body = if !detail.is_empty() {
-            if !event.project.trim().is_empty() && event.title.trim() != event.project.trim() {
-                format!("[{}] {}", event.project.trim(), detail)
+            if !project_trimmed.is_empty() && title_trimmed != project_trimmed {
+                format!("[{project_trimmed}] {detail}")
             } else {
                 detail.to_string()
             }
-        } else if !event.project.trim().is_empty() && event.title.trim() != event.project.trim() {
-            format!("[{}] {}", event.project.trim(), fallback_body)
+        } else if !project_trimmed.is_empty() && title_trimmed != project_trimmed {
+            format!("[{project_trimmed}] {fallback_body}")
         } else {
             fallback_body
         };
@@ -345,5 +400,65 @@ mod tests {
         }
         assert_eq!(router.seen_order.len(), MAX_DEDUP_ENTRIES);
         assert_eq!(router.seen_set.len(), MAX_DEDUP_ENTRIES);
+    }
+
+    #[test]
+    fn xml_1_0_validator_filters_illegal_control_chars_and_noncharacters() {
+        for cp in 0x00u32..=0x1F {
+            let ch = char::from_u32(cp).unwrap();
+            let expected = matches!(cp, 0x09 | 0x0A | 0x0D);
+            assert_eq!(
+                is_valid_xml_1_0_char(ch),
+                expected,
+                "unexpected XML 1.0 validity for U+{cp:04X}"
+            );
+        }
+        assert!(is_valid_xml_1_0_char(' '));
+        assert!(is_valid_xml_1_0_char('中'));
+        assert!(is_valid_xml_1_0_char('🚀'));
+        assert!(is_valid_xml_1_0_char('\u{FFFD}'));
+        assert!(!is_valid_xml_1_0_char('\u{FFFE}'));
+        assert!(!is_valid_xml_1_0_char('\u{FFFF}'));
+    }
+
+    #[test]
+    fn xml_escape_and_build_toast_xml_strip_control_chars_and_escape_markup() {
+        let dirty = "\x00Hello\x07 <world> & \"friends\" '\x1b[31m'\x0b\x0c\t\n\r中文🚀\u{FFFE}\u{FFFF}";
+        let escaped = xml_escape(dirty);
+        assert_eq!(
+            escaped,
+            "Hello &lt;world&gt; &amp; &quot;friends&quot; &apos;[31m&apos;\t\n\r中文🚀"
+        );
+        assert!(escaped.chars().all(is_valid_xml_1_0_char));
+
+        let xml = build_toast_xml("av:1\x00&\"2", "标题\x07<tag>", "详情\x1b[0m\x08");
+        assert!(xml.chars().all(is_valid_xml_1_0_char));
+        assert!(xml.contains("launch=\"av:1&amp;&quot;2\""));
+        assert!(xml.contains("<text>标题&lt;tag&gt;</text>"));
+        assert!(xml.contains("<text>详情[0m</text>"));
+    }
+
+    #[test]
+    fn router_sanitizes_control_chars_and_falls_back_when_fields_become_empty() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+
+        let mut ev = sample_event("waiting_input", "2026-12-11T10:10:00Z");
+        ev.title = "\x00\x07\x1b".to_string();
+        ev.project = "agent\x08mux\u{FFFF}".to_string();
+        ev.detail = "\x0b\x0c\x1f".to_string();
+
+        let action = router.evaluate(&ev, &cfg, false, None).unwrap();
+        assert_eq!(action.title, "等待确认 · agentmux");
+        assert_eq!(action.body, "[agentmux] 需要人工确认或审批");
+        assert!(action.title.chars().all(is_valid_xml_1_0_char));
+        assert!(action.body.chars().all(is_valid_xml_1_0_char));
+
+        let mut ev2 = sample_event("done", "2026-12-11T10:11:00Z");
+        ev2.title = "Build\x07 OK".to_string();
+        ev2.detail = "Exit\x00 code 0\x1b[0m".to_string();
+        let action2 = router.evaluate(&ev2, &cfg, false, None).unwrap();
+        assert_eq!(action2.title, "任务完成 · Build OK");
+        assert_eq!(action2.body, "[agentmux] Exit code 0[0m");
     }
 }

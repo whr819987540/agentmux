@@ -1,12 +1,92 @@
 use agentmux_core::{
     parse_state_changed, DesktopConfig, NotificationRouter, ReconnectBackoff, SseParser,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
+use std::pin::Pin;
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
 use crate::{update_notification_status, win32, AppState};
+
+const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SSE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const SSE_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const SSE_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const SSE_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+const SSE_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+const SSE_IDLE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseChunkEvent<B> {
+    Chunk { bytes: B, is_first: bool },
+    Closed,
+    FirstPacketTimeout,
+    IdleTimeout,
+    StreamError(String),
+}
+
+struct SseStreamWatchdog<S> {
+    stream: Pin<Box<S>>,
+    first_chunk_timeout: Duration,
+    idle_timeout: Duration,
+    received_first: bool,
+}
+
+impl<S, B, E> SseStreamWatchdog<S>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    fn new(stream: S, first_chunk_timeout: Duration, idle_timeout: Duration) -> Self {
+        Self {
+            stream: Box::pin(stream),
+            first_chunk_timeout,
+            idle_timeout,
+            received_first: false,
+        }
+    }
+
+    async fn next_chunk(&mut self) -> SseChunkEvent<B> {
+        let timeout = if self.received_first {
+            self.idle_timeout
+        } else {
+            self.first_chunk_timeout
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let next_item = match tokio::time::timeout_at(deadline, self.stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    return if self.received_first {
+                        SseChunkEvent::IdleTimeout
+                    } else {
+                        SseChunkEvent::FirstPacketTimeout
+                    };
+                }
+            };
+
+            match next_item {
+                Some(Ok(chunk)) => {
+                    if chunk.as_ref().is_empty() {
+                        continue;
+                    }
+                    let is_first = !self.received_first;
+                    self.received_first = true;
+                    return SseChunkEvent::Chunk {
+                        bytes: chunk,
+                        is_first,
+                    };
+                }
+                Some(Err(e)) => return SseChunkEvent::StreamError(e.to_string()),
+                None => return SseChunkEvent::Closed,
+            }
+        }
+    }
+}
 
 pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<DesktopConfig>) {
     tauri::async_runtime::spawn(async move {
@@ -61,7 +141,12 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
 }
 
 fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(SSE_CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(SSE_TCP_KEEPALIVE))
+        .http2_keep_alive_interval(Some(SSE_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keep_alive_timeout(SSE_HTTP2_KEEPALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true);
 
     if let Some(ca_path) = cfg.ca_cert_path.as_deref() {
         let pem_bytes = std::fs::read(ca_path)
@@ -102,7 +187,13 @@ fn is_window_focused_and_active(app: &AppHandle) -> bool {
 fn format_reqwest_error(err: &reqwest::Error) -> String {
     let base = err.to_string();
     let lower = base.to_ascii_lowercase();
-    if lower.contains("cert") || lower.contains("tls") || lower.contains("ssl") || lower.contains("schannel") {
+    if err.is_timeout() {
+        format!("SSE 连接超时: {base}")
+    } else if lower.contains("cert")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("schannel")
+    {
         format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）")
     } else {
         format!("SSE 连接失败: {base}")
@@ -144,19 +235,32 @@ async fn run_single_connection(
         }
     };
 
-    let resp = match client
-        .get(events_url)
-        .header(AUTHORIZATION, format!("Bearer {}", cfg.auth_token))
-        .header(ACCEPT, "text/event-stream")
-        .send()
-        .await
+    let resp = match tokio::time::timeout(
+        SSE_RESPONSE_HEADER_TIMEOUT,
+        client
+            .get(events_url)
+            .header(AUTHORIZATION, format!("Bearer {}", cfg.auth_token))
+            .header(ACCEPT, "text/event-stream")
+            .send(),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
             let msg = format_reqwest_error(&e);
             update_notification_status(app, |st| {
                 st.sse_state = "error".to_string();
                 st.sse_error = Some(msg);
+            });
+            return;
+        }
+        Err(_) => {
+            update_notification_status(app, |st| {
+                st.sse_state = "error".to_string();
+                st.sse_error = Some(format!(
+                    "SSE 连接响应超时（{}s 未收到服务端响应），正在自动重连...",
+                    SSE_RESPONSE_HEADER_TIMEOUT.as_secs()
+                ));
             });
             return;
         }
@@ -176,108 +280,261 @@ async fn run_single_connection(
         return;
     }
 
-    backoff.reset();
     update_notification_status(app, |st| {
         st.sse_state = "connected".to_string();
         st.sse_error = None;
     });
 
     let mut parser = SseParser::new();
-    let mut stream = resp.bytes_stream();
+    let mut watchdog = SseStreamWatchdog::new(
+        resp.bytes_stream(),
+        SSE_FIRST_CHUNK_TIMEOUT,
+        SSE_IDLE_HEARTBEAT_TIMEOUT,
+    );
 
-    while let Some(item) = stream.next().await {
-        let chunk = match item {
-            Ok(c) => c,
-            Err(e) => {
-                update_notification_status(app, |st| {
-                    st.sse_state = "error".to_string();
-                    st.sse_error = Some(format!("SSE 数据流中断: {e}"));
-                });
-                return;
-            }
-        };
-        for frame in parser.push_bytes(&chunk) {
-            match parse_state_changed(&frame) {
-                Ok(Some(ev)) => {
-                    let ev_label = if !ev.title.trim().is_empty() {
-                        ev.title.trim().to_string()
-                    } else {
-                        ev.node_key.clone()
-                    };
-                    let summary = format!(
-                        "{} · {} (should_notify={})",
-                        ev.state, ev_label, ev.should_notify
-                    );
-                    update_notification_status(app, |st| {
-                        st.events_received = st.events_received.saturating_add(1);
-                        st.last_event_summary = Some(summary);
-                    });
+    let err_msg = loop {
+        match watchdog.next_chunk().await {
+            SseChunkEvent::Chunk { bytes, is_first } => {
+                if is_first {
+                    backoff.reset();
+                }
+                for frame in parser.push_bytes(&bytes) {
+                    match parse_state_changed(&frame) {
+                        Ok(Some(ev)) => {
+                            let ev_label = if !ev.title.trim().is_empty() {
+                                ev.title.trim().to_string()
+                            } else {
+                                ev.node_key.clone()
+                            };
+                            let summary = format!(
+                                "{} · {} (should_notify={})",
+                                ev.state, ev_label, ev.should_notify
+                            );
+                            update_notification_status(app, |st| {
+                                st.events_received = st.events_received.saturating_add(1);
+                                st.last_event_summary = Some(summary);
+                            });
 
-                    let focused = is_window_focused_and_active(app);
-                    let active_session = app
-                        .state::<AppState>()
-                        .active_session
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone());
+                            let focused = is_window_focused_and_active(app);
+                            let active_session = app
+                                .state::<AppState>()
+                                .active_session
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
 
-                    if let Some(action) =
-                        router.evaluate(&ev, cfg, focused, active_session.as_ref())
-                    {
-                        if action.flash_taskbar {
-                            if let Some(win) = app.get_webview_window("main") {
-                                win32::flash_window(&win);
+                            if let Some(action) =
+                                router.evaluate(&ev, cfg, focused, active_session.as_ref())
+                            {
+                                if action.flash_taskbar {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        win32::flash_window(&win);
+                                    }
+                                }
+                                if action.show_toast {
+                                    let app_clone = app.clone();
+                                    let title = action.title.clone();
+                                    let body = action.body.clone();
+                                    let node_key = action.node_key.clone();
+                                    let toast_summary =
+                                        format!("{} — {}", action.title, action.body);
+
+                                    let dispatch_res =
+                                        tauri::async_runtime::spawn_blocking(move || {
+                                            win32::show_toast_with_click(
+                                                app_clone, title, body, node_key,
+                                            )
+                                        })
+                                        .await;
+
+                                    match dispatch_res {
+                                        Ok(Ok(report)) => {
+                                            update_notification_status(app, |st| {
+                                                st.toasts_sent = st.toasts_sent.saturating_add(1);
+                                                st.aumid = report.aumid;
+                                                st.windows_setting = report.windows_setting;
+                                                st.last_toast_summary = Some(toast_summary);
+                                                st.last_toast_error = None;
+                                            });
+                                        }
+                                        Ok(Err(err)) => {
+                                            update_notification_status(app, |st| {
+                                                st.last_toast_error = Some(err);
+                                            });
+                                        }
+                                        Err(join_err) => {
+                                            update_notification_status(app, |st| {
+                                                st.last_toast_error = Some(format!(
+                                                    "Toast 后台任务异常: {join_err}"
+                                                ));
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         }
-                        if action.show_toast {
-                            let app_clone = app.clone();
-                            let title = action.title.clone();
-                            let body = action.body.clone();
-                            let node_key = action.node_key.clone();
-                            let toast_summary = format!("{} — {}", action.title, action.body);
-
-                            let dispatch_res = tauri::async_runtime::spawn_blocking(move || {
-                                win32::show_toast_with_click(app_clone, title, body, node_key)
-                            })
-                            .await;
-
-                            match dispatch_res {
-                                Ok(Ok(report)) => {
-                                    update_notification_status(app, |st| {
-                                        st.toasts_sent = st.toasts_sent.saturating_add(1);
-                                        st.aumid = report.aumid;
-                                        st.windows_setting = report.windows_setting;
-                                        st.last_toast_summary = Some(toast_summary);
-                                        st.last_toast_error = None;
-                                    });
-                                }
-                                Ok(Err(err)) => {
-                                    update_notification_status(app, |st| {
-                                        st.last_toast_error = Some(err);
-                                    });
-                                }
-                                Err(join_err) => {
-                                    update_notification_status(app, |st| {
-                                        st.last_toast_error =
-                                            Some(format!("Toast 后台任务异常: {join_err}"));
-                                    });
-                                }
-                            }
+                        Ok(None) => {}
+                        Err(e) => {
+                            update_notification_status(app, |st| {
+                                st.last_event_summary = Some(format!("解析 state_changed 失败: {e}"));
+                            });
                         }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    update_notification_status(app, |st| {
-                        st.last_event_summary = Some(format!("解析 state_changed 失败: {e}"));
-                    });
-                }
+            }
+            SseChunkEvent::FirstPacketTimeout => {
+                break format!(
+                    "SSE 首包超时（{}s 未收到服务端数据），正在自动重连...",
+                    SSE_FIRST_CHUNK_TIMEOUT.as_secs()
+                );
+            }
+            SseChunkEvent::IdleTimeout => {
+                break format!(
+                    "SSE 心跳超时（{}s 未收到服务端数据），正在自动重连...",
+                    SSE_IDLE_HEARTBEAT_TIMEOUT.as_secs()
+                );
+            }
+            SseChunkEvent::StreamError(e) => {
+                break format!("SSE 数据流中断: {e}");
+            }
+            SseChunkEvent::Closed => {
+                break "SSE 连接已关闭，正在自动重连...".to_string();
             }
         }
-    }
+    };
 
     update_notification_status(app, |st| {
         st.sse_state = "error".to_string();
-        st.sse_error = Some("SSE 连接已关闭，正在自动重连...".to_string());
+        st.sse_error = Some(err_msg);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[test]
+    fn build_http_client_succeeds_with_timeouts_and_keepalive() {
+        let cfg = DesktopConfig::default();
+        assert!(build_http_client(&cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sse_watchdog_triggers_first_packet_timeout_when_stalled() {
+        let stalled = stream::pending::<Result<Vec<u8>, &'static str>>();
+        let mut watchdog = SseStreamWatchdog::new(
+            stalled,
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+        );
+        assert_eq!(watchdog.next_chunk().await, SseChunkEvent::FirstPacketTimeout);
+    }
+
+    #[tokio::test]
+    async fn sse_watchdog_triggers_idle_timeout_after_initial_packet() {
+        let s = stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok::<Vec<u8>, &'static str>(b"event: snapshot\ndata: {}\n\n".to_vec()),
+                    1,
+                )),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    None
+                }
+            }
+        });
+
+        let mut watchdog = SseStreamWatchdog::new(
+            s,
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+        );
+        match watchdog.next_chunk().await {
+            SseChunkEvent::Chunk { bytes, is_first } => {
+                assert!(is_first);
+                assert!(!bytes.is_empty());
+            }
+            other => panic!("expected first chunk, got {other:?}"),
+        }
+        assert_eq!(watchdog.next_chunk().await, SseChunkEvent::IdleTimeout);
+    }
+
+    #[tokio::test]
+    async fn sse_watchdog_stays_alive_across_periodic_heartbeats() {
+        let s = stream::unfold(0u8, |step| async move {
+            if step >= 4 {
+                return None;
+            }
+            if step > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Some((
+                Ok::<Vec<u8>, &'static str>(b"event: heartbeat\ndata: {}\n\n".to_vec()),
+                step + 1,
+            ))
+        });
+
+        let mut watchdog = SseStreamWatchdog::new(
+            s,
+            Duration::from_millis(120),
+            Duration::from_millis(90),
+        );
+        let mut first_flags = Vec::new();
+        loop {
+            match watchdog.next_chunk().await {
+                SseChunkEvent::Chunk { is_first, .. } => first_flags.push(is_first),
+                SseChunkEvent::Closed => break,
+                other => panic!("unexpected watchdog exit during heartbeats: {other:?}"),
+            }
+        }
+        assert_eq!(first_flags, vec![true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn sse_watchdog_does_not_reset_timeout_on_empty_chunks() {
+        let s = stream::unfold(0u8, |step| async move {
+            if step == 0 {
+                return Some((
+                    Ok::<Vec<u8>, &'static str>(b"event: snapshot\ndata: {}\n\n".to_vec()),
+                    1,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some((Ok::<Vec<u8>, &'static str>(Vec::new()), step.saturating_add(1)))
+        });
+
+        let mut watchdog = SseStreamWatchdog::new(
+            s,
+            Duration::from_millis(120),
+            Duration::from_millis(65),
+        );
+        assert!(matches!(
+            watchdog.next_chunk().await,
+            SseChunkEvent::Chunk { is_first: true, .. }
+        ));
+        assert_eq!(watchdog.next_chunk().await, SseChunkEvent::IdleTimeout);
+    }
+
+    #[tokio::test]
+    async fn sse_watchdog_reports_stream_errors() {
+        let s = stream::iter(vec![
+            Ok::<Vec<u8>, &'static str>(b"event: snapshot\ndata: {}\n\n".to_vec()),
+            Err("connection reset"),
+        ]);
+        let mut watchdog = SseStreamWatchdog::new(
+            s,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        );
+        assert!(matches!(
+            watchdog.next_chunk().await,
+            SseChunkEvent::Chunk { is_first: true, .. }
+        ));
+        assert_eq!(
+            watchdog.next_chunk().await,
+            SseChunkEvent::StreamError("connection reset".to_string())
+        );
+    }
 }

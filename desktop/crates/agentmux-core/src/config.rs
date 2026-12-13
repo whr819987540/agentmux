@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use url::Url;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_REMOTE_URL: &str = "https://av.whrpc/term/";
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
@@ -82,6 +86,15 @@ impl DesktopConfig {
     pub fn allowed_origin(&self) -> Result<String, ConfigError> {
         allowed_remote_origin(&self.remote_url)
     }
+
+    /// Merges user-editable settings from `incoming` onto `self` while preserving
+    /// backend-managed internal fields (`skipped_update_version`) that the settings
+    /// form does not directly edit.
+    pub fn merge_user_settings(&self, incoming: DesktopConfig) -> Result<Self, ConfigError> {
+        let mut merged = incoming.normalized()?;
+        merged.skipped_update_version = self.skipped_update_version.clone();
+        Ok(merged)
+    }
 }
 
 pub fn config_file_path() -> Result<PathBuf, ConfigError> {
@@ -108,19 +121,122 @@ pub fn load_from_path(path: &Path) -> Result<DesktopConfig, ConfigError> {
     parsed.normalized()
 }
 
+/// Atomically writes `data` to `path` by creating a unique temporary file in the
+/// same directory, flushing and syncing it to disk, and renaming it into place.
+///
+/// When `restrict_permissions` is `true`, the temporary file is created with mode
+/// `0600` on Unix so sensitive contents (such as auth tokens) are never exposed
+/// with broader permissions even transiently.
+pub fn atomic_write_file(
+    path: &Path,
+    data: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] restrict_permissions: bool,
+) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agentmux");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if restrict_permissions {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary file for atomic write",
+            )
+        })?
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    // Ensure the handle is closed before renaming (required on Windows).
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if restrict_permissions {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
+    let rename_res = {
+        let mut last_err = None;
+        let max_attempts = if cfg!(windows) { 4 } else { 1 };
+        for attempt in 0..max_attempts {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err)
+                    if cfg!(windows)
+                        && err.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt + 1 < max_attempts =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        match last_err {
+            None => Ok(()),
+            Some(err) => Err(err),
+        }
+    };
+
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 pub fn save_to_path(path: &Path, cfg: &DesktopConfig) -> Result<(), ConfigError> {
     let normalized = cfg.clone().normalized()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let serialized = toml::to_string_pretty(&normalized)?;
-    fs::write(path, serialized)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)?;
-    }
+    atomic_write_file(path, serialized.as_bytes(), true)?;
     Ok(())
 }
 
@@ -454,5 +570,117 @@ close_to_tray = true
         assert!(script.contains("e.preventDefault()"));
         assert!(!script.contains("key === 'u'"));
         assert!(!script.contains("e.altKey && !ctrl"));
+    }
+
+    #[test]
+    fn save_to_path_writes_atomically_without_leaking_temp_files() {
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("nested");
+        let path = parent.join("desktop.toml");
+
+        let first = DesktopConfig {
+            remote_url: "https://av.whrpc/term".to_string(),
+            auth_token: "token-1".to_string(),
+            ..Default::default()
+        };
+        save_to_path(&path, &first).unwrap();
+
+        let second = DesktopConfig {
+            remote_url: "http://127.0.0.1:22180".to_string(),
+            auth_token: "token-2".to_string(),
+            close_to_tray: false,
+            ..Default::default()
+        };
+        save_to_path(&path, &second).unwrap();
+
+        let loaded = load_from_path(&path).unwrap();
+        assert_eq!(loaded.remote_url, "http://127.0.0.1:22180/");
+        assert_eq!(loaded.auth_token, "token-2");
+        assert!(!loaded.close_to_tray);
+
+        // Invalid config must fail before modifying the existing valid file.
+        let bad = DesktopConfig {
+            remote_url: "ftp://invalid.example/".to_string(),
+            ..Default::default()
+        };
+        assert!(save_to_path(&path, &bad).is_err());
+        let still_valid = load_from_path(&path).unwrap();
+        assert_eq!(still_valid.auth_token, "token-2");
+
+        // Ensure no stray .tmp files were left behind.
+        let entries: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["desktop.toml".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn atomic_write_file_handles_concurrent_writers_cleanly() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("toast-icon.png");
+        let payloads: Vec<Vec<u8>> = (0..6).map(|i| vec![0xA0 + i as u8; 4096]).collect();
+
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        atomic_write_file(&target, payload, false).unwrap();
+                    }
+                });
+            }
+        });
+
+        let final_bytes = fs::read(&path).unwrap();
+        assert!(
+            payloads.iter().any(|p| p == &final_bytes),
+            "final file contents must match one complete payload without truncation or tearing"
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["toast-icon.png".to_string()]);
+    }
+
+    #[test]
+    fn merge_user_settings_preserves_skipped_update_version() {
+        let existing = DesktopConfig {
+            remote_url: "https://av.whrpc/term/".to_string(),
+            auth_token: "old-tok".to_string(),
+            close_to_tray: true,
+            skipped_update_version: Some("v0.3.0".to_string()),
+            ..Default::default()
+        };
+
+        // Simulate a stale hidden settings window submitting skipped_update_version = None.
+        let stale_form = DesktopConfig {
+            remote_url: "https://av.whrpc/term".to_string(),
+            auth_token: " new-tok ".to_string(),
+            close_to_tray: false,
+            notify_on_done: false,
+            skipped_update_version: None,
+            ..Default::default()
+        };
+
+        let merged = existing.merge_user_settings(stale_form).unwrap();
+        assert_eq!(merged.remote_url, "https://av.whrpc/term/");
+        assert_eq!(merged.auth_token, "new-tok");
+        assert!(!merged.close_to_tray);
+        assert!(!merged.notify_on_done);
+        assert_eq!(
+            merged.skipped_update_version.as_deref(),
+            Some("v0.3.0"),
+            "backend-managed skipped_update_version must not be clobbered by settings save"
+        );
     }
 }

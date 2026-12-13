@@ -439,12 +439,14 @@
       sendTestNotifBtn: document.getElementById('sendTestNotifBtn'),
       toggleTokenBtn: document.getElementById('toggleTokenBtn'),
       saveOnlyBtn: document.getElementById('saveOnlyBtn'),
+      submitBtn: document.querySelector('#settingsForm button[type="submit"]'),
       cancelBtn: document.getElementById('cancelBtn'),
       status: document.getElementById('statusText'),
     };
 
     let preservedSkippedVersion = null;
     let latestSnap = null;
+    let savingConfig = false;
 
     function setStatus(msg, isErr) {
       els.status.textContent = msg;
@@ -476,9 +478,25 @@
         els.updateAvailPill.textContent = '可更新至 ' + snap.latest_version;
         els.updateAvailPill.className = 'ver-pill';
         els.autoUpdateBtn.textContent = '自动更新 (' + snap.latest_version + ')';
+      } else if (snap.phase === 'checking') {
+        els.updateAvailPill.textContent = '检查中...';
+        els.updateAvailPill.className = 'ver-pill';
+        els.autoUpdateBtn.textContent = '自动更新';
+      } else if (
+        snap.phase === 'downloading' ||
+        snap.phase === 'verifying' ||
+        snap.phase === 'installing'
+      ) {
+        els.updateAvailPill.textContent = '更新中...';
+        els.updateAvailPill.className = 'ver-pill';
+        els.autoUpdateBtn.textContent = '查看更新进度';
       } else if (snap.phase === 'up_to_date') {
         els.updateAvailPill.textContent = '已是最新';
         els.updateAvailPill.className = 'ver-pill ok';
+        els.autoUpdateBtn.textContent = '自动更新';
+      } else if (snap.phase === 'error') {
+        els.updateAvailPill.textContent = '检查失败';
+        els.updateAvailPill.className = 'ver-pill err';
         els.autoUpdateBtn.textContent = '自动更新';
       } else {
         els.updateAvailPill.className = 'ver-pill hidden';
@@ -597,15 +615,24 @@
     }
 
     async function saveConfig(andOpenMain) {
+      if (savingConfig) return;
+      savingConfig = true;
+      els.saveOnlyBtn.disabled = true;
+      if (els.submitBtn) els.submitBtn.disabled = true;
       try {
         const saved = await tauriInvoke('save_desktop_config', { config: readForm() });
         els.remote_url.value = saved.remote_url;
+        preservedSkippedVersion = saved.skipped_update_version || null;
         setStatus('配置已保存', false);
         if (andOpenMain) {
           await tauriInvoke('open_main_window');
         }
       } catch (err) {
         setStatus('保存失败: ' + err, true);
+      } finally {
+        savingConfig = false;
+        els.saveOnlyBtn.disabled = false;
+        if (els.submitBtn) els.submitBtn.disabled = false;
       }
     }
 
@@ -636,8 +663,19 @@
         applyUpdatePill(snap);
         if (snap && snap.update_available && snap.latest_version) {
           setStatus('发现新版本 ' + snap.latest_version + '，可点击「自动更新」安装', false);
+        } else if (snap && snap.phase === 'up_to_date') {
+          setStatus('当前客户端已是最新版本 (' + (snap.current_version || 'v0.2.8') + ')', false);
+        } else if (snap && snap.phase === 'checking') {
+          setStatus('正在检查更新，请稍候...', false);
+        } else if (
+          snap &&
+          (snap.phase === 'downloading' || snap.phase === 'verifying' || snap.phase === 'installing')
+        ) {
+          setStatus('更新正在进行中，请在更新窗口查看进度', false);
+        } else if (snap && snap.phase === 'error') {
+          setStatus('检查更新失败: ' + (snap.last_error || '未知错误'), true);
         } else {
-          setStatus('当前客户端已是最新版本 (' + ((snap && snap.current_version) || 'v0.2.8') + ')', false);
+          setStatus('暂未获取到版本检测结果，请稍后重试', true);
         }
       } catch (err) {
         setStatus('检查更新失败: ' + err, true);
@@ -694,6 +732,11 @@
       });
       window.__TAURI__.event.listen('agentmux://notification-status', (ev) => {
         if (ev && ev.payload) applyNotifStatus(ev.payload);
+      });
+      window.__TAURI__.event.listen('agentmux://settings-reload', () => {
+        els.status.textContent = '';
+        els.status.className = 'status';
+        void loadConfig();
       });
     }
 
