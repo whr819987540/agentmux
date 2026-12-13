@@ -175,3 +175,173 @@ func TestUpdateEndpointsLifecycle(t *testing.T) {
 		t.Fatalf("replaced binary mismatch")
 	}
 }
+
+func TestUpdateConflictReturnsStandardErrorPayload(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	exePath := filepath.Join(dir, "agentmux")
+	if err := os.WriteFile(exePath, append([]byte{0x7f, 'E', 'L', 'F'}, []byte("old")...), 0o755); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+
+	newBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("v0.1.3-bin")...)
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "agentmux_0.1.3_linux_amd64/agentmux", Mode: 0o755, Size: int64(len(newBin))})
+	_, _ = tw.Write(newBin)
+	_ = tw.Close()
+	_ = gz.Close()
+	archiveData := tarBuf.Bytes()
+	archiveSum := sha256.Sum256(archiveData)
+	archiveHex := hex.EncodeToString(archiveSum[:])
+	assetName := "agentmux_0.1.3_linux_amd64.tar.gz"
+
+	inCheck := make(chan struct{})
+	releaseCheck := make(chan struct{})
+	inDownload := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var mockGHURL string
+
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/whr819987540/agentmux/releases/latest":
+			close(inCheck)
+			<-releaseCheck
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.1.3",
+				"name":     "AgentMux v0.1.3",
+				"assets": []map[string]any{
+					{
+						"name":                 assetName,
+						"size":                 len(archiveData),
+						"browser_download_url": mockGHURL + "/dl/" + assetName,
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 100,
+						"browser_download_url": mockGHURL + "/dl/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/dl/" + assetName:
+			close(inDownload)
+			<-releaseDownload
+			_, _ = w.Write(archiveData)
+		case "/dl/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", archiveHex, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+	mockGHURL = mockGH.URL
+
+	restartCh := make(chan string, 1)
+	upd := updater.NewManager(updater.Options{
+		CurrentVersion:        "v0.1.2",
+		Repo:                  "whr819987540/agentmux",
+		APIBaseURL:            mockGH.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+		OnRestart: func(p string) {
+			restartCh <- p
+		},
+	})
+	srv := New(Deps{
+		AuthToken:    "tok-test",
+		Store:        st,
+		StateMachine: state.NewMachine(st),
+		Updater:      upd,
+	})
+	handler := srv.Handler()
+
+	// 1. Start an in-flight POST /api/update/check.
+	firstCheckDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/update/check", nil)
+		req.Header.Set("Authorization", "Bearer tok-test")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		firstCheckDone <- rec
+	}()
+
+	select {
+	case <-inCheck:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for in-flight update check")
+	}
+
+	// 2. Concurrent POST /api/update/check returns 409 with standard "error" + "status".
+	assertConflict := func(method, path, body, wantState string) {
+		t.Helper()
+		var bodyBuf *bytes.Buffer
+		if body != "" {
+			bodyBuf = bytes.NewBufferString(body)
+		} else {
+			bodyBuf = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, bodyBuf)
+		req.Header.Set("Authorization", "Bearer tok-test")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s %s status = %d, want 409 (body=%s)", method, path, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Error  string         `json:"error"`
+			Status updater.Status `json:"status"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal 409 response: %v (body=%s)", err, rec.Body.String())
+		}
+		if payload.Error == "" {
+			t.Fatalf("%s %s 409 payload missing non-empty error field: %s", method, path, rec.Body.String())
+		}
+		if payload.Status.State != wantState {
+			t.Fatalf("%s %s 409 status.state = %q, want %q", method, path, payload.Status.State, wantState)
+		}
+	}
+
+	assertConflict(http.MethodPost, "/api/update/check", "", updater.StateChecking)
+	assertConflict(http.MethodPost, "/api/update/apply", `{"version":"v0.1.3"}`, updater.StateChecking)
+
+	// Finish first check.
+	close(releaseCheck)
+	rec1 := <-firstCheckDone
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first check status = %d, body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// 3. Start apply and verify POST /api/update/check while downloading also returns 409 with "error".
+	reqApply := httptest.NewRequest(http.MethodPost, "/api/update/apply", bytes.NewBufferString(`{"version":"v0.1.3"}`))
+	reqApply.Header.Set("Authorization", "Bearer tok-test")
+	recApply := httptest.NewRecorder()
+	handler.ServeHTTP(recApply, reqApply)
+	if recApply.Code != http.StatusAccepted {
+		t.Fatalf("apply status = %d, body=%s", recApply.Code, recApply.Body.String())
+	}
+
+	select {
+	case <-inDownload:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for apply download")
+	}
+
+	assertConflict(http.MethodPost, "/api/update/check", "", updater.StateDownloading)
+	assertConflict(http.MethodPost, "/api/update/apply", `{"version":"v0.1.3"}`, updater.StateDownloading)
+
+	close(releaseDownload)
+	select {
+	case <-restartCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for restart hook")
+	}
+}

@@ -1,7 +1,6 @@
 package state
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -109,7 +108,88 @@ type HeartbeatPayload struct {
 const (
 	focusLeaseTTL              = 90 * time.Second
 	postStopBellSuppressWindow = 5 * time.Second
+
+	bracketedPasteStart       = "\x1b[200~"
+	bracketedPasteEnd         = "\x1b[201~"
+	bracketedPasteIdleTimeout = 5 * time.Second
+	bracketedPasteMaxDuration = 30 * time.Second
 )
+
+type bracketedPasteTracker struct {
+	inPaste   bool
+	matchLen  int
+	startedAt time.Time
+	lastAt    time.Time
+}
+
+func (t *bracketedPasteTracker) reset() {
+	t.inPaste = false
+	t.matchLen = 0
+	t.startedAt = time.Time{}
+	t.lastAt = time.Time{}
+}
+
+// feed scans PTY input bytes incrementally across frames for unbracketed Enter (\r or \n)
+// while tracking bracketed paste start (\x1b[200~) and end (\x1b[201~) markers, even when
+// split across chunk boundaries. Ctrl+C (\x03) and idle/max-duration timeouts recover from
+// an unterminated paste so input handling can never wedge permanently.
+func (t *bracketedPasteTracker) feed(data []byte, now time.Time) bool {
+	if len(data) == 0 {
+		return false
+	}
+	if t.inPaste || t.matchLen > 0 {
+		if (!t.lastAt.IsZero() && now.Sub(t.lastAt) > bracketedPasteIdleTimeout) ||
+			(t.inPaste && !t.startedAt.IsZero() && now.Sub(t.startedAt) > bracketedPasteMaxDuration) {
+			t.reset()
+		}
+	}
+
+	hasSubmit := false
+	for _, b := range data {
+		if b == 0x03 { // Ctrl+C aborts any active/stuck bracketed paste
+			t.reset()
+			continue
+		}
+
+		if !t.inPaste {
+			if b == '\r' || b == '\n' {
+				hasSubmit = true
+				t.matchLen = 0
+				continue
+			}
+			if b == bracketedPasteStart[t.matchLen] {
+				t.matchLen++
+				if t.matchLen == len(bracketedPasteStart) {
+					t.inPaste = true
+					t.matchLen = 0
+					t.startedAt = now
+				}
+			} else if b == bracketedPasteStart[0] {
+				t.matchLen = 1
+			} else {
+				t.matchLen = 0
+			}
+		} else {
+			if b == bracketedPasteEnd[t.matchLen] {
+				t.matchLen++
+				if t.matchLen == len(bracketedPasteEnd) {
+					t.reset()
+				}
+			} else if b == bracketedPasteEnd[0] {
+				t.matchLen = 1
+			} else {
+				t.matchLen = 0
+			}
+		}
+	}
+
+	if t.inPaste || t.matchLen > 0 {
+		t.lastAt = now
+	} else {
+		t.lastAt = time.Time{}
+	}
+	return hasSubmit
+}
 
 type persistOp struct {
 	upsert       *store.RuntimeState
@@ -148,6 +228,7 @@ type sessionRecord struct {
 	tmuxActivityAt int64
 	lastCaptureSum string
 	bellFlagActive bool
+	paste          bracketedPasteTracker
 }
 
 type liveTopologyEntry struct {
@@ -1393,16 +1474,18 @@ func (m *Machine) HandlePTYOutput(tmuxID string, chunk []byte) {
 	}
 }
 
-// HandlePTYInput detects Enter (\r / \n) sent by user to clear waiting_input/done.
+// HandlePTYInput detects Enter (\r / \n) sent by user outside bracketed paste
+// (\x1b[200~ ... \x1b[201~) to clear waiting_input/done.
 func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
-	if tmuxID == "" || !bytes.ContainsAny(data, "\r\n") {
+	if tmuxID == "" || len(data) == 0 {
 		return
 	}
+	now := m.now()
 	var evt *SSEEvent
 	m.mu.Lock()
 	rec := m.resolveRecordLocked("", tmuxID, "")
-	if rec != nil {
-		rec.lastOutputAt = m.now()
+	if rec != nil && rec.paste.feed(data, now) {
+		rec.lastOutputAt = now
 		switch rec.state {
 		case StateWaitingInput:
 			evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
@@ -1415,6 +1498,19 @@ func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
 	if evt != nil {
 		m.Broadcast(*evt)
 	}
+}
+
+// ResetPTYInput clears transient PTY input parser state (such as an incomplete
+// bracketed paste) when a WebSocket client disconnects.
+func (m *Machine) ResetPTYInput(tmuxID string) {
+	if tmuxID == "" {
+		return
+	}
+	m.mu.Lock()
+	if rec := m.resolveRecordLocked("", tmuxID, ""); rec != nil {
+		rec.paste.reset()
+	}
+	m.mu.Unlock()
 }
 
 // SetFocus records active focused node for a client and clears done -> idle (never waiting_input).

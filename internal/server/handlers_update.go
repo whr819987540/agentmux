@@ -44,7 +44,10 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 	st = s.enrichedUpdateStatus(r.Context(), st)
 	if err != nil {
 		if errors.Is(err, updater.ErrUpdateInProgress) {
-			writeJSON(w, http.StatusConflict, st)
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":  err.Error(),
+				"status": st,
+			})
 			return
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -76,7 +79,10 @@ func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, updater.ErrUpdateInProgress):
-			writeJSONError(w, http.StatusConflict, err.Error())
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":  err.Error(),
+				"status": st,
+			})
 		case errors.Is(err, updater.ErrNoUpdateAvailable), errors.Is(err, updater.ErrVersionMismatch), errors.Is(err, updater.ErrSelfUpdateUnsupported):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		default:

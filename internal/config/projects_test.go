@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestProjectsLoadAndInfer(t *testing.T) {
@@ -152,5 +153,87 @@ color = "#4E342E"
 	reg.ForceRefresh()
 	if _, ok := reg.Lookup("brand-new-app"); !ok {
 		t.Errorf("expected brand-new-app to appear after ForceRefresh")
+	}
+}
+
+func TestFallbackProjectRegistryHotReloadAfterParseError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	alphaDir := filepath.Join(home, "projects", "alpha")
+	if err := os.MkdirAll(alphaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pPath := filepath.Join(home, "projects.toml")
+	if err := os.WriteFile(pPath, []byte("[alpha\npath = \"~/projects/alpha\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Startup LoadProjects fails on malformed TOML.
+	if _, err := LoadProjects(pPath); err == nil {
+		t.Fatalf("expected LoadProjects to fail on invalid TOML")
+	}
+
+	// Fallback registry remains dynamic and bound to pPath.
+	curTime := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	reg := NewFallbackProjectRegistry(pPath)
+	reg.nowFn = func() time.Time { return curTime }
+
+	// Calling List/Lookup while file is still broken yields empty results without crashing.
+	if got := reg.List(); len(got) != 0 {
+		t.Fatalf("expected 0 projects while projects.toml is invalid, got %+v", got)
+	}
+	if _, ok := reg.Lookup("alpha"); ok {
+		t.Fatalf("did not expect alpha while projects.toml is invalid")
+	}
+
+	// User fixes projects.toml -> hot reload succeeds immediately via Refresh() (via Lookup/InferProject),
+	// even before the 2s TTL expires.
+	validTOML := `
+[alpha]
+host = "local"
+path = "~/projects/alpha"
+color = "#123456"
+`
+	if err := os.WriteFile(pPath, []byte(validTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info, ok := reg.Lookup("alpha")
+	if !ok {
+		t.Fatalf("expected alpha to hot-reload after fixing projects.toml; list=%+v", reg.List())
+	}
+	if info.Color != "#123456" || info.Source != "registered" || info.ExpandedPath != alphaDir {
+		t.Errorf("unexpected reloaded alpha info: %+v", info)
+	}
+
+	name, color := reg.InferProject("", filepath.Join(alphaDir, "cmd"), "random")
+	if name != "alpha" || color != "#123456" {
+		t.Errorf("InferProject after hot reload = (%q, %q), want (alpha, #123456)", name, color)
+	}
+
+	// Even if the file is later broken after TTL, previously loaded data stays intact
+	// until the file is fixed again.
+	curTime = curTime.Add(projectRefreshTTL + time.Second)
+	if err := os.WriteFile(pPath, []byte("[broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if info2, ok := reg.Lookup("alpha"); !ok || info2.Color != "#123456" {
+		t.Errorf("expected previous valid alpha to survive transient parse error, got (%+v, %v)", info2, ok)
+	}
+
+	// Fixing the file with an updated color reloads immediately.
+	updatedTOML := `
+[alpha]
+host = "local"
+path = "~/projects/alpha"
+color = "#654321"
+`
+	if err := os.WriteFile(pPath, []byte(updatedTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if info3, ok := reg.Lookup("alpha"); !ok || info3.Color != "#654321" {
+		t.Errorf("expected alpha color to update to #654321 after second fix, got (%+v, %v)", info3, ok)
 	}
 }

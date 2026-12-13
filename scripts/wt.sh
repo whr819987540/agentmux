@@ -17,7 +17,7 @@ EOF
 
 resolve_repo_root() {
   local common_dir
-  common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
+  common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
   dirname "${common_dir}"
 }
 
@@ -102,7 +102,7 @@ cmd_merge() {
   local pr_ref="${1:-}"
   local repo_root cur_top branch pr_branch
   repo_root="$(resolve_repo_root)"
-  cur_top="$(git rev-parse --show-toplevel)"
+  cur_top="$(cd "$(git rev-parse --show-toplevel)" && pwd -P)"
   branch="$(git rev-parse --abbrev-ref HEAD)"
 
   if [ -z "${pr_ref}" ]; then
@@ -115,6 +115,13 @@ cmd_merge() {
 
   pr_branch="$(gh pr view "${pr_ref}" --json headRefName -q .headRefName)"
 
+  if [ "${cur_top}" != "${repo_root}" ]; then
+    if [ "${branch}" = "HEAD" ] || [ -z "${pr_branch}" ] || [ "${branch}" != "${pr_branch}" ]; then
+      echo "error: refusing to merge PR '${pr_ref}' (head branch '${pr_branch:-unknown}') from worktree '${cur_top}' on branch '${branch}'; switch to the matching worktree or run from primary repo root (${repo_root})" >&2
+      exit 1
+    fi
+  fi
+
   echo "Verifying PR checks before merge..."
   gh pr checks "${pr_ref}" --watch
 
@@ -123,7 +130,7 @@ cmd_merge() {
 
   # GitHub repo setting delete_branch_on_merge removes the remote branch automatically;
   # ensure cleanup if it still exists without triggering gh's local checkout of main.
-  if [ -n "${pr_branch}" ] && git -C "${repo_root}" ls-remote --heads origin "${pr_branch}" | grep -q .; then
+  if [ -n "${pr_branch}" ] && [ "${pr_branch}" != "main" ] && [ "${pr_branch}" != "master" ] && git -C "${repo_root}" ls-remote --heads origin "${pr_branch}" | grep -q .; then
     git -C "${repo_root}" push origin --delete "${pr_branch}" >/dev/null 2>&1 || true
   fi
 
@@ -198,8 +205,9 @@ cmd_tag() {
   fi
   local tag="$1"
   local force="${2:-}"
+  local semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 
-  if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  if [[ ! "${tag}" =~ ${semver_re} ]]; then
     echo "error: tag '${tag}' must match vX.Y.Z (optional prerelease suffix, e.g. v0.1.0-rc.1)" >&2
     exit 1
   fi

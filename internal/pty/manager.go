@@ -38,12 +38,28 @@ type Starter func(ctx context.Context, tmuxID string, cols, rows uint16) (Sessio
 // StarterWithOpts starts a PTY attach session with explicit AttachOptions.
 type StarterWithOpts func(ctx context.Context, tmuxID string, cols, rows uint16, opts AttachOptions) (Session, error)
 
+const (
+	// DefaultWebSocketReadLimit sets the max single WebSocket message size accepted
+	// by PTY bridges (4 MiB), overriding coder/websocket's 32 KiB default so large
+	// clipboard pastes do not trigger 1009 ErrMessageTooBig disconnects.
+	DefaultWebSocketReadLimit int64 = 4 << 20
+
+	sessionAliveCheckTimeout = 2 * time.Second
+)
+
+// SessionAliveChecker reports whether the underlying tmux session still exists
+// after `tmux attach-session` exits, distinguishing client detachment from session end.
+type SessionAliveChecker func(ctx context.Context, tmuxID string) bool
+
 // Manager bridges WebSocket clients to `tmux attach-session` PTY processes.
 type Manager struct {
 	tmuxBin         string
 	tmuxSocket      string
 	starter         Starter
 	starterWithOpts StarterWithOpts
+
+	mu           sync.RWMutex
+	sessionAlive SessionAliveChecker
 }
 
 // BuildAttachArgs constructs the tmux CLI arguments for attaching to tmuxID.
@@ -57,6 +73,16 @@ func BuildAttachArgs(tmuxSocket, tmuxID string, detachOthers bool) []string {
 		args = append(args, "-d")
 	}
 	args = append(args, "-t", tmuxID)
+	return args
+}
+
+// BuildHasSessionArgs constructs the tmux CLI arguments for probing whether tmuxID is still alive.
+func BuildHasSessionArgs(tmuxSocket, tmuxID string) []string {
+	args := make([]string, 0, 5)
+	if tmuxSocket != "" {
+		args = append(args, "-L", tmuxSocket)
+	}
+	args = append(args, "has-session", "-t", tmuxID)
 	return args
 }
 
@@ -74,6 +100,7 @@ func NewManager(tmuxBin, tmuxSocket string) *Manager {
 		return m.defaultStarter(ctx, tmuxID, cols, rows, AttachOptions{})
 	}
 	m.starterWithOpts = m.defaultStarter
+	m.sessionAlive = m.defaultSessionAlive
 	return m
 }
 
@@ -85,6 +112,35 @@ func NewManagerWithStarter(starter Starter) *Manager {
 			return starter(ctx, tmuxID, cols, rows)
 		},
 	}
+}
+
+// SetSessionAliveChecker overrides the tmux session liveness probe used after
+// `tmux attach-session` exits (primarily for unit testing).
+func (m *Manager) SetSessionAliveChecker(fn SessionAliveChecker) {
+	m.mu.Lock()
+	m.sessionAlive = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) defaultSessionAlive(ctx context.Context, tmuxID string) bool {
+	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
+		return false
+	}
+	args := BuildHasSessionArgs(m.tmuxSocket, tmuxID)
+	cmd := exec.CommandContext(ctx, m.tmuxBin, args...)
+	return cmd.Run() == nil
+}
+
+func (m *Manager) isSessionAlive(tmuxID string) bool {
+	m.mu.RLock()
+	checker := m.sessionAlive
+	m.mu.RUnlock()
+	if checker == nil {
+		return false
+	}
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), sessionAliveCheckTimeout)
+	defer checkCancel()
+	return checker(checkCtx, tmuxID)
 }
 
 type osPTYSession struct {
@@ -237,6 +293,7 @@ func (m *Manager) BridgeWebSocketWithOptions(
 	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
 		return err
 	}
+	conn.SetReadLimit(DefaultWebSocketReadLimit)
 	c, r := ClampTerminalSize(int(cols), int(rows))
 
 	var (
@@ -314,12 +371,19 @@ func (m *Manager) BridgeWebSocketWithOptions(
 			}
 			if readErr != nil {
 				_ = sess.Wait()
-				// If context wasn't already cancelled by WS close, notify client that attach ended
+				// If context wasn't already cancelled by WS close, distinguish a detached
+				// client (tmux session still exists) from an actually terminated session.
 				if bridgeCtx.Err() == nil {
-					_ = writeJSON(serverControlMsg{Type: "closed", Reason: "session_ended"})
-					_ = conn.Close(websocket.StatusNormalClosure, "session_ended")
-					if machine != nil {
-						machine.BroadcastTreeUpdated("session_ended")
+					reason := "session_ended"
+					if m.isSessionAlive(tmuxID) {
+						reason = "detached"
+					}
+					if bridgeCtx.Err() == nil {
+						_ = writeJSON(serverControlMsg{Type: "closed", Reason: reason})
+						_ = conn.Close(websocket.StatusNormalClosure, reason)
+						if reason == "session_ended" && machine != nil {
+							machine.BroadcastTreeUpdated("session_ended")
+						}
 					}
 				}
 				cancel()
@@ -331,6 +395,12 @@ func (m *Manager) BridgeWebSocketWithOptions(
 	// WebSocket -> PTY pump
 	go func() {
 		defer wg.Done()
+		wroteInput := false
+		defer func() {
+			if wroteInput && machine != nil {
+				machine.ResetPTYInput(tmuxID)
+			}
+		}()
 		for {
 			msgType, data, err := conn.Read(bridgeCtx)
 			if err != nil {
@@ -346,6 +416,7 @@ func (m *Manager) BridgeWebSocketWithOptions(
 						return
 					}
 					if machine != nil {
+						wroteInput = true
 						machine.HandlePTYInput(tmuxID, data)
 					}
 				}

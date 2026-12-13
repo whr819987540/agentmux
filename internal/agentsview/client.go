@@ -9,9 +9,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	sessionsBatchChunkSize = 25
+	sessionsBatchLimit     = 250
 )
 
 type Session struct {
@@ -80,6 +86,7 @@ type HTTPClient struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+	nowFn      func() time.Time
 
 	mu                 sync.RWMutex
 	cacheTTL           time.Duration
@@ -104,8 +111,24 @@ func NewClient(baseURL, token string) *HTTPClient {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
+		nowFn:         time.Now,
 		cacheTTL:      5 * time.Second,
 		sessionsCache: make(map[string]cachedSession),
+	}
+}
+
+func (c *HTTPClient) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *HTTPClient) evictExpiredSessionsLocked(now time.Time) {
+	for id, entry := range c.sessionsCache {
+		if !now.Before(entry.expiresAt) {
+			delete(c.sessionsCache, id)
+		}
 	}
 }
 
@@ -182,7 +205,7 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 		return nil, nil
 	}
 
-	now := time.Now()
+	now := c.now()
 	seen := make(map[string]struct{}, len(ids))
 	uniqueIDs := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -202,25 +225,38 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 
 	var result []Session
 	var missing []string
+	seenResult := make(map[string]struct{}, len(uniqueIDs))
+	hasExpired := false
 
 	c.mu.RLock()
 	ttl := c.cacheTTL
 	if ttl > 0 {
 		for _, id := range uniqueIDs {
-			if cached, ok := c.sessionsCache[id]; ok && now.Before(cached.expiresAt) {
-				result = append(result, cached.sess)
-			} else {
-				missing = append(missing, id)
+			if cached, ok := c.sessionsCache[id]; ok {
+				if now.Before(cached.expiresAt) {
+					if _, dup := seenResult[cached.sess.ID]; !dup {
+						seenResult[cached.sess.ID] = struct{}{}
+						result = append(result, cached.sess)
+					}
+					continue
+				}
+				hasExpired = true
 			}
+			missing = append(missing, id)
 		}
 	} else {
 		missing = uniqueIDs
 	}
 	c.mu.RUnlock()
 
-	const chunkSize = 100
-	for start := 0; start < len(missing); start += chunkSize {
-		end := start + chunkSize
+	if hasExpired {
+		c.mu.Lock()
+		c.evictExpiredSessionsLocked(c.now())
+		c.mu.Unlock()
+	}
+
+	for start := 0; start < len(missing); start += sessionsBatchChunkSize {
+		end := start + sessionsBatchChunkSize
 		if end > len(missing) {
 			end = len(missing)
 		}
@@ -228,7 +264,7 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 
 		q := url.Values{}
 		q.Set("ids", strings.Join(chunk, ","))
-		q.Set("limit", "100")
+		q.Set("limit", strconv.Itoa(sessionsBatchLimit))
 		q.Set("include_children", "true")
 		reqURL := c.baseURL + "/api/v1/sessions?" + q.Encode()
 
@@ -248,14 +284,24 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 		}
 
 		if ttl > 0 {
-			exp := time.Now().Add(ttl)
+			writeNow := c.now()
 			c.mu.Lock()
-			for _, s := range payload.Sessions {
-				c.sessionsCache[s.ID] = cachedSession{sess: s, expiresAt: exp}
+			c.evictExpiredSessionsLocked(writeNow)
+			if c.cacheTTL > 0 {
+				exp := writeNow.Add(c.cacheTTL)
+				for _, s := range payload.Sessions {
+					c.sessionsCache[s.ID] = cachedSession{sess: s, expiresAt: exp}
+				}
 			}
 			c.mu.Unlock()
 		}
-		result = append(result, payload.Sessions...)
+		for _, s := range payload.Sessions {
+			if _, dup := seenResult[s.ID]; dup {
+				continue
+			}
+			seenResult[s.ID] = struct{}{}
+			result = append(result, s)
+		}
 	}
 
 	return result, nil
@@ -281,7 +327,7 @@ func (c *HTTPClient) GetSession(ctx context.Context, id string) (*Session, error
 }
 
 func (c *HTTPClient) GetContinuations(ctx context.Context) ([]Continuation, error) {
-	now := time.Now()
+	now := c.now()
 	c.mu.RLock()
 	if c.cacheTTL > 0 && c.continuationsCache != nil && now.Before(c.continuationsCache.expiresAt) {
 		items := append([]Continuation(nil), c.continuationsCache.items...)
@@ -308,10 +354,13 @@ func (c *HTTPClient) GetContinuations(ctx context.Context) ([]Continuation, erro
 	}
 
 	if ttl > 0 {
+		writeNow := c.now()
 		c.mu.Lock()
-		c.continuationsCache = &cachedContinuations{
-			items:     append([]Continuation(nil), payload.Continuations...),
-			expiresAt: time.Now().Add(ttl),
+		if c.cacheTTL > 0 {
+			c.continuationsCache = &cachedContinuations{
+				items:     append([]Continuation(nil), payload.Continuations...),
+				expiresAt: writeNow.Add(c.cacheTTL),
+			}
 		}
 		c.mu.Unlock()
 	}

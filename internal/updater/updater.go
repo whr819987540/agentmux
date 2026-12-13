@@ -293,6 +293,7 @@ type Manager struct {
 	assetURL     string
 	checksumsURL string
 	active       bool
+	checking     bool
 }
 
 // NewManager creates an update Manager with safe defaults.
@@ -355,56 +356,73 @@ func (m *Manager) Status() Status {
 
 // StartPeriodic runs automatic background version checks until ctx is cancelled.
 func (m *Manager) StartPeriodic(ctx context.Context, isAutoEnabled func(context.Context) bool) {
-	go func() {
-		timer := time.NewTimer(initialCheckDelay)
-		defer timer.Stop()
+	go m.RunPeriodic(ctx, isAutoEnabled)
+}
 
+// RunPeriodic runs automatic version checks synchronously until ctx is cancelled.
+func (m *Manager) RunPeriodic(ctx context.Context, isAutoEnabled func(context.Context) bool) {
+	timer := time.NewTimer(initialCheckDelay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+
+	runOnce := func() {
+		if isAutoEnabled != nil && !isAutoEnabled(ctx) {
+			return
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if _, err := m.Check(checkCtx); err != nil && !errors.Is(err, ErrUpdateInProgress) {
+			log.Printf("updater: periodic version check failed: %v", err)
+		}
+	}
+
+	runOnce()
+
+	ticker := time.NewTicker(m.opts.CheckInterval)
+	defer ticker.Stop()
+
+	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-ticker.C:
+			runOnce()
 		}
-
-		runOnce := func() {
-			if isAutoEnabled != nil && !isAutoEnabled(ctx) {
-				return
-			}
-			checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			if _, err := m.Check(checkCtx); err != nil {
-				log.Printf("updater: periodic version check failed: %v", err)
-			}
-		}
-
-		runOnce()
-
-		ticker := time.NewTicker(m.opts.CheckInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				runOnce()
-			}
-		}
-	}()
+	}
 }
 
 // Check queries GitHub Releases for the latest release and updates Manager state.
 func (m *Manager) Check(ctx context.Context) (Status, error) {
 	m.mu.Lock()
-	if m.active {
+	if m.active || m.checking {
 		st := m.status
 		m.mu.Unlock()
 		return st, ErrUpdateInProgress
 	}
+	m.checking = true
 	prev := m.status
 	m.status.State = StateChecking
 	m.status.LastError = ""
 	checkingSnap := m.status
 	m.mu.Unlock()
+
+	committed := false
+	defer func() {
+		if !committed {
+			m.mu.Lock()
+			m.checking = false
+			if !m.active && m.status.State == StateChecking {
+				m.status = prev
+			}
+			m.mu.Unlock()
+		}
+	}()
+
 	m.notify(checkingSnap)
 
 	rel, err := m.fetchLatestRelease(ctx)
@@ -412,6 +430,13 @@ func (m *Manager) Check(ctx context.Context) (Status, error) {
 
 	if err != nil {
 		m.mu.Lock()
+		m.checking = false
+		committed = true
+		if m.active {
+			st := m.status
+			m.mu.Unlock()
+			return st, ErrUpdateInProgress
+		}
 		// Preserve previously detected update metadata if any, while reporting the check error.
 		m.status = prev
 		m.status.State = StateError
@@ -468,6 +493,13 @@ func (m *Manager) Check(ctx context.Context) (Status, error) {
 	}
 
 	m.mu.Lock()
+	m.checking = false
+	committed = true
+	if m.active {
+		st := m.status
+		m.mu.Unlock()
+		return st, ErrUpdateInProgress
+	}
 	m.status = next
 	if asset != nil {
 		m.assetURL = asset.BrowserDownloadURL
@@ -488,7 +520,7 @@ func (m *Manager) Check(ctx context.Context) (Status, error) {
 // StartApply validates update readiness and begins downloading & installing the update asynchronously.
 func (m *Manager) StartApply(targetVersion string) (Status, error) {
 	m.mu.Lock()
-	if m.active {
+	if m.active || m.checking {
 		st := m.status
 		m.mu.Unlock()
 		return st, ErrUpdateInProgress

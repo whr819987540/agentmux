@@ -344,3 +344,323 @@ func TestManagerUpToDateAndUntrustedURL(t *testing.T) {
 		t.Errorf("expected GitHub CDN URL to be accepted, got %v", err)
 	}
 }
+
+func TestManagerConcurrentCheckAndStartApplyGuard(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "agentmux")
+	if err := os.WriteFile(exePath, append([]byte{0x7f, 'E', 'L', 'F'}, []byte("old")...), 0o755); err != nil {
+		t.Fatalf("write mock exe: %v", err)
+	}
+
+	assetName := "agentmux_0.1.3_linux_amd64.tar.gz"
+	archiveBytes, archiveSHA := buildTestTarGz(t, "agentmux_0.1.3_linux_amd64/agentmux", append([]byte{0x7f, 'E', 'L', 'F'}, []byte("new")...))
+
+	var (
+		mu          sync.Mutex
+		reqNum      int
+		srvURL      string
+		inSecondReq = make(chan struct{})
+		releaseReq2 = make(chan struct{})
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/releases/latest":
+			mu.Lock()
+			reqNum++
+			n := reqNum
+			mu.Unlock()
+
+			switch n {
+			case 1:
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: "v0.1.3",
+					Name:    "AgentMux v0.1.3",
+					Assets: []githubAsset{
+						{Name: assetName, Size: int64(len(archiveBytes)), BrowserDownloadURL: srvURL + "/dl/" + assetName},
+						{Name: "SHA256SUMS.txt", Size: 80, BrowserDownloadURL: srvURL + "/dl/SHA256SUMS.txt"},
+					},
+				})
+			case 2:
+				close(inSecondReq)
+				<-releaseReq2
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: "v0.1.3",
+					Name:    "AgentMux v0.1.3",
+					Assets: []githubAsset{
+						{Name: assetName, Size: int64(len(archiveBytes)), BrowserDownloadURL: srvURL + "/dl/" + assetName},
+						{Name: "SHA256SUMS.txt", Size: 80, BrowserDownloadURL: srvURL + "/dl/SHA256SUMS.txt"},
+					},
+				})
+			}
+		case "/dl/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", archiveSHA, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	srvURL = ts.URL
+
+	mgr := NewManager(Options{
+		CurrentVersion:        "v0.1.2",
+		Repo:                  "owner/repo",
+		APIBaseURL:            ts.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+	})
+
+	// Initial check succeeds and populates v0.1.3 metadata.
+	st, err := mgr.Check(context.Background())
+	if err != nil {
+		t.Fatalf("initial Check failed: %v", err)
+	}
+	if st.State != StateAvailable || !st.UpdateAvailable {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+
+	// Start a second check that blocks on the HTTP request.
+	type checkRes struct {
+		st  Status
+		err error
+	}
+	check2Done := make(chan checkRes, 1)
+	go func() {
+		s, e := mgr.Check(context.Background())
+		check2Done <- checkRes{st: s, err: e}
+	}()
+
+	select {
+	case <-inSecondReq:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for second check request")
+	}
+
+	// Concurrent Check must be rejected with ErrUpdateInProgress and not send another HTTP request.
+	if st3, err3 := mgr.Check(context.Background()); !errors.Is(err3, ErrUpdateInProgress) {
+		t.Fatalf("concurrent Check error = %v, want ErrUpdateInProgress (st=%+v)", err3, st3)
+	}
+
+	// Concurrent StartApply during in-flight Check must also be rejected with ErrUpdateInProgress.
+	if stApply, errApply := mgr.StartApply("v0.1.3"); !errors.Is(errApply, ErrUpdateInProgress) {
+		t.Fatalf("StartApply during Check error = %v, want ErrUpdateInProgress (st=%+v)", errApply, stApply)
+	}
+
+	// Release second check (HTTP 500): prev metadata must be preserved and checking cleared.
+	close(releaseReq2)
+	res2 := <-check2Done
+	if res2.err == nil {
+		t.Fatalf("expected second check to fail with HTTP 500")
+	}
+	if res2.st.State != StateError {
+		t.Fatalf("second check final state = %q, want %q", res2.st.State, StateError)
+	}
+	if !res2.st.UpdateAvailable || res2.st.LatestVersion != "v0.1.3" {
+		t.Fatalf("prev metadata corrupted after concurrent check failure: %+v", res2.st)
+	}
+
+	// Verify only 2 HTTP requests hit GitHub during the concurrent checks.
+	mu.Lock()
+	gotReqs := reqNum
+	mu.Unlock()
+	if gotReqs != 2 {
+		t.Fatalf("expected 2 GitHub requests, got %d", gotReqs)
+	}
+
+	// Subsequent check after reset succeeds cleanly.
+	st4, err4 := mgr.Check(context.Background())
+	if err4 != nil {
+		t.Fatalf("post-error Check failed: %v", err4)
+	}
+	if st4.State != StateAvailable || st4.LatestVersion != "v0.1.3" {
+		t.Fatalf("unexpected post-error status: %+v", st4)
+	}
+}
+
+func TestManagerCheckDoesNotOverwriteActiveApply(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "agentmux")
+	if err := os.WriteFile(exePath, append([]byte{0x7f, 'E', 'L', 'F'}, []byte("old")...), 0o755); err != nil {
+		t.Fatalf("write mock exe: %v", err)
+	}
+
+	newBinary := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("new-v0.1.3")...)
+	assetName := "agentmux_0.1.3_linux_amd64.tar.gz"
+	archiveBytes, archiveSHA := buildTestTarGz(t, "agentmux_0.1.3_linux_amd64/agentmux", newBinary)
+
+	// Part 1: Verify end-to-end StartApply blocks concurrent Check calls under -race.
+	inDownload := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var srvURL string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.1.3",
+				Name:    "AgentMux v0.1.3",
+				Assets: []githubAsset{
+					{Name: assetName, Size: int64(len(archiveBytes)), BrowserDownloadURL: srvURL + "/dl/" + assetName},
+					{Name: "SHA256SUMS.txt", Size: 80, BrowserDownloadURL: srvURL + "/dl/SHA256SUMS.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			select {
+			case <-inDownload:
+			default:
+				close(inDownload)
+			}
+			<-releaseDownload
+			_, _ = w.Write(archiveBytes)
+		case "/dl/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", archiveSHA, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	srvURL = ts.URL
+
+	restartCh := make(chan string, 1)
+	mgr := NewManager(Options{
+		CurrentVersion:        "v0.1.2",
+		Repo:                  "owner/repo",
+		APIBaseURL:            ts.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+		OnRestart: func(p string) {
+			restartCh <- p
+		},
+	})
+
+	if _, err := mgr.Check(context.Background()); err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if _, err := mgr.StartApply("v0.1.3"); err != nil {
+		t.Fatalf("StartApply failed: %v", err)
+	}
+
+	select {
+	case <-inDownload:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for download start")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := mgr.Check(context.Background())
+			if !errors.Is(err, ErrUpdateInProgress) {
+				t.Errorf("Check during active apply err = %v, want ErrUpdateInProgress (st=%+v)", err, st)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if st := mgr.Status(); st.State != StateDownloading {
+		t.Fatalf("state during download = %q, want %q", st.State, StateDownloading)
+	}
+
+	close(releaseDownload)
+	select {
+	case <-restartCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for restart; status=%+v", mgr.Status())
+	}
+	if st := mgr.Status(); st.State != StateRestarting {
+		t.Fatalf("final state = %q, want %q", st.State, StateRestarting)
+	}
+
+	// Part 2: Defense-in-depth re-check of m.active before write-back in Check()
+	// (both success and error write-back paths).
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+	}{
+		{name: "success_path", statusCode: http.StatusOK},
+		{name: "error_path", statusCode: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inReq := make(chan struct{})
+			releaseReq := make(chan struct{})
+			ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(inReq)
+				<-releaseReq
+				if tc.statusCode != http.StatusOK {
+					w.WriteHeader(tc.statusCode)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.1.2"})
+			}))
+			defer ts2.Close()
+
+			var notifyMu sync.Mutex
+			var notifiedStates []string
+			m2 := NewManager(Options{
+				CurrentVersion:        "v0.1.2",
+				Repo:                  "owner/repo",
+				APIBaseURL:            ts2.URL,
+				GOOS:                  "linux",
+				GOARCH:                "amd64",
+				ExecutablePath:        exePath,
+				AllowInsecureDownload: true,
+				OnStatusChange: func(st Status) {
+					notifyMu.Lock()
+					notifiedStates = append(notifiedStates, st.State)
+					notifyMu.Unlock()
+				},
+			})
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := m2.Check(context.Background())
+				errCh <- err
+			}()
+
+			<-inReq
+			m2.mu.Lock()
+			m2.active = true
+			m2.status.State = StateInstalling
+			m2.assetURL = "https://github.com/owner/repo/releases/download/v0.1.3/a.tar.gz"
+			m2.checksumsURL = "https://github.com/owner/repo/releases/download/v0.1.3/SHA256SUMS.txt"
+			m2.mu.Unlock()
+
+			close(releaseReq)
+			if err := <-errCh; !errors.Is(err, ErrUpdateInProgress) {
+				t.Fatalf("Check err = %v, want ErrUpdateInProgress", err)
+			}
+
+			m2.mu.Lock()
+			gotState := m2.status.State
+			gotAsset := m2.assetURL
+			gotChecksums := m2.checksumsURL
+			gotChecking := m2.checking
+			m2.mu.Unlock()
+
+			if gotState != StateInstalling {
+				t.Fatalf("status state overwritten to %q, want %q", gotState, StateInstalling)
+			}
+			if gotAsset == "" || gotChecksums == "" {
+				t.Fatalf("asset/checksums URLs overwritten: asset=%q checksums=%q", gotAsset, gotChecksums)
+			}
+			if gotChecking {
+				t.Fatalf("checking flag was not reset")
+			}
+
+			notifyMu.Lock()
+			gotNotified := append([]string(nil), notifiedStates...)
+			notifyMu.Unlock()
+			if len(gotNotified) != 1 || gotNotified[0] != StateChecking {
+				t.Fatalf("unexpected OnStatusChange notifications after active transition: %v", gotNotified)
+			}
+		})
+	}
+}

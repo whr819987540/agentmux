@@ -177,7 +177,9 @@ func GenerateToken() (string, error) {
 }
 
 // EnsureAuthToken generates and persists a random auth_token with 0600 permissions
-// if cfg.AuthToken is currently empty.
+// if cfg.AuthToken is currently empty. Only the persisted config file (or clean
+// defaults when the file does not exist) is written, so temporary CLI flags and
+// environment overrides remain active in memory without being saved to config.toml.
 func (c *Config) EnsureAuthToken() (bool, error) {
 	if strings.TrimSpace(c.AuthToken) != "" {
 		return false, nil
@@ -186,41 +188,86 @@ func (c *Config) EnsureAuthToken() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	c.AuthToken = tok
 	if c.ConfigPath != "" {
-		if err := Save(c.ConfigPath, c); err != nil {
+		if err := persistAuthToken(c.ConfigPath, tok); err != nil {
 			return false, err
 		}
 	}
+	c.AuthToken = tok
 	return true, nil
+}
+
+func persistAuthToken(path, token string) error {
+	path = ExpandPath(path)
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	if err == nil && len(bytes.TrimSpace(data)) > 0 {
+		raw := make(map[string]any)
+		if _, decErr := toml.Decode(string(data), &raw); decErr != nil {
+			return fmt.Errorf("parse config %s: %w", path, decErr)
+		}
+		raw["auth_token"] = token
+		var buf bytes.Buffer
+		if encErr := toml.NewEncoder(&buf).Encode(raw); encErr != nil {
+			return fmt.Errorf("encode config: %w", encErr)
+		}
+		return writeConfigFileAtomic(path, buf.Bytes())
+	}
+
+	diskCfg := DefaultConfig()
+	diskCfg.AuthToken = token
+	return Save(path, &diskCfg)
 }
 
 // Save writes cfg as TOML with 0700 parent dir and 0600 file permissions.
 func Save(path string, cfg *Config) error {
 	path = ExpandPath(path)
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config dir %s: %w", dir, err)
-	}
-
 	var buf bytes.Buffer
 	enc := toml.NewEncoder(&buf)
 	if err := enc.Encode(cfg); err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
+	return writeConfigFileAtomic(path, buf.Bytes())
+}
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
-		return fmt.Errorf("write config temp %s: %w", tmp, err)
+func writeConfigFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir %s: %w", dir, err)
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("chmod config temp %s: %w", tmp, err)
+
+	tmpFile, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create config temp in %s: %w", dir, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return fmt.Errorf("chmod config temp %s: %w", tmpPath, err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		return fmt.Errorf("write config temp %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("sync config temp %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close config temp %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename config %s: %w", path, err)
 	}
+	cleanup = false
 	return nil
 }
 

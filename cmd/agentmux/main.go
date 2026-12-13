@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,26 +63,20 @@ func main() {
 		log.Printf("generated new auth_token in %s", cfg.ConfigPath)
 	}
 
-	projects, err := config.LoadProjects(cfg.ProjectsTOMLPath)
-	if err != nil {
-		log.Printf("warning: load projects.toml (%s): %v", cfg.ProjectsTOMLPath, err)
-		projects = &config.ProjectRegistry{ByName: make(map[string]config.ProjectInfo)}
-	}
+	projects := loadProjectsOrFallback(cfg.ProjectsTOMLPath)
 
 	dbPath := filepath.Join(cfg.DataDir, "state.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
 		log.Fatalf("open sqlite store (%s): %v", dbPath, err)
 	}
-	storeClosed := false
+	var closeStoreOnce sync.Once
 	closeStore := func() {
-		if storeClosed {
-			return
-		}
-		storeClosed = true
-		if cerr := st.Close(); cerr != nil {
-			log.Printf("close store: %v", cerr)
-		}
+		closeStoreOnce.Do(func() {
+			if cerr := st.Close(); cerr != nil {
+				log.Printf("close store: %v", cerr)
+			}
+		})
 	}
 	defer closeStore()
 
@@ -146,22 +141,38 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var bgWG sync.WaitGroup
+	startBG := func(fn func()) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			fn()
+		}()
+	}
+
 	sm.Start(ctx)
-	go sm.RunPoller(ctx, tmuxClient, func(c context.Context) ([]state.LiveSessionInfo, error) {
-		return builder.ScanLiveSessions(c)
+	startBG(func() {
+		sm.RunPoller(ctx, tmuxClient, func(c context.Context) ([]state.LiveSessionInfo, error) {
+			return builder.ScanLiveSessions(c)
+		})
 	})
-	go syncer.Start(ctx)
-	updMgr.StartPeriodic(ctx, func(c context.Context) bool {
-		prefs, err := st.GetPreferences(c)
-		if err != nil {
-			return true
-		}
-		return prefs.AutoCheckUpdates
+	startBG(func() {
+		syncer.Start(ctx)
+	})
+	startBG(func() {
+		updMgr.RunPeriodic(ctx, func(c context.Context) bool {
+			prefs, err := st.GetPreferences(c)
+			if err != nil {
+				return true
+			}
+			return prefs.AutoCheckUpdates
+		})
 	})
 
+	var handlerWG sync.WaitGroup
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
+		Handler:           trackRequests(&handlerWG, srv.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(_ net.Listener) context.Context { return ctx },
 	}
@@ -175,40 +186,161 @@ func main() {
 		close(errCh)
 	}()
 
+	waitAllBackground := func() {
+		handlerWG.Wait()
+		bgWG.Wait()
+	}
+
 	select {
 	case <-ctx.Done():
 		log.Printf("shutting down agentmux...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("http shutdown error: %v", err)
+		if err := gracefulShutdown(shutdownDeps{
+			stop:       stop,
+			httpSrv:    httpSrv,
+			waitBG:     waitAllBackground,
+			waitSM:     sm.Wait,
+			closeStore: closeStore,
+			timeout:    5 * time.Second,
+		}); err != nil {
+			log.Printf("shutdown warning: %v", err)
 		}
-		stop()
-		sm.Wait()
 	case exePath := <-restartCh:
 		log.Printf("self-update installed; restarting agentmux (%s)...", exePath)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("http shutdown error during restart: %v", err)
-		}
-		stop()
-		sm.Wait()
-		closeStore()
-
-		if os.Getenv("INVOCATION_ID") != "" {
-			log.Printf("running under systemd; exiting cleanly so systemd restarts the updated binary")
-			return
-		}
-		if err := syscall.Exec(exePath, os.Args, os.Environ()); err != nil {
+		err := performRestart(
+			exePath,
+			shutdownDeps{
+				stop:       stop,
+				httpSrv:    httpSrv,
+				waitBG:     waitAllBackground,
+				waitSM:     sm.Wait,
+				closeStore: closeStore,
+				timeout:    5 * time.Second,
+			},
+			restartHooks{
+				isSystemd: func() bool { return os.Getenv("INVOCATION_ID") != "" },
+				execFn:    syscall.Exec,
+			},
+		)
+		if err != nil {
 			log.Fatalf("re-exec updated binary %s failed: %v", exePath, err)
 		}
 	case err := <-errCh:
-		stop()
-		sm.Wait()
+		if sErr := gracefulShutdown(shutdownDeps{
+			stop:       stop,
+			waitBG:     waitAllBackground,
+			waitSM:     sm.Wait,
+			closeStore: closeStore,
+			timeout:    5 * time.Second,
+		}); sErr != nil {
+			log.Printf("shutdown warning: %v", sErr)
+		}
 		if err != nil {
-			closeStore()
 			log.Fatalf("http server error: %v", err)
 		}
+	}
+}
+
+func loadProjectsOrFallback(path string) *config.ProjectRegistry {
+	projects, err := config.LoadProjects(path)
+	if err != nil {
+		log.Printf("warning: load projects.toml (%s): %v", path, err)
+		return config.NewFallbackProjectRegistry(path)
+	}
+	return projects
+}
+
+func trackRequests(wg *sync.WaitGroup, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wg.Add(1)
+		defer wg.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+type shutdownDeps struct {
+	stop       func()
+	httpSrv    *http.Server
+	waitBG     func()
+	waitSM     func()
+	closeStore func()
+	timeout    time.Duration
+}
+
+type restartHooks struct {
+	isSystemd func() bool
+	execFn    func(argv0 string, argv []string, envv []string) error
+}
+
+// gracefulShutdown cancels the root context FIRST so long-lived SSE streams,
+// hijacked WebSocket PTY bridges, and background workers unwind immediately,
+// then shuts down the HTTP server and waits (bounded by timeout) for active
+// handlers, background goroutines, and the state machine before closing SQLite.
+func gracefulShutdown(deps shutdownDeps) error {
+	timeout := deps.timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+
+	if deps.stop != nil {
+		deps.stop()
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var firstErr error
+	if deps.httpSrv != nil {
+		if err := deps.httpSrv.Shutdown(shutdownCtx); err != nil {
+			firstErr = err
+			_ = deps.httpSrv.Close()
+		}
+	}
+
+	if err := waitWithContext(shutdownCtx, func() {
+		if deps.waitBG != nil {
+			deps.waitBG()
+		}
+		if deps.waitSM != nil {
+			deps.waitSM()
+		}
+	}); err != nil && firstErr == nil {
+		firstErr = err
+	}
+
+	if deps.closeStore != nil {
+		deps.closeStore()
+	}
+	return firstErr
+}
+
+func performRestart(exePath string, deps shutdownDeps, hooks restartHooks) error {
+	if err := gracefulShutdown(deps); err != nil {
+		log.Printf("shutdown warning during restart: %v", err)
+	}
+	if hooks.isSystemd != nil && hooks.isSystemd() {
+		log.Printf("running under systemd; exiting cleanly so systemd restarts the updated binary")
+		return nil
+	}
+	execFn := hooks.execFn
+	if execFn == nil {
+		execFn = syscall.Exec
+	}
+	return execFn(exePath, os.Args, os.Environ())
+}
+
+func waitWithContext(ctx context.Context, fn func()) error {
+	if fn == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
