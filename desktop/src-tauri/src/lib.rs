@@ -180,6 +180,14 @@ enum WindowCloseDecision {
     AllowClose,
 }
 
+fn should_treat_main_as_present(main_window_exists: bool, main_recreating: bool) -> bool {
+    main_window_exists || main_recreating
+}
+
+fn should_emit_settings_reload(was_visible: bool) -> bool {
+    !was_visible
+}
+
 fn decide_window_close(label: &str, close_to_tray: bool, main_exists: bool) -> WindowCloseDecision {
     match label {
         "main" => {
@@ -355,7 +363,30 @@ pub fn focus_main_window(app: &AppHandle) {
         let _ = settings.show();
         let _ = settings.unminimize();
         let _ = settings.set_focus();
+    } else {
+        let target = app.clone();
+        tauri::async_runtime::spawn(async move {
+            activate_existing_instance_async(target).await;
+        });
     }
+}
+
+fn dispatch_focus_node_to_window(app: &AppHandle, win: &tauri::WebviewWindow, node_key: &str) {
+    if node_key.trim().is_empty() {
+        return;
+    }
+    dispatch_once_with_fallback(
+        || {
+            let json_key = serde_json::to_string(node_key).map_err(|_| ())?;
+            let js = format!(
+                "window.__agentmuxFocusNode && window.__agentmuxFocusNode({json_key});"
+            );
+            win.eval(&js).map_err(|_| ())
+        },
+        || {
+            let _ = app.emit_to("main", FOCUS_NODE_EVENT, node_key.to_string());
+        },
+    );
 }
 
 pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
@@ -363,38 +394,43 @@ pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
-        dispatch_once_with_fallback(
-            || {
-                let json_key = serde_json::to_string(node_key).map_err(|_| ())?;
-                let js = format!(
-                    "window.__agentmuxFocusNode && window.__agentmuxFocusNode({json_key});"
-                );
-                win.eval(&js).map_err(|_| ())
-            },
-            || {
-                let _ = app.emit_to("main", FOCUS_NODE_EVENT, node_key.to_string());
-            },
-        );
+        dispatch_focus_node_to_window(app, &win, node_key);
+        return;
     }
+
+    let target = app.clone();
+    let key = node_key.to_string();
+    tauri::async_runtime::spawn(async move {
+        let has_token = target
+            .try_state::<AppState>()
+            .and_then(|st| st.config.read().ok().map(|g| !g.auth_token.trim().is_empty()))
+            .unwrap_or(false);
+        if has_token {
+            let _ = ensure_main_window_with_focus_async(target, Some(key)).await;
+        } else {
+            let _ = open_settings_window_async(target).await;
+        }
+    });
 }
 
 fn notify_main_webview_focus(app: &AppHandle, focused: bool) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
     if let Some(state) = app.try_state::<AppState>() {
         if !state.main_focus_dedup.should_emit(focused) {
             return;
         }
     }
-    if let Some(win) = app.get_webview_window("main") {
-        let js = format!(
-            "window.__agentmuxWindowFocusChanged && window.__agentmuxWindowFocusChanged({focused});"
-        );
-        dispatch_once_with_fallback(
-            || win.eval(&js),
-            || {
-                let _ = app.emit_to("main", WINDOW_FOCUS_EVENT, focused);
-            },
-        );
-    }
+    let js = format!(
+        "window.__agentmuxWindowFocusChanged && window.__agentmuxWindowFocusChanged({focused});"
+    );
+    dispatch_once_with_fallback(
+        || win.eval(&js),
+        || {
+            let _ = app.emit_to("main", WINDOW_FOCUS_EVENT, focused);
+        },
+    );
 }
 
 fn handle_new_window_request_with(
@@ -433,15 +469,12 @@ pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
         return;
     }
 
-    let cfg = app
+    let has_token = app
         .try_state::<AppState>()
-        .and_then(|st| st.config.read().ok().map(|g| g.clone()));
-    if let Some(cfg) = cfg {
-        if cfg.auth_token.trim().is_empty() {
-            let _ = open_settings_window_async(app).await;
-        } else {
-            let _ = ensure_main_window_async(app, cfg).await;
-        }
+        .and_then(|st| st.config.read().ok().map(|g| !g.auth_token.trim().is_empty()))
+        .unwrap_or(false);
+    if has_token {
+        let _ = ensure_main_window_async(app).await;
     } else {
         let _ = open_settings_window_async(app).await;
     }
@@ -451,9 +484,14 @@ fn build_main_window_blocking(
     app: &AppHandle,
     cfg: &DesktopConfig,
     visible: bool,
+    focus: bool,
+    minimized: bool,
+    initial_focus_node: Option<&str>,
 ) -> Result<(), String> {
     grant_remote_origin_capability(app, cfg)?;
-    let url = cfg.webview_url().map_err(|e| e.to_string())?;
+    let url = cfg
+        .webview_url_with_focus(initial_focus_node)
+        .map_err(|e| e.to_string())?;
     let init_script = build_init_script(&cfg.auth_token);
 
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
@@ -462,13 +500,16 @@ fn build_main_window_blocking(
         .min_inner_size(900.0, 600.0)
         .center()
         .visible(visible)
+        .focused(visible && focus && !minimized)
         .initialization_script(&init_script)
         .on_new_window(|url, _features| handle_new_window_request(url))
         .build()
         .map_err(|e| e.to_string())?;
 
     win32::configure_webview2(&win);
-    if visible {
+    if visible && minimized {
+        let _ = win.minimize();
+    } else if visible && focus {
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -503,16 +544,14 @@ fn build_update_window_blocking(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures the `"main"` window exists and is focused. Always executes
-/// `WebviewWindowBuilder::build()` on a blocking worker thread off the Windows
-/// WebView2/UI thread to avoid wry#583 reentrancy deadlocks.
-pub(crate) async fn ensure_main_window_async(
+/// Ensures the `"main"` window exists and is focused, optionally navigating to
+/// `focus_node`. Always reads the latest `AppState.config` under `main_window_lock`
+/// and executes `WebviewWindowBuilder::build()` on a blocking worker thread off the
+/// Windows WebView2/UI thread to avoid wry#583 reentrancy deadlocks.
+pub(crate) async fn ensure_main_window_with_focus_async(
     app: AppHandle,
-    cfg: DesktopConfig,
+    focus_node: Option<String>,
 ) -> Result<(), String> {
-    grant_remote_origin_capability(&app, &cfg)?;
-    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
-
     let state = app.state::<AppState>();
     let _op_lock = state.main_window_lock.lock().await;
 
@@ -520,35 +559,57 @@ pub(crate) async fn ensure_main_window_async(
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
+        if let Some(key) = focus_node.as_deref() {
+            dispatch_focus_node_to_window(&app, &existing, key);
+        }
         return Ok(());
     }
 
+    let cfg = state
+        .config
+        .read()
+        .map(|guard| guard.clone())
+        .map_err(|e| e.to_string())?;
+    grant_remote_origin_capability(&app, &cfg)?;
+    let _ = cfg
+        .webview_url_with_focus(focus_node.as_deref())
+        .map_err(|e| e.to_string())?;
+
     let app_for_build = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        build_main_window_blocking(&app_for_build, &cfg, true)
+        build_main_window_blocking(&app_for_build, &cfg, true, true, false, focus_node.as_deref())
     })
     .await
     .map_err(|e| format!("创建主窗口任务异常: {e}"))?
 }
 
-/// Safely recreates `"main"` when it currently exists (e.g. after `remote_url`
-/// or `auth_token` changes). Waits for the old `"main"` window to emit
-/// `WindowEvent::Destroyed` and disappear from Tauri's window registry before
-/// building the replacement window, preventing `WindowLabelAlreadyExists("main")`.
-pub(crate) async fn recreate_main_window_if_exists_async(
-    app: AppHandle,
-    cfg: DesktopConfig,
-) -> Result<(), String> {
-    grant_remote_origin_capability(&app, &cfg)?;
-    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
+pub(crate) async fn ensure_main_window_async(app: AppHandle) -> Result<(), String> {
+    ensure_main_window_with_focus_async(app, None).await
+}
 
+/// Safely recreates `"main"` when it currently exists (e.g. after `remote_url`
+/// or `auth_token` changes). Reads the latest `AppState.config` under
+/// `main_window_lock`, waits for the old `"main"` window to emit
+/// `WindowEvent::Destroyed` and disappear from Tauri's window registry before
+/// building the replacement window, preventing `WindowLabelAlreadyExists("main")`
+/// and stale-config races without stealing focus from `"settings"`.
+pub(crate) async fn recreate_main_window_if_exists_async(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let _op_lock = state.main_window_lock.lock().await;
 
     let Some(existing) = app.get_webview_window("main") else {
         return Ok(());
     };
+    let cfg = state
+        .config
+        .read()
+        .map(|guard| guard.clone())
+        .map_err(|e| e.to_string())?;
+    grant_remote_origin_capability(&app, &cfg)?;
+    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
+
     let was_visible = existing.is_visible().unwrap_or(false);
+    let was_minimized = was_visible && existing.is_minimized().unwrap_or(false);
 
     let _recreate_guard = state.main_recreating.enter();
     let destroyed_rx = state.main_destroyed.subscribe();
@@ -572,7 +633,7 @@ pub(crate) async fn recreate_main_window_if_exists_async(
 
     let app_for_build = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        build_main_window_blocking(&app_for_build, &cfg, was_visible)
+        build_main_window_blocking(&app_for_build, &cfg, was_visible, false, was_minimized, None)
     })
     .await
     .map_err(|e| format!("重建主窗口任务异常: {e}"))?
@@ -580,7 +641,10 @@ pub(crate) async fn recreate_main_window_if_exists_async(
 
 pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("settings") {
-        let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        let was_visible = existing.is_visible().unwrap_or(false);
+        if should_emit_settings_reload(was_visible) {
+            let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        }
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -592,7 +656,10 @@ pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), Str
     };
 
     if let Some(existing) = app.get_webview_window("settings") {
-        let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        let was_visible = existing.is_visible().unwrap_or(false);
+        if should_emit_settings_reload(was_visible) {
+            let _ = app.emit_to("settings", SETTINGS_RELOAD_EVENT, ());
+        }
         let _ = existing.show();
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -683,7 +750,7 @@ async fn save_desktop_config(
         .map_err(|e| format!("保存配置任务异常: {e}"))??;
 
     if url_or_token_changed {
-        recreate_main_window_if_exists_async(app, normalized.clone()).await?;
+        recreate_main_window_if_exists_async(app).await?;
     }
 
     Ok(normalized)
@@ -767,13 +834,7 @@ async fn open_settings_dialog(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_main_window(app: AppHandle) -> Result<(), String> {
-    let cfg = app
-        .state::<AppState>()
-        .config
-        .read()
-        .map(|guard| guard.clone())
-        .map_err(|e| e.to_string())?;
-    ensure_main_window_async(app.clone(), cfg).await?;
+    ensure_main_window_async(app.clone()).await?;
     if let Some(settings) = app.get_webview_window("settings") {
         let _ = settings.hide();
     }
@@ -787,7 +848,10 @@ fn close_settings_window(app: AppHandle, state: State<'_, AppState>) -> Result<(
         .read()
         .map(|c| c.close_to_tray)
         .unwrap_or(true);
-    let main_exists = app.get_webview_window("main").is_some();
+    let main_exists = should_treat_main_as_present(
+        app.get_webview_window("main").is_some(),
+        is_recreating_main(&app),
+    );
     match decide_window_close("settings", close_to_tray, main_exists) {
         WindowCloseDecision::ExitApp => {
             app.exit(0);
@@ -825,11 +889,7 @@ fn start_desktop_update(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn skip_update_version(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    version: String,
-) -> Result<DesktopConfig, String> {
+async fn skip_update_version(app: AppHandle, version: String) -> Result<DesktopConfig, String> {
     let normalized_ver = normalize_tag(&version);
     let skipped = if normalized_ver.is_empty() {
         None
@@ -837,7 +897,9 @@ fn skip_update_version(
         Some(normalized_ver)
     };
 
-    let updated = {
+    let app_for_save = app.clone();
+    let updated = tauri::async_runtime::spawn_blocking(move || -> Result<DesktopConfig, String> {
+        let state = app_for_save.state::<AppState>();
         let _write_lock = state
             .config_write_lock
             .lock()
@@ -853,12 +915,13 @@ fn skip_update_version(
             let mut guard = state.config.write().map_err(|e| e.to_string())?;
             *guard = candidate.clone();
         }
-        candidate
-    };
-
-    state.updater.set_skipped_version(skipped);
-    state.updater.mark_session_dismissed();
-    let _ = state.config_tx.send(updated.clone());
+        state.updater.set_skipped_version(skipped);
+        state.updater.mark_session_dismissed();
+        let _ = state.config_tx.send(candidate.clone());
+        Ok(candidate)
+    })
+    .await
+    .map_err(|e| format!("保存跳过版本配置任务异常: {e}"))??;
 
     if let Some(win) = app.get_webview_window("update") {
         let _ = win.close();
@@ -912,15 +975,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "open" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let cfg = handle
-                        .state::<AppState>()
-                        .config
-                        .read()
-                        .ok()
-                        .map(|g| g.clone());
-                    if let Some(cfg) = cfg {
-                        let _ = ensure_main_window_async(handle, cfg).await;
-                    }
+                    let _ = ensure_main_window_async(handle).await;
                 });
             }
             "settings" => {
@@ -950,15 +1005,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             {
                 let handle = tray.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let cfg = handle
-                        .state::<AppState>()
-                        .config
-                        .read()
-                        .ok()
-                        .map(|g| g.clone());
-                    if let Some(cfg) = cfg {
-                        let _ = ensure_main_window_async(handle, cfg).await;
-                    }
+                    let _ = ensure_main_window_async(handle).await;
                 });
             }
         });
@@ -1068,7 +1115,7 @@ pub fn run() {
                 build_settings_window_blocking(&handle)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             } else {
-                build_main_window_blocking(&handle, &initial_config, true)
+                build_main_window_blocking(&handle, &initial_config, true, true, false, None)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             }
 
@@ -1095,7 +1142,10 @@ pub fn run() {
                         .read()
                         .map(|c| c.close_to_tray)
                         .unwrap_or(true);
-                    let main_exists = app_handle.get_webview_window("main").is_some();
+                    let main_exists = should_treat_main_as_present(
+                        app_handle.get_webview_window("main").is_some(),
+                        is_recreating_main(app_handle),
+                    );
 
                     match decide_window_close(label, close_to_tray, main_exists) {
                         WindowCloseDecision::HideToTray => {
@@ -1449,10 +1499,25 @@ mod tests {
             decide_window_close("settings", false, false),
             WindowCloseDecision::ExitApp
         );
+        // Closing settings while main is transiently absent mid-recreation must NOT exit the app.
+        assert_eq!(
+            decide_window_close(
+                "settings",
+                false,
+                should_treat_main_as_present(false, true),
+            ),
+            WindowCloseDecision::HideToTray
+        );
         assert_eq!(
             decide_window_close("update", false, true),
             WindowCloseDecision::AllowClose
         );
+    }
+
+    #[test]
+    fn settings_reload_emits_only_when_reopening_hidden_window() {
+        assert!(should_emit_settings_reload(false));
+        assert!(!should_emit_settings_reload(true));
     }
 
     #[test]

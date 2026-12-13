@@ -468,35 +468,38 @@
       };
     }
 
+    function isInstallingPhase(phase) {
+      return phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+    }
+
     function applyUpdatePill(snap) {
       if (!snap) return;
       latestSnap = snap;
       if (snap.current_version) {
         els.appVersionText.textContent = snap.current_version;
       }
-      if (snap.update_available && snap.latest_version) {
-        els.updateAvailPill.textContent = '可更新至 ' + snap.latest_version;
-        els.updateAvailPill.className = 'ver-pill';
-        els.autoUpdateBtn.textContent = '自动更新 (' + snap.latest_version + ')';
-      } else if (snap.phase === 'checking') {
+      if (snap.phase === 'checking') {
         els.updateAvailPill.textContent = '检查中...';
         els.updateAvailPill.className = 'ver-pill';
         els.autoUpdateBtn.textContent = '自动更新';
-      } else if (
-        snap.phase === 'downloading' ||
-        snap.phase === 'verifying' ||
-        snap.phase === 'installing'
-      ) {
+      } else if (isInstallingPhase(snap.phase)) {
         els.updateAvailPill.textContent = '更新中...';
         els.updateAvailPill.className = 'ver-pill';
         els.autoUpdateBtn.textContent = '查看更新进度';
+      } else if (snap.phase === 'error') {
+        els.updateAvailPill.textContent = snap.update_available ? '更新失败' : '检查失败';
+        els.updateAvailPill.className = 'ver-pill err';
+        els.autoUpdateBtn.textContent =
+          snap.update_available && snap.latest_version
+            ? '重试更新 (' + snap.latest_version + ')'
+            : '自动更新';
+      } else if (snap.update_available && snap.latest_version) {
+        els.updateAvailPill.textContent = '可更新至 ' + snap.latest_version;
+        els.updateAvailPill.className = 'ver-pill';
+        els.autoUpdateBtn.textContent = '自动更新 (' + snap.latest_version + ')';
       } else if (snap.phase === 'up_to_date') {
         els.updateAvailPill.textContent = '已是最新';
         els.updateAvailPill.className = 'ver-pill ok';
-        els.autoUpdateBtn.textContent = '自动更新';
-      } else if (snap.phase === 'error') {
-        els.updateAvailPill.textContent = '检查失败';
-        els.updateAvailPill.className = 'ver-pill err';
         els.autoUpdateBtn.textContent = '自动更新';
       } else {
         els.updateAvailPill.className = 'ver-pill hidden';
@@ -661,19 +664,16 @@
       try {
         const snap = await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
         applyUpdatePill(snap);
-        if (snap && snap.update_available && snap.latest_version) {
-          setStatus('发现新版本 ' + snap.latest_version + '，可点击「自动更新」安装', false);
-        } else if (snap && snap.phase === 'up_to_date') {
-          setStatus('当前客户端已是最新版本 (' + (snap.current_version || 'v0.2.8') + ')', false);
-        } else if (snap && snap.phase === 'checking') {
+        if (snap && snap.phase === 'checking') {
           setStatus('正在检查更新，请稍候...', false);
-        } else if (
-          snap &&
-          (snap.phase === 'downloading' || snap.phase === 'verifying' || snap.phase === 'installing')
-        ) {
+        } else if (snap && isInstallingPhase(snap.phase)) {
           setStatus('更新正在进行中，请在更新窗口查看进度', false);
         } else if (snap && snap.phase === 'error') {
           setStatus('检查更新失败: ' + (snap.last_error || '未知错误'), true);
+        } else if (snap && snap.update_available && snap.latest_version) {
+          setStatus('发现新版本 ' + snap.latest_version + '，可点击「自动更新」安装', false);
+        } else if (snap && snap.phase === 'up_to_date') {
+          setStatus('当前客户端已是最新版本 (' + (snap.current_version || 'v0.2.8') + ')', false);
         } else {
           setStatus('暂未获取到版本检测结果，请稍后重试', true);
         }
@@ -692,8 +692,13 @@
       els.autoUpdateBtn.disabled = true;
       try {
         await tauriInvoke('open_update_dialog');
-        if (latestSnap && latestSnap.update_available && latestSnap.can_auto_install) {
-          await tauriInvoke('start_desktop_update');
+        if (latestSnap && (latestSnap.phase === 'checking' || isInstallingPhase(latestSnap.phase))) {
+          return;
+        }
+        if (latestSnap && latestSnap.update_available) {
+          if (latestSnap.can_auto_install) {
+            await tauriInvoke('start_desktop_update');
+          }
         } else {
           const snap = await tauriInvoke('check_for_updates', { openDialogIfAvailable: false });
           applyUpdatePill(snap);
