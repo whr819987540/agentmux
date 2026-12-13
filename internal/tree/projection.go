@@ -885,6 +885,8 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 			TmuxCreatedAt:   it.tmuxSess.CreatedAt,
 			TmuxSessionName: it.tmuxSess.Name,
 			AgentPaneID:     it.selectedPane.PaneID,
+			AgentPaneWidth:  it.selectedPane.Width,
+			AgentPaneHeight: it.selectedPane.Height,
 			BellFlag:        it.bellFlag,
 			ActivityAt:      it.tmuxSess.ActivityAt,
 			AgentType:       agentType,
