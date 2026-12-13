@@ -84,7 +84,7 @@
   - 已完成：服务端校验 WS Origin（同源 Host / X-Forwarded-Host、`ws_allowed_origins` 白名单、loopback 开发代理）。`deploy/caddy-av-whrpc.snippet`、README 和 `verify-e2e.sh` 已改为独立子域名 `https://agentmux.whrpc`，旧的 `/term/*` 会跳转过去。
   - 仍需：用户实际部署（DNS、Caddyfile、桌面端 URL、轮换 `auth_token`）；token 不再存 `localStorage`、WS 改用一次性 ticket，需要 Web 端改动。
 
-### - [ ] `R2-M-03` [Batch 2] [Go] `Build()` 吞掉拓扑变化：其他客户端收不到 `tree_updated`，旧快照还可能覆盖新状态
+### - [x] `R2-M-03` [Batch 2] [Go] `Build()` 吞掉拓扑变化：其他客户端收不到 `tree_updated`，旧快照还可能覆盖新状态 — PR #47
 - **位置**：
   - `internal/tree/projection.go:325` 调用 `SyncLiveSessions`
   - `internal/state/machine.go:506-508` 丢弃 `syncLiveSessions` 返回的 `topologyChanged`
@@ -96,7 +96,7 @@
 - **触发与影响**：外部 tmux new/rename/kill，或标题、AV ID 发生变化后 2s 内，任一客户端 GET `/api/tree` 或新建 SSE 连接，其余标签页和桌面端的树就会停留在旧状态，直到下一次拓扑变化。已用复现测试确认。
 - **修复方向**：`Build` 不再写状态机的拓扑（只读）；或者沿用返回值，在变化时由它自己广播。同步时携带快照时间戳，拒绝比已应用快照更旧的数据。
 
-### - [ ] `R2-M-04` [Batch 2] [Go] 重启后不恢复 `tmuxCreatedAt`：复用的 tmux ID 继承上一代会话的 done / waiting_input / 未读
+### - [x] `R2-M-04` [Batch 2] [Go] 重启后不恢复 `tmuxCreatedAt`：复用的 tmux ID 继承上一代会话的 done / waiting_input / 未读 — PR #47
 - **位置**：
   - `internal/state/machine.go:324-335`：`loadInitialStates` 未填 `tmuxCreatedAt`
   - `internal/store/sqlite.go:218-228`：`runtime_states` 表没有该列
@@ -106,7 +106,7 @@
 - **触发与影响**：主机重启后 tmux-resurrect 先恢复会话、agentmux 后启动，或 tmux server 重启后再重启 agentmux。全新会话会显示陈旧的未读标记，`JumpNext` 指向它，`waiting_input` 无法通过聚焦清除。已用复现测试确认（新会话 done、`unread=1`）。
 - **修复方向**：`runtime_states` 增加 `tmux_created_at` 列（`migrate()` 需补 `ALTER TABLE` 步骤，参照 `child_detected_at` 的迁移写法），或从 `tmux:$id:<created>` 形式的 key 中解析。可与 `R2-F-01` 的会话档案共用。
 
-### - [ ] `R2-M-05` [Batch 2] [Go] Batch 5 的“瞬时空 AV 轮询保护”实际失效：一次空轮询就清掉 done / waiting / unread，nodeKey 来回翻转
+### - [x] `R2-M-05` [Batch 2] [Go] Batch 5 的“瞬时空 AV 轮询保护”实际失效：一次空轮询就清掉 done / waiting / unread，nodeKey 来回翻转 — PR #47
 - **位置**：
   - `internal/state/machine.go:983-989`：`preserveHookAV` 要求 `rec.avBoundByHook`
   - `internal/state/machine.go:1061-1063`：轮询只要探测到一次 AV 就把 `avBoundByHook` 置为 `false`
@@ -120,7 +120,7 @@
   随后走入重置分支，清空 done/waiting/unread/`hasHooks`；`nodeKey` 在 `av:` → `tmux:` → `av:` 之间翻转，触发 `enqueueDelete`，前端选中的 key 也跟着变化。复现测试确认 done 经一次空轮询变为 idle。
 - **修复方向**：只要 agentType 不变，就要求连续 N 次（或持续 T 秒）空 AV 才重置，不再依赖 Hook 绑定标志。
 
-### - [ ] `R2-M-06` [Batch 2] [Go] Claude 的 `idle_prompt` 被映射为 `waiting_input` 并通知（H-04 修复后已真实可达）
+### - [x] `R2-M-06` [Batch 2] [Go] Claude 的 `idle_prompt` 被映射为 `waiting_input` 并通知（H-04 修复后已真实可达） — PR #47
 - **位置**：
   - `internal/provider/claude.go:386`：`""` / `permission_prompt` / `elicitation_dialog` / `idle_prompt` 一律映射为 `pre_tool` + `WaitingHint`
   - `internal/state/machine.go:1426-1430`：处理时不考虑焦点
@@ -212,24 +212,24 @@
   - 修复：改用 `gh pr list --head "$branch" --state open`。
 
 ### Batch 2：Go 核心
-- [ ] **`R2-L-10` [Batch 2] [Go] 重启后原样恢复 `working`，且 `hasHooks` 不持久化**
+- [x] **`R2-L-10` [Batch 2] [Go] 重启后原样恢复 `working`，且 `hasHooks` 不持久化** — PR #47
   - `internal/state/machine.go:330`：停机窗口内丢失 Stop Hook 后，AGY 没有 Layer 3 兜底，会永久卡在 working，done 通知永久丢失。
   - Claude 重启后 `hasHooks` 为 false，Layer 3（`machine.go:1907-1925`）在首个 tick 就可能误判为 done + unread。
   - 修复：加载时把 `working` 降级为 Agent 默认状态，或对有 Hook 的会话增加基于 `capture-pane` 静默检测的复核；同时持久化 `hasHooks`。
-- [ ] **`R2-L-11` [Batch 2] [Go] SSE 慢订阅者被静默丢事件，且无任何重同步**
+- [x] **`R2-L-11` [Batch 2] [Go] SSE 慢订阅者被静默丢事件，且无任何重同步** — PR #47
   - `internal/state/machine.go:1995-2023`：订阅缓冲 64，广播非阻塞，满即丢。
   - `internal/server/handlers_hooks.go:217-226` 先订阅、后做耗时的 `Build`，`Build` 期间的事件更容易溢出。
   - 更新下载期间约每 150ms 推一条 `update_status`，最终的 `restarting` / `error` 或 `state_changed` 可能永久丢失。
   - 修复：丢事件时关闭该订阅，让客户端重连并拿到新 snapshot；或使用 `ResponseController.SetWriteDeadline`。
-- [ ] **`R2-L-12` [Batch 2] [Go] Poller 与 ContinuationSyncer 调用 tmux 无超时**
+- [x] **`R2-L-12` [Batch 2] [Go] Poller 与 ContinuationSyncer 调用 tmux 无超时** — PR #47
   - `internal/tmux/client.go:155-166` 的 `exec.CommandContext` 没有默认超时。
   - `cmd/agentmux/main.go:155-160` 传入的是根 ctx，`internal/state/machine.go:495, 1839` 和 `internal/tree/continuation_sync.go:93, 104` 都直接使用它。
   - 一次 tmux 挂起，就会让 Layer 2/3 检测、拓扑广播和续接同步永久静默停止。
   - 修复：每次调用包一层 2–5s 的 `context.WithTimeout`。
-- [ ] **`R2-L-13` [Batch 2] [Go] `SyncOnce` 用过期快照写回 AgentsView，并只按 id 标记 synced**
+- [x] **`R2-L-13` [Batch 2] [Go] `SyncOnce` 用过期快照写回 AgentsView，并只按 id 标记 synced** — PR #47
   - `internal/tree/continuation_sync.go:168-174` 与 `internal/store/sqlite.go:434-446`（`WHERE id=?`）：若用户在推送期间改父或删除关联，或 `Build`（`internal/tree/projection.go:197-209`）并发改写了同一行的 child，新值会被标为 synced 却从未推送到 AgentsView。
   - 修复：UPDATE 附带 `AND parent_av_session_id=? AND child_av_session_id=?`，做比较再更新。
-- [ ] **`R2-L-14` [Batch 2] [Go] #33 的“标记未读”会被 Layer 3 输出冲掉**
+- [x] **`R2-L-14` [Batch 2] [Go] #33 的“标记未读”会被 Layer 3 输出冲掉** — PR #47
   - `internal/state/machine.go:1547-1549, 1908-1910` 的两处 Layer 3 转换仍传 `unread=false`（Hook 的 pre/post_tool 已改为保留 `unreadDone`）。
   - 对持续输出的 other 终端（日志、htop、构建）标记未读后，下一次输出即变为 working，未读数减一，JumpNext 跳过它。
   - 修复：这两处改为传 `rec.unreadDone`。
