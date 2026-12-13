@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -70,6 +71,31 @@ type Builder struct {
 	projects     *config.ProjectRegistry
 	stateMachine *state.Machine
 	onPendingCID func()
+
+	// avMemo remembers the last agent detection that carried an AV session ID per
+	// tmux session, to bridge transient detection misses (see bridgeTransientAVMiss).
+	avMemoMu sync.Mutex
+	avMemo   map[store.TmuxIdentity]avDetectionMemo
+	nowFn    func() time.Time
+}
+
+// transientAVMissGrace is how long a tmux session whose agent is still detected but
+// momentarily without an AV session ID keeps its last detected ID. Detection misses
+// for a running agent are transient (Claude rewriting sessions/<pid>.json mid-read,
+// an ambiguous cwd match, an AGY presence lock flickering); without this bridge the
+// node key flips av: -> tmux: -> av: and the selected node changes under the user
+// (R2-M-05). Genuine changes still apply at once: another AV ID, another agent
+// type/profile, or another agent pane.
+const transientAVMissGrace = 6 * time.Second
+
+type avDetectionMemo struct {
+	paneID    string
+	agentType string
+	profile   *provider.Profile
+	rawCID    string
+	avID      string
+	title     string
+	seenAt    time.Time
 }
 
 func NewBuilder(
@@ -87,7 +113,70 @@ func NewBuilder(
 		registry:     reg,
 		projects:     proj,
 		stateMachine: sm,
+		avMemo:       make(map[store.TmuxIdentity]avDetectionMemo),
+		nowFn:        time.Now,
 	}
+}
+
+func (b *Builder) now() time.Time {
+	if b.nowFn != nil {
+		return b.nowFn()
+	}
+	return time.Now()
+}
+
+// bridgeTransientAVMiss returns det, or a copy carrying the AV session ID last
+// detected for the same tmux session generation, agent pane, agent type and profile
+// when det is that agent without an AV ID and the last detection is recent enough.
+func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, det *provider.DetectedSession, now time.Time) *provider.DetectedSession {
+	b.avMemoMu.Lock()
+	defer b.avMemoMu.Unlock()
+	if b.avMemo == nil {
+		b.avMemo = make(map[store.TmuxIdentity]avDetectionMemo)
+	}
+	for key, memo := range b.avMemo {
+		if now.Sub(memo.seenAt) > 10*transientAVMissGrace {
+			delete(b.avMemo, key)
+		}
+	}
+	if det == nil || (det.AgentType != "agy" && det.AgentType != "claude") {
+		delete(b.avMemo, id)
+		return det
+	}
+	if det.AVSessionID != "" {
+		b.avMemo[id] = avDetectionMemo{
+			paneID:    paneID,
+			agentType: det.AgentType,
+			profile:   det.Profile,
+			rawCID:    det.RawCID,
+			avID:      det.AVSessionID,
+			title:     det.Title,
+			seenAt:    now,
+		}
+		return det
+	}
+	memo, ok := b.avMemo[id]
+	if !ok {
+		return det
+	}
+	sameProfile := det.Profile == nil || memo.profile == nil || det.Profile.ID == memo.profile.ID
+	if memo.paneID != paneID || memo.agentType != det.AgentType || !sameProfile {
+		delete(b.avMemo, id)
+		return det
+	}
+	if now.Sub(memo.seenAt) >= transientAVMissGrace {
+		return det
+	}
+	bridged := *det
+	bridged.AVSessionID = memo.avID
+	bridged.RawCID = memo.rawCID
+	if bridged.Profile == nil {
+		bridged.Profile = memo.profile
+	}
+	if strings.TrimSpace(bridged.Title) == "" {
+		bridged.Title = memo.title
+	}
+	return &bridged
 }
 
 func (b *Builder) SetOnPendingCIDCallback(fn func()) {
@@ -106,6 +195,8 @@ type inspectedLive struct {
 }
 
 // ScanLiveSessions inspects live tmux sessions & panes without calling AgentsView.
+// To apply the result with state.Machine.SyncLiveSessionsAt, reserve the snapshot
+// ticket with BeginLiveSnapshot before calling it.
 func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
@@ -137,6 +228,13 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		b.av.InvalidateCache()
 	}
 
+	// Order this tmux snapshot against the poller's: the AgentsView calls below can
+	// take seconds, and the state machine must not roll back to it if a newer
+	// snapshot was applied meanwhile (R2-M-03).
+	var snapshotSeq uint64
+	if b.stateMachine != nil {
+		snapshotSeq = b.stateMachine.BeginLiveSnapshot()
+	}
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -319,10 +417,12 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 	}
 
-	// Sync live sessions into state.Machine before reading node states
+	// Sync live sessions into state.Machine before reading node states. A stale
+	// snapshot is rejected; node states are then read from the newer one applied.
+	// Topology changes are broadcast by the poller, which this sync never pre-empts.
 	liveStateInfos := toStateLiveSessions(inspected)
 	if b.stateMachine != nil {
-		b.stateMachine.SyncLiveSessions(liveStateInfos)
+		b.stateMachine.SyncLiveSessionsAt(snapshotSeq, liveStateInfos)
 	}
 
 	// Build nodes map and parent links
@@ -769,10 +869,12 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 		panesBySess[p.SessionID] = append(panesBySess[p.SessionID], p)
 	}
 
+	now := b.now()
 	out := make([]inspectedLive, 0, len(sessions))
 	for _, s := range sessions {
 		sessPanes := panesBySess[s.ID]
 		selectedPane, detected := b.selectBestPane(sessPanes)
+		detected = b.bridgeTransientAVMiss(store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}, selectedPane.PaneID, detected, now)
 		bellFlag := selectedWindowBellFlag(sessPanes, selectedPane)
 		projName, projColor := b.projects.InferProject(s.CCProject, selectedPane.CWD, s.Name)
 

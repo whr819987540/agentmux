@@ -129,8 +129,11 @@ func (s *Server) handleMarkUnreadSession(w http.ResponseWriter, r *http.Request)
 	}
 	unread, curState, unreadDone, marked, found := s.deps.StateMachine.MarkUnread(r.Context(), req.NodeKey, tmuxID)
 	if !found && s.deps.Builder != nil {
+		// Reserve the snapshot ticket before scanning so a poller snapshot applied
+		// meanwhile is not rolled back by this one (R2-M-03).
+		seq := s.deps.StateMachine.BeginLiveSnapshot()
 		if live, err := s.deps.Builder.ScanLiveSessions(r.Context()); err == nil {
-			s.deps.StateMachine.SyncLiveSessions(live)
+			s.deps.StateMachine.SyncLiveSessionsAt(seq, live)
 			unread, curState, unreadDone, marked, found = s.deps.StateMachine.MarkUnread(r.Context(), req.NodeKey, tmuxID)
 		}
 	}
@@ -225,6 +228,12 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Bound every frame write: a client that stops reading must not pin this handler
+	// in a blocked Write while its subscription overflows (R2-L-11). Ignored where
+	// the ResponseWriter does not support deadlines.
+	armWriteDeadline := func() {
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+	}
 
 	_, ch, cancel := s.deps.StateMachine.Subscribe()
 	defer cancel()
@@ -236,6 +245,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	// triggering a fresh Build each time. An SSE comment line is ignored by
 	// EventSource and by the desktop parser. Events published meanwhile stay
 	// queued on ch and are delivered after the snapshot, as before.
+	armWriteDeadline()
 	w.WriteHeader(http.StatusOK)
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
 		return
@@ -268,6 +278,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
+	armWriteDeadline()
 	if err := writeSSEFrame(w, "snapshot", snapshot); err != nil {
 		return
 	}
@@ -280,8 +291,12 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 			return
 		case evt, ok := <-ch:
 			if !ok {
+				// The state machine dropped this subscriber because it fell too far
+				// behind: end the stream so the client reconnects and gets a fresh
+				// snapshot instead of silently missing events (R2-L-11).
 				return
 			}
+			armWriteDeadline()
 			if err := writeSSEFrame(w, evt.Event, evt.Data); err != nil {
 				return
 			}
@@ -289,6 +304,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// sseWriteTimeout bounds each SSE frame write (including its flush).
+var sseWriteTimeout = 15 * time.Second
 
 // sseSnapshotBuildTimeout bounds the tree Build behind the initial SSE
 // snapshot so a slow AgentsView cannot stall the stream indefinitely.

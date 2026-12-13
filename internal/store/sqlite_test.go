@@ -67,8 +67,19 @@ func TestPendingContinuationsCRUD(t *testing.T) {
 	if err := st.UpdatePendingContinuationChild(ctx, id, "child-uuid", "antigravity-cli:child-uuid"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkPendingContinuationSynced(ctx, id); err != nil {
-		t.Fatal(err)
+	// Compare-and-set: a stale child/parent pair must not mark the row synced (R2-L-13).
+	if ok, err := st.MarkPendingContinuationSynced(ctx, id, "antigravity-cli:stale-child", "antigravity-cli:parent-uuid"); err != nil || ok {
+		t.Fatalf("MarkPendingContinuationSynced(stale child) = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := st.MarkPendingContinuationSynced(ctx, id, "antigravity-cli:child-uuid", "antigravity-cli:other-parent"); err != nil || ok {
+		t.Fatalf("MarkPendingContinuationSynced(stale parent) = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := st.MarkPendingContinuationSynced(ctx, id, "antigravity-cli:child-uuid", "antigravity-cli:parent-uuid"); err != nil || !ok {
+		t.Fatalf("MarkPendingContinuationSynced(current pair) = %v, %v; want true, nil", ok, err)
+	}
+	// Already synced: a repeated mark is a no-op.
+	if ok, err := st.MarkPendingContinuationSynced(ctx, id, "antigravity-cli:child-uuid", "antigravity-cli:parent-uuid"); err != nil || ok {
+		t.Fatalf("MarkPendingContinuationSynced(already synced) = %v, %v; want false, nil", ok, err)
 	}
 
 	pendingOnly, err := st.ListPendingContinuations(ctx, "pending")
@@ -492,5 +503,65 @@ VALUES
 	}
 	if migratedRows[1].ChildDetectedAt != "" {
 		t.Errorf("expected empty ChildDetectedAt for row without child CID, got %q", migratedRows[1].ChildDetectedAt)
+	}
+}
+
+// R2-M-04 / R2-L-10: runtime_states tables created before tmux_created_at and
+// has_hooks existed are upgraded in place, idempotently, keeping their rows.
+func TestRuntimeStatesLegacyMigrationAddsCreatedAtAndHasHooks(t *testing.T) {
+	ctx := context.Background()
+	legacyPath := filepath.Join(t.TempDir(), "legacy-runtime.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE runtime_states (
+    session_key     TEXT PRIMARY KEY,
+    av_session_id   TEXT NOT NULL DEFAULT '',
+    tmux_session_id TEXT NOT NULL DEFAULT '',
+    agent_type      TEXT NOT NULL,
+    profile_id      TEXT NOT NULL DEFAULT '',
+    state           TEXT NOT NULL CHECK (state IN ('working','waiting_input','done','idle','shell','other')),
+    detail          TEXT NOT NULL DEFAULT '',
+    unread_done     INTEGER NOT NULL DEFAULT 0,
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+INSERT INTO runtime_states (session_key, av_session_id, tmux_session_id, agent_type, state, unread_done)
+VALUES ('tmux:$5:1000', '', '$5', 'other', 'done', 1);
+`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	for i := 0; i < 2; i++ { // second Open must be a no-op migration
+		st, err := Open(legacyPath)
+		if err != nil {
+			t.Fatalf("Open(legacy) #%d error = %v", i+1, err)
+		}
+		rows, err := st.ListRuntimeStates(ctx)
+		if err != nil || len(rows) != 1 {
+			_ = st.Close()
+			t.Fatalf("Open #%d: rows = %+v, err = %v", i+1, rows, err)
+		}
+		if i == 0 {
+			if r := rows[0]; r.SessionKey != "tmux:$5:1000" || r.State != "done" || !r.UnreadDone || r.TmuxCreatedAt != 0 || r.HasHooks {
+				_ = st.Close()
+				t.Fatalf("legacy row not preserved with zero defaults: %+v", r)
+			}
+			if err := st.UpsertRuntimeState(ctx, RuntimeState{
+				SessionKey: "tmux:$5:1000", TmuxSessionID: "$5", TmuxCreatedAt: 1000,
+				AgentType: "other", State: "done", UnreadDone: true, HasHooks: true,
+			}); err != nil {
+				_ = st.Close()
+				t.Fatal(err)
+			}
+		} else if r := rows[0]; r.TmuxCreatedAt != 1000 || !r.HasHooks {
+			_ = st.Close()
+			t.Fatalf("new columns not round-tripped: %+v", r)
+		}
+		_ = st.Close()
 	}
 }

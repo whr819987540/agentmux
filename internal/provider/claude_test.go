@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -740,6 +741,43 @@ func TestClaudeParseHook_L07_And_Completeness(t *testing.T) {
 	}`))
 	if err != nil || sigNotif.EventName != "" || sigNotif.WaitingHint {
 		t.Fatalf("unexpected ignored Notification: %+v err=%v", sigNotif, err)
+	}
+
+	// R2-M-06: Notification payloads as sent by Claude Code (message + notification_type).
+	notifCases := []struct {
+		name, ntype, message string
+		waiting              bool
+	}{
+		{"permission_prompt", "permission_prompt", "Claude needs your permission to use Bash", true},
+		{"elicitation_dialog", "elicitation_dialog", "MCP server github requests your input", true},
+		{"idle_prompt", "idle_prompt", "Claude is waiting for your input", false},
+		{"untyped permission", "", "Claude needs your permission to use Bash", true},
+		{"untyped approval", "", "Approve edit to main.go?", true},
+		{"untyped idle reminder", "", "Claude is waiting for your input", false},
+		{"untyped empty", "", "", false},
+		{"auth_success", "auth_success", "Authenticated", false},
+	}
+	for _, c := range notifCases {
+		payload := map[string]any{
+			"hook_event_name": "Notification",
+			"session_id":      uuid,
+			"message":         c.message,
+		}
+		if c.ntype != "" {
+			payload["notification_type"] = c.ntype
+		}
+		raw, _ := json.Marshal(payload)
+		sig, err := p.ParseHook(raw)
+		if err != nil {
+			t.Fatalf("%s: ParseHook error = %v", c.name, err)
+		}
+		if c.waiting {
+			if sig.EventName != "pre_tool" || !sig.WaitingHint || sig.Detail != c.message {
+				t.Errorf("%s: want waiting pre_tool with detail %q, got %+v", c.name, c.message, sig)
+			}
+		} else if sig.EventName != "" || sig.WaitingHint {
+			t.Errorf("%s: want ignored notification, got %+v", c.name, sig)
+		}
 	}
 
 	// Invalid tmux hints are ignored safely

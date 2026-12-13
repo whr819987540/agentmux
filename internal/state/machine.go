@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,6 +121,36 @@ const (
 	bracketedPasteEnd         = "\x1b[201~"
 	bracketedPasteIdleTimeout = 5 * time.Second
 	bracketedPasteMaxDuration = 30 * time.Second
+
+	// A poll that detects the same agent but no AV session ID only drops the
+	// previously detected ID (and resets state/unread/hasHooks) once the ID has been
+	// missing for avMissResetPolls consecutive syncs spanning at least avMissResetAfter.
+	// Single misses happen when Claude rewrites sessions/<pid>.json mid-read, when
+	// several sessions share a cwd, or when an AGY presence lock flickers (R2-M-05).
+	avMissResetPolls = 3
+	avMissResetAfter = 5 * time.Second
+
+	// restoredWorkingQuietAfter: a session restored from SQLite as working that is not
+	// covered by Layer 3 (hooked, or AGY) is re-checked: once no hook has arrived since
+	// the restart and its pane has been static this long, the Stop hook was most likely
+	// missed while AgentMux was down (R2-L-10). Agent TUIs animate a spinner/timer while
+	// a turn is running, so a static pane is a reliable "turn over" signal.
+	restoredWorkingQuietAfter = 15 * time.Second
+
+	// subscriberBuffer is the per-SSE-subscriber event queue. A subscriber whose
+	// queue overflows is closed so its client reconnects and resyncs from a fresh
+	// snapshot (R2-L-11); the buffer covers a slow initial snapshot Build (bounded
+	// at 10s) even while update_status is published every ~150ms.
+	subscriberBuffer = 256
+)
+
+// pollCaptureTimeout bounds each capture-pane call made by PollTick and
+// pollScanTimeout bounds one live-session scan of the poller, so a hung tmux server
+// cannot silence Layer 2/3 detection and topology broadcasts for good (R2-L-12).
+// Vars for tests.
+var (
+	pollCaptureTimeout = 3 * time.Second
+	pollScanTimeout    = 10 * time.Second
 )
 
 type bracketedPasteTracker struct {
@@ -238,6 +269,60 @@ type sessionRecord struct {
 	paneResizedAt  time.Time
 	bellFlagActive bool
 	paste          bracketedPasteTracker
+
+	// avMissCount / avMissSince track consecutive syncs that reported this session's
+	// agent without its AV session ID (see avMissResetPolls).
+	avMissCount int
+	avMissSince time.Time
+
+	// restoredWorking: state "working" was restored from SQLite and no hook has been
+	// seen since (see restoredWorkingQuietAfter). restoreInferredDone: the resulting
+	// done/unread was inferred, so a hook proving the turn is still running clears it.
+	restoredWorking     bool
+	restoreInferredDone bool
+}
+
+// runtimeRow is the SQLite representation of rec (caller holds m.mu).
+func (r *sessionRecord) runtimeRow(key string) store.RuntimeState {
+	agentType := r.agentType
+	if agentType == "" {
+		agentType = "other"
+	}
+	return store.RuntimeState{
+		SessionKey:    key,
+		AVSessionID:   r.avSessionID,
+		TmuxSessionID: r.tmuxSessionID,
+		TmuxCreatedAt: r.tmuxCreatedAt,
+		AgentType:     agentType,
+		ProfileID:     r.profileID,
+		State:         r.state,
+		Detail:        r.detail,
+		UnreadDone:    r.unreadDone,
+		HasHooks:      r.hasHooks,
+	}
+}
+
+// layer3Eligible reports whether rec is driven by the hookless Layer 3 heuristics.
+func (r *sessionRecord) layer3Eligible() bool {
+	return !r.hasHooks && (r.agentType == "claude" || r.agentType == "other")
+}
+
+// tmuxCreatedAtFromKey extracts <created> from a "tmux:$id:<created>" node key, the
+// fallback for runtime_states rows written before tmux_created_at was persisted.
+func tmuxCreatedAtFromKey(key, tmuxSessionID string) int64 {
+	rest, ok := strings.CutPrefix(key, "tmux:")
+	if !ok {
+		return 0
+	}
+	id, created, ok := strings.Cut(rest, ":")
+	if !ok || (tmuxSessionID != "" && id != tmuxSessionID) {
+		return 0
+	}
+	v, err := strconv.ParseInt(created, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
 }
 
 type liveTopologyEntry struct {
@@ -263,8 +348,18 @@ type Machine struct {
 	avToTmux map[string]string
 	tmuxToAV map[string]string
 
+	// liveTopology is the tmux topology last seen by the poller; only PollTick compares
+	// against and replaces it, so a Build/scan-driven sync can never absorb a change
+	// the poller has to broadcast as tree_updated (R2-M-03). Before the poller's first
+	// tick, the first applied snapshot of any caller seeds it.
 	hasSyncedLive bool
 	liveTopology  map[string]liveTopologyEntry
+
+	// liveSnapshotSeq hands out tickets ordering tmux snapshots by when they were
+	// taken (see BeginLiveSnapshot); appliedSnapshotSeq (guarded by mu) is the newest
+	// ticket applied so far. Older snapshots are rejected instead of rolling back state.
+	liveSnapshotSeq    atomic.Uint64
+	appliedSnapshotSeq uint64
 
 	focusClients map[string]focusTarget
 
@@ -324,23 +419,36 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 		return rows[i].UpdatedAt < rows[j].UpdatedAt
 	})
 
+	loadedAt := m.now()
 	for _, row := range rows {
 		ts, err := time.Parse(time.RFC3339Nano, row.UpdatedAt)
 		if err != nil {
-			ts = m.now()
+			ts = loadedAt
+		}
+		createdAt := row.TmuxCreatedAt
+		if createdAt == 0 {
+			createdAt = tmuxCreatedAtFromKey(row.SessionKey, row.TmuxSessionID)
 		}
 		rec := &sessionRecord{
 			nodeKey:       row.SessionKey,
 			tmuxSessionID: row.TmuxSessionID,
+			tmuxCreatedAt: createdAt,
 			avSessionID:   row.AVSessionID,
 			agentType:     row.AgentType,
 			profileID:     row.ProfileID,
 			state:         row.State,
 			detail:        row.Detail,
 			unreadDone:    row.UnreadDone,
+			hasHooks:      row.HasHooks,
 			updatedAt:     ts,
-			lastOutputAt:  ts,
+			// Output timers restart with the process: the persisted updatedAt can be
+			// arbitrarily old and would make Layer 3 / silence checks fire on the
+			// first tick after a restart.
+			lastOutputAt: loadedAt,
 		}
+		// A turn that ended while AgentMux was down never delivered its Stop hook;
+		// re-verify restored "working" sessions that Layer 3 does not cover (R2-L-10).
+		rec.restoredWorking = rec.state == StateWorking && !rec.layer3Eligible()
 		if rec.tmuxSessionID == "" {
 			// Legacy unmatched external hook row without a tmux session: discard and clean up.
 			m.enqueueDeleteLocked(rec.nodeKey)
@@ -500,19 +608,53 @@ func (m *Machine) RunPoller(ctx context.Context, tmuxClient tmux.Client, liveFn 
 			if liveFn == nil {
 				continue
 			}
-			live, err := liveFn(ctx)
+			// Reserve the snapshot ticket BEFORE reading tmux so the result is ordered
+			// against concurrent Build / scan snapshots (R2-M-03).
+			seq := m.BeginLiveSnapshot()
+			scanCtx, cancel := context.WithTimeout(ctx, pollScanTimeout)
+			live, err := liveFn(scanCtx)
+			cancel()
 			if err != nil {
+				tmux.LogIfTimeout("state poller", err)
 				continue
 			}
-			m.PollTick(ctx, tmuxClient, live)
+			m.pollTick(ctx, tmuxClient, seq, live)
 		}
 	}
 }
 
+// invalidateOlderSnapshotsLocked makes every snapshot taken before now stale. Used by
+// authoritative mutations (kill, collapse/restore) so an in-flight Build or poll
+// that read tmux before them cannot resurrect a killed session or revert the
+// hidden flag.
+func (m *Machine) invalidateOlderSnapshotsLocked() {
+	m.appliedSnapshotSeq = m.liveSnapshotSeq.Add(1)
+}
+
+// BeginLiveSnapshot reserves a ticket ordering a tmux snapshot against all others.
+// Call it immediately BEFORE reading tmux state and hand the ticket to
+// SyncLiveSessionsAt together with the sessions read.
+func (m *Machine) BeginLiveSnapshot() uint64 {
+	return m.liveSnapshotSeq.Add(1)
+}
+
 // SyncLiveSessions reconciles live tmux sessions with in-memory state records
-// and bidirectional avToTmux / tmuxToAV alias maps.
+// and bidirectional avToTmux / tmuxToAV alias maps. The sessions are treated as
+// read just now (newer than every snapshot taken before this call).
 func (m *Machine) SyncLiveSessions(sessions []LiveSessionInfo) {
-	m.syncLiveSessions(sessions)
+	m.SyncLiveSessionsAt(m.BeginLiveSnapshot(), sessions)
+}
+
+// SyncLiveSessionsAt is SyncLiveSessions for a snapshot taken after
+// BeginLiveSnapshot returned seq. A snapshot older than one already applied is
+// dropped and false is returned: applying it would prune sessions created since,
+// discard hook-written done/unread state and delete their persisted rows.
+//
+// It never broadcasts tree_updated and never touches the poller's topology
+// baseline: topology changes are detected and broadcast by the poller alone.
+func (m *Machine) SyncLiveSessionsAt(seq uint64, sessions []LiveSessionInfo) bool {
+	_, applied := m.syncLiveSessions(seq, sessions, false)
+	return applied
 }
 
 func avOwnershipPriority(info LiveSessionInfo) int {
@@ -600,6 +742,7 @@ func (m *Machine) RemoveTmuxSession(tmuxSessionID string) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidateOlderSnapshotsLocked()
 
 	var removedKeys []string
 	var removedAVs []string
@@ -662,6 +805,7 @@ func (m *Machine) SetSessionHidden(tmuxSessionID string, hidden bool) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidateOlderSnapshotsLocked()
 
 	var affected []*sessionRecord
 	for _, rec := range m.records {
@@ -703,8 +847,16 @@ func (m *Machine) SetSessionHidden(tmuxSessionID string, hidden bool) {
 	}
 }
 
-func (m *Machine) syncLiveSessions(sessions []LiveSessionInfo) bool {
+// syncLiveSessions applies a snapshot taken under ticket seq. trackTopology is set
+// only by the poller: it compares the snapshot against the poller's previous one
+// and reports whether the topology changed. applied is false for a stale snapshot.
+func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, trackTopology bool) (topologyChanged, applied bool) {
 	m.mu.Lock()
+	if seq < m.appliedSnapshotSeq {
+		m.mu.Unlock()
+		return false, false
+	}
+	m.appliedSnapshotSeq = seq
 
 	liveInfoByTmux := make(map[string]LiveSessionInfo, len(sessions))
 	for _, info := range sessions {
@@ -808,16 +960,18 @@ func (m *Machine) syncLiveSessions(sessions []LiveSessionInfo) bool {
 		}
 	}
 
-	nextTopo := buildLiveTopology(sessions)
-	topologyChanged := m.hasSyncedLive && !topologiesEqual(m.liveTopology, nextTopo)
-	m.liveTopology = nextTopo
-	m.hasSyncedLive = true
+	if trackTopology || !m.hasSyncedLive {
+		nextTopo := buildLiveTopology(sessions)
+		topologyChanged = trackTopology && m.hasSyncedLive && !topologiesEqual(m.liveTopology, nextTopo)
+		m.liveTopology = nextTopo
+		m.hasSyncedLive = true
+	}
 	m.mu.Unlock()
 
 	for _, evt := range bindEvents {
 		m.Broadcast(evt)
 	}
-	return topologyChanged
+	return topologyChanged, true
 }
 
 func buildLiveTopology(sessions []LiveSessionInfo) map[string]liveTopologyEntry {
@@ -887,6 +1041,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 	isExplicitDuplicate := info.AVSessionID != "" && strings.HasPrefix(info.NodeKey, "tmux:") && avOwnedByOtherLiveTmux
 
 	var rec *sessionRecord
+	isNewRecord := false
 	shouldPersist := false
 	adoptedAVState := false
 	boundOrphanPending := false
@@ -962,12 +1117,15 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			lastOutputAt:   now,
 			tmuxActivityAt: info.ActivityAt,
 		}
+		isNewRecord = true
 		m.records = append(m.records, rec)
 	}
 
 	oldAV := rec.avSessionID
 	oldNodeKey := rec.nodeKey
 	oldAgentType := rec.agentType
+	// rec.tmuxCreatedAt is restored from SQLite (or parsed from a legacy tmux: key), so
+	// a "$N" recycled by a new tmux server is recognised after a restart too (R2-M-04).
 	tmuxRecycled := rec.tmuxCreatedAt != 0 && info.TmuxCreatedAt != 0 && rec.tmuxCreatedAt != info.TmuxCreatedAt
 
 	// If tmux session was recycled (same $id? rare, or created_at changed), reset stale state
@@ -981,20 +1139,46 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.lastBellAt = time.Time{}
 		rec.bellFlagActive = false
 		rec.lastCaptureSum = ""
+		rec.restoredWorking = false
+		rec.restoreInferredDone = false
+		rec.avMissCount = 0
+		rec.avMissSince = time.Time{}
 		shouldPersist = true
 	}
 
-	// Preserve a hook-bound avSessionID across transient polls that momentarily return
-	// info.AVSessionID == "" while the agent is still running (and no other live tmux
-	// session has claimed oldAV). Legitimate conversation switches (non-empty new
-	// info.AVSessionID) or returning to shell/other still reset normally.
-	preserveHookAV := recTmux != nil &&
+	// A poll that still sees the same agent (agy/claude) but momentarily no AV session
+	// ID keeps the previous ID and the state attached to it (R2-M-05):
+	//   - a hook-bound ID (never detected by polling) is kept for as long as the agent
+	//     runs, since polling may never be able to detect it;
+	//   - a poll-detected ID is kept until it has been missing for avMissResetPolls
+	//     consecutive syncs spanning avMissResetAfter.
+	// A different non-empty AV ID (conversation switch), a different agent type
+	// (e.g. back to shell), a recycled tmux session, or another live session claiming
+	// the ID still reset immediately.
+	transientAVMiss := recTmux != nil &&
 		!tmuxRecycled &&
 		oldAV != "" &&
 		info.AVSessionID == "" &&
-		rec.avBoundByHook &&
-		(info.AgentType == "" || info.AgentType == "agy" || info.AgentType == "claude") &&
+		(info.AgentType == "agy" || info.AgentType == "claude" || (info.AgentType == "" && (oldAgentType == "agy" || oldAgentType == "claude"))) &&
+		(info.AgentType == "" || oldAgentType == "" || info.AgentType == oldAgentType) &&
 		m.byAV[oldAV] == rec
+	preserveHookAV := false
+	if transientAVMiss {
+		if rec.avBoundByHook {
+			preserveHookAV = true
+		} else {
+			now := m.now()
+			if rec.avMissCount == 0 {
+				rec.avMissSince = now
+			}
+			rec.avMissCount++
+			preserveHookAV = rec.avMissCount < avMissResetPolls || now.Sub(rec.avMissSince) < avMissResetAfter
+		}
+	}
+	if !preserveHookAV {
+		rec.avMissCount = 0
+		rec.avMissSince = time.Time{}
+	}
 
 	// If an active tmux session switched to a different conversation (without adopting a fresh
 	// hook record — including when the target AVSessionID is owned by another live tmux session)
@@ -1009,6 +1193,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.lastStopAt = time.Time{}
 			rec.lastBellAt = time.Time{}
 			rec.bellFlagActive = false
+			rec.restoredWorking = false
+			rec.restoreInferredDone = false
 			shouldPersist = true
 		} else if info.AgentType == "shell" && (oldAgentType == "agy" || oldAgentType == "claude") {
 			rec.state = StateShell
@@ -1019,6 +1205,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.lastStopAt = time.Time{}
 			rec.lastBellAt = time.Time{}
 			rec.bellFlagActive = false
+			rec.restoredWorking = false
+			rec.restoreInferredDone = false
 			shouldPersist = true
 		}
 	}
@@ -1054,7 +1242,13 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.tmuxSessionID = info.TmuxSessionID
 		m.byTmux[info.TmuxSessionID] = rec
 	}
-	if info.TmuxCreatedAt != 0 {
+	if info.TmuxCreatedAt != 0 && rec.tmuxCreatedAt != info.TmuxCreatedAt {
+		// Persist the session generation of an existing record so a restart can detect
+		// tmux ID reuse (fills the column in for rows written before it existed). A
+		// brand-new record has nothing worth restoring until its first transition.
+		if !isNewRecord {
+			shouldPersist = true
+		}
 		rec.tmuxCreatedAt = info.TmuxCreatedAt
 	}
 
@@ -1122,20 +1316,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		m.enqueueDeleteLocked(mergedAVNodeKey)
 	}
 	if shouldPersist && rec.nodeKey != "" && rec.tmuxSessionID != "" {
-		agentType := rec.agentType
-		if agentType == "" {
-			agentType = "other"
-		}
-		m.enqueuePersistLocked(store.RuntimeState{
-			SessionKey:    rec.nodeKey,
-			AVSessionID:   rec.avSessionID,
-			TmuxSessionID: rec.tmuxSessionID,
-			AgentType:     agentType,
-			ProfileID:     rec.profileID,
-			State:         rec.state,
-			Detail:        rec.detail,
-			UnreadDone:    rec.unreadDone,
-		})
+		m.enqueuePersistLocked(rec.runtimeRow(rec.nodeKey))
 	}
 	return rec, boundOrphanPending
 }
@@ -1418,7 +1599,14 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			rec.profileID = "claude"
 		}
 	}
+	hooksNewlySeen := !rec.hasHooks
 	rec.hasHooks = true
+	// Any hook is live evidence about the session, superseding the restart heuristics.
+	// An unread flag that was only inferred by them must not survive a hook proving
+	// the turn is still running.
+	keepUnread := rec.unreadDone && !rec.restoreInferredDone
+	rec.restoredWorking = false
+	rec.restoreInferredDone = false
 
 	var newState, newDetail string
 	var newUnread bool
@@ -1439,12 +1627,12 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 		} else {
 			newState = StateWorking
 			newDetail = ""
-			newUnread = rec.unreadDone
+			newUnread = keepUnread
 		}
 	case "post_tool", "post_invocation":
 		newState = StateWorking
 		newDetail = ""
-		newUnread = rec.unreadDone
+		newUnread = keepUnread
 	case "stop":
 		switch {
 		case sig.Canceled:
@@ -1466,7 +1654,7 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			// session is NOT finished yet, so keep working and suppress completion notification.
 			newState = StateWorking
 			newDetail = ""
-			newUnread = rec.unreadDone
+			newUnread = keepUnread
 		case m.isFocusedLocked(rec):
 			rec.lastStopAt = m.now()
 			newState = StateIdle
@@ -1482,6 +1670,15 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 
 	if newState != "" {
 		evt = m.applyTransitionLocked(rec, newState, newDetail, newUnread, true)
+	}
+	if evt == nil && hooksNewlySeen && rec.tmuxSessionID != "" && m.store != nil {
+		// Persist has_hooks even when this hook did not change the visible state, so a
+		// restart keeps treating the session as hooked (R2-L-10).
+		key := rec.nodeKey
+		if key == "" {
+			key = "tmux:" + rec.tmuxSessionID
+		}
+		m.enqueuePersistLocked(rec.runtimeRow(key))
 	}
 	m.mu.Unlock()
 
@@ -1690,6 +1887,7 @@ func (m *Machine) MarkUnread(_ context.Context, nodeKey, tmuxID string) (unreadC
 	}
 
 	found = true
+	rec.restoreInferredDone = false // an explicit mark is the user's, not a heuristic's
 	for cid, ft := range m.focusClients {
 		if focusTargetsTmux(ft, rec.tmuxSessionID) {
 			delete(m.focusClients, cid)
@@ -1767,7 +1965,18 @@ func (m *Machine) JumpNext() *JumpTarget {
 // It broadcasts tree_updated when the live tmux topology changes, and only invokes
 // CapturePane when a session is working OR its tmux activity changed.
 func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []LiveSessionInfo) {
-	if m.syncLiveSessions(live) {
+	m.pollTick(ctx, tmuxClient, m.BeginLiveSnapshot(), live)
+}
+
+func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint64, live []LiveSessionInfo) {
+	topologyChanged, applied := m.syncLiveSessions(seq, live, true)
+	if !applied {
+		// A newer snapshot (e.g. from a concurrent Build) was applied meanwhile; this
+		// one is stale. The next tick compares against the last poller topology, so
+		// no change is lost.
+		return
+	}
+	if topologyChanged {
 		m.BroadcastTreeUpdated("sessions_changed")
 	}
 
@@ -1818,10 +2027,15 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 	for _, req := range toCapture {
 		res := captureRes{req: req}
 		if tmuxClient != nil && req.paneID != "" && tmux.ValidatePaneID(req.paneID) == nil {
-			if txt, err := tmuxClient.CapturePane(ctx, req.paneID, 10); err == nil {
+			captureCtx, cancel := context.WithTimeout(ctx, pollCaptureTimeout)
+			txt, err := tmuxClient.CapturePane(captureCtx, req.paneID, 10)
+			cancel()
+			if err == nil {
 				res.captureText = txt
 				sum := sha256.Sum256([]byte(txt))
 				res.captureSum = hex.EncodeToString(sum[:])
+			} else {
+				tmux.LogIfTimeout("state poller", err)
 			}
 		}
 		results = append(results, res)
@@ -1889,11 +2103,12 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 		// changing: the attached clients' byte stream also carries tmux's full-screen repaints
 		// (attach, resize) and status-line refreshes, so it is not used here. A change right after
 		// the pane was resized is the TUI re-rendering at the new size, not the agent working.
-		if !rec.hasHooks && (rec.agentType == "claude" || rec.agentType == "other") {
+		if rec.layer3Eligible() {
 			resizeRedraw := !rec.paneResizedAt.IsZero() && now.Sub(rec.paneResizedAt) < paneResizeRedrawGrace
 			if activityChanged && captureChanged && !resizeRedraw &&
 				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
-				if evt := m.applyTransitionLocked(rec, StateWorking, "", false, false); evt != nil {
+				// Keep a manual / earlier unread mark, like the hook paths do (R2-L-14).
+				if evt := m.applyTransitionLocked(rec, StateWorking, "", rec.unreadDone, false); evt != nil {
 					events = append(events, *evt)
 				}
 				continue
@@ -1908,6 +2123,24 @@ func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []L
 						events = append(events, *evt)
 					}
 				}
+			}
+			continue
+		}
+
+		// Restored "working" without Layer 3 coverage and without any hook since the
+		// restart: a static pane means the turn ended while AgentMux was down and its
+		// Stop hook was lost (R2-L-10). Surface it passively like Layer 3 does.
+		if rec.restoredWorking && rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= restoredWorkingQuietAfter {
+			rec.restoredWorking = false
+			var evt *SSEEvent
+			if m.isFocusedLocked(rec) {
+				evt = m.applyTransitionLocked(rec, defaultStateForAgent(rec.agentType), "", false, false)
+			} else {
+				evt = m.applyTransitionLocked(rec, StateDone, "", true, false)
+				rec.restoreInferredDone = true
+			}
+			if evt != nil {
+				events = append(events, *evt)
 			}
 		}
 	}
@@ -1927,6 +2160,8 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 	rec.updatedAt = now
 	if newState == StateWorking {
 		rec.lastOutputAt = now
+	} else {
+		rec.restoredWorking = false
 	}
 
 	if !changed || rec.tmuxSessionID == "" {
@@ -1941,20 +2176,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 	}
 
 	if m.store != nil && key != "" && rec.tmuxSessionID != "" {
-		row := store.RuntimeState{
-			SessionKey:    key,
-			AVSessionID:   rec.avSessionID,
-			TmuxSessionID: rec.tmuxSessionID,
-			AgentType:     rec.agentType,
-			ProfileID:     rec.profileID,
-			State:         rec.state,
-			Detail:        rec.detail,
-			UnreadDone:    rec.unreadDone,
-		}
-		if row.AgentType == "" {
-			row.AgentType = "other"
-		}
-		m.enqueuePersistLocked(row)
+		m.enqueuePersistLocked(rec.runtimeRow(key))
 	}
 
 	shouldNotify := allowNotify && (newState == StateWaitingInput || newState == StateDone) && m.isCanonicalLiveLocked(rec)
@@ -1979,11 +2201,15 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 
 // --- SSE Broker ---
 
+// Subscribe registers an SSE subscriber. The returned channel is closed by the
+// cancel func, or by Broadcast when the subscriber falls subscriberBuffer events
+// behind: the stream must then end so the client reconnects and resyncs from a
+// fresh snapshot instead of silently missing events (R2-L-11).
 func (m *Machine) Subscribe() (uint64, <-chan SSEEvent, func()) {
 	m.subMu.Lock()
 	m.nextSubID++
 	id := m.nextSubID
-	ch := make(chan SSEEvent, 64)
+	ch := make(chan SSEEvent, subscriberBuffer)
 	m.subscribers[id] = ch
 	m.subMu.Unlock()
 
@@ -1999,14 +2225,29 @@ func (m *Machine) Subscribe() (uint64, <-chan SSEEvent, func()) {
 }
 
 func (m *Machine) Broadcast(evt SSEEvent) {
+	var overflowed []uint64
 	m.subMu.RLock()
-	defer m.subMu.RUnlock()
-	for _, ch := range m.subscribers {
+	for id, ch := range m.subscribers {
 		select {
 		case ch <- evt:
 		default:
+			overflowed = append(overflowed, id)
 		}
 	}
+	m.subMu.RUnlock()
+	if len(overflowed) == 0 {
+		return
+	}
+	// Sends happen under the read lock, so closing under the write lock cannot race
+	// a send on the same channel.
+	m.subMu.Lock()
+	for _, id := range overflowed {
+		if ch, ok := m.subscribers[id]; ok {
+			delete(m.subscribers, id)
+			close(ch)
+		}
+	}
+	m.subMu.Unlock()
 }
 
 func (m *Machine) BroadcastTreeUpdated(reason string) {

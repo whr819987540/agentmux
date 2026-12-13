@@ -54,12 +54,20 @@ type RuntimeState struct {
 	SessionKey    string `json:"session_key"`
 	AVSessionID   string `json:"av_session_id"`
 	TmuxSessionID string `json:"tmux_session_id"`
+	// TmuxCreatedAt is the tmux session_created of TmuxSessionID when the row was
+	// written (0 if unknown, e.g. rows from before the column existed). Together with
+	// TmuxSessionID it identifies one tmux session generation, so a restart can tell a
+	// recycled "$N" apart from the session the state belonged to.
+	TmuxCreatedAt int64  `json:"tmux_created_at"`
 	AgentType     string `json:"agent_type"`
 	ProfileID     string `json:"profile_id"`
 	State         string `json:"state"`
 	Detail        string `json:"detail"`
 	UnreadDone    bool   `json:"unread_done"`
-	UpdatedAt     string `json:"updated_at"`
+	// HasHooks records that Layer 1 hooks were seen for this session, so a restart
+	// does not fall back to the hookless Layer 3 heuristics for a hooked agent.
+	HasHooks  bool   `json:"has_hooks"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 type Preferences struct {
@@ -217,11 +225,13 @@ CREATE TABLE IF NOT EXISTS runtime_states (
     session_key     TEXT PRIMARY KEY,
     av_session_id   TEXT NOT NULL DEFAULT '',
     tmux_session_id TEXT NOT NULL DEFAULT '',
+    tmux_created_at INTEGER NOT NULL DEFAULT 0,
     agent_type      TEXT NOT NULL,
     profile_id      TEXT NOT NULL DEFAULT '',
     state           TEXT NOT NULL CHECK (state IN ('working','waiting_input','done','idle','shell','other')),
     detail          TEXT NOT NULL DEFAULT '',
     unread_done     INTEGER NOT NULL DEFAULT 0,
+    has_hooks       INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
@@ -260,15 +270,20 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 	if err := s.migratePendingContinuationsChildDetectedAt(ctx); err != nil {
 		return err
 	}
+	if err := s.migrateRuntimeStatesColumns(ctx); err != nil {
+		return err
+	}
 	return nil
 }
 
-func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(pending_continuations)`)
+// tableColumns returns the column names of table (which must be a trusted identifier).
+func (s *Store) tableColumns(ctx context.Context, table string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
-		return fmt.Errorf("inspect pending_continuations columns: %w", err)
+		return nil, fmt.Errorf("inspect %s columns: %w", table, err)
 	}
-	hasCol := false
+	defer rows.Close()
+	cols := make(map[string]bool)
 	for rows.Next() {
 		var (
 			cid       int
@@ -279,25 +294,49 @@ func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) 
 			pk        int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan pending_continuations table_info: %w", err)
+			return nil, fmt.Errorf("scan %s table_info: %w", table, err)
 		}
-		if name == "child_detected_at" {
-			hasCol = true
-		}
+		cols[name] = true
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate pending_continuations table_info: %w", err)
+		return nil, fmt.Errorf("iterate %s table_info: %w", table, err)
 	}
-	_ = rows.Close()
+	return cols, nil
+}
 
-	if !hasCol {
+func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "pending_continuations")
+	if err != nil {
+		return err
+	}
+	if !cols["child_detected_at"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE pending_continuations ADD COLUMN child_detected_at TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add pending_continuations.child_detected_at: %w", err)
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE pending_continuations SET child_detected_at = updated_at WHERE child_av_session_id <> '' AND child_detected_at = ''`); err != nil {
 			return fmt.Errorf("backfill pending_continuations.child_detected_at: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateRuntimeStatesColumns adds runtime_states.tmux_created_at and has_hooks to
+// databases created before those columns existed. Both default to 0 ("unknown" /
+// "no hooks seen"); legacy rows keyed "tmux:$id:<created>" are resolved by the state
+// machine when it loads them, and every later write fills the columns in.
+func (s *Store) migrateRuntimeStatesColumns(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "runtime_states")
+	if err != nil {
+		return err
+	}
+	if !cols["tmux_created_at"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN tmux_created_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add runtime_states.tmux_created_at: %w", err)
+		}
+	}
+	if !cols["has_hooks"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN has_hooks INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add runtime_states.has_hooks: %w", err)
 		}
 	}
 	return nil
@@ -429,19 +468,49 @@ WHERE id = ?;`
 	return nil
 }
 
-func (s *Store) MarkPendingContinuationSynced(ctx context.Context, id int64) error {
+// MarkPendingContinuationSynced marks row id as synced only if it is still pending
+// with exactly the child/parent pair that was pushed to AgentsView (compare-and-set).
+// It reports false, leaving the row untouched, when the row was deleted, re-parented,
+// re-detected with another child, or otherwise changed while the push was in flight,
+// so the next sync cycle pushes the current values instead of losing them.
+func (s *Store) MarkPendingContinuationSynced(ctx context.Context, id int64, childAVSessionID, parentAVSessionID string) (bool, error) {
 	const q = `
 UPDATE pending_continuations
 SET status = 'synced',
     error_message = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?;`
-	_, err := s.db.ExecContext(ctx, q, id)
+WHERE id = ? AND status = 'pending' AND child_av_session_id = ? AND parent_av_session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, id, childAVSessionID, parentAVSessionID)
 	if err != nil {
-		return fmt.Errorf("mark pending_continuation synced: %w", err)
+		return false, fmt.Errorf("mark pending_continuation synced: %w", err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark pending_continuation synced: %w", err)
+	}
+	return n > 0, nil
+}
+
+// MarkPendingContinuationFailedIf marks row id as failed only if it is still pending
+// with exactly the child/parent pair whose push failed (compare-and-set), so a push
+// rejected for stale values cannot fail a row the user has since corrected.
+func (s *Store) MarkPendingContinuationFailedIf(ctx context.Context, id int64, childAVSessionID, parentAVSessionID, errMsg string) (bool, error) {
+	const q = `
+UPDATE pending_continuations
+SET status = 'failed',
+    error_message = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND status = 'pending' AND child_av_session_id = ? AND parent_av_session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, errMsg, id, childAVSessionID, parentAVSessionID)
+	if err != nil {
+		return false, fmt.Errorf("mark pending_continuation failed: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark pending_continuation failed: %w", err)
+	}
+	return n > 0, nil
 }
 
 func (s *Store) MarkPendingContinuationFailed(ctx context.Context, id int64, errMsg string) error {
@@ -556,6 +625,10 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	if st.UnreadDone {
 		unreadInt = 1
 	}
+	hooksInt := 0
+	if st.HasHooks {
+		hooksInt = 1
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin runtime_state tx: %w", err)
@@ -573,24 +646,26 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 
 	const q = `
 INSERT INTO runtime_states (
-    session_key, av_session_id, tmux_session_id, agent_type, profile_id,
-    state, detail, unread_done, updated_at
+    session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id,
+    state, detail, unread_done, has_hooks, updated_at
 ) VALUES (
-    ?, ?, ?, ?, ?,
-    ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
 )
 ON CONFLICT(session_key) DO UPDATE SET
     av_session_id = excluded.av_session_id,
     tmux_session_id = excluded.tmux_session_id,
+    tmux_created_at = excluded.tmux_created_at,
     agent_type = excluded.agent_type,
     profile_id = excluded.profile_id,
     state = excluded.state,
     detail = excluded.detail,
     unread_done = excluded.unread_done,
+    has_hooks = excluded.has_hooks,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
 	if _, err := tx.ExecContext(ctx, q,
-		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.AgentType, st.ProfileID,
-		st.State, st.Detail, unreadInt,
+		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.TmuxCreatedAt, st.AgentType, st.ProfileID,
+		st.State, st.Detail, unreadInt, hooksInt,
 	); err != nil {
 		return fmt.Errorf("upsert runtime_state: %w", err)
 	}
@@ -601,7 +676,7 @@ ON CONFLICT(session_key) DO UPDATE SET
 }
 
 func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, agent_type, profile_id, state, detail, unread_done, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list runtime_states: %w", err)
 	}
@@ -610,15 +685,16 @@ func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
 	var out []RuntimeState
 	for rows.Next() {
 		var item RuntimeState
-		var unreadInt int
+		var unreadInt, hooksInt int
 		if err := rows.Scan(
-			&item.SessionKey, &item.AVSessionID, &item.TmuxSessionID,
+			&item.SessionKey, &item.AVSessionID, &item.TmuxSessionID, &item.TmuxCreatedAt,
 			&item.AgentType, &item.ProfileID, &item.State, &item.Detail,
-			&unreadInt, &item.UpdatedAt,
+			&unreadInt, &hooksInt, &item.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan runtime_state: %w", err)
 		}
 		item.UnreadDone = unreadInt != 0
+		item.HasHooks = hooksInt != 0
 		out = append(out, item)
 	}
 	return out, rows.Err()
