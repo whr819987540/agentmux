@@ -97,14 +97,7 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 	}
 
 	var panesBySess map[string][]tmux.Pane
-	needPaneInspect := false
-	for _, row := range pending {
-		if row.ChildAVSessionID == "" {
-			needPaneInspect = true
-			break
-		}
-	}
-	if needPaneInspect {
+	if s.registry != nil {
 		panes, err := s.tmux.ListPanes(ctx)
 		if err == nil {
 			panesBySess = make(map[string][]tmux.Pane)
@@ -135,17 +128,18 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 			continue
 		}
 
-		if row.ChildAVSessionID == "" && s.registry != nil {
-			for _, pane := range panesBySess[row.TmuxSessionID] {
-				det, err := s.registry.InspectPane(pane.Command, pane.PID, pane.Title)
-				if err == nil && det != nil && det.AVSessionID != "" {
+		if s.registry != nil && panesBySess != nil {
+			if det := detectLiveChildSession(s.registry, panesBySess[row.TmuxSessionID]); det != nil &&
+				det.AVSessionID != "" &&
+				det.AVSessionID != row.ChildAVSessionID &&
+				det.AVSessionID != row.ParentAVSessionID {
+				detectedAtStr := now.Format(time.RFC3339Nano)
+				if err := s.store.UpdatePendingContinuationChildAt(ctx, row.ID, det.RawCID, det.AVSessionID, now); err == nil {
 					row.ChildCID = det.RawCID
 					row.ChildAVSessionID = det.AVSessionID
-					if err := s.store.UpdatePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID); err == nil {
-						changed = true
-						reason = "pending_cid_detected"
-					}
-					break
+					row.ChildDetectedAt = detectedAtStr
+					changed = true
+					reason = "pending_cid_detected"
 				}
 			}
 		}
@@ -167,21 +161,17 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 				reason = "continuation_failed"
 			}
 		case agentsview.IsNotFound(err):
-			if createdAt, parseErr := time.Parse(time.RFC3339Nano, row.CreatedAt); parseErr == nil {
-				if now.Sub(createdAt) > s.timeout {
-					if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for agentsview ingestion (404)"); markErr == nil {
-						changed = true
-						reason = "continuation_timeout"
-					}
+			if since, ok := pendingTimeoutSince(row); ok && now.Sub(since) > s.timeout {
+				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for agentsview ingestion (404)"); markErr == nil {
+					changed = true
+					reason = "continuation_timeout"
 				}
 			}
 		default:
-			if createdAt, parseErr := time.Parse(time.RFC3339Nano, row.CreatedAt); parseErr == nil {
-				if now.Sub(createdAt) > s.timeout {
-					if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, err.Error()); markErr == nil {
-						changed = true
-						reason = "continuation_failed"
-					}
+			if since, ok := pendingTimeoutSince(row); ok && now.Sub(since) > s.timeout {
+				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, err.Error()); markErr == nil {
+					changed = true
+					reason = "continuation_failed"
 				}
 			}
 		}
@@ -191,4 +181,25 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 		s.onUpdate(reason)
 	}
 	return nil
+}
+
+func detectLiveChildSession(reg *provider.Registry, sessPanes []tmux.Pane) *provider.DetectedSession {
+	for _, cand := range rankSessionPanes(reg, sessPanes) {
+		if cand.detected != nil && cand.detected.AVSessionID != "" {
+			return cand.detected
+		}
+	}
+	return nil
+}
+
+func pendingTimeoutSince(row store.PendingContinuation) (time.Time, bool) {
+	for _, raw := range []string{row.ChildDetectedAt, row.UpdatedAt, row.CreatedAt} {
+		if raw == "" {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
 }

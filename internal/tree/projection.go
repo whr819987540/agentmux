@@ -185,12 +185,17 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				if !ok {
 					continue
 				}
-				if liveMatch.detected != nil && liveMatch.detected.RawCID != "" && row.ChildAVSessionID == "" {
-					_ = b.store.UpdatePendingContinuationChild(ctx, row.ID, liveMatch.detected.RawCID, liveMatch.detected.AVSessionID)
-					row.ChildCID = liveMatch.detected.RawCID
-					row.ChildAVSessionID = liveMatch.detected.AVSessionID
-					if b.onPendingCID != nil {
-						b.onPendingCID()
+				if row.Status == "pending" &&
+					liveMatch.detected != nil &&
+					liveMatch.detected.AVSessionID != "" &&
+					liveMatch.detected.AVSessionID != row.ChildAVSessionID &&
+					liveMatch.detected.AVSessionID != row.ParentAVSessionID {
+					if err := b.store.UpdatePendingContinuationChild(ctx, row.ID, liveMatch.detected.RawCID, liveMatch.detected.AVSessionID); err == nil {
+						row.ChildCID = liveMatch.detected.RawCID
+						row.ChildAVSessionID = liveMatch.detected.AVSessionID
+						if b.onPendingCID != nil {
+							b.onPendingCID()
+						}
 					}
 				}
 				pendingByTmux[row.TmuxSessionID] = row
@@ -719,23 +724,23 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 	return out
 }
 
-func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.DetectedSession) {
+type paneCandidate struct {
+	pane     tmux.Pane
+	detected *provider.DetectedSession
+	tier     int
+	pri      int
+}
+
+func rankSessionPanes(reg *provider.Registry, sessPanes []tmux.Pane) []paneCandidate {
 	if len(sessPanes) == 0 {
-		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}
+		return nil
 	}
 
-	type candidate struct {
-		pane     tmux.Pane
-		detected *provider.DetectedSession
-		tier     int
-		pri      int
-	}
-
-	cands := make([]candidate, 0, len(sessPanes))
+	cands := make([]paneCandidate, 0, len(sessPanes))
 	for _, p := range sessPanes {
 		var det *provider.DetectedSession
-		if b.registry != nil {
-			det, _ = b.registry.InspectPane(p.Command, p.PID, p.Title)
+		if reg != nil {
+			det, _ = reg.InspectPane(p.Command, p.PID, p.Title)
 		}
 		if det == nil {
 			det = &provider.DetectedSession{AgentType: "other"}
@@ -754,7 +759,7 @@ func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.De
 			tier = 2 // (c) active pane in active window
 		}
 
-		cands = append(cands, candidate{
+		cands = append(cands, paneCandidate{
 			pane:     p,
 			detected: det,
 			tier:     tier,
@@ -778,6 +783,14 @@ func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.De
 		return NaturalLess(cands[i].pane.PaneID, cands[j].pane.PaneID)
 	})
 
+	return cands
+}
+
+func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.DetectedSession) {
+	cands := rankSessionPanes(b.registry, sessPanes)
+	if len(cands) == 0 {
+		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}
+	}
 	return cands[0].pane, cands[0].detected
 }
 

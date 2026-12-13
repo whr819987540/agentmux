@@ -706,3 +706,96 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 		t.Errorf("LiveSession $8 Title = %q, want fix-auth-flow", got)
 	}
 }
+
+func TestBuildUpdatesPendingCIDOnSwitchButLeavesFailedUntouched(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := makeTestAGYRegistry(t, map[int]string{
+		101: "cid-new",
+		102: "cid-after-fail",
+	})
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$1", Name: "pending-switch", CreatedAt: 1000},
+			{ID: "$2", Name: "failed-row", CreatedAt: 1001},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101},
+			{SessionID: "$2", WindowID: "@2", WindowActive: true, PaneID: "%2", PaneActive: true, Command: "agy", PID: 102},
+		},
+	}
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			"antigravity-cli:parent": {ID: "antigravity-cli:parent", Agent: "antigravity-cli", DisplayName: "Parent"},
+		},
+	}
+
+	if _, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$1",
+		TmuxSessionName:   "pending-switch",
+		TmuxCreatedAt:     1000,
+		AgentType:         "agy",
+		ChildCID:          "cid-old",
+		ChildAVSessionID:  "antigravity-cli:cid-old",
+		ParentAVSessionID: "antigravity-cli:parent",
+		Status:            "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	failedID, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$2",
+		TmuxSessionName:   "failed-row",
+		TmuxCreatedAt:     1001,
+		AgentType:         "agy",
+		ChildCID:          "cid-failed",
+		ChildAVSessionID:  "antigravity-cli:cid-failed",
+		ParentAVSessionID: "antigravity-cli:parent",
+		Status:            "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPendingContinuationFailed(ctx, failedID, "400 bad request"); err != nil {
+		t.Fatal(err)
+	}
+
+	var triggered int
+	b := NewBuilder(tm, av, st, reg, &config.ProjectRegistry{}, state.NewMachine(st))
+	b.SetOnPendingCIDCallback(func() { triggered++ })
+
+	res, err := b.Build(ctx, true)
+	if err != nil {
+		t.Fatalf("Build error = %v", err)
+	}
+	if triggered != 1 {
+		t.Fatalf("expected onPendingCID triggered once for switched pending row, got %d", triggered)
+	}
+
+	pendingRows, _ := st.ListPendingContinuations(ctx, "pending")
+	if len(pendingRows) != 1 || pendingRows[0].ChildAVSessionID != "antigravity-cli:cid-new" {
+		t.Fatalf("expected pending row updated to cid-new, got %+v", pendingRows)
+	}
+	failedRows, _ := st.ListPendingContinuations(ctx, "failed")
+	if len(failedRows) != 1 || failedRows[0].ChildAVSessionID != "antigravity-cli:cid-failed" {
+		t.Fatalf("expected failed row untouched, got %+v", failedRows)
+	}
+
+	// Verify $1 (cid-new) is attached under Parent in the projected tree.
+	if len(res.Tree.Roots) != 1 || res.Tree.Roots[0].AVSessionID != "antigravity-cli:parent" {
+		t.Fatalf("expected Parent root with switched child attached, got %+v", res.Tree.Roots)
+	}
+	foundNewChild := false
+	for _, ch := range res.Tree.Roots[0].Children {
+		if ch.AVSessionID == "antigravity-cli:cid-new" && ch.PendingSync {
+			foundNewChild = true
+		}
+	}
+	if !foundNewChild {
+		t.Fatalf("expected cid-new attached as pending child under parent, children = %+v", res.Tree.Roots[0].Children)
+	}
+}

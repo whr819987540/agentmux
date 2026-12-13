@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStoreMigrationsAndPragmas(t *testing.T) {
@@ -363,5 +365,132 @@ func TestPreferencesShortcutsPersistenceAndValidation(t *testing.T) {
 		},
 	}); err == nil {
 		t.Errorf("expected error for unknown shortcut action")
+	}
+}
+
+func TestPendingContinuationsChildDetectedAtAndMigration(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Without initial child CID, child_detected_at starts empty.
+	id, err := st.UpsertPendingContinuation(ctx, PendingContinuation{
+		TmuxSessionID:     "$200",
+		TmuxSessionName:   "proj-1",
+		TmuxCreatedAt:     1000,
+		AgentType:         "agy",
+		ParentAVSessionID: "antigravity-cli:parent",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListPendingContinuations(ctx, "pending")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListPendingContinuations = %+v, err = %v", rows, err)
+	}
+	if rows[0].ChildDetectedAt != "" {
+		t.Fatalf("expected empty ChildDetectedAt before CID detection, got %q", rows[0].ChildDetectedAt)
+	}
+
+	// First detection sets child_detected_at.
+	t1 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	if err := st.UpdatePendingContinuationChildAt(ctx, id, "cid-1", "antigravity-cli:cid-1", t1); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = st.ListPendingContinuations(ctx, "pending")
+	if rows[0].ChildDetectedAt != t1.Format(time.RFC3339Nano) {
+		t.Fatalf("ChildDetectedAt = %q, want %q", rows[0].ChildDetectedAt, t1.Format(time.RFC3339Nano))
+	}
+
+	// Re-calling with the same CID preserves the original detection timestamp.
+	tSame := t1.Add(3 * time.Minute)
+	if err := st.UpdatePendingContinuationChildAt(ctx, id, "cid-1", "antigravity-cli:cid-1", tSame); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = st.ListPendingContinuations(ctx, "pending")
+	if rows[0].ChildDetectedAt != t1.Format(time.RFC3339Nano) {
+		t.Fatalf("expected ChildDetectedAt unchanged on same CID, got %q", rows[0].ChildDetectedAt)
+	}
+
+	// Switching to a different CID resets child_detected_at.
+	t2 := t1.Add(8 * time.Minute)
+	if err := st.UpdatePendingContinuationChildAt(ctx, id, "cid-2", "antigravity-cli:cid-2", t2); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = st.ListPendingContinuations(ctx, "pending")
+	if rows[0].ChildAVSessionID != "antigravity-cli:cid-2" || rows[0].ChildDetectedAt != t2.Format(time.RFC3339Nano) {
+		t.Fatalf("unexpected row after CID switch: %+v", rows[0])
+	}
+
+	// Upserting with a pre-populated ChildAVSessionID auto-populates child_detected_at.
+	if _, err := st.UpsertPendingContinuation(ctx, PendingContinuation{
+		TmuxSessionID:     "$201",
+		TmuxSessionName:   "proj-2",
+		TmuxCreatedAt:     1001,
+		AgentType:         "agy",
+		ChildCID:          "cid-preset",
+		ChildAVSessionID:  "antigravity-cli:cid-preset",
+		ParentAVSessionID: "antigravity-cli:parent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = st.ListPendingContinuations(ctx, "pending")
+	if len(rows) != 2 || rows[1].ChildDetectedAt == "" {
+		t.Fatalf("expected non-empty ChildDetectedAt for pre-populated child, got %+v", rows)
+	}
+
+	// Legacy DB migration: table without child_detected_at column gets altered and backfilled.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.ExecContext(ctx, `
+CREATE TABLE pending_continuations (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmux_session_id       TEXT NOT NULL UNIQUE,
+    tmux_session_name     TEXT NOT NULL,
+    tmux_created_at       INTEGER NOT NULL,
+    agent_type            TEXT NOT NULL,
+    profile_id            TEXT NOT NULL DEFAULT '',
+    child_cid             TEXT NOT NULL DEFAULT '',
+    child_av_session_id   TEXT NOT NULL DEFAULT '',
+    parent_av_session_id  TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'pending',
+    error_message         TEXT NOT NULL DEFAULT '',
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL,
+    synced_at             TEXT
+);
+INSERT INTO pending_continuations
+    (tmux_session_id, tmux_session_name, tmux_created_at, agent_type, child_cid, child_av_session_id, parent_av_session_id, status, created_at, updated_at)
+VALUES
+    ('$1', 'with-cid', 100, 'agy', 'c1', 'antigravity-cli:c1', 'antigravity-cli:p', 'pending', '2026-12-12T01:00:00.000Z', '2026-12-12T01:05:00.000Z'),
+    ('$2', 'no-cid',   101, 'agy', '',   '',                   'antigravity-cli:p', 'pending', '2026-12-12T01:00:00.000Z', '2026-12-12T01:00:00.000Z');
+`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	migrated, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(legacy) error = %v", err)
+	}
+	defer migrated.Close()
+
+	migratedRows, err := migrated.ListPendingContinuations(ctx, "pending")
+	if err != nil || len(migratedRows) != 2 {
+		t.Fatalf("migrated rows = %+v, err = %v", migratedRows, err)
+	}
+	if migratedRows[0].ChildDetectedAt != "2026-12-12T01:05:00.000Z" {
+		t.Errorf("backfilled ChildDetectedAt = %q, want 2026-12-12T01:05:00.000Z", migratedRows[0].ChildDetectedAt)
+	}
+	if migratedRows[1].ChildDetectedAt != "" {
+		t.Errorf("expected empty ChildDetectedAt for row without child CID, got %q", migratedRows[1].ChildDetectedAt)
 	}
 }
