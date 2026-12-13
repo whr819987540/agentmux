@@ -11,6 +11,15 @@ static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const DEFAULT_REMOTE_URL: &str = "https://av.whrpc/term/";
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
 
+/// Origins (ASCII serialization, identical to JS `location.origin`) that are statically
+/// trusted for the `"main"` window. Must stay in sync with the `remote.urls` patterns of
+/// `desktop/src-tauri/capabilities/remote-main.json` (each pattern is `<origin>/*`).
+pub const STATIC_TRUSTED_ORIGINS: &[&str] = &[
+    "https://av.whrpc",
+    "http://127.0.0.1:22180",
+    "http://localhost:22180",
+];
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("could not determine user config directory")]
@@ -89,6 +98,32 @@ impl DesktopConfig {
 
     pub fn allowed_origin(&self) -> Result<String, ConfigError> {
         allowed_remote_origin(&self.remote_url)
+    }
+
+    /// Origin of `remote_url` in `location.origin` form (`scheme://host[:port]`).
+    pub fn remote_origin(&self) -> Result<String, ConfigError> {
+        remote_origin(&self.remote_url)
+    }
+
+    /// Origins the `"main"` window may navigate to: the configured remote origin first,
+    /// followed by [`STATIC_TRUSTED_ORIGINS`].
+    pub fn trusted_main_origins(&self) -> Result<Vec<String>, ConfigError> {
+        trusted_main_origins(&self.remote_url)
+    }
+
+    /// Returns `true` when fields baked into the `"main"` webview at build time
+    /// (URL, navigation allow-list and injected token) differ, i.e. the window must be rebuilt.
+    pub fn main_window_changed(&self, other: &DesktopConfig) -> bool {
+        self.remote_url != other.remote_url || self.auth_token != other.auth_token
+    }
+
+    /// Returns `true` when fields the SSE connection depends on differ, i.e. the
+    /// subscription must be torn down and re-established. Notification toggles and
+    /// updater preferences are read live and never require a reconnect.
+    pub fn sse_connection_changed(&self, other: &DesktopConfig) -> bool {
+        self.remote_url != other.remote_url
+            || self.auth_token != other.auth_token
+            || self.ca_cert_path != other.ca_cert_path
     }
 
     /// Merges user-editable settings from `incoming` onto `self` while preserving
@@ -357,6 +392,65 @@ pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
     }
 }
 
+/// Returns the ASCII origin (`scheme://host[:port]`, default port omitted — the same string
+/// JS exposes as `location.origin`) for URLs with a tuple origin. `blob:` URLs resolve to the
+/// origin of their inner URL; `data:`, `about:`, `file:` etc. have opaque origins and yield `None`.
+fn tuple_origin(url: &Url) -> Option<String> {
+    let origin = url.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// Origin of the configured remote URL in `location.origin` form.
+pub fn remote_origin(remote_url: &str) -> Result<String, ConfigError> {
+    let url = webview_url(remote_url)?;
+    tuple_origin(&url)
+        .ok_or_else(|| ConfigError::InvalidUrl("remote_url has no origin".to_string()))
+}
+
+/// Configured remote origin first, then the statically trusted origins (deduplicated).
+pub fn trusted_main_origins(remote_url: &str) -> Result<Vec<String>, ConfigError> {
+    let mut origins = vec![remote_origin(remote_url)?];
+    for raw in STATIC_TRUSTED_ORIGINS {
+        let origin = Url::parse(raw)
+            .ok()
+            .as_ref()
+            .and_then(tuple_origin)
+            .unwrap_or_else(|| (*raw).to_string());
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    Ok(origins)
+}
+
+/// What the `"main"` window should do with a top-level navigation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainNavigationDecision {
+    /// Target is on a trusted origin: let the webview navigate.
+    Allow,
+    /// Untrusted but valid `http(s)` link: cancel in-webview navigation and open it in the
+    /// OS default browser instead (same behaviour as `window.open`/`target=_blank`).
+    OpenExternally(String),
+    /// Anything else (`file:`, `data:`, `javascript:`, malformed, ...): cancel silently.
+    Deny,
+}
+
+/// Decides whether the `"main"` window may navigate to `url`. Only origins in
+/// `trusted_origins` (see [`trusted_main_origins`]) are loaded inside the webview, so an
+/// external page (e.g. a link dragged into the window) can never receive the desktop
+/// bridge capabilities or the injected auth token.
+pub fn decide_main_navigation(url: &Url, trusted_origins: &[String]) -> MainNavigationDecision {
+    if let Some(origin) = tuple_origin(url) {
+        if trusted_origins.iter().any(|trusted| trusted == &origin) {
+            return MainNavigationDecision::Allow;
+        }
+    }
+    match normalize_external_http_url(url.as_str()) {
+        Ok(validated) => MainNavigationDecision::OpenExternally(validated),
+        Err(_) => MainNavigationDecision::Deny,
+    }
+}
+
 /// Validates and normalizes an external `http://` or `https://` URL before handing it
 /// off to the OS default browser. Rejects non-HTTP(S) schemes, missing hosts, embedded
 /// credentials, control characters, and excessively long strings.
@@ -391,17 +485,22 @@ pub fn normalize_external_http_url(raw: &str) -> Result<String, String> {
 
 /// Builds the Tauri WebView initialization script injected into the remote cockpit page.
 ///
-/// - Seeds `localStorage['agentmux_token']` when `token` is non-empty.
+/// - Seeds `localStorage['agentmux_token']` when `token` is non-empty **and** the page's
+///   `location.origin` equals `token_origin` (the configured remote origin, see
+///   [`DesktopConfig::remote_origin`]). The script runs on every main-frame document, so
+///   without this check any page the window ends up on would receive the token.
 /// - Defines `window.__agentmuxFocusNode` dispatching `#focus=...` and `agentmux://focus-node`.
 /// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, `Ctrl+Tab`, and `Ctrl+P`
 ///   without interfering with `Alt+N`, `Ctrl+Shift+U`, or web app shortcut listeners.
-pub fn build_init_script(token: &str) -> String {
+pub fn build_init_script(token: &str, token_origin: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let origin_json = serde_json::to_string(token_origin).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"(function() {{
   try {{
     var tok = {token_json};
-    if (tok && tok.length > 0) {{
+    var tokOrigin = {origin_json};
+    if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {{
       localStorage.setItem('agentmux_token', tok);
     }}
   }} catch (_) {{}}
@@ -609,7 +708,7 @@ close_to_tray = true
 
     #[test]
     fn init_script_intercepts_browser_shortcuts_without_blocking_jump_shortcuts() {
-        let script = build_init_script("tok-\"abc\"");
+        let script = build_init_script("tok-\"abc\"", "https://av.whrpc");
         assert!(script.contains("localStorage.setItem('agentmux_token', tok)"));
         assert!(script.contains("tok-\\\"abc\\\""));
         assert!(script.contains("new CustomEvent('agentmux://focus-node'"));
@@ -618,6 +717,172 @@ close_to_tray = true
         assert!(script.contains("e.preventDefault()"));
         assert!(!script.contains("key === 'u'"));
         assert!(!script.contains("e.altKey && !ctrl"));
+    }
+
+    #[test]
+    fn init_script_writes_token_only_for_configured_origin() {
+        let script = build_init_script("tok-1", "https://lan.example:8443");
+        let guard = "if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {\n      localStorage.setItem('agentmux_token', tok);";
+        assert!(
+            script.contains(guard),
+            "token write must be guarded by an exact location.origin check:\n{script}"
+        );
+        assert!(script.contains("var tokOrigin = \"https://lan.example:8443\";"));
+        assert_eq!(
+            script.matches("localStorage.setItem").count(),
+            1,
+            "there must be no unguarded token write"
+        );
+
+        // Origin is JSON-escaped, so a hostile value cannot break out of the string literal.
+        let hostile = build_init_script("tok", "\";alert(1);//");
+        assert!(hostile.contains("var tokOrigin = \"\\\";alert(1);//\";"));
+
+        // Empty origin disables the token write entirely (`tokOrigin` is falsy).
+        let none = build_init_script("tok", "");
+        assert!(none.contains("var tokOrigin = \"\";"));
+    }
+
+    #[test]
+    fn remote_origin_matches_js_location_origin_serialization() {
+        assert_eq!(
+            remote_origin("https://av.whrpc/term/").unwrap(),
+            "https://av.whrpc"
+        );
+        assert_eq!(
+            remote_origin("HTTPS://AV.whrpc:443/term").unwrap(),
+            "https://av.whrpc"
+        );
+        assert_eq!(
+            remote_origin("http://127.0.0.1:22180").unwrap(),
+            "http://127.0.0.1:22180"
+        );
+        assert_eq!(
+            remote_origin("https://lan.example.local:8443/term/").unwrap(),
+            "https://lan.example.local:8443"
+        );
+        assert_eq!(
+            remote_origin("http://[::1]:22180/").unwrap(),
+            "http://[::1]:22180"
+        );
+        assert!(remote_origin("ftp://av.whrpc/").is_err());
+    }
+
+    #[test]
+    fn trusted_main_origins_put_configured_origin_first_without_duplicates() {
+        assert_eq!(
+            trusted_main_origins("https://av.whrpc/term/").unwrap(),
+            vec![
+                "https://av.whrpc".to_string(),
+                "http://127.0.0.1:22180".to_string(),
+                "http://localhost:22180".to_string(),
+            ]
+        );
+        assert_eq!(
+            trusted_main_origins("https://lan.example:8443/term/").unwrap(),
+            vec![
+                "https://lan.example:8443".to_string(),
+                "https://av.whrpc".to_string(),
+                "http://127.0.0.1:22180".to_string(),
+                "http://localhost:22180".to_string(),
+            ]
+        );
+        for raw in STATIC_TRUSTED_ORIGINS {
+            assert_eq!(
+                remote_origin(raw).unwrap(),
+                *raw,
+                "STATIC_TRUSTED_ORIGINS entries must already be in canonical origin form"
+            );
+        }
+    }
+
+    #[test]
+    fn main_navigation_allows_only_trusted_origins_and_externalizes_other_http_links() {
+        let trusted = trusted_main_origins("https://lan.example:8443/term/").unwrap();
+        let decide = |raw: &str| decide_main_navigation(&Url::parse(raw).unwrap(), &trusted);
+
+        for allowed in [
+            "https://lan.example:8443/term/",
+            "https://lan.example:8443/term/?token=abc#focus=x",
+            "https://LAN.example:8443/other",
+            "https://av.whrpc/term/",
+            "http://127.0.0.1:22180/",
+            "http://localhost:22180/term/",
+            "blob:https://lan.example:8443/1c0a-uuid",
+        ] {
+            assert_eq!(decide(allowed), MainNavigationDecision::Allow, "{allowed}");
+        }
+
+        // Same host but different scheme/port is a different origin.
+        for external in [
+            "https://evil.example.com/phish",
+            "http://lan.example:8443/term/",
+            "https://lan.example/term/",
+            "https://av.whrpc.evil.example/",
+            "http://127.0.0.1:22181/",
+        ] {
+            assert_eq!(
+                decide(external),
+                MainNavigationDecision::OpenExternally(external.to_string()),
+                "{external}"
+            );
+        }
+
+        for denied in [
+            "file:///C:/Windows/System32/calc.exe",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "about:blank",
+            "blob:https://evil.example.com/1c0a-uuid",
+            "https://user:pass@evil.example.com/",
+            "ms-settings:notifications",
+        ] {
+            assert_eq!(decide(denied), MainNavigationDecision::Deny, "{denied}");
+        }
+    }
+
+    #[test]
+    fn main_window_and_sse_change_detection_only_tracks_relevant_fields() {
+        let base = DesktopConfig {
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+
+        let toggles_only = DesktopConfig {
+            notify_on_waiting: !base.notify_on_waiting,
+            notify_on_done: !base.notify_on_done,
+            flash_taskbar: !base.flash_taskbar,
+            close_to_tray: !base.close_to_tray,
+            auto_check_updates: !base.auto_check_updates,
+            skipped_update_version: Some("v9.9.9".to_string()),
+            ..base.clone()
+        };
+        assert!(!base.sse_connection_changed(&toggles_only));
+        assert!(!base.main_window_changed(&toggles_only));
+
+        let url = DesktopConfig {
+            remote_url: "http://127.0.0.1:22180/".to_string(),
+            ..base.clone()
+        };
+        assert!(base.sse_connection_changed(&url));
+        assert!(base.main_window_changed(&url));
+
+        let token = DesktopConfig {
+            auth_token: "tok-2".to_string(),
+            ..base.clone()
+        };
+        assert!(base.sse_connection_changed(&token));
+        assert!(base.main_window_changed(&token));
+
+        let ca = DesktopConfig {
+            ca_cert_path: Some("C:/certs/lan.pem".to_string()),
+            ..base.clone()
+        };
+        assert!(base.sse_connection_changed(&ca));
+        assert!(
+            !base.main_window_changed(&ca),
+            "CA path is only used by the SSE client; WebView2 uses the Windows trust store"
+        );
     }
 
     #[test]

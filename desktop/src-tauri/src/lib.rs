@@ -3,10 +3,13 @@ mod updater;
 mod win32;
 
 use agentmux_core::{
-    build_init_script, normalize_external_http_url, normalize_tag, ActiveSession, DesktopConfig,
-    NotificationStatusSnapshot, UpdateStatusSnapshot,
+    build_init_script, decide_main_navigation, normalize_external_http_url, normalize_tag,
+    ActiveSession, DesktopConfig, MainNavigationDecision, NotificationStatusSnapshot,
+    UpdateStatusSnapshot, STATIC_TRUSTED_ORIGINS,
 };
+use serde::Serialize;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -26,12 +29,12 @@ const SETTINGS_RELOAD_EVENT: &str = "agentmux://settings-reload";
 
 const MAIN_WINDOW_DESTROY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAIN_WINDOW_DESTROY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Background rebuild of `"main"` after a failed recreate (R2-L-15): attempt `n` waits
+/// `n * MAIN_WINDOW_REPAIR_BASE_DELAY` first (2s, 4s, 6s, 8s, 10s ≈ 30s total).
+const MAIN_WINDOW_REPAIR_ATTEMPTS: u32 = 5;
+const MAIN_WINDOW_REPAIR_BASE_DELAY: Duration = Duration::from_secs(2);
 
-const STATIC_REMOTE_ORIGINS: &[&str] = &[
-    "https://av.whrpc/*",
-    "http://127.0.0.1:22180/*",
-    "http://localhost:22180/*",
-];
+const APP_STATE_UNAVAILABLE: &str = "应用状态尚未初始化，请稍后重试";
 
 const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
     "core:default",
@@ -267,7 +270,98 @@ pub(crate) struct AppState {
     pub(crate) main_destroyed: WindowDestroySignal,
     pub(crate) main_recreating: RecreateCounter,
     pub(crate) main_focus_dedup: FocusDeduplicator,
+    /// Config the live `"main"` window was built from (URL, navigation allow-list and
+    /// injected token are baked in at build time). Used to detect a stale main window.
+    pub(crate) main_window_config: Mutex<Option<DesktopConfig>>,
     pub(crate) single_instance: Mutex<Option<win32::SingleInstanceGuard>>,
+}
+
+impl AppState {
+    fn current_config(&self) -> Result<DesktopConfig, String> {
+        self.config
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|e| e.to_string())
+    }
+
+    fn record_main_window_config(&self, cfg: &DesktopConfig) {
+        let mut guard = self
+            .main_window_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(cfg.clone());
+    }
+
+    /// Returns `true` when the existing `"main"` window was built from a config whose
+    /// URL/token differ from `current` (or its build config is unknown).
+    fn main_window_is_stale(&self, current: &DesktopConfig) -> bool {
+        let guard = self
+            .main_window_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        is_main_window_stale(guard.as_ref(), current)
+    }
+}
+
+fn is_main_window_stale(built_from: Option<&DesktopConfig>, current: &DesktopConfig) -> bool {
+    built_from.map_or(true, |built| built.main_window_changed(current))
+}
+
+/// Looks up `AppState` without panicking. The state is managed at the very start of
+/// `setup`, but callbacks must never assume it (R2-M-08).
+fn app_state(app: &AppHandle) -> Result<State<'_, AppState>, String> {
+    app.try_state::<AppState>()
+        .ok_or_else(|| APP_STATE_UNAVAILABLE.to_string())
+}
+
+/// How a (re)built `"main"` window is presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainWindowPresentation {
+    visible: bool,
+    focus: bool,
+    minimized: bool,
+}
+
+impl MainWindowPresentation {
+    /// Shown and focused (user explicitly asked for the main window).
+    const FOREGROUND: Self = Self {
+        visible: true,
+        focus: true,
+        minimized: false,
+    };
+
+    /// Keep the current visible/minimized state without stealing focus (e.g. from settings).
+    fn preserve(win: &tauri::WebviewWindow) -> Self {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = visible && win.is_minimized().unwrap_or(false);
+        Self {
+            visible,
+            focus: false,
+            minimized,
+        }
+    }
+}
+
+/// Runs `op` up to `attempts` times, sleeping `attempt * base_delay` before each attempt,
+/// and stops at the first success. Returns the last error when every attempt failed.
+async fn retry_with_linear_backoff<F, Fut>(
+    attempts: u32,
+    base_delay: Duration,
+    mut op: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut last_err = "未执行任何重试".to_string();
+    for attempt in 1..=attempts {
+        tokio::time::sleep(base_delay.saturating_mul(attempt)).await;
+        match op().await {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 fn build_remote_main_capability(identifier: String, origin_pattern: String) -> CapabilityBuilder {
@@ -281,9 +375,17 @@ fn build_remote_main_capability(identifier: String, origin_pattern: String) -> C
     builder
 }
 
+/// Grants the least-privilege bridge capability to the configured remote origin.
+///
+/// Tauri 2.13 offers no API to revoke a runtime capability (`RuntimeAuthority` only has
+/// `add_capability`), so grants for a previous `remote_url` stay in the ACL until the
+/// process restarts. They are unreachable, though: `"main"` is the only window the
+/// capability applies to, and its `on_navigation` allow-list (built from the same config
+/// as the window) only admits the *current* remote origin plus the static trusted origins,
+/// so a stale origin can never be loaded into it (R2-L-17).
 fn grant_remote_origin_capability(app: &AppHandle, cfg: &DesktopConfig) -> Result<(), String> {
     let origin = cfg.allowed_origin().map_err(|e| e.to_string())?;
-    let state = app.state::<AppState>();
+    let state = app_state(app)?;
     let seq = {
         let mut guard = state
             .granted_remote_origins
@@ -443,12 +545,60 @@ fn handle_new_window_request_with(
     NewWindowResponse::Deny
 }
 
+fn open_external_url_in_background(validated: String) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = win32::open_external_url(&validated);
+    });
+}
+
 fn handle_new_window_request(url: url::Url) -> NewWindowResponse<tauri::Wry> {
-    handle_new_window_request_with(url, |validated| {
-        tauri::async_runtime::spawn_blocking(move || {
-            let _ = win32::open_external_url(&validated);
+    handle_new_window_request_with(url, open_external_url_in_background)
+}
+
+/// Top-level navigation guard for `"main"` (R2-M-09 / R2-L-17): only trusted origins load
+/// inside the webview; other `http(s)` links open in the default browser (mirroring
+/// `handle_new_window_request`), everything else is cancelled.
+fn handle_main_navigation_with(
+    url: &url::Url,
+    trusted_origins: &[String],
+    open_fn: impl FnOnce(String),
+) -> bool {
+    match decide_main_navigation(url, trusted_origins) {
+        MainNavigationDecision::Allow => true,
+        MainNavigationDecision::OpenExternally(validated) => {
+            open_fn(validated);
+            false
+        }
+        MainNavigationDecision::Deny => false,
+    }
+}
+
+fn static_remote_origin_patterns() -> Vec<String> {
+    STATIC_TRUSTED_ORIGINS
+        .iter()
+        .map(|origin| format!("{origin}/*"))
+        .collect()
+}
+
+/// Starts reacting to second-instance launches. Must run only after `AppState` is managed
+/// and the initial window exists (R2-M-08).
+fn start_single_instance_watcher(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let mut guard = state
+        .single_instance
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(single_instance) = guard.as_mut() {
+        let activate_handle = app.clone();
+        single_instance.start_watcher(move || {
+            let target = activate_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                activate_existing_instance_async(target).await;
+            });
         });
-    })
+    }
 }
 
 pub(crate) fn release_single_instance(app: &AppHandle) {
@@ -469,9 +619,16 @@ pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
         return;
     }
 
-    let has_token = app
-        .try_state::<AppState>()
-        .and_then(|st| st.config.read().ok().map(|g| !g.auth_token.trim().is_empty()))
+    // The single-instance watcher is only started at the end of `setup` (after
+    // `app.manage` and the initial window), but never assume it: a missing state must not
+    // be misread as "no token" and must not panic the task (R2-M-08).
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let has_token = state
+        .config
+        .read()
+        .map(|g| !g.auth_token.trim().is_empty())
         .unwrap_or(false);
     if has_token {
         let _ = ensure_main_window_async(app).await;
@@ -483,16 +640,21 @@ pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
 fn build_main_window_blocking(
     app: &AppHandle,
     cfg: &DesktopConfig,
-    visible: bool,
-    focus: bool,
-    minimized: bool,
+    presentation: MainWindowPresentation,
     initial_focus_node: Option<&str>,
 ) -> Result<(), String> {
+    let MainWindowPresentation {
+        visible,
+        focus,
+        minimized,
+    } = presentation;
     grant_remote_origin_capability(app, cfg)?;
     let url = cfg
         .webview_url_with_focus(initial_focus_node)
         .map_err(|e| e.to_string())?;
-    let init_script = build_init_script(&cfg.auth_token);
+    let token_origin = cfg.remote_origin().map_err(|e| e.to_string())?;
+    let trusted_origins = cfg.trusted_main_origins().map_err(|e| e.to_string())?;
+    let init_script = build_init_script(&cfg.auth_token, &token_origin);
 
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("AgentMux")
@@ -502,14 +664,23 @@ fn build_main_window_blocking(
         .visible(visible)
         .focused(visible && focus && !minimized)
         .initialization_script(&init_script)
+        .on_navigation(move |url| {
+            handle_main_navigation_with(url, &trusted_origins, open_external_url_in_background)
+        })
         .on_new_window(|url, _features| handle_new_window_request(url))
         // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them);
         // Tauri's native drop handler replaces WebView2's and swallows those events on Windows.
         // The app consumes no Tauri file-drop events, so nothing else depends on it.
+        // Without it WebView2 falls back to `AllowExternalDrop = true`, which
+        // `configure_webview2` turns off again so dropped links/files cannot navigate the
+        // window (in-page drag & drop is unaffected); `on_navigation` is the backstop.
         .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?;
 
+    if let Some(state) = app.try_state::<AppState>() {
+        state.record_main_window_config(cfg);
+    }
     win32::configure_webview2(&win);
     if visible && minimized {
         let _ = win.minimize();
@@ -548,72 +719,42 @@ fn build_update_window_blocking(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures the `"main"` window exists and is focused, optionally navigating to
-/// `focus_node`. Always reads the latest `AppState.config` under `main_window_lock`
-/// and executes `WebviewWindowBuilder::build()` on a blocking worker thread off the
-/// Windows WebView2/UI thread to avoid wry#583 reentrancy deadlocks.
-pub(crate) async fn ensure_main_window_with_focus_async(
-    app: AppHandle,
+/// Builds `"main"` from `cfg` on a blocking worker thread (off the Windows WebView2/UI
+/// thread, avoiding wry#583 reentrancy deadlocks). Caller must hold `main_window_lock`.
+async fn build_main_window_locked(
+    app: &AppHandle,
+    cfg: DesktopConfig,
+    presentation: MainWindowPresentation,
     focus_node: Option<String>,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let _op_lock = state.main_window_lock.lock().await;
-
-    if let Some(existing) = app.get_webview_window("main") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        if let Some(key) = focus_node.as_deref() {
-            dispatch_focus_node_to_window(&app, &existing, key);
-        }
-        return Ok(());
-    }
-
-    let cfg = state
-        .config
-        .read()
-        .map(|guard| guard.clone())
-        .map_err(|e| e.to_string())?;
-    grant_remote_origin_capability(&app, &cfg)?;
+    grant_remote_origin_capability(app, &cfg)?;
     let _ = cfg
         .webview_url_with_focus(focus_node.as_deref())
         .map_err(|e| e.to_string())?;
 
     let app_for_build = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        build_main_window_blocking(&app_for_build, &cfg, true, true, false, focus_node.as_deref())
+        build_main_window_blocking(&app_for_build, &cfg, presentation, focus_node.as_deref())
     })
     .await
     .map_err(|e| format!("创建主窗口任务异常: {e}"))?
 }
 
-pub(crate) async fn ensure_main_window_async(app: AppHandle) -> Result<(), String> {
-    ensure_main_window_with_focus_async(app, None).await
-}
-
-/// Safely recreates `"main"` when it currently exists (e.g. after `remote_url`
-/// or `auth_token` changes). Reads the latest `AppState.config` under
-/// `main_window_lock`, waits for the old `"main"` window to emit
-/// `WindowEvent::Destroyed` and disappear from Tauri's window registry before
-/// building the replacement window, preventing `WindowLabelAlreadyExists("main")`
-/// and stale-config races without stealing focus from `"settings"`.
-pub(crate) async fn recreate_main_window_if_exists_async(app: AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let _op_lock = state.main_window_lock.lock().await;
-
-    let Some(existing) = app.get_webview_window("main") else {
-        return Ok(());
-    };
-    let cfg = state
-        .config
-        .read()
-        .map(|guard| guard.clone())
+/// Destroys `existing` and builds a replacement from `cfg`. Waits for the old window to
+/// emit `WindowEvent::Destroyed` and disappear from Tauri's registry first, preventing
+/// `WindowLabelAlreadyExists("main")`. Caller must hold `main_window_lock`.
+async fn replace_main_window_locked(
+    app: &AppHandle,
+    state: &AppState,
+    existing: tauri::WebviewWindow,
+    cfg: DesktopConfig,
+    presentation: MainWindowPresentation,
+    focus_node: Option<String>,
+) -> Result<(), String> {
+    grant_remote_origin_capability(app, &cfg)?;
+    let _ = cfg
+        .webview_url_with_focus(focus_node.as_deref())
         .map_err(|e| e.to_string())?;
-    grant_remote_origin_capability(&app, &cfg)?;
-    let _ = cfg.webview_url().map_err(|e| e.to_string())?;
-
-    let was_visible = existing.is_visible().unwrap_or(false);
-    let was_minimized = was_visible && existing.is_minimized().unwrap_or(false);
 
     let _recreate_guard = state.main_recreating.enter();
     let destroyed_rx = state.main_destroyed.subscribe();
@@ -632,15 +773,114 @@ pub(crate) async fn recreate_main_window_if_exists_async(app: AppHandle) -> Resu
     )
     .await?;
 
-    clear_active_session(&app);
-    reset_notified_main_focus(&app);
+    clear_active_session(app);
+    reset_notified_main_focus(app);
 
-    let app_for_build = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        build_main_window_blocking(&app_for_build, &cfg, was_visible, false, was_minimized, None)
-    })
-    .await
-    .map_err(|e| format!("重建主窗口任务异常: {e}"))?
+    build_main_window_locked(app, cfg, presentation, focus_node)
+        .await
+        .map_err(|e| format!("重建主窗口失败: {e}"))
+}
+
+/// Ensures the `"main"` window exists, reflects the latest `AppState.config` and is
+/// focused, optionally navigating to `focus_node`. Runs under `main_window_lock`; a main
+/// window built from an outdated URL/token (e.g. a recreate that failed or has not run yet)
+/// is replaced instead of merely focused.
+pub(crate) async fn ensure_main_window_with_focus_async(
+    app: AppHandle,
+    focus_node: Option<String>,
+) -> Result<(), String> {
+    let state = app_state(&app)?;
+    let _op_lock = state.main_window_lock.lock().await;
+    let cfg = state.current_config()?;
+
+    if let Some(existing) = app.get_webview_window("main") {
+        if !state.main_window_is_stale(&cfg) {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            if let Some(key) = focus_node.as_deref() {
+                dispatch_focus_node_to_window(&app, &existing, key);
+            }
+            return Ok(());
+        }
+        return replace_main_window_locked(
+            &app,
+            &state,
+            existing,
+            cfg,
+            MainWindowPresentation::FOREGROUND,
+            focus_node,
+        )
+        .await;
+    }
+
+    build_main_window_locked(&app, cfg, MainWindowPresentation::FOREGROUND, focus_node).await
+}
+
+pub(crate) async fn ensure_main_window_async(app: AppHandle) -> Result<(), String> {
+    ensure_main_window_with_focus_async(app, None).await
+}
+
+/// Safely recreates `"main"` when it currently exists and was built from an outdated
+/// `remote_url`/`auth_token`. Reads the latest `AppState.config` under `main_window_lock`
+/// and preserves the window's visible/minimized state without stealing focus from
+/// `"settings"`. A no-op when `"main"` is absent or already up to date.
+pub(crate) async fn recreate_main_window_if_exists_async(app: AppHandle) -> Result<(), String> {
+    let state = app_state(&app)?;
+    let _op_lock = state.main_window_lock.lock().await;
+
+    let Some(existing) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let cfg = state.current_config()?;
+    if !state.main_window_is_stale(&cfg) {
+        return Ok(());
+    }
+    let presentation = MainWindowPresentation::preserve(&existing);
+    replace_main_window_locked(&app, &state, existing, cfg, presentation, None).await
+}
+
+/// One background repair pass: brings `"main"` back in line with the latest config,
+/// rebuilding it with `presentation` if a previous recreate destroyed it without building
+/// the replacement.
+async fn reconcile_main_window_async(
+    app: AppHandle,
+    presentation: MainWindowPresentation,
+) -> Result<(), String> {
+    let state = app_state(&app)?;
+    let _op_lock = state.main_window_lock.lock().await;
+    let cfg = state.current_config()?;
+
+    match app.get_webview_window("main") {
+        Some(existing) => {
+            if !state.main_window_is_stale(&cfg) {
+                return Ok(());
+            }
+            let current = MainWindowPresentation::preserve(&existing);
+            replace_main_window_locked(&app, &state, existing, cfg, current, None).await
+        }
+        None => build_main_window_locked(&app, cfg, presentation, None).await,
+    }
+}
+
+/// Retries the main-window rebuild in the background after `save_desktop_config` already
+/// persisted the new config but the inline recreate failed (R2-L-15). Holds a
+/// `RecreateGuard` for its whole duration so a transiently missing `"main"` is not
+/// mistaken for "user closed the last window" (which would exit the app).
+fn spawn_main_window_repair(app: AppHandle, presentation: MainWindowPresentation) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let recreate_guard = state.main_recreating.enter();
+    tauri::async_runtime::spawn(async move {
+        let _recreate_guard = recreate_guard;
+        let _ = retry_with_linear_backoff(
+            MAIN_WINDOW_REPAIR_ATTEMPTS,
+            MAIN_WINDOW_REPAIR_BASE_DELAY,
+            || reconcile_main_window_async(app.clone(), presentation),
+        )
+        .await;
+    });
 }
 
 pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), String> {
@@ -655,7 +895,8 @@ pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), Str
         return Ok(());
     }
 
-    let Some(_gate) = app.state::<AppState>().window_gates.settings.try_begin() else {
+    let state = app_state(&app)?;
+    let Some(_gate) = state.window_gates.settings.try_begin() else {
         return Ok(());
     };
 
@@ -684,7 +925,8 @@ pub(crate) async fn open_update_window_async(app: AppHandle) -> Result<(), Strin
         return Ok(());
     }
 
-    let Some(_gate) = app.state::<AppState>().window_gates.update.try_begin() else {
+    let state = app_state(&app)?;
+    let Some(_gate) = state.window_gates.update.try_begin() else {
         return Ok(());
     };
 
@@ -710,15 +952,30 @@ fn get_desktop_config(state: State<'_, AppState>) -> Result<DesktopConfig, Strin
         .map_err(|e| e.to_string())
 }
 
+/// Result of `save_desktop_config`. The saved config is flattened so existing callers
+/// can keep reading `saved.remote_url` etc.; `main_window_warning` is set when the config
+/// was persisted but rebuilding `"main"` failed (a background retry is then running).
+#[derive(Debug, Clone, Serialize)]
+struct SaveDesktopConfigResponse {
+    #[serde(flatten)]
+    config: DesktopConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    main_window_warning: Option<String>,
+}
+
+fn main_window_recreate_warning(err: &str) -> String {
+    format!("配置已保存，但主窗口重建失败（{err}），正在后台自动重试")
+}
+
 #[tauri::command]
 async fn save_desktop_config(
     app: AppHandle,
     config: DesktopConfig,
-) -> Result<DesktopConfig, String> {
+) -> Result<SaveDesktopConfigResponse, String> {
     let app_for_save = app.clone();
     let (normalized, url_or_token_changed) =
         tauri::async_runtime::spawn_blocking(move || -> Result<(DesktopConfig, bool), String> {
-            let state = app_for_save.state::<AppState>();
+            let state = app_state(&app_for_save)?;
             let _write_lock = state
                 .config_write_lock
                 .lock()
@@ -736,8 +993,7 @@ async fn save_desktop_config(
             grant_remote_origin_capability(&app_for_save, &merged)?;
             agentmux_core::config::save(&merged).map_err(|e| e.to_string())?;
 
-            let changed =
-                current.remote_url != merged.remote_url || current.auth_token != merged.auth_token;
+            let changed = current.main_window_changed(&merged);
             {
                 let mut guard = state.config.write().map_err(|e| e.to_string())?;
                 *guard = merged.clone();
@@ -753,11 +1009,29 @@ async fn save_desktop_config(
         .await
         .map_err(|e| format!("保存配置任务异常: {e}"))??;
 
+    // The config is already persisted, applied and broadcast at this point, so a failed
+    // window rebuild must not be reported as a failed save (R2-L-15): surface it as a
+    // warning and keep retrying in the background.
+    let mut main_window_warning = None;
     if url_or_token_changed {
-        recreate_main_window_if_exists_async(app).await?;
+        let presentation = app
+            .get_webview_window("main")
+            .map(|win| MainWindowPresentation::preserve(&win))
+            .unwrap_or(MainWindowPresentation {
+                visible: true,
+                focus: false,
+                minimized: false,
+            });
+        if let Err(err) = recreate_main_window_if_exists_async(app.clone()).await {
+            main_window_warning = Some(main_window_recreate_warning(&err));
+            spawn_main_window_repair(app.clone(), presentation);
+        }
     }
 
-    Ok(normalized)
+    Ok(SaveDesktopConfigResponse {
+        config: normalized,
+        main_window_warning,
+    })
 }
 
 #[tauri::command]
@@ -903,7 +1177,7 @@ async fn skip_update_version(app: AppHandle, version: String) -> Result<DesktopC
 
     let app_for_save = app.clone();
     let updated = tauri::async_runtime::spawn_blocking(move || -> Result<DesktopConfig, String> {
-        let state = app_for_save.state::<AppState>();
+        let state = app_state(&app_for_save)?;
         let _write_lock = state
             .config_write_lock
             .lock()
@@ -1027,7 +1301,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     win32::init_process_aumid();
 
-    let Some(mut single_instance) = win32::acquire_single_instance() else {
+    let Some(single_instance) = win32::acquire_single_instance() else {
         return;
     };
 
@@ -1066,22 +1340,16 @@ pub fn run() {
                 ..Default::default()
             };
 
-            let initial_granted_origins: HashSet<String> = STATIC_REMOTE_ORIGINS
-                .iter()
-                .map(|origin| (*origin).to_string())
-                .collect();
+            let initial_granted_origins: HashSet<String> =
+                static_remote_origin_patterns().into_iter().collect();
 
             let handle = app.handle().clone();
-            {
-                let activate_handle = handle.clone();
-                single_instance.start_watcher(move || {
-                    let target = activate_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        activate_existing_instance_async(target).await;
-                    });
-                });
-            }
 
+            // Startup order matters (R2-M-08): manage state, then build the initial window,
+            // and only then start anything that can open/activate windows asynchronously
+            // (tray, SSE toasts, second-instance activation). Nothing else can race with the
+            // initial `"main"`/`"settings"` creation, and every later callback finds both
+            // `AppState` and the initial window in place.
             app.manage(AppState {
                 config: RwLock::new(initial_config.clone()),
                 config_write_lock: Mutex::new(()),
@@ -1095,13 +1363,28 @@ pub fn run() {
                 main_destroyed: WindowDestroySignal::new(),
                 main_recreating: RecreateCounter::new(),
                 main_focus_dedup: FocusDeduplicator::default(),
+                main_window_config: Mutex::new(None),
                 single_instance: Mutex::new(Some(single_instance)),
             });
 
-            setup_tray(app)?;
-
             grant_remote_origin_capability(&handle, &initial_config)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            if initial_config.auth_token.trim().is_empty() {
+                build_settings_window_blocking(&handle)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            } else {
+                build_main_window_blocking(
+                    &handle,
+                    &initial_config,
+                    MainWindowPresentation::FOREGROUND,
+                    None,
+                )
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            }
+
+            setup_tray(app)?;
+
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
             updater::spawn_auto_update_checker(handle.clone());
             {
@@ -1115,13 +1398,10 @@ pub fn run() {
                 });
             }
 
-            if initial_config.auth_token.trim().is_empty() {
-                build_settings_window_blocking(&handle)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            } else {
-                build_main_window_blocking(&handle, &initial_config, true, true, false, None)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-            }
+            // Last step: a second launch that signalled before this point left the
+            // auto-reset event signalled, so the watcher fires right away and simply
+            // focuses the window created above.
+            start_single_instance_watcher(&handle);
 
             Ok(())
         })
@@ -1400,6 +1680,172 @@ mod tests {
         });
         assert!(matches!(unsafe_resp, NewWindowResponse::Deny));
         assert_eq!(blocked_opened, None);
+    }
+
+    #[test]
+    fn remote_main_capability_file_matches_static_trusted_origins() {
+        let raw = include_str!("../capabilities/remote-main.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let urls: Vec<String> = parsed["remote"]["urls"]
+            .as_array()
+            .expect("remote-main.json must list remote.urls")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            urls,
+            static_remote_origin_patterns(),
+            "capabilities/remote-main.json and agentmux_core::STATIC_TRUSTED_ORIGINS drifted"
+        );
+    }
+
+    #[test]
+    fn main_navigation_guard_keeps_external_pages_out_of_main_window() {
+        let cfg = DesktopConfig {
+            remote_url: "https://lan.example.local:8443/term/".to_string(),
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+        let trusted = cfg.trusted_main_origins().unwrap();
+
+        let mut opened: Vec<String> = Vec::new();
+        let mut navigate = |raw: &str| {
+            handle_main_navigation_with(&Url::parse(raw).unwrap(), &trusted, |u| opened.push(u))
+        };
+
+        assert!(navigate("https://lan.example.local:8443/term/"));
+        assert!(navigate(
+            "https://lan.example.local:8443/term/#focus=tmux%3A%241"
+        ));
+        assert!(navigate("https://av.whrpc/term/"));
+        // A dragged/clicked external link never loads in "main"; it opens in the browser.
+        assert!(!navigate("https://evil.example.com/steal"));
+        // Non-http(s) targets are cancelled without opening anything.
+        assert!(!navigate("file:///C:/Users/me/secret.txt"));
+        assert!(!navigate("data:text/html,hi"));
+        assert_eq!(opened, vec!["https://evil.example.com/steal".to_string()]);
+    }
+
+    #[test]
+    fn stale_dynamic_origin_is_unreachable_after_remote_url_change() {
+        // remote_url A -> B: A's dynamically granted capability cannot be revoked at runtime
+        // (Tauri 2.13 has no remove API), but the main window built for B refuses to load A.
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+        let old_cfg = DesktopConfig {
+            remote_url: "https://old.example.local/term/".to_string(),
+            ..Default::default()
+        };
+        authority
+            .add_capability(build_remote_main_capability(
+                "remote-main-dynamic-1".to_string(),
+                old_cfg.allowed_origin().unwrap(),
+            ))
+            .unwrap();
+        let old_origin = Origin::Remote {
+            url: Url::parse("https://old.example.local/term/").unwrap(),
+        };
+        assert!(authority
+            .resolve_access("start_desktop_update", "main", "main", &old_origin)
+            .is_some());
+
+        let new_cfg = DesktopConfig {
+            remote_url: "https://new.example.local/term/".to_string(),
+            ..Default::default()
+        };
+        let trusted = new_cfg.trusted_main_origins().unwrap();
+        assert!(!trusted.contains(&"https://old.example.local".to_string()));
+        let mut opened = None;
+        assert!(!handle_main_navigation_with(
+            &Url::parse("https://old.example.local/term/").unwrap(),
+            &trusted,
+            |u| opened = Some(u),
+        ));
+        assert_eq!(opened.as_deref(), Some("https://old.example.local/term/"));
+    }
+
+    #[test]
+    fn main_window_staleness_tracks_url_and_token_only() {
+        let built = DesktopConfig {
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            is_main_window_stale(None, &built),
+            "unknown build config is stale"
+        );
+        assert!(!is_main_window_stale(Some(&built), &built));
+        let toggled = DesktopConfig {
+            notify_on_done: false,
+            close_to_tray: false,
+            ..built.clone()
+        };
+        assert!(!is_main_window_stale(Some(&built), &toggled));
+        let new_token = DesktopConfig {
+            auth_token: "tok-2".to_string(),
+            ..built.clone()
+        };
+        assert!(is_main_window_stale(Some(&built), &new_token));
+    }
+
+    #[test]
+    fn save_response_keeps_config_fields_flat_and_warning_optional() {
+        let cfg = DesktopConfig {
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+        let ok = serde_json::to_value(SaveDesktopConfigResponse {
+            config: cfg.clone(),
+            main_window_warning: None,
+        })
+        .unwrap();
+        assert_eq!(ok["remote_url"], cfg.remote_url.as_str());
+        assert_eq!(ok["auth_token"], "tok");
+        assert!(ok.get("main_window_warning").is_none());
+
+        let warned = serde_json::to_value(SaveDesktopConfigResponse {
+            config: cfg,
+            main_window_warning: Some(main_window_recreate_warning("等待旧主窗口销毁超时，请重试")),
+        })
+        .unwrap();
+        let warning = warned["main_window_warning"].as_str().unwrap();
+        assert!(warning.contains("配置已保存"));
+        assert!(warning.contains("后台"));
+        assert_eq!(warned["auth_token"], "tok");
+    }
+
+    #[tokio::test]
+    async fn retry_with_linear_backoff_stops_at_first_success() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let res = retry_with_linear_backoff(5, Duration::from_millis(1), || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    Err(format!("attempt {n} failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let err = retry_with_linear_backoff(3, Duration::from_millis(1), || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Err::<(), String>(format!("attempt {n} failed"))
+            }
+        })
+        .await
+        .expect_err("all attempts failing must surface the last error");
+        assert_eq!(err, "attempt 3 failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
