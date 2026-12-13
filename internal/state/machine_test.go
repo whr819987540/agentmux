@@ -516,7 +516,8 @@ func TestPollTickBroadcastsTreeUpdatedOnTopologyChange(t *testing.T) {
 	}
 
 	// 7. Direct SyncLiveSessions (e.g. from Builder.Build with duplicate NodeKey normalization)
-	// updates baseline silently so the following PollTick does NOT emit a spurious tree_updated.
+	// never broadcasts and leaves the poller's baseline alone; NodeKey is not part of the
+	// topology, so the following PollTick does NOT emit a spurious tree_updated.
 	s3DupNodeKey := s3Upgraded
 	s3DupNodeKey.NodeKey = "tmux:$3:300"
 	m.SyncLiveSessions([]LiveSessionInfo{s2Spin, s3DupNodeKey})

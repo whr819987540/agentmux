@@ -515,3 +515,35 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+// R2-L-12: a wedged tmux command is killed after the runner timeout instead of
+// blocking its caller (poller, syncer, HTTP handler) forever.
+func TestExecRunner_TimesOutHungCommand(t *testing.T) {
+	dir := t.TempDir()
+	fake := dir + "/tmux"
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &ExecRunner{TmuxBin: fake, Timeout: 200 * time.Millisecond}
+	start := time.Now()
+	_, err := r.Run(context.Background(), "list-sessions")
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, ErrCommandTimeout) || !IsTimeout(err) {
+		t.Fatalf("Run error = %v, want ErrCommandTimeout", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("Run took %v, the timeout was not enforced", elapsed)
+	}
+
+	// A caller's own deadline is reported as such (and still counts as a timeout).
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	r.Timeout = time.Minute
+	_, err = r.Run(ctx, "list-sessions")
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !IsTimeout(err) {
+		t.Fatalf("Run error with caller deadline = %v, want context.DeadlineExceeded", err)
+	}
+	if IsTimeout(errors.New("tmux list-sessions: exit status 1 (no server running)")) {
+		t.Fatal("ordinary tmux errors must not be classified as timeouts")
+	}
+}

@@ -16,6 +16,10 @@ const (
 	defaultNoChildTimeout = 30 * time.Minute
 )
 
+// syncTmuxCallTimeout bounds each tmux call made by SyncOnce, so a hung tmux server
+// cannot stop continuation syncing for good (R2-L-12). A var for tests.
+var syncTmuxCallTimeout = 5 * time.Second
+
 type ContinuationSyncer struct {
 	store          *store.Store
 	av             agentsview.Client
@@ -90,8 +94,11 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 		return nil
 	}
 
-	sessions, err := s.tmux.ListSessions(ctx)
+	listCtx, listCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
+	sessions, err := s.tmux.ListSessions(listCtx)
+	listCancel()
 	if err != nil {
+		tmux.LogIfTimeout("continuation sync", err)
 		return err
 	}
 	liveByID := make(map[string]tmux.Session, len(sessions))
@@ -101,7 +108,10 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 
 	var panesBySess map[string][]tmux.Pane
 	if s.registry != nil {
-		panes, err := s.tmux.ListPanes(ctx)
+		panesCtx, panesCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
+		panes, err := s.tmux.ListPanes(panesCtx)
+		panesCancel()
+		tmux.LogIfTimeout("continuation sync", err)
 		if err == nil {
 			panesBySess = make(map[string][]tmux.Pane)
 			for _, p := range panes {
@@ -165,31 +175,33 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 			continue
 		}
 
-		err := s.av.PutContinuation(ctx, row.ChildAVSessionID, row.ParentAVSessionID)
+		// The row may change while the push is in flight (user re-parents or deletes the
+		// relation, or Build re-detects the child). Every status update below therefore
+		// compares against the exact pair that was pushed; on a mismatch the row stays
+		// pending and the next cycle pushes its current values (R2-L-13).
+		pushedChild, pushedParent := row.ChildAVSessionID, row.ParentAVSessionID
+		markFailed := func(msg, why string) {
+			if ok, markErr := s.store.MarkPendingContinuationFailedIf(ctx, row.ID, pushedChild, pushedParent, msg); markErr == nil && ok {
+				changed = true
+				reason = why
+			}
+		}
+		err := s.av.PutContinuation(ctx, pushedChild, pushedParent)
 		switch {
 		case err == nil:
-			if markErr := s.store.MarkPendingContinuationSynced(ctx, row.ID); markErr == nil {
+			if ok, markErr := s.store.MarkPendingContinuationSynced(ctx, row.ID, pushedChild, pushedParent); markErr == nil && ok {
 				changed = true
 				reason = "continuation_synced"
 			}
 		case agentsview.IsBadRequest(err):
-			if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, err.Error()); markErr == nil {
-				changed = true
-				reason = "continuation_failed"
-			}
+			markFailed(err.Error(), "continuation_failed")
 		case agentsview.IsNotFound(err):
 			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {
-				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for agentsview ingestion (404)"); markErr == nil {
-					changed = true
-					reason = "continuation_timeout"
-				}
+				markFailed("timed out waiting for agentsview ingestion (404)", "continuation_timeout")
 			}
 		default:
 			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {
-				if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, err.Error()); markErr == nil {
-					changed = true
-					reason = "continuation_failed"
-				}
+				markFailed(err.Error(), "continuation_failed")
 			}
 		}
 	}

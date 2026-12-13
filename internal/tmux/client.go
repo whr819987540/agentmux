@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -136,9 +138,54 @@ type Client interface {
 	Socket() string
 }
 
+// DefaultCommandTimeout bounds every tmux command run by ExecRunner. tmux commands
+// AgentMux issues (list-*, capture-pane, new/kill/rename-session, send-keys,
+// set-option) normally finish in milliseconds; a wedged tmux server must not stall
+// the poller, the continuation syncer or an HTTP handler forever (R2-L-12).
+const DefaultCommandTimeout = 5 * time.Second
+
+// ErrCommandTimeout is wrapped by errors from tmux commands that exceeded their timeout.
+var ErrCommandTimeout = errors.New("tmux command timed out")
+
+// IsTimeout reports whether err is a tmux command timeout or a context deadline.
+func IsTimeout(err error) bool {
+	return errors.Is(err, ErrCommandTimeout) || errors.Is(err, context.DeadlineExceeded)
+}
+
+var (
+	timeoutLogMu   sync.Mutex
+	timeoutLogLast = map[string]time.Time{}
+)
+
+// timeoutLogInterval rate-limits LogIfTimeout per component so a hung tmux server
+// logs once in a while instead of on every 2s poll.
+const timeoutLogInterval = 30 * time.Second
+
+// LogIfTimeout logs err (at most once per timeoutLogInterval per component) when it
+// is a tmux timeout, and reports whether it was one.
+func LogIfTimeout(component string, err error) bool {
+	if err == nil || !IsTimeout(err) {
+		return false
+	}
+	timeoutLogMu.Lock()
+	now := time.Now()
+	last, seen := timeoutLogLast[component]
+	shouldLog := !seen || now.Sub(last) >= timeoutLogInterval
+	if shouldLog {
+		timeoutLogLast[component] = now
+	}
+	timeoutLogMu.Unlock()
+	if shouldLog {
+		log.Printf("%s: tmux call timed out: %v", component, err)
+	}
+	return true
+}
+
 type ExecRunner struct {
 	TmuxBin string
 	Socket  string
+	// Timeout bounds each command; <= 0 means DefaultCommandTimeout.
+	Timeout time.Duration
 }
 
 func ResolveTmuxBinary() string {
@@ -210,12 +257,28 @@ func (r *ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
 	}
 	fullArgs = append(fullArgs, args...)
 
-	cmd := exec.CommandContext(ctx, bin, fullArgs...)
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = DefaultCommandTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, fullArgs...)
 	cmd.Env = SanitizedEnviron(os.Environ())
+	// Do not wait forever for stdout/stderr after the process was killed (e.g. if a
+	// forked tmux server inherited the pipes).
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stdout.String(), fmt.Errorf("tmux %s: %w", strings.Join(args, " "), ctxErr)
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return stdout.String(), fmt.Errorf("tmux %s: %w after %s", strings.Join(args, " "), ErrCommandTimeout, timeout)
+		}
 		errText := strings.TrimSpace(stderr.String())
 		if errText == "" {
 			errText = err.Error()

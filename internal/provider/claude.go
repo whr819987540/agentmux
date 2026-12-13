@@ -25,6 +25,12 @@ const (
 	claudeTitleCacheLimit = 512
 )
 
+// claudeInputRequestRe recognises a Notification message that asks the user to act
+// (permission / approval), as sent by Claude Code versions without notification_type,
+// e.g. "Claude needs your permission to use Bash". The idle reminder ("Claude is
+// waiting for your input") deliberately does not match.
+var claudeInputRequestRe = regexp.MustCompile(`(?i)(permission|approv|authori[sz]|\ballow\b|\bconfirm)`)
+
 var (
 	claudeCmdRe         = regexp.MustCompile(`^(re)?claude$`)
 	claudeScriptRe      = regexp.MustCompile(`^(re)?claude(\.(m?js|cjs|ts))?$`)
@@ -382,13 +388,26 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		sig.EventName = "post_tool"
 	case "Notification", "notification":
 		ntype := strings.TrimSpace(firstNonEmpty(raw.NotificationType, raw.NotificationTypeC))
+		msg := strings.TrimSpace(raw.Message)
+		waiting := false
 		switch ntype {
-		case "", "permission_prompt", "elicitation_dialog", "idle_prompt":
+		case "permission_prompt", "elicitation_dialog":
+			// A permission dialog or an MCP elicitation form is blocking on the user.
+			waiting = true
+		case "":
+			// Older Claude Code versions send no notification_type: only a message that
+			// clearly asks for permission/approval means the session is blocked.
+			waiting = claudeInputRequestRe.MatchString(msg)
+		default:
+			// idle_prompt is a reminder sent ~60s after a turn ended ("Claude is waiting
+			// for your input"): the Stop hook already reported that turn, and the session
+			// is idle, not blocked (R2-M-06). auth_success, quota_* etc. are informational.
+		}
+		if waiting {
 			sig.EventName = "pre_tool"
 			sig.WaitingHint = true
-			sig.Detail = strings.TrimSpace(raw.Message)
-		default:
-			// Ignore non-actionable informational notifications (e.g. auth_success, quota_*)
+			sig.Detail = msg
+		} else {
 			sig.EventName = ""
 		}
 	case "Stop", "stop":
