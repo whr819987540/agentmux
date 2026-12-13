@@ -4,6 +4,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 try:
     import yaml  # type: ignore
@@ -52,7 +53,7 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
 
         if indent == 2 and stripped.endswith(":"):
             cur_job = stripped[:-1].strip()
-            jobs[cur_job] = {"needs": [], "outputs": {}, "steps": []}
+            jobs[cur_job] = {"needs": [], "if": "", "outputs": {}, "steps": []}
             in_steps = False
             cur_step = None
             in_with = False
@@ -67,7 +68,9 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
             in_outputs = stripped == "outputs:"
             cur_step = None
             in_with = False
-            if stripped.startswith("needs:"):
+            if stripped.startswith("if:"):
+                jobs[cur_job]["if"] = stripped.split(":", 1)[1].strip().strip("'\"")
+            elif stripped.startswith("needs:"):
                 val = stripped.split(":", 1)[1].strip()
                 if val.startswith("[") and val.endswith("]"):
                     jobs[cur_job]["needs"] = [
@@ -112,7 +115,10 @@ def parse_workflow_jobs_stdlib(text: str) -> dict[str, dict]:
 
         if in_with and indent == 10 and ":" in stripped:
             k, v = stripped.split(":", 1)
-            cur_step["with"][k.strip()] = v.strip().strip("'\"")
+            val = v.strip().strip("'\"")
+            cur_step["with"][k.strip()] = val
+            if val in ("|", ">"):
+                block_indent = indent
 
     return jobs
 
@@ -149,6 +155,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.raw_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         cls.jobs = parse_workflow_jobs_stdlib(cls.raw_text)
+        cls.ci_raw_text = CI_WORKFLOW.read_text(encoding="utf-8")
+        cls.ci_jobs = parse_workflow_jobs_stdlib(cls.ci_raw_text)
 
     def test_valid_yaml_when_pyyaml_available(self):
         if yaml is None:
@@ -250,6 +258,67 @@ class ReleaseWorkflowTest(unittest.TestCase):
             eval_save_if_expression(save_if, ref="refs/pull/42/merge", event_name="pull_request"),
             f"PR ref should not satisfy release save-if: {save_if}",
         )
+
+    def test_linux_release_uses_shared_warmed_go_cache_and_skips_duplicate_ci_tests(self):
+        linux_job = self.jobs["build-linux"]
+
+        setup_go_steps = [
+            step
+            for step in linux_job["steps"]
+            if str(step.get("uses", "")).startswith("actions/setup-go@")
+        ]
+        self.assertEqual(len(setup_go_steps), 1)
+        self.assertEqual(
+            setup_go_steps[0].get("with", {}).get("cache"),
+            "false",
+            "build-linux must disable setup-go built-in cache to avoid tag-scoped cache misses and dead uploads",
+        )
+
+        restore_steps = [
+            step
+            for step in linux_job["steps"]
+            if str(step.get("uses", "")).startswith("actions/cache/restore@")
+        ]
+        self.assertEqual(len(restore_steps), 1)
+        release_key = restore_steps[0].get("with", {}).get("key", "")
+        self.assertTrue(
+            release_key.startswith("linux-release-go-"),
+            f"unexpected Linux release Go cache key: {release_key!r}",
+        )
+
+        # Ensure release build-linux does not re-run duplicate CI test/vet/check suites.
+        step_names = [step.get("name", "") for step in linux_job["steps"]]
+        self.assertNotIn("Vet and test Go backend", step_names)
+        self.assertNotIn("Check, test & build web frontend", step_names)
+
+        # Cross-check CI warm-linux-release-cache job shares the exact same primary cache key.
+        self.assertIn("warm-linux-release-cache", self.ci_jobs)
+        warm_job = self.ci_jobs["warm-linux-release-cache"]
+        self.assertIn("github.event_name != 'pull_request'", warm_job["if"])
+
+        warm_restore_steps = [
+            step
+            for step in warm_job["steps"]
+            if str(step.get("uses", "")).startswith("actions/cache/restore@")
+        ]
+        warm_save_steps = [
+            step
+            for step in warm_job["steps"]
+            if str(step.get("uses", "")).startswith("actions/cache/save@")
+        ]
+        self.assertGreaterEqual(len(warm_restore_steps), 1)
+        self.assertEqual(len(warm_save_steps), 1)
+        for step in warm_restore_steps + warm_save_steps:
+            self.assertEqual(
+                step.get("with", {}).get("key"),
+                release_key,
+                f"CI warm-linux-release-cache key must match release.yml key ({release_key!r})",
+            )
+
+        if yaml is not None:
+            parsed_ci = yaml.safe_load(self.ci_raw_text)
+            self.assertIsInstance(parsed_ci, dict)
+            self.assertIn("warm-linux-release-cache", parsed_ci.get("jobs", {}))
 
 
 if __name__ == "__main__":

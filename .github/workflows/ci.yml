@@ -101,8 +101,10 @@ jobs:
     if: needs.detect-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -115,6 +117,71 @@ jobs:
       - name: Build agentmux binary
         run: go build -o agentmux ./cmd/agentmux
 
+  warm-linux-release-cache:
+    name: Warm Linux Release Go Cache
+    needs: detect-changes
+    if: github.event_name != 'pull_request' && needs.detect-changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check if Linux release Go cache is already warm
+        id: probe-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/linux-release-go-cache-probe
+          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          lookup-only: true
+
+      - name: Setup Go
+        id: setup-go
+        if: steps.probe-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore fallback Linux release Go cache
+        if: steps.probe-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.setup-go.outputs.GOMODCACHE }}
+            ${{ steps.setup-go.outputs.GOCACHE }}
+          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Pre-compile Linux release Go cache (amd64 & arm64)
+        if: steps.probe-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod download
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/agentmux &
+          pid_amd64=$!
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/agentmux &
+          pid_arm64=$!
+          status=0
+          if ! wait "${pid_amd64}"; then
+            status=1
+          fi
+          if ! wait "${pid_arm64}"; then
+            status=1
+          fi
+          exit "${status}"
+
+      - name: Save Linux release Go cache
+        if: steps.probe-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.setup-go.outputs.GOMODCACHE }}
+            ${{ steps.setup-go.outputs.GOCACHE }}
+          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+
   web:
     name: Web Check, Test & Build
     needs: detect-changes
@@ -124,14 +191,16 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund --prefer-offline
       - name: Typecheck
         run: npm run check
       - name: Unit tests
@@ -148,7 +217,9 @@ jobs:
       run:
         working-directory: desktop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

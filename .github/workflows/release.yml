@@ -95,6 +95,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -103,37 +104,48 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Check, test & build web frontend
+      - name: Build web frontend
         working-directory: web
         run: |
-          npm ci
-          npm run check
-          npm test
+          npm ci --no-audit --no-fund --prefer-offline
           npm run build
 
       - name: Setup Go
+        id: setup-go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
-      - name: Vet and test Go backend
-        run: |
-          go vet ./...
-          go test -race ./...
+      - name: Restore Linux release Go cache
+        id: go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.setup-go.outputs.GOMODCACHE }}
+            ${{ steps.setup-go.outputs.GOCACHE }}
+          key: linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            linux-release-go-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build Linux release archives
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          GO_CACHE_HIT: ${{ steps.go-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           mkdir -p release-dist/linux
 
-          for arch in amd64 arm64; do
-            pkg="agentmux_${VERSION}_linux_${arch}"
-            stage="release-dist/${pkg}"
+          if [[ "${GO_CACHE_HIT}" != "true" ]]; then
+            go mod download
+          fi
+
+          build_arch() {
+            local arch="$1"
+            local pkg="agentmux_${VERSION}_linux_${arch}"
+            local stage="release-dist/${pkg}"
             mkdir -p "${stage}/deploy"
 
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
@@ -145,7 +157,23 @@ jobs:
             cp -R deploy/. "${stage}/deploy/"
 
             tar -C release-dist -czf "release-dist/linux/${pkg}.tar.gz" "${pkg}"
+          }
+
+          pids=()
+          for arch in amd64 arm64; do
+            build_arch "${arch}" &
+            pids+=("$!")
           done
+
+          status=0
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              status=1
+            fi
+          done
+          if (( status != 0 )); then
+            exit "${status}"
+          fi
 
           ls -lh release-dist/linux/
 
