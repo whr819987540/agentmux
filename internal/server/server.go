@@ -64,6 +64,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/derive", s.handleDeriveSession)
 	s.mux.HandleFunc("POST /api/sessions/revive", s.handleReviveSession)
 	s.mux.HandleFunc("PATCH /api/sessions/{tmuxID}/rename", s.handleRenameSession)
+	s.mux.HandleFunc("PATCH /api/sessions/{tmuxID}/project", s.handleSetSessionProject)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/collapse", s.handleCollapseSession)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/restore", s.handleRestoreSession)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/clear-pending", s.handleClearPendingSession)

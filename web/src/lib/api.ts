@@ -14,6 +14,7 @@ import type {
   RemoveWorkspaceMembersRequest,
   ReviveRequest,
   ReviveResponse,
+  SetSessionProjectResponse,
   TreeResponse,
   UpdateStatus,
   UpdateWorkspaceRequest,
@@ -197,6 +198,20 @@ export function renameSession(tmuxId: string, name: string, full = false): Promi
     method: 'PATCH',
     body: JSON.stringify({ name, full }),
   });
+}
+
+export function setSessionProject(
+  tmuxId: string,
+  project: string,
+  renameAutoName = false,
+): Promise<SetSessionProjectResponse> {
+  return request<SetSessionProjectResponse>(
+    `./api/sessions/${encodeURIComponent(tmuxId)}/project`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ project, rename_auto_name: renameAutoName }),
+    },
+  );
 }
 
 export function collapseSession(tmuxId: string): Promise<void> {

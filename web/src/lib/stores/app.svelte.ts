@@ -25,6 +25,7 @@ import {
   restoreSession,
   reviveSession,
   setContinuation,
+  setSessionProject,
   skipUpdateVersion,
   triggerUnauthorized,
   updatePreferences,
@@ -1102,6 +1103,8 @@ export class AppStore {
   dropTargetNodeKey = $state<string>('');
   relationDrop = $state<{ source: TreeNode; target: TreeNode } | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
+  /** Live node whose owning project (@cc_project) is being edited. */
+  projectTargetNode = $state<TreeNode | null>(null);
   reviveTargetNode = $state<TreeNode | null>(null);
   /** R2-L-25: a ReviveModal submission is in flight; the modal must stay open. */
   reviveSubmitting = $state<boolean>(false);
@@ -1315,6 +1318,7 @@ export class AppStore {
       Boolean(this.reparentTargetNode) ||
       Boolean(this.relationDrop) ||
       Boolean(this.renameTargetNode) ||
+      Boolean(this.projectTargetNode) ||
       Boolean(this.reviveTargetNode) ||
       this.killConfirmOpen ||
       this.shortcutRecordingActive,
@@ -2872,6 +2876,20 @@ export class AppStore {
     this.renameTargetNode = null;
     await this.refreshTree(true);
     this.showToast('会话已重命名');
+  }
+
+  /**
+   * Manually reassign the project of a live tmux session. An empty project
+   * clears the override so the project is inferred from the working directory.
+   */
+  async changeNodeProject(node: TreeNode, project: string, renameAutoName = false): Promise<void> {
+    if (!node.tmux_session_id) return;
+    const res = await setSessionProject(node.tmux_session_id, project.trim(), renameAutoName);
+    this.projectTargetNode = null;
+    await this.refreshTree(true);
+    const label = res.project ? `「${res.project}」` : '按目录自动推断';
+    const suffix = res.renamed ? `，会话名改为 ${res.tmux_session_name}` : '';
+    this.showToast(`所属项目已改为${label}${suffix}`);
   }
 
   async reparentNode(child: TreeNode, previousSessionId: string): Promise<void> {

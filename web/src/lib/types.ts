@@ -241,6 +241,13 @@ export interface MarkUnreadResponse {
   unread_count: number;
 }
 
+export interface SetSessionProjectResponse {
+  /** The stored @cc_project override; empty means "inferred from cwd". */
+  project: string;
+  tmux_session_name: string;
+  renamed: boolean;
+}
+
 export interface JumpNextResponse {
   node_key?: string;
   tmux_session_id?: string;
