@@ -160,7 +160,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 	nodeKey := fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
 	var pendingID int64
 
-	parentAV := normalizeAVID(req.ParentAVSessionID)
+	parentAV := normalizeLegacyClaudeAVID(normalizeAVID(req.ParentAVSessionID))
 	if parentAV != "" && (agentType == "agy" || agentType == "claude") && s.deps.Store != nil {
 		id, err := s.deps.Store.UpsertPendingContinuation(ctx, store.PendingContinuation{
 			TmuxSessionID:     sess.ID,
@@ -211,6 +211,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 type reviveRequest struct {
 	AVSessionID string `json:"av_session_id"`
 	RawCID      string `json:"raw_cid"`
+	AgentType   string `json:"agent_type,omitempty"`
 	ProfileID   string `json:"profile_id"`
 	CWD         string `json:"cwd"`
 	Project     string `json:"project"`
@@ -245,11 +246,18 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	agentType := "agy"
-	if strings.HasPrefix(avID, "claude-code:") || req.ProfileID == "claude" {
-		agentType = "claude"
-	}
 	profileID := strings.TrimSpace(req.ProfileID)
+	agentType := s.resolveReviveAgentType(ctx, req.AgentType, profileID, avID)
+	if agentType == "claude" {
+		rawCID = normalizeLegacyClaudeAVID(rawCID)
+		if avID != "" {
+			avID = normalizeLegacyClaudeAVID(avID)
+		}
+		if rawCID == "" {
+			writeJSONError(w, http.StatusBadRequest, "raw_cid or av_session_id is required")
+			return
+		}
+	}
 	if profileID == "" {
 		if agentType == "claude" {
 			profileID = "claude"
@@ -488,7 +496,7 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	prevAV := normalizeAVID(req.PreviousSessionID)
+	prevAV := normalizeLegacyClaudeAVID(normalizeAVID(req.PreviousSessionID))
 	if prevAV == "" {
 		writeJSONError(w, http.StatusBadRequest, "previous_session_id is required")
 		return
@@ -691,7 +699,7 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 
 	switch {
 	case strings.HasPrefix(key, "av:"):
-		info.avID = strings.TrimPrefix(key, "av:")
+		info.avID = normalizeLegacyClaudeAVID(strings.TrimPrefix(key, "av:"))
 	case strings.HasPrefix(key, "tmux:"):
 		rest := strings.TrimPrefix(key, "tmux:")
 		parts := strings.SplitN(rest, ":", 2)
@@ -706,7 +714,7 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 	case strings.HasPrefix(key, "$"):
 		info.tmuxID = key
 	default:
-		info.avID = key
+		info.avID = normalizeLegacyClaudeAVID(key)
 	}
 
 	if s.deps.Tmux == nil {
@@ -965,9 +973,59 @@ func sanitizeTmuxName(name string) string {
 	return tmux.SanitizeSessionName(name)
 }
 
+func (s *Server) resolveReviveAgentType(ctx context.Context, explicitAgentType, profileID, avID string) string {
+	switch strings.ToLower(strings.TrimSpace(explicitAgentType)) {
+	case "claude", "claude-code":
+		return "claude"
+	case "agy", "antigravity-cli":
+		return "agy"
+	}
+
+	if profileID != "" {
+		if strings.EqualFold(profileID, "claude") {
+			return "claude"
+		}
+		if s.deps.Registry != nil {
+			if prof, ok := s.deps.Registry.FindProfile(profileID); ok && prof != nil {
+				switch strings.ToLower(strings.TrimSpace(prof.AgentType)) {
+				case "claude", "claude-code":
+					return "claude"
+				case "agy", "antigravity-cli":
+					return "agy"
+				}
+			}
+		}
+	}
+
+	if strings.HasPrefix(avID, "claude-code:") {
+		return "claude"
+	}
+	if strings.HasPrefix(avID, "antigravity-cli:") {
+		return "agy"
+	}
+
+	if avID != "" && s.deps.AV != nil {
+		if sess, err := s.deps.AV.GetSession(ctx, avID); err == nil && sess != nil {
+			switch strings.ToLower(strings.TrimSpace(sess.Agent)) {
+			case "claude", "claude-code":
+				return "claude"
+			case "agy", "antigravity-cli":
+				return "agy"
+			}
+		}
+	}
+
+	return "agy"
+}
+
 func normalizeAVID(id string) string {
 	id = strings.TrimSpace(id)
 	return strings.TrimPrefix(id, "av:")
+}
+
+func normalizeLegacyClaudeAVID(avID string) string {
+	avID = strings.TrimSpace(avID)
+	return strings.TrimPrefix(avID, "claude-code:")
 }
 
 func extractRawCID(avID string) string {

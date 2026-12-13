@@ -1795,3 +1795,217 @@ func TestL17_SetNowFuncConcurrentRaceFree(t *testing.T) {
 	cancel()
 	m.Wait()
 }
+
+func TestClaudeHooks_Lifecycle_PaneFallback_TransientPoll_SubagentIsolation_And_IgnoredNotification(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := NewMachine(st)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.Start(mCtx)
+
+	_, subCh, unsub := m.Subscribe()
+	defer unsub()
+
+	drainStateEvents := func() []StateChangedPayload {
+		var out []StateChangedPayload
+		for {
+			select {
+			case evt := <-subCh:
+				if evt.Event == "state_changed" {
+					if p, ok := evt.Data.(StateChangedPayload); ok {
+						out = append(out, p)
+					}
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	const (
+		cid1   = "11111111-2222-4333-8444-555555555555"
+		cid2   = "22222222-3333-4444-8555-666666666666"
+		subCID = "33333333-4444-4555-8666-777777777777"
+	)
+
+	// 1. Ignored notification (EventName == "") must NOT allocate an orphan record or emit SSE.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      "99999999-9999-4999-8999-999999999999",
+		AVSessionID: "99999999-9999-4999-8999-999999999999",
+		ProfileID:   "claude",
+		EventName:   "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.RLock()
+	recCount := len(m.records)
+	m.mu.RUnlock()
+	if recCount != 0 {
+		t.Fatalf("ignored notification allocated %d record(s), want 0", recCount)
+	}
+	if evts := drainStateEvents(); len(evts) != 0 {
+		t.Fatalf("ignored notification emitted unexpected SSE events: %+v", evts)
+	}
+
+	// 2. Live Claude pane exists before InspectPane has discovered AVSessionID yet.
+	prePollLive := []LiveSessionInfo{{
+		NodeKey:       "tmux:$50:1000",
+		TmuxSessionID: "$50",
+		TmuxCreatedAt: 1000,
+		AgentPaneID:   "%50",
+		AgentType:     "claude",
+		ProfileID:     "claude",
+		Title:         "claude-1",
+	}}
+	m.SyncLiveSessions(prePollLive)
+
+	// 3. Pre-poll UserPromptSubmit (pre_invocation) arrives with TmuxPaneID="%50" -> binds cid1 immediately -> working!
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      cid1,
+		AVSessionID: cid1,
+		ProfileID:   "claude",
+		EventName:   "pre_invocation",
+		TmuxPaneID:  "%50",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotWork := m.GetNodeState("tmux:$50:1000", "$50", cid1, "claude")
+	if gotWork.State != StateWorking || gotWork.AVSessionID != cid1 {
+		t.Fatalf("expected working + hook-bound cid1, got %+v", gotWork)
+	}
+	evts := drainStateEvents()
+	if len(evts) != 1 || evts[0].State != StateWorking || evts[0].AVSessionID != cid1 || evts[0].ShouldNotify {
+		t.Fatalf("unexpected pre_invocation SSE event: %+v", evts)
+	}
+
+	// 4. Subsequent transient poll that still reports AVSessionID == "" must NOT clobber hook-bound cid1 or state!
+	m.SyncLiveSessions(prePollLive)
+	gotStillWork := m.GetNodeState("tmux:$50:1000", "$50", cid1, "claude")
+	if gotStillWork.State != StateWorking || gotStillWork.AVSessionID != cid1 {
+		t.Fatalf("transient empty poll clobbered hook-bound state: %+v", gotStillWork)
+	}
+
+	// 5. Subagent running inside the same pane (%50) with a DIFFERENT session_id must NOT hijack $50!
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      subCID,
+		AVSessionID: subCID,
+		ProfileID:   "claude",
+		EventName:   "stop",
+		TmuxPaneID:  "%50",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterSub := m.GetNodeState("tmux:$50:1000", "$50", cid1, "claude"); gotAfterSub.State != StateWorking {
+		t.Fatalf("subagent hook hijacked parent $50 state: %+v", gotAfterSub)
+	}
+	if evts := drainStateEvents(); len(evts) != 0 {
+		t.Fatalf("subagent hook emitted unexpected SSE events: %+v", evts)
+	}
+
+	// 6. Poll now confirms cid1 and upgrades nodeKey -> "av:<cid1>" while preserving StateWorking.
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "av:" + cid1,
+		TmuxSessionID: "$50",
+		TmuxCreatedAt: 1000,
+		AgentPaneID:   "%50",
+		AgentType:     "claude",
+		ProfileID:     "claude",
+		AVSessionID:   cid1,
+		RawCID:        cid1,
+		Title:         "Fix Claude",
+	}})
+	if gotUpgraded := m.GetNodeState("av:"+cid1, "$50", cid1, "claude"); gotUpgraded.State != StateWorking || gotUpgraded.NodeKey != "av:"+cid1 {
+		t.Fatalf("expected upgraded av:<cid1> working state, got %+v", gotUpgraded)
+	}
+
+	// 7. PreToolUse AskUserQuestion -> waiting_input with ShouldNotify=true.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      cid1,
+		AVSessionID: cid1,
+		ProfileID:   "claude",
+		EventName:   "pre_tool",
+		ToolName:    "AskUserQuestion",
+		WaitingHint: true,
+		Detail:      "Which database?",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evts = drainStateEvents()
+	if len(evts) != 1 || evts[0].State != StateWaitingInput || !evts[0].ShouldNotify || evts[0].Detail != "Which database?" {
+		t.Fatalf("expected waiting_input notify event, got %+v", evts)
+	}
+
+	// 8. Stop -> done with ShouldNotify=true & UnreadDone=true.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      cid1,
+		AVSessionID: cid1,
+		ProfileID:   "claude",
+		EventName:   "stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evts = drainStateEvents()
+	if len(evts) != 1 || evts[0].State != StateDone || !evts[0].ShouldNotify || !evts[0].UnreadDone {
+		t.Fatalf("expected done notify event, got %+v", evts)
+	}
+
+	// 9. SessionEnd -> idle with UnreadDone=false & ShouldNotify=false.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      cid1,
+		AVSessionID: cid1,
+		ProfileID:   "claude",
+		EventName:   "session_end",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evts = drainStateEvents()
+	if len(evts) != 1 || evts[0].State != StateIdle || evts[0].ShouldNotify || evts[0].UnreadDone {
+		t.Fatalf("expected SessionEnd -> idle (no notify), got %+v", evts)
+	}
+
+	// 10. Legitimate conversation switch to a new non-empty cid2 resets cleanly.
+	if err := m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "claude",
+		RawCID:      cid1,
+		AVSessionID: cid1,
+		ProfileID:   "claude",
+		EventName:   "stop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m.SyncLiveSessions([]LiveSessionInfo{{
+		NodeKey:       "av:" + cid2,
+		TmuxSessionID: "$50",
+		TmuxCreatedAt: 1000,
+		AgentPaneID:   "%50",
+		AgentType:     "claude",
+		ProfileID:     "claude",
+		AVSessionID:   cid2,
+		RawCID:        cid2,
+	}})
+	if gotSwitched := m.GetNodeState("av:"+cid2, "$50", cid2, "claude"); gotSwitched.State != StateIdle || gotSwitched.UnreadDone {
+		t.Fatalf("expected clean reset on switch to cid2, got %+v", gotSwitched)
+	}
+
+	cancel()
+	m.Wait()
+
+	rows, err := st.ListRuntimeStates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].SessionKey != "av:"+cid2 || rows[0].AVSessionID != cid2 {
+		t.Fatalf("expected single persisted SQLite row for av:%s, got %+v", cid2, rows)
+	}
+}

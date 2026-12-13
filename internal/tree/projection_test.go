@@ -1317,3 +1317,123 @@ func TestInactiveNonAgentWindowBellDoesNotLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeGhostProfileAndRevivalMerge(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	procRoot := filepath.Join(tmp, "proc")
+	cfgDir := filepath.Join(tmp, ".claude")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		parentUUID = "aaaaaaaa-1111-4111-8111-111111111111"
+		childUUID  = "bbbbbbbb-2222-4222-8222-222222222222"
+	)
+
+	mkClaudePID := func(pid int, sid string) {
+		pidDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(filepath.Join(pidDir, "task", fmt.Sprintf("%d", pid)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("claude\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("claude\x00--resume\x00"+sid+"\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(cfgDir, "sessions", fmt.Sprintf("%d.json", pid)),
+			[]byte(fmt.Sprintf(`{"pid":%d,"sessionId":%q,"cwd":"/tmp/proj"}`, pid, sid)),
+			0o644,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Only the child is live initially; parent is an AgentsView Claude ghost.
+	mkClaudePID(801, childUUID)
+	reg := provider.NewRegistry(
+		provider.NewAGYProvider(provider.AGYOptions{ProcRoot: procRoot}),
+		provider.NewClaudeProviderWithOptions(provider.ClaudeOptions{ProcRoot: procRoot, ConfigDir: cfgDir}),
+	)
+
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$81", Name: "proj-child", CreatedAt: 1001, CCProject: "proj"},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$81", WindowID: "@81", WindowActive: true, PaneID: "%81", PaneActive: true, Command: "claude", PID: 801, CWD: "/tmp/proj"},
+		},
+	}
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			parentUUID: {
+				ID:          parentUUID,
+				Agent:       "claude",
+				DisplayName: "Claude Parent Session",
+				Project:     "proj",
+				CWD:         "/tmp/proj",
+				StartedAt:   "2026-12-01T00:00:00Z",
+			},
+			childUUID: {
+				ID:          childUUID,
+				Agent:       "claude",
+				DisplayName: "Claude Child Session",
+				Project:     "proj",
+				CWD:         "/tmp/proj",
+				StartedAt:   "2026-12-02T00:00:00Z",
+			},
+		},
+		continuations: []agentsview.Continuation{
+			{SessionID: childUUID, PreviousSessionID: parentUUID},
+		},
+	}
+
+	b := NewBuilder(tm, av, nil, reg, &config.ProjectRegistry{}, nil)
+
+	// Step 1: Before revival, parent is a Claude ghost with profile_id="claude", profile_color="#D97706", node_key="av:<parentUUID>".
+	resBefore, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatalf("Build(before) error = %v", err)
+	}
+	if len(resBefore.Tree.Roots) != 1 {
+		t.Fatalf("expected 1 root before revival, got %d: %+v", len(resBefore.Tree.Roots), resBefore.Tree.Roots)
+	}
+	ghostParent := resBefore.Tree.Roots[0]
+	if ghostParent.Kind != "ghost" || ghostParent.AgentType != "claude" ||
+		ghostParent.ProfileID != "claude" || ghostParent.ProfileColor != "#D97706" ||
+		ghostParent.NodeKey != "av:"+parentUUID || ghostParent.RawCID != parentUUID {
+		t.Fatalf("unexpected Claude ghost parent: %+v", ghostParent)
+	}
+	if len(ghostParent.Children) != 1 || ghostParent.Children[0].NodeKey != "av:"+childUUID || ghostParent.Children[0].Kind != "live" {
+		t.Fatalf("unexpected children under Claude ghost parent: %+v", ghostParent.Children)
+	}
+
+	// Step 2: Parent is revived in tmux ($80) running `claude --resume <parentUUID>`.
+	// Builder.Build MUST merge into a single live node at "av:<parentUUID>" with zero split and children preserved!
+	mkClaudePID(800, parentUUID)
+	tm.sessions = append(tm.sessions, tmux.Session{ID: "$80", Name: "proj-revived", CreatedAt: 1002, CCProject: "proj"})
+	tm.panes = append(tm.panes, tmux.Pane{
+		SessionID: "$80", WindowID: "@80", WindowActive: true,
+		PaneID: "%80", PaneActive: true, Command: "claude", PID: 800, CWD: "/tmp/proj",
+	})
+
+	resAfter, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatalf("Build(after) error = %v", err)
+	}
+	if len(resAfter.Tree.Roots) != 1 {
+		t.Fatalf("expected 1 merged live root after revival (no split), got %d: %+v", len(resAfter.Tree.Roots), resAfter.Tree.Roots)
+	}
+	liveParent := resAfter.Tree.Roots[0]
+	if liveParent.Kind != "live" || liveParent.AgentType != "claude" ||
+		liveParent.NodeKey != "av:"+parentUUID || liveParent.TmuxSessionID != "$80" ||
+		liveParent.ProfileID != "claude" || liveParent.ProfileColor != "#D97706" {
+		t.Fatalf("unexpected revived merged live parent: %+v", liveParent)
+	}
+	if len(liveParent.Children) != 1 || liveParent.Children[0].NodeKey != "av:"+childUUID || liveParent.Children[0].Kind != "live" {
+		t.Fatalf("revival lost child node under parent: %+v", liveParent.Children)
+	}
+}

@@ -2,12 +2,14 @@ package tree
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/store"
 	"github.com/whr-pc/agentmux/internal/tmux"
 )
@@ -648,5 +650,96 @@ func TestContinuationSyncerNoChildTimeout(t *testing.T) {
 	}
 	if len(reasons) == 0 {
 		t.Errorf("expected onUpdate callback to fire")
+	}
+}
+
+func TestContinuationSyncerClaudeDerivedChildBareUUID(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const (
+		parentAVID = "11111111-1111-4111-8111-111111111111"
+		childUUID  = "22222222-2222-4222-8222-222222222222"
+	)
+
+	tmp := t.TempDir()
+	procRoot := filepath.Join(tmp, "proc")
+	cfgDir := filepath.Join(tmp, ".claude")
+	pidDir := filepath.Join(procRoot, "701")
+	if err := os.MkdirAll(filepath.Join(pidDir, "task", "701"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfgDir, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "comm"), []byte("2.1.336\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/home/u/.local/share/claude/versions/2.1.336", filepath.Join(pidDir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cmdline"), []byte("/home/u/.local/share/claude/versions/2.1.336\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "environ"), []byte("CLAUDE_CONFIG_DIR="+cfgDir+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(cfgDir, "sessions", "701.json"),
+		[]byte(`{"pid":701,"sessionId":"`+childUUID+`","cwd":"/tmp/proj"}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := provider.NewRegistry(
+		provider.NewAGYProvider(provider.AGYOptions{ProcRoot: procRoot}),
+		provider.NewClaudeProviderWithOptions(provider.ClaudeOptions{ProcRoot: procRoot, ConfigDir: cfgDir}),
+	)
+	tm := &mockTmux{
+		sessions: []tmux.Session{{ID: "$70", Name: "claude-child-1", CreatedAt: 1000}},
+		panes: []tmux.Pane{{
+			SessionID: "$70", WindowID: "@70", WindowActive: true,
+			PaneID: "%70", PaneActive: true, Command: "2.1.336", PID: 701, CWD: "/tmp/proj",
+		}},
+	}
+
+	var gotSessionID, gotPrevID string
+	av := &mockAV{
+		putFn: func(sessionID, prevID string) error {
+			gotSessionID = sessionID
+			gotPrevID = prevID
+			return nil
+		},
+	}
+
+	rowID, err := st.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		TmuxSessionID:     "$70",
+		TmuxSessionName:   "claude-child-1",
+		TmuxCreatedAt:     1000,
+		AgentType:         "claude",
+		ProfileID:         "claude",
+		ParentAVSessionID: parentAVID,
+		Status:            "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncer := NewContinuationSyncer(st, av, tm, reg, nil)
+	if err := syncer.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce error = %v", err)
+	}
+
+	if gotSessionID != childUUID || gotPrevID != parentAVID {
+		t.Fatalf("PutContinuation(%q, %q), want (%q, %q)", gotSessionID, gotPrevID, childUUID, parentAVID)
+	}
+	synced, err := st.ListPendingContinuations(ctx, "synced")
+	if err != nil || len(synced) != 1 || synced[0].ID != rowID || synced[0].ChildAVSessionID != childUUID {
+		t.Fatalf("expected claude pending row %d marked synced with bare child UUID, got %+v (err=%v)", rowID, synced, err)
 	}
 }

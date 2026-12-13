@@ -126,6 +126,26 @@ func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if sig != nil {
+		if sig.TmuxPaneID == "" {
+			paneHint := strings.TrimSpace(r.Header.Get("X-Tmux-Pane"))
+			if paneHint == "" {
+				paneHint = strings.TrimSpace(r.URL.Query().Get("tmux_pane"))
+			}
+			if paneHint != "" && tmux.ValidatePaneID(paneHint) == nil {
+				sig.TmuxPaneID = paneHint
+			}
+		}
+		if sig.TmuxSessionID == "" {
+			sessHint := strings.TrimSpace(r.Header.Get("X-Tmux-Session-Id"))
+			if sessHint == "" {
+				sessHint = strings.TrimSpace(r.URL.Query().Get("tmux_session_id"))
+			}
+			if sessHint != "" && tmux.ValidateTmuxID(sessHint) == nil {
+				sig.TmuxSessionID = sessHint
+			}
+		}
+	}
 	if s.deps.StateMachine != nil {
 		if err := s.deps.StateMachine.HandleHook(r.Context(), sig); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())

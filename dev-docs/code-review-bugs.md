@@ -50,7 +50,7 @@
 - **触发条件与影响**：粘贴 >32 KiB 文本（约 1.1 万中文字符或一段长日志/Diff）时，`conn.Read(bridgeCtx)` 直接返回 `ErrMessageTooBig` 并以状态码 `1009` 关闭 PTY WebSocket，粘贴内容丢失且终端闪断重连。
 - **修复方向**：服务端在 `handlePTYWebSocket`（或 `BridgeWebSocketWithOptions`）设置合理的 `conn.SetReadLimit`（如 `2 << 20` 或 `4 << 20`），同时前端发送超大文本时也可按块（如 16 KiB）分片发送避免阻塞单帧。
 
-### - [ ] `H-04` [Batch 5] [Go] `ClaudeProvider.InspectPane` 未提取 `RawCID`/`AVSessionID`，导致 Claude 的 Hook、派生同步与 Ghost 复活三条链路全部失效
+### - [x] `H-04` [Batch 5] [Go] `ClaudeProvider.InspectPane` 未提取 `RawCID`/`AVSessionID`，导致 Claude 的 Hook、派生同步与 Ghost 复活三条链路全部失效 — PR #32
 - **位置**：`internal/provider/claude.go:72-82` (`InspectPane`)、`claude.go:111-145` (`ParseHook`)、`internal/tree/continuation_sync.go:138-155` (`SyncOnce`)、`internal/server/handlers_tree.go:162-181` (`handleDeriveSession`)、`handlers_tree.go:249-305` (`handleReviveSession`)、`internal/state/machine.go:450, 882-902, 1389`
 - **根因**：`ClaudeProvider.InspectPane` 仅设置 `AgentType: "claude"` 与 `Profile`，从未填充 `det.RawCID` 或 `det.AVSessionID`，而系统其余模块均按 `AVSessionID = "claude-code:<session_id>"` 关联：
   1. `POST /api/hooks/claude` 无法匹配任何活跃 tmux 会话，新建 `tmuxSessionID == ""` 孤儿记录（不持久化、`isCanonicalLiveLocked == false` 不通知、30s 后被 `syncLiveSessions` 清理）；
@@ -210,7 +210,7 @@
   - `internal/server/handlers_tree.go:193-198, 676-755, 816-864`：`resolveChildTarget` 解析 `tmuxCreatedAt` 后匹配时未校验；`inspectSessionIntoTarget` 取首个 Agent pane 不优先活动窗口/窗格；`prefillWhenReady` L835 回退分支为死代码且 `direct` 模式含 `\n` 模板可能提前提交。
 - [x] **`L-06` [Batch 2] [Go] `ContinuationSyncer.SyncOnce` 已拿到 `ChildAVSessionID` 后遇到 tmux 退出直接标 `failed`** — PR #29
   - `internal/tree/continuation_sync.go:123-135`：已有 `ChildAVSessionID` 时不再需要 tmux 存活即可尝试调用 `PutContinuation`，快速结束的派生会话因此丢失父子关联。
-- [ ] **`L-07` [Batch 5] [Go] `ClaudeProvider.ParseHook` 缺少 `UserPromptSubmit` 事件映射**
+- [x] **`L-07` [Batch 5] [Go] `ClaudeProvider.ParseHook` 缺少 `UserPromptSubmit` 事件映射** — PR #32
   - `internal/provider/claude.go:147-182`：接入 Claude Code `UserPromptSubmit` Hook 会直接返回 HTTP 400，应映射到 `"pre_invocation"`。
 - [x] **`L-08` [Batch 3] [CI / Scripts] `release.yml` 手动触发未检出目标 tag + Rust 缓存不保存；`wt.sh merge` 可误删其他 worktree 分支 + `cmd_tag` 允许四段版本号** — PR #30
   - `.github/workflows/release.yml:95, 168, 181`：`workflow_dispatch` 传 `tag` 时 `actions/checkout` 未设 `ref: ${{ needs.prepare.outputs.tag }}`，会误编 `main` HEAD；`save-if` 仅限 `refs/heads/main` 使 tag 发布不回写 Windows Rust 缓存。
