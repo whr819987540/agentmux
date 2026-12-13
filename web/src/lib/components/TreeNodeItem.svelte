@@ -288,7 +288,7 @@
           <button
             type="button"
             class="menu-item"
-            onclick={() => runAction(() => void appStore.reviveGhostNode(node))}
+            onclick={() => runAction(() => appStore.openReviveModal(node))}
           >
             <Icon name="zap" size={13} />
             <span>一键复活终端</span>

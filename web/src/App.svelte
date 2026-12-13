@@ -6,6 +6,7 @@
   import Icon from './lib/components/Icon.svelte';
   import RenameModal from './lib/components/RenameModal.svelte';
   import ReparentModal from './lib/components/ReparentModal.svelte';
+  import ReviveModal from './lib/components/ReviveModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
   import TerminalPane from './lib/components/TerminalPane.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
@@ -248,6 +249,10 @@
 
   {#if appStore.renameTargetNode}
     <RenameModal node={appStore.renameTargetNode} />
+  {/if}
+
+  {#if appStore.reviveTargetNode}
+    <ReviveModal node={appStore.reviveTargetNode} />
   {/if}
 
   {#if killConfirmNode}

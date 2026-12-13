@@ -2805,4 +2805,122 @@ describe('markUnreadNode, markUnreadOnNodeInTree, and jump-to-unread workflow', 
     expect(store.tree.roots[0].unread_done).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
+
+  it('opens ReviveModal, blocks global shortcuts, and submits chosen profile/command/mode cleanly', async () => {
+    const ghost = makeNode({
+      node_key: 'av:antigravity-cli:da5e2417-9a71-403e-9b0b-95fffd087fd4',
+      kind: 'ghost',
+      agent_type: 'agy',
+      profile_id: 'agy4',
+      profile_color: '#00838F',
+      profile_detected: true,
+      av_session_id: 'antigravity-cli:da5e2417-9a71-403e-9b0b-95fffd087fd4',
+      raw_cid: 'da5e2417-9a71-403e-9b0b-95fffd087fd4',
+      tmux_session_id: '',
+      tmux_session_name: '',
+      state: 'ghost',
+      cwd: '/tmp/autodl-tmp',
+      project: 'autodl-tmp',
+    });
+    const revivedLive = makeNode({
+      node_key: 'av:antigravity-cli:da5e2417-9a71-403e-9b0b-95fffd087fd4',
+      kind: 'live',
+      agent_type: 'agy',
+      profile_id: 'agy4',
+      profile_color: '#00838F',
+      av_session_id: ghost.av_session_id,
+      raw_cid: ghost.raw_cid,
+      tmux_session_id: '$77',
+      tmux_session_name: 'autodl-tmp-revive',
+      state: 'idle',
+      cwd: '/tmp/autodl-tmp',
+      project: 'autodl-tmp',
+    });
+
+    const revivePosts: Record<string, unknown>[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/sessions/revive')) {
+        revivePosts.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(
+          JSON.stringify({
+            node_key: revivedLive.node_key,
+            tmux_session_id: '$77',
+            tmux_session_name: 'autodl-tmp-revive',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/workspaces')) {
+        return new Response(JSON.stringify({ workspaces: [] }), { status: 200 });
+      }
+      if (url.includes('/api/tree')) {
+        return new Response(
+          JSON.stringify({
+            roots: [revivedLive],
+            collapsed: [],
+            unread_count: 0,
+            projects: ['autodl-tmp'],
+            synced_at: '',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/api/focus')) {
+        return new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = new AppStore();
+    store.tree = {
+      roots: [ghost],
+      collapsed: [],
+      unread_count: 0,
+      projects: ['autodl-tmp'],
+      synced_at: '',
+    };
+
+    // Missing CID shows toast and does not open modal
+    const noCidGhost = makeNode({ kind: 'ghost', av_session_id: '', raw_cid: '' });
+    store.openReviveModal(noCidGhost);
+    expect(store.reviveTargetNode).toBeNull();
+    expect(store.hasBlockingModalOpen).toBe(false);
+
+    // Valid ghost opens ReviveModal and blocks global shortcuts
+    store.openReviveModal(ghost);
+    expect(store.reviveTargetNode?.node_key).toBe(ghost.node_key);
+    expect(store.hasBlockingModalOpen).toBe(true);
+
+    // Submit custom command in shell mode -> closes modal, sends command & launch_mode, selects $77
+    const res = await store.submitRevive({
+      node: ghost,
+      agentType: 'agy',
+      profileId: 'agy4',
+      launchMode: 'shell',
+      command: 'AGY4_PROXY_PROFILE=none agy4 --resume da5e2417-9a71-403e-9b0b-95fffd087fd4',
+      name: 'autodl-tmp-revive',
+      workspaceId: 'ws-99',
+    });
+
+    expect(res.tmux_session_id).toBe('$77');
+    expect(store.reviveTargetNode).toBeNull();
+    expect(store.hasBlockingModalOpen).toBe(false);
+    expect(store.selectedTmuxSessionID).toBe('$77');
+    expect(revivePosts).toEqual([
+      {
+        av_session_id: ghost.av_session_id,
+        raw_cid: ghost.raw_cid,
+        agent_type: 'agy',
+        profile_id: 'agy4',
+        launch_mode: 'shell',
+        command: 'AGY4_PROXY_PROFILE=none agy4 --resume da5e2417-9a71-403e-9b0b-95fffd087fd4',
+        cwd: '/tmp/autodl-tmp',
+        project: 'autodl-tmp',
+        name: 'autodl-tmp-revive',
+        workspace_id: 'ws-99',
+      },
+    ]);
+  });
 });

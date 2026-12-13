@@ -1437,3 +1437,142 @@ func TestClaudeGhostProfileAndRevivalMerge(t *testing.T) {
 		t.Fatalf("revival lost child node under parent: %+v", liveParent.Children)
 	}
 }
+
+func TestGhostNodeDetectsAGYProfileFromLocalConversationsDB(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	mainDir := filepath.Join(tmp, "main")
+	profilesDir := filepath.Join(tmp, "agy-profiles")
+	binDir := filepath.Join(tmp, "bin")
+	procRoot := filepath.Join(tmp, "proc")
+
+	for _, dir := range []string{
+		filepath.Join(mainDir, "conversations"),
+		filepath.Join(profilesDir, "acc4", "conversations"),
+		filepath.Join(profilesDir, "acc4", "presence"),
+		binDir,
+		procRoot,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bin := range []string{"agy", "agy4"} {
+		if err := os.WriteFile(filepath.Join(binDir, bin), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parentAcc4CID := "da5e2417-9a71-403e-9b0b-95fffd087fd4"
+	parentMissingCID := "99999999-9999-9999-9999-999999999999"
+	child1CID := "11111111-1111-1111-1111-111111111111"
+	child2CID := "22222222-2222-2222-2222-222222222222"
+
+	// Put parentAcc4CID's conversation DB in acc4 only.
+	if err := os.WriteFile(filepath.Join(profilesDir, "acc4", "conversations", parentAcc4CID+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Setup two live child AGY processes in procRoot.
+	mkLiveAGYPID := func(pid int, cid string) {
+		fdDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid), "fd")
+		if err := os.MkdirAll(fdDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, fmt.Sprintf("%d", pid), "comm"), []byte("agy\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(profilesDir, "acc4", "presence", cid+".lock")
+		if err := os.WriteFile(lockPath, []byte("lock"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(lockPath, filepath.Join(fdDir, "18")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkLiveAGYPID(901, child1CID)
+	mkLiveAGYPID(902, child2CID)
+
+	agyProv := provider.NewAGYProvider(provider.AGYOptions{
+		MainDir:     mainDir,
+		ProfilesDir: profilesDir,
+		BinDir:      binDir,
+		ProcRoot:    procRoot,
+	})
+	reg := provider.NewRegistry(agyProv)
+
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$91", Name: "autodl-tmp-1", CreatedAt: 1001, CCProject: "autodl-tmp"},
+			{ID: "$92", Name: "autodl-tmp-2", CreatedAt: 1002, CCProject: "autodl-tmp"},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$91", WindowID: "@91", WindowActive: true, PaneID: "%91", PaneActive: true, Command: "agy", PID: 901, CWD: "/tmp/proj"},
+			{SessionID: "$92", WindowID: "@92", WindowActive: true, PaneID: "%92", PaneActive: true, Command: "agy", PID: 902, CWD: "/tmp/proj"},
+		},
+	}
+
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			"antigravity-cli:" + parentAcc4CID: {
+				ID:          "antigravity-cli:" + parentAcc4CID,
+				Agent:       "antigravity-cli",
+				DisplayName: "Acc4 Ghost Parent",
+				Project:     "autodl-tmp",
+				CWD:         "/tmp/proj",
+			},
+			"antigravity-cli:" + parentMissingCID: {
+				ID:          "antigravity-cli:" + parentMissingCID,
+				Agent:       "antigravity-cli",
+				DisplayName: "Unknown Ghost Parent",
+				Project:     "autodl-tmp",
+				CWD:         "/tmp/proj",
+			},
+			"antigravity-cli:" + child1CID: {
+				ID:          "antigravity-cli:" + child1CID,
+				Agent:       "antigravity-cli",
+				DisplayName: "Child 1",
+				Project:     "autodl-tmp",
+				CWD:         "/tmp/proj",
+			},
+			"antigravity-cli:" + child2CID: {
+				ID:          "antigravity-cli:" + child2CID,
+				Agent:       "antigravity-cli",
+				DisplayName: "Child 2",
+				Project:     "autodl-tmp",
+				CWD:         "/tmp/proj",
+			},
+		},
+		continuations: []agentsview.Continuation{
+			{SessionID: "antigravity-cli:" + child1CID, PreviousSessionID: "antigravity-cli:" + parentAcc4CID},
+			{SessionID: "antigravity-cli:" + child2CID, PreviousSessionID: "antigravity-cli:" + parentMissingCID},
+		},
+	}
+
+	b := NewBuilder(tm, av, nil, reg, &config.ProjectRegistry{}, nil)
+	res, err := b.Build(ctx, false)
+	if err != nil {
+		t.Fatalf("Build error = %v", err)
+	}
+
+	byKey := make(map[string]*TreeNode)
+	for _, r := range res.Tree.Roots {
+		byKey[r.NodeKey] = r
+	}
+
+	acc4Ghost := byKey["av:antigravity-cli:"+parentAcc4CID]
+	if acc4Ghost == nil {
+		t.Fatalf("missing acc4 ghost root; got %+v", res.Tree.Roots)
+	}
+	if acc4Ghost.ProfileID != "agy4" || acc4Ghost.ProfileColor != provider.AGYColors[3] || !acc4Ghost.ProfileDetected {
+		t.Fatalf("acc4 ghost = %+v, want profile_id=agy4 color=%s detected=true", acc4Ghost, provider.AGYColors[3])
+	}
+
+	missingGhost := byKey["av:antigravity-cli:"+parentMissingCID]
+	if missingGhost == nil {
+		t.Fatalf("missing fallback ghost root; got %+v", res.Tree.Roots)
+	}
+	if missingGhost.ProfileID != "agy" || missingGhost.ProfileColor != provider.AGYColors[0] || missingGhost.ProfileDetected {
+		t.Fatalf("missing ghost = %+v, want fallback profile_id=agy color=%s detected=false", missingGhost, provider.AGYColors[0])
+	}
+}

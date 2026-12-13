@@ -1,9 +1,12 @@
 package provider
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/whr-pc/agentmux/internal/tmux"
 )
 
 type Profile struct {
@@ -60,6 +63,24 @@ type AgentProvider interface {
 	Profiles() []Profile
 	BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error)
 	ParseHook(payload []byte) (*HookSignal, error)
+}
+
+// CIDProfileResolver is an optional interface implemented by providers that can
+// locate which profile owns a historical conversation ID on local disk
+// (for example, AGY checking <profileDir>/conversations/<cid>.db).
+type CIDProfileResolver interface {
+	ResolveProfileByCID(rawCID string) *Profile
+}
+
+// WrapResilientShell wraps an interactive launch command so that if the command
+// exits with a non-zero status, the error code is printed and the user is
+// dropped into their interactive shell instead of immediately closing the tmux pane.
+func WrapResilientShell(innerCmd string) string {
+	script := fmt.Sprintf(
+		`%s; ret=$?; if [ $ret -ne 0 ]; then printf "\r\n[agentmux] exited with status %%d\r\n" "$ret"; exec "${SHELL:-/bin/zsh}"; fi`,
+		innerCmd,
+	)
+	return "sh -lc " + tmux.ShellQuote(script)
 }
 
 type Registry struct {
@@ -139,6 +160,31 @@ func (r *Registry) FindProfile(profileID string) (*Profile, bool) {
 		}
 	}
 	return nil, false
+}
+
+// ResolveProfileByCID queries the provider for agentType (when it implements
+// CIDProfileResolver) to determine which local profile owns rawCID.
+func (r *Registry) ResolveProfileByCID(agentType, rawCID string) (*Profile, bool) {
+	if r == nil || strings.TrimSpace(agentType) == "" || strings.TrimSpace(rawCID) == "" {
+		return nil, false
+	}
+	prov, ok := r.Get(agentType)
+	if !ok || prov == nil {
+		return nil, false
+	}
+	resolver, ok := prov.(CIDProfileResolver)
+	if !ok {
+		return nil, false
+	}
+	prof := resolver.ResolveProfileByCID(rawCID)
+	if prof == nil {
+		return nil, false
+	}
+	cp := *prof
+	if strings.TrimSpace(cp.AgentType) == "" {
+		cp.AgentType = prov.Type()
+	}
+	return &cp, true
 }
 
 func IsShellCommand(cmd string) bool {

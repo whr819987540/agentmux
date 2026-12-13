@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -566,5 +567,131 @@ func TestAGYDiscoverProfiles_SymlinksCustomDirAndAcc1Boundary(t *testing.T) {
 	}
 	if det1.Profile == nil || det1.Profile.ID != "agy" || det1.Title != "Acc1 Primary Title" {
 		t.Fatalf("acc1 inspection mismatch: %+v", det1)
+	}
+}
+
+func TestAGYResolveProfileByCID_AndShellResumePlan(t *testing.T) {
+	tmp := t.TempDir()
+	mainDir := filepath.Join(tmp, "main")
+	profilesDir := filepath.Join(tmp, "agy-profiles")
+	binDir := filepath.Join(tmp, "bin")
+
+	for _, dir := range []string{
+		filepath.Join(mainDir, "conversations"),
+		filepath.Join(mainDir, "annotations"),
+		filepath.Join(profilesDir, "acc2", "conversations"),
+		filepath.Join(profilesDir, "acc2", "annotations"),
+		filepath.Join(profilesDir, "acc4", "conversations"),
+		filepath.Join(profilesDir, "acc4", "brain"),
+		filepath.Join(profilesDir, "acc5", "conversations"),
+		binDir,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"agy", "agy2", "agy4"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cidMain := "11111111-1111-1111-1111-111111111111"
+	cidAcc4 := "da5e2417-9a71-403e-9b0b-95fffd087fd4"
+	cidBoth := "22222222-2222-2222-2222-222222222222"
+	cidFallback := "33333333-3333-3333-3333-333333333333"
+	cidAcc5 := "55555555-5555-5555-5555-555555555555"
+
+	if err := os.WriteFile(filepath.Join(mainDir, "conversations", cidMain+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "acc4", "conversations", cidAcc4+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Present in both main and acc2; acc2 is newer so acc2 must win.
+	oldDB := filepath.Join(mainDir, "conversations", cidBoth+".db")
+	newDB := filepath.Join(profilesDir, "acc2", "conversations", cidBoth+".db")
+	if err := os.WriteFile(oldDB, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newDB, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	olderTime := time.Now().Add(-2 * time.Hour)
+	newerTime := time.Now().Add(-1 * time.Minute)
+	if err := os.Chtimes(oldDB, olderTime, olderTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newDB, newerTime, newerTime); err != nil {
+		t.Fatal(err)
+	}
+	// Fallback tier (no .db, only brain/<cid> in acc4)
+	if err := os.MkdirAll(filepath.Join(profilesDir, "acc4", "brain", cidFallback), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Extra acc5 directory without pre-discovered binary at startup
+	if err := os.WriteFile(filepath.Join(profilesDir, "acc5", "conversations", cidAcc5+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := NewAGYProvider(AGYOptions{
+		MainDir:     mainDir,
+		ProfilesDir: profilesDir,
+		BinDir:      binDir,
+		ProcRoot:    filepath.Join(tmp, "proc"),
+	})
+	reg := NewRegistry(p)
+
+	if prof, ok := reg.ResolveProfileByCID("agy", cidMain); !ok || prof.ID != "agy" || prof.Color != AGYColors[0] {
+		t.Fatalf("cidMain got (%+v, %v), want agy", prof, ok)
+	}
+	if prof, ok := reg.ResolveProfileByCID("agy", cidAcc4); !ok || prof.ID != "agy4" || prof.Color != AGYColors[3] {
+		t.Fatalf("cidAcc4 got (%+v, %v), want agy4", prof, ok)
+	}
+	if prof, ok := reg.ResolveProfileByCID("agy", cidBoth); !ok || prof.ID != "agy2" {
+		t.Fatalf("cidBoth got (%+v, %v), want newer agy2", prof, ok)
+	}
+	if prof, ok := reg.ResolveProfileByCID("agy", cidFallback); !ok || prof.ID != "agy4" {
+		t.Fatalf("cidFallback got (%+v, %v), want fallback agy4", prof, ok)
+	}
+	if prof, ok := reg.ResolveProfileByCID("agy", cidAcc5); !ok || prof.ID != "agy5" {
+		t.Fatalf("cidAcc5 got (%+v, %v), want extra acc5->agy5", prof, ok)
+	}
+
+	// Missing & unsafe CIDs must return nil
+	for _, bad := range []string{"", "nonexistent-cid", "../etc/passwd", "a/b", "a\\b", "abc\x00def"} {
+		if prof := p.ResolveProfileByCID(bad); prof != nil {
+			t.Fatalf("ResolveProfileByCID(%q) = %+v, want nil", bad, prof)
+		}
+	}
+
+	// BuildLaunchPlan for agy4 direct resume and shell resume
+	directPlan, err := p.BuildLaunchPlan(LaunchRequest{
+		ProfileID: "agy4",
+		Mode:      "direct",
+		ResumeCID: cidAcc4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(directPlan.ShellCommand, filepath.Join(binDir, "agy4")) ||
+		!strings.Contains(directPlan.ShellCommand, "--resume") ||
+		!strings.Contains(directPlan.ShellCommand, cidAcc4) {
+		t.Fatalf("unexpected agy4 direct resume plan: %+v", directPlan)
+	}
+
+	shellPlan, err := p.BuildLaunchPlan(LaunchRequest{
+		ProfileID: "agy4",
+		Mode:      "shell",
+		ResumeCID: cidAcc4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shellPlan.ShellCommand != "" ||
+		!strings.Contains(shellPlan.PrefillText, filepath.Join(binDir, "agy4")) ||
+		!strings.Contains(shellPlan.PrefillText, "--resume") ||
+		!strings.Contains(shellPlan.PrefillText, cidAcc4) {
+		t.Fatalf("unexpected agy4 shell resume plan: %+v", shellPlan)
 	}
 }

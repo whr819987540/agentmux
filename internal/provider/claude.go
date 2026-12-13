@@ -270,7 +270,13 @@ func (p *ClaudeProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) 
 	if req.ResumeCID != "" {
 		resumeCID := normalizeClaudeCID(req.ResumeCID)
 		inner := binCmd + " --resume " + tmux.ShellQuote(resumeCID)
-		return LaunchPlan{ShellCommand: wrapResilientShell(inner)}, nil
+		if req.Mode == "shell" {
+			return LaunchPlan{
+				ShellCommand: "",
+				PrefillText:  inner,
+			}, nil
+		}
+		return LaunchPlan{ShellCommand: WrapResilientShell(inner)}, nil
 	}
 	if req.Mode == "shell" {
 		prefill := req.PrefillText
@@ -287,7 +293,7 @@ func (p *ClaudeProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) 
 	if req.InitialPrompt != "" {
 		inner = binCmd + " " + tmux.ShellQuote(req.InitialPrompt)
 	}
-	plan := LaunchPlan{ShellCommand: wrapResilientShell(inner)}
+	plan := LaunchPlan{ShellCommand: WrapResilientShell(inner)}
 	if req.InitialPrompt == "" && req.PrefillText != "" {
 		plan.PrefillText = req.PrefillText
 	}

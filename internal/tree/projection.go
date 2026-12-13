@@ -24,6 +24,7 @@ type TreeNode struct {
 	AgentType       string      `json:"agent_type"`                  // "agy" | "claude" | "shell" | "other"
 	ProfileID       string      `json:"profile_id"`                  // "agy" | "agy2" | ...
 	ProfileColor    string      `json:"profile_color"`               // hex color
+	ProfileDetected bool        `json:"profile_detected,omitempty"`  // true when ghost profile was matched on local disk or live process
 	Title           string      `json:"title"`
 	Project         string      `json:"project"`
 	ProjectColor    string      `json:"project_color"`
@@ -430,9 +431,19 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		rawCID := extractRawCIDFromAV(avID)
 		profileID := ""
 		profileColor := ""
+		profileDetected := false
 		if agentType == "agy" {
-			profileID = "agy"
-			profileColor = provider.AGYColors[0]
+			if b.registry != nil && rawCID != "" {
+				if prof, ok := b.registry.ResolveProfileByCID("agy", rawCID); ok && prof != nil {
+					profileID = prof.ID
+					profileColor = prof.Color
+					profileDetected = true
+				}
+			}
+			if profileID == "" {
+				profileID = "agy"
+				profileColor = provider.AGYColors[0]
+			}
 		} else if agentType == "claude" {
 			profileID = "claude"
 			profileColor = "#D97706"
@@ -450,6 +461,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		if isCollapsedAncestor && collapsedItem.detected != nil && collapsedItem.detected.Profile != nil {
 			profileID = collapsedItem.detected.Profile.ID
 			profileColor = collapsedItem.detected.Profile.Color
+			profileDetected = true
 		}
 
 		proj := ""
@@ -487,12 +499,13 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 
 		return &TreeNode{
-			NodeKey:      "av:" + avID,
-			Kind:         "ghost",
-			AgentType:    agentType,
-			ProfileID:    profileID,
-			ProfileColor: profileColor,
-			Title:        title,
+			NodeKey:         "av:" + avID,
+			Kind:            "ghost",
+			AgentType:       agentType,
+			ProfileID:       profileID,
+			ProfileColor:    profileColor,
+			ProfileDetected: profileDetected,
+			Title:           title,
 			Project:      proj,
 			ProjectColor: b.projects.ColorFor(proj),
 			CWD:          cwd,

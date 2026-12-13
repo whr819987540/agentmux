@@ -5,8 +5,6 @@
 
   let { node }: { node: TreeNode } = $props();
 
-  let reviving = $state(false);
-
   const parentNode = $derived.by(() => {
     const crumbs = appStore.breadcrumbs;
     if (crumbs.length >= 2) {
@@ -24,13 +22,8 @@
     }
   }
 
-  async function handleRevive(): Promise<void> {
-    reviving = true;
-    try {
-      await appStore.reviveGhostNode(node);
-    } finally {
-      reviving = false;
-    }
+  function handleRevive(): void {
+    appStore.openReviveModal(node);
   }
 </script>
 
@@ -38,7 +31,15 @@
   <div class="ghost-sheet">
     <div class="ghost-top">
       <span class="ghost-tag">历史骨架节点</span>
-      <span class="profile-pill" style="--badge-color: {node.profile_color || '#748094'}">
+      <span
+        class="profile-pill"
+        style="--badge-color: {node.profile_color || '#748094'}"
+        title={node.agent_type === 'agy'
+          ? node.profile_detected
+            ? '已根据本地 conversations/<cid>.db 自动识别账号'
+            : '未在本地检测到会话文件，复活时可手动选择账号'
+          : undefined}
+      >
         {node.profile_id || node.agent_type}
       </span>
       {#if node.project}
@@ -101,11 +102,11 @@
       <button
         type="button"
         class="btn revive"
-        disabled={reviving || !node.raw_cid}
+        disabled={!node.raw_cid}
         onclick={handleRevive}
       >
         <Icon name="zap" size={14} />
-        <span>{reviving ? '正在复活...' : '一键复活终端'}</span>
+        <span>一键复活终端</span>
       </button>
 
       <button
