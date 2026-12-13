@@ -116,6 +116,29 @@ func newFakePTYSession() *fakePTYSession {
 	}
 }
 
+// waitForStateChanged blocks until subCh delivers a state_changed event for
+// tmuxID with the wanted state. The bridge writes the WS osc/bell control frame
+// BEFORE it feeds the state machine, so receiving that frame does not imply the
+// transition already happened; waiting on the SSE broadcast makes assertions
+// deterministic instead of depending on goroutine scheduling (R2-L-05).
+func waitForStateChanged(t *testing.T, ctx context.Context, subCh <-chan state.SSEEvent, tmuxID, wantState string) state.StateChangedPayload {
+	t.Helper()
+	for {
+		select {
+		case evt, ok := <-subCh:
+			if !ok {
+				t.Fatalf("SSE subscription closed while waiting for %s on %s", wantState, tmuxID)
+			}
+			p, isState := evt.Data.(state.StateChangedPayload)
+			if evt.Event == "state_changed" && isState && p.TmuxSessionID == tmuxID && p.State == wantState {
+				return p
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for state_changed %s on %s: %v", wantState, tmuxID, ctx.Err())
+		}
+	}
+}
+
 func (f *fakePTYSession) Read(p []byte) (int, error) {
 	select {
 	case chunk, ok := <-f.readCh:
@@ -241,6 +264,9 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
+	_, stateCh, stateCancel := sm.Subscribe()
+	defer stateCancel()
+
 	// Emit PTY output with OSC 9
 	fake.readCh <- []byte("prompt\x1b]9;Approve?\x07")
 
@@ -267,6 +293,7 @@ func TestBridgeWebSocket_IO_Resize_Ping_OSC_And_GracefulClose(t *testing.T) {
 	}
 
 	// Verify state machine transitioned to waiting_input via OSC
+	waitForStateChanged(t, ctx, stateCh, "$117", state.StateWaitingInput)
 	st := sm.GetNodeState("", "$117", "", "agy")
 	if st.State != state.StateWaitingInput || st.Detail != "Approve?" {
 		t.Fatalf("expected waiting_input with detail 'Approve?', got %+v", st)
@@ -470,6 +497,8 @@ func TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC(
 	}); err != nil {
 		t.Fatal(err)
 	}
+	_, stateCh, stateCancel := sm.Subscribe()
+	defer stateCancel()
 
 	bridgeErr := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -536,6 +565,7 @@ func TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC(
 		t.Fatalf("unexpected osc frame: %+v", oscMsg)
 	}
 
+	waitForStateChanged(t, ctx, stateCh, "$130", state.StateWaitingInput)
 	st := sm.GetNodeState("av:antigravity-cli:m02", "$130", "antigravity-cli:m02", "agy")
 	if st.State != state.StateWaitingInput || st.Detail != "Need approval" {
 		t.Fatalf("expected waiting_input with real OSC detail, got %+v", st)

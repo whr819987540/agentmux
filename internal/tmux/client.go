@@ -152,6 +152,51 @@ func ResolveTmuxBinary() string {
 	return "tmux"
 }
 
+// scrubbedEnvVars lists environment variables that must never reach a tmux
+// process spawned by AgentMux. The first tmux command that finds no running
+// server forks one, and that server copies the client's environment into its
+// global environment, from which every pane inherits.
+var scrubbedEnvVars = map[string]struct{}{
+	// systemd service-manager context. Leaking it into panes makes an agentmux
+	// started by hand inside tmux believe it runs under systemd (INVOCATION_ID),
+	// so after a self-update it exits instead of re-executing itself.
+	"INVOCATION_ID":         {},
+	"JOURNAL_STREAM":        {},
+	"NOTIFY_SOCKET":         {},
+	"SYSTEMD_EXEC_PID":      {},
+	"MANAGERPID":            {},
+	"WATCHDOG_PID":          {},
+	"WATCHDOG_USEC":         {},
+	"LISTEN_PID":            {},
+	"LISTEN_FDS":            {},
+	"LISTEN_FDNAMES":        {},
+	"MEMORY_PRESSURE_WATCH": {},
+	"MEMORY_PRESSURE_WRITE": {},
+	"CREDENTIALS_DIRECTORY": {},
+	// AgentMux secrets that can be supplied through the environment
+	// (see config.SecretEnvVars); every pane would otherwise be able to read them.
+	"AGENTMUX_AUTH_TOKEN": {},
+	"AGENTMUX_AV_TOKEN":   {},
+}
+
+// SanitizedEnviron returns a copy of environ (KEY=VALUE entries) without the
+// service-manager variables and AgentMux secrets listed in scrubbedEnvVars.
+// Use it for every tmux process AgentMux spawns.
+func SanitizedEnviron(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		key := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			key = kv[:i]
+		}
+		if _, drop := scrubbedEnvVars[key]; drop {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (r *ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
 	bin := r.TmuxBin
 	if bin == "" {
@@ -164,6 +209,7 @@ func (r *ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, bin, fullArgs...)
+	cmd.Env = SanitizedEnviron(os.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

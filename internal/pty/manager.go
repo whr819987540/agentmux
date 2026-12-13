@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -45,6 +47,7 @@ const (
 	DefaultWebSocketReadLimit int64 = 4 << 20
 
 	sessionAliveCheckTimeout = 2 * time.Second
+	detachOnDestroyTimeout   = 2 * time.Second
 )
 
 // SessionAliveChecker reports whether the underlying tmux session still exists
@@ -83,6 +86,17 @@ func BuildHasSessionArgs(tmuxSocket, tmuxID string) []string {
 		args = append(args, "-L", tmuxSocket)
 	}
 	args = append(args, "has-session", "-t", tmuxID)
+	return args
+}
+
+// BuildDetachOnDestroyArgs constructs the tmux CLI arguments that force the
+// session-scoped `detach-on-destroy on` option on tmuxID before attaching.
+func BuildDetachOnDestroyArgs(tmuxSocket, tmuxID string) []string {
+	args := make([]string, 0, 7)
+	if tmuxSocket != "" {
+		args = append(args, "-L", tmuxSocket)
+	}
+	args = append(args, "set-option", "-t", tmuxID, "detach-on-destroy", "on")
 	return args
 }
 
@@ -128,7 +142,24 @@ func (m *Manager) defaultSessionAlive(ctx context.Context, tmuxID string) bool {
 	}
 	args := BuildHasSessionArgs(m.tmuxSocket, tmuxID)
 	cmd := exec.CommandContext(ctx, m.tmuxBin, args...)
+	cmd.Env = tmux.SanitizedEnviron(os.Environ())
 	return cmd.Run() == nil
+}
+
+// ensureDetachOnDestroy pins `detach-on-destroy on` on the bridged session
+// (session scope only; the user's global setting and other sessions are left
+// untouched). With off/previous/next/no-detached, tmux would switch our attach
+// client to another session when this one ends, so the Web terminal of node A
+// would silently show (and type into) session B and never report `closed`.
+// Failures are logged and ignored: attaching still works, only this guard is lost.
+func (m *Manager) ensureDetachOnDestroy(tmuxID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), detachOnDestroyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.tmuxBin, BuildDetachOnDestroyArgs(m.tmuxSocket, tmuxID)...)
+	cmd.Env = tmux.SanitizedEnviron(os.Environ())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		log.Printf("pty: set detach-on-destroy on %s: %v (%s)", tmuxID, err, strings.TrimSpace(string(out)))
+	}
 }
 
 func (m *Manager) isSessionAlive(tmuxID string) bool {
@@ -208,21 +239,14 @@ func (m *Manager) defaultStarter(_ context.Context, tmuxID string, cols, rows ui
 		return nil, err
 	}
 
+	m.ensureDetachOnDestroy(tmuxID)
+
 	args := BuildAttachArgs(m.tmuxSocket, tmuxID, opts.DetachOthers)
 
 	// Intentionally NOT exec.CommandContext on the attach process lifetime unless Terminate() is called explicitly,
 	// and Terminate() only signals the attach client process, leaving the detached tmux session alive.
 	cmd := exec.Command(m.tmuxBin, args...)
-	rawEnv := os.Environ()
-	env := make([]string, 0, len(rawEnv)+2)
-	for _, e := range rawEnv {
-		if (len(e) >= 5 && e[:5] == "TERM=") || (len(e) >= 10 && e[:10] == "COLORTERM=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
-	cmd.Env = env
+	cmd.Env = attachEnviron(os.Environ())
 
 	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{
 		Cols: cols,
@@ -236,6 +260,22 @@ func (m *Manager) defaultStarter(_ context.Context, tmuxID string, cols, rows ui
 		ptmx: ptmx,
 		cmd:  cmd,
 	}, nil
+}
+
+// attachEnviron builds the environment of the `tmux attach-session` client:
+// service-manager variables and AgentMux secrets are scrubbed (the attach client
+// hands its environment to the tmux server via update-environment), and the
+// terminal type is pinned to what xterm.js emulates.
+func attachEnviron(environ []string) []string {
+	base := tmux.SanitizedEnviron(environ)
+	env := make([]string, 0, len(base)+2)
+	for _, e := range base {
+		if strings.HasPrefix(e, "TERM=") || strings.HasPrefix(e, "COLORTERM=") {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
 }
 
 type clientControlMsg struct {

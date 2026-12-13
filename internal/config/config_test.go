@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
+	"github.com/whr-pc/agentmux/internal/tmux"
 )
 
 func TestLoadDefaultsAndEnvOverrides(t *testing.T) {
@@ -276,5 +277,16 @@ func TestEnsureAuthTokenMissingFileDoesNotPersistOverrides(t *testing.T) {
 	}
 	if persisted.AgentsViewURL != def.AgentsViewURL {
 		t.Errorf("persisted AgentsViewURL = %q, want default %q", persisted.AgentsViewURL, def.AgentsViewURL)
+	}
+}
+
+func TestSecretEnvVarsAreScrubbedFromTmuxEnvironment(t *testing.T) {
+	if len(SecretEnvVars) == 0 {
+		t.Fatal("SecretEnvVars must list the secret-bearing environment variables")
+	}
+	for _, key := range SecretEnvVars {
+		if got := tmux.SanitizedEnviron([]string{key + "=secret"}); len(got) != 0 {
+			t.Fatalf("tmux.SanitizedEnviron keeps secret %s: %v", key, got)
+		}
 	}
 }

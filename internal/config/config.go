@@ -15,6 +15,16 @@ import (
 
 const DefaultConfigRelPath = ".config/agentmux/config.toml"
 
+// Environment variables carrying secrets. They are scrubbed from the
+// environment of every tmux process AgentMux spawns (tmux.SanitizedEnviron).
+const (
+	EnvAuthToken   = "AGENTMUX_AUTH_TOKEN"
+	EnvAVAuthToken = "AGENTMUX_AV_TOKEN"
+)
+
+// SecretEnvVars lists every secret-bearing environment variable read by Load.
+var SecretEnvVars = []string{EnvAuthToken, EnvAVAuthToken}
+
 type Config struct {
 	ListenAddr           string `toml:"listen_addr"`
 	AuthToken            string `toml:"auth_token"`
@@ -122,7 +132,7 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("AGENTMUX_LISTEN_ADDR"); v != "" {
 		cfg.ListenAddr = v
 	}
-	if v := os.Getenv("AGENTMUX_AUTH_TOKEN"); v != "" {
+	if v := os.Getenv(EnvAuthToken); v != "" {
 		cfg.AuthToken = v
 	}
 	if v := os.Getenv("AGENTMUX_DATA_DIR"); v != "" {
@@ -152,7 +162,7 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv("AGENTMUX_UPDATE_REPO"); v != "" {
 		cfg.UpdateRepo = v
 	}
-	if v := os.Getenv("AGENTMUX_AV_TOKEN"); v != "" {
+	if v := os.Getenv(EnvAVAuthToken); v != "" {
 		cfg.AVAuthToken = v
 	}
 }
