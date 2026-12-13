@@ -7,12 +7,15 @@ use agentmux_core::{
     NotificationStatusSnapshot, UpdateStatusSnapshot,
 };
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tokio::sync::watch;
 
 const NOTIFICATION_STATUS_EVENT: &str = "agentmux://notification-status";
@@ -38,6 +41,53 @@ const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
     "allow-open-external-url",
 ];
 
+pub(crate) struct WindowOpenGate {
+    opening: AtomicBool,
+}
+
+impl WindowOpenGate {
+    const fn new() -> Self {
+        Self {
+            opening: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn try_begin(&self) -> Option<WindowOpenGuard<'_>> {
+        self.opening
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| WindowOpenGuard {
+                flag: &self.opening,
+            })
+    }
+}
+
+pub(crate) struct WindowOpenGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for WindowOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct WindowOpenGates {
+    pub(crate) main: WindowOpenGate,
+    pub(crate) settings: WindowOpenGate,
+    pub(crate) update: WindowOpenGate,
+}
+
+impl Default for WindowOpenGates {
+    fn default() -> Self {
+        Self {
+            main: WindowOpenGate::new(),
+            settings: WindowOpenGate::new(),
+            update: WindowOpenGate::new(),
+        }
+    }
+}
+
 pub(crate) struct AppState {
     pub(crate) config: RwLock<DesktopConfig>,
     pub(crate) config_tx: watch::Sender<DesktopConfig>,
@@ -45,6 +95,8 @@ pub(crate) struct AppState {
     pub(crate) active_session: RwLock<Option<ActiveSession>>,
     pub(crate) notif_status: RwLock<NotificationStatusSnapshot>,
     pub(crate) granted_remote_origins: RwLock<HashSet<String>>,
+    pub(crate) window_gates: WindowOpenGates,
+    pub(crate) single_instance: Mutex<Option<win32::SingleInstanceGuard>>,
 }
 
 fn build_remote_main_capability(identifier: String, origin_pattern: String) -> CapabilityBuilder {
@@ -160,8 +212,54 @@ fn handle_new_window_request(url: url::Url) -> NewWindowResponse<tauri::Wry> {
     })
 }
 
+pub(crate) fn release_single_instance(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.single_instance.lock() {
+            if let Some(mut si) = guard.take() {
+                si.release();
+            }
+        }
+    }
+}
+
+pub(crate) fn activate_existing_instance(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return;
+    }
+
+    let cfg = app
+        .try_state::<AppState>()
+        .and_then(|st| st.config.read().ok().map(|g| g.clone()));
+    if let Some(cfg) = cfg {
+        if cfg.auth_token.trim().is_empty() {
+            let _ = open_settings_window(app);
+        } else {
+            let _ = ensure_main_window(app, &cfg, false);
+        }
+    } else {
+        let _ = open_settings_window(app);
+    }
+}
+
 fn ensure_main_window(app: &AppHandle, cfg: &DesktopConfig, recreate: bool) -> Result<(), String> {
     grant_remote_origin_capability(app, cfg)?;
+    if !recreate {
+        if let Some(existing) = app.get_webview_window("main") {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+    }
+
+    let state = app.state::<AppState>();
+    let Some(_gate) = state.window_gates.main.try_begin() else {
+        return Ok(());
+    };
+
     if recreate {
         if let Some(existing) = app.get_webview_window("main") {
             let _ = existing.destroy();
@@ -200,6 +298,18 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    let state = app.state::<AppState>();
+    let Some(_gate) = state.window_gates.settings.try_begin() else {
+        return Ok(());
+    };
+
+    if let Some(existing) = app.get_webview_window("settings") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
     let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AgentMux 设置")
         .inner_size(580.0, 780.0)
@@ -221,10 +331,22 @@ pub(crate) fn open_update_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    let state = app.state::<AppState>();
+    let Some(_gate) = state.window_gates.update.try_begin() else {
+        return Ok(());
+    };
+
+    if let Some(existing) = app.get_webview_window("update") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
     let win = WebviewWindowBuilder::new(app, "update", WebviewUrl::App("update.html".into()))
         .title("AgentMux 版本更新")
-        .inner_size(540.0, 500.0)
-        .min_inner_size(440.0, 380.0)
+        .inner_size(560.0, 560.0)
+        .min_inner_size(460.0, 440.0)
         .center()
         .build()
         .map_err(|e| e.to_string())?;
@@ -535,10 +657,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     win32::init_process_aumid();
 
+    let Some(mut single_instance) = win32::acquire_single_instance() else {
+        return;
+    };
+
     let initial_config = agentmux_core::config::load().unwrap_or_default();
     let (config_tx, config_rx) = watch::channel(initial_config.clone());
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_desktop_config,
             save_desktop_config,
@@ -575,6 +701,17 @@ pub fn run() {
                 .map(|origin| (*origin).to_string())
                 .collect();
 
+            let handle = app.handle().clone();
+            {
+                let activate_handle = handle.clone();
+                single_instance.start_watcher(move || {
+                    let main_handle = activate_handle.clone();
+                    let _ = activate_handle.run_on_main_thread(move || {
+                        activate_existing_instance(&main_handle);
+                    });
+                });
+            }
+
             app.manage(AppState {
                 config: RwLock::new(initial_config.clone()),
                 config_tx,
@@ -582,11 +719,12 @@ pub fn run() {
                 active_session: RwLock::new(None),
                 notif_status: RwLock::new(initial_notif_status),
                 granted_remote_origins: RwLock::new(initial_granted_origins),
+                window_gates: WindowOpenGates::default(),
+                single_instance: Mutex::new(Some(single_instance)),
             });
 
             setup_tray(app)?;
 
-            let handle = app.handle().clone();
             grant_remote_origin_capability(&handle, &initial_config)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
@@ -646,8 +784,14 @@ pub fn run() {
                 _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running AgentMux desktop client");
+        .build(tauri::generate_context!())
+        .expect("error while building AgentMux desktop client");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            release_single_instance(app_handle);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -854,5 +998,28 @@ mod tests {
         });
         assert!(matches!(unsafe_resp, NewWindowResponse::Deny));
         assert_eq!(blocked_opened, None);
+    }
+
+    #[test]
+    fn window_open_gate_deduplicates_concurrent_creation_and_resets_on_drop() {
+        let gates = WindowOpenGates::default();
+
+        let first = gates.update.try_begin();
+        assert!(first.is_some(), "initial acquire must succeed");
+        assert!(
+            gates.update.try_begin().is_none(),
+            "concurrent update window creation must be rejected while first is in flight"
+        );
+        // Independent gates must not block each other.
+        let settings = gates.settings.try_begin();
+        assert!(settings.is_some(), "settings gate should stay independent");
+
+        drop(first);
+        drop(settings);
+
+        assert!(
+            gates.update.try_begin().is_some(),
+            "update gate must unlock automatically once guard is dropped"
+        );
     }
 }

@@ -317,7 +317,7 @@
           <div class="version-row">
             <div class="version-meta">
               <strong>Windows 客户端</strong>
-              <span class="ver-chip" id="appVersionText">v0.2.7</span>
+              <span class="ver-chip" id="appVersionText">v0.2.8</span>
               <span class="ver-pill hidden" id="updateAvailPill"></span>
             </div>
             <div class="version-actions">
@@ -637,7 +637,7 @@
         if (snap && snap.update_available && snap.latest_version) {
           setStatus('发现新版本 ' + snap.latest_version + '，可点击「自动更新」安装', false);
         } else {
-          setStatus('当前客户端已是最新版本 (' + ((snap && snap.current_version) || 'v0.2.7') + ')', false);
+          setStatus('当前客户端已是最新版本 (' + ((snap && snap.current_version) || 'v0.2.8') + ')', false);
         }
       } catch (err) {
         setStatus('检查更新失败: ' + err, true);
@@ -647,7 +647,11 @@
       }
     });
 
+    let openingAutoUpdate = false;
     els.autoUpdateBtn.addEventListener('click', async () => {
+      if (openingAutoUpdate) return;
+      openingAutoUpdate = true;
+      els.autoUpdateBtn.disabled = true;
       try {
         await tauriInvoke('open_update_dialog');
         if (latestSnap && latestSnap.update_available && latestSnap.can_auto_install) {
@@ -658,6 +662,9 @@
         }
       } catch (err) {
         setStatus('自动更新失败: ' + err, true);
+      } finally {
+        openingAutoUpdate = false;
+        els.autoUpdateBtn.disabled = false;
       }
     });
 

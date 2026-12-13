@@ -87,6 +87,7 @@
   let hasDesktopBridge = $state(false);
   let desktopUpdate = $state<DesktopUpdateSnapshot | null>(null);
   let checkingDesktop = $state(false);
+  let openingDesktopUpdate = $state(false);
   let sendingTestNotif = $state(false);
 
   const serverBusy = $derived(
@@ -300,7 +301,7 @@
       if (snap?.update_available && snap?.latest_version) {
         appStore.showToast(`发现桌面客户端新版本 ${snap.latest_version}`);
       } else {
-        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.7'})`);
+        appStore.showToast(`桌面客户端已是最新版本 (${snap?.current_version || 'v0.2.8'})`);
       }
     } catch (err) {
       appStore.showToast(
@@ -313,7 +314,8 @@
 
   async function handleDesktopAutoUpdate(): Promise<void> {
     const invoke = getTauriInvoke();
-    if (!invoke) return;
+    if (!invoke || openingDesktopUpdate) return;
+    openingDesktopUpdate = true;
     try {
       await invoke('open_update_dialog');
       if (desktopUpdate?.update_available && desktopUpdate?.can_auto_install) {
@@ -328,6 +330,8 @@
       appStore.showToast(
         `桌面客户端更新失败: ${err instanceof Error ? err.message : String(err)}`,
       );
+    } finally {
+      openingDesktopUpdate = false;
     }
   }
 
@@ -469,7 +473,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.7'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.2.8'}</code>
                     {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
                       <span class="version-badge available"
                         >可更新至 {appStore.updateStatus.latest_version}</span
@@ -514,7 +518,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.7'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.2.8'}</code>
                       {#if desktopUpdate?.update_available && desktopUpdate?.latest_version}
                         <span class="version-badge available"
                           >可更新至 {desktopUpdate.latest_version}</span
@@ -535,7 +539,7 @@
                       <button
                         type="button"
                         class="btn small primary"
-                        disabled={checkingDesktop}
+                        disabled={checkingDesktop || openingDesktopUpdate}
                         onclick={() => void handleDesktopAutoUpdate()}
                       >
                         <Icon name="download" size={12} />
