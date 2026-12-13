@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/whr-pc/agentmux/internal/tmux"
 	"github.com/whr-pc/agentmux/internal/tree"
@@ -155,6 +159,14 @@ func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Require a JSON body: browsers can only send application/json cross-origin
+	// after a CORS preflight, which AgentMux never grants, so a page cannot use a
+	// "simple" text/plain or form POST to forge hook events (R2-L-02).
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "hooks require Content-Type: application/json")
+		return
+	}
+
 	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read hook payload")
@@ -217,20 +229,44 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 	_, ch, cancel := s.deps.StateMachine.Subscribe()
 	defer cancel()
 
-	// Build initial snapshot if Builder is available; degrade cleanly to states-only snapshot if not.
+	// Commit the response headers and a first chunk BEFORE building the tree:
+	// net/http sends no headers until the first Write/Flush, and Build may spend
+	// many seconds in serial AgentsView requests. Clients with a response-header
+	// timeout (desktop: 20s) would otherwise give up and reconnect forever,
+	// triggering a fresh Build each time. An SSE comment line is ignored by
+	// EventSource and by the desktop parser. Events published meanwhile stay
+	// queued on ch and are delivered after the snapshot, as before.
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+		return
+	}
+	flush()
+
+	// Build initial snapshot if Builder is available; degrade cleanly to a
+	// states-only snapshot if it is missing, fails, or exceeds the time budget.
 	snapshot := map[string]any{
 		"states":       s.deps.StateMachine.SnapshotStates(),
 		"unread_count": s.deps.StateMachine.UnreadCount(),
 	}
 	if s.deps.Builder != nil {
-		if res, err := s.deps.Builder.Build(r.Context(), false); err == nil && res != nil && res.Tree != nil {
+		buildCtx, buildCancel := context.WithTimeout(r.Context(), sseSnapshotBuildTimeout)
+		res, err := s.deps.Builder.Build(buildCtx, false)
+		buildCancel()
+		if err == nil && res != nil && res.Tree != nil {
 			if res.Tree.Roots == nil {
 				res.Tree.Roots = []*tree.TreeNode{}
 			}
 			snapshot["tree"] = res.Tree
 			snapshot["states"] = s.deps.StateMachine.SnapshotStates()
 			snapshot["unread_count"] = res.Tree.UnreadCount
+		} else if err != nil && r.Context().Err() == nil {
+			log.Printf("sse: initial tree snapshot unavailable, sending states only: %v", err)
+			snapshot["states"] = s.deps.StateMachine.SnapshotStates()
+			snapshot["unread_count"] = s.deps.StateMachine.UnreadCount()
 		}
+	}
+	if r.Context().Err() != nil {
+		return
 	}
 	if err := writeSSEFrame(w, "snapshot", snapshot); err != nil {
 		return
@@ -253,6 +289,10 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// sseSnapshotBuildTimeout bounds the tree Build behind the initial SSE
+// snapshot so a slow AgentsView cannot stall the stream indefinitely.
+var sseSnapshotBuildTimeout = 10 * time.Second
 
 func writeSSEFrame(w io.Writer, eventName string, data any) error {
 	payload, err := json.Marshal(data)

@@ -9,6 +9,10 @@ CADDY_BIN="${CADDY_BIN:-$HOME/.local/bin/caddy}"
 TMUX_BIN="${TMUX_BIN:-$HOME/.local/bin/tmux}"
 HOOK_SCRIPT="${HOOK_SCRIPT:-$HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py}"
 AV_BASE="${AV_BASE:-https://av.whrpc}"
+# AgentMux is served on its own origin (see deploy/caddy-av-whrpc.snippet).
+# For the legacy same-origin layout use AM_BASE=https://av.whrpc/term
+AM_BASE="${AM_BASE:-https://agentmux.whrpc}"
+AM_BASE="${AM_BASE%/}"
 TS_BASE="${TS_BASE:-https://whrpc.searobin-alpha.ts.net}"
 LOCAL_BASE="${LOCAL_BASE:-http://127.0.0.1:22180}"
 CA_CERT="${CA_CERT:-$HOME/.agentsview/tls/openwrt-lan-root-ca.crt}"
@@ -52,7 +56,7 @@ print(tok)
 export AGENTMUX_TOKEN
 
 # 4. Health, static UI, AgentsView root, and Tailscale non-exposure
-log "3. Checking HTTP endpoints on $AV_BASE and $TS_BASE..."
+log "3. Checking HTTP endpoints on $AM_BASE, $AV_BASE and $TS_BASE..."
 curl_ca=()
 if [[ -f "$CA_CERT" ]]; then
   curl_ca=(--cacert "$CA_CERT")
@@ -60,28 +64,35 @@ else
   curl_ca=(-k)
 fi
 
-health_body="$(curl -sf "${curl_ca[@]}" "$AV_BASE/term/api/health")"
+health_body="$(curl -sf "${curl_ca[@]}" "$AM_BASE/api/health")" || fail "GET $AM_BASE/api/health failed (set AM_BASE for your layout)"
 python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("status")=="ok"' "$health_body" \
-  || fail "unexpected /term/api/health body: $health_body"
+  || fail "unexpected $AM_BASE/api/health body: $health_body"
 
 av_root_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" "$AV_BASE/")"
 [[ "$av_root_code" == "200" ]] || fail "AgentsView root returned HTTP $av_root_code"
 
-term_html="$(curl -sf "${curl_ca[@]}" "$AV_BASE/term/")"
-grep -q 'AgentMux' <<<"$term_html" || fail "/term/ did not return AgentMux HTML"
+term_html="$(curl -sf "${curl_ca[@]}" "$AM_BASE/")" || fail "GET $AM_BASE/ failed"
+grep -q 'AgentMux' <<<"$term_html" || fail "$AM_BASE/ did not return AgentMux HTML"
 
 ts_body="$(curl -sk "$TS_BASE/term/api/health")"
 if grep -q '"status":"ok"' <<<"$ts_body"; then
   fail "$TS_BASE/term/api/health exposed agentmux!"
 fi
 
-# 5. Auth enforcement & /term/api/tree
-log "4. Checking auth enforcement and /term/api/tree..."
-unauth_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" "$AV_BASE/term/api/tree")"
-[[ "$unauth_code" == "401" ]] || fail "unauthenticated /term/api/tree returned $unauth_code (expected 401)"
+# 5. Auth enforcement, cross-origin WebSocket refusal & /api/tree
+log "4. Checking auth enforcement and $AM_BASE/api/tree..."
+unauth_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" "$AM_BASE/api/tree")"
+[[ "$unauth_code" == "401" ]] || fail "unauthenticated $AM_BASE/api/tree returned $unauth_code (expected 401)"
 
-hook_proxy_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$AV_BASE/term/api/hooks/agy")"
-[[ "$hook_proxy_code" == "403" ]] || fail "proxied /term/api/hooks/agy returned $hook_proxy_code (expected 403)"
+hook_proxy_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" -X POST -H 'Content-Type: application/json' -d '{}' "$AM_BASE/api/hooks/agy")"
+[[ "$hook_proxy_code" == "403" ]] || fail "proxied $AM_BASE/api/hooks/agy returned $hook_proxy_code (expected 403)"
+
+# Browser WebSocket handshakes from a foreign origin (e.g. AgentsView) must be refused.
+xorigin_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "${curl_ca[@]}" --http1.1 \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Origin: https://agentmux-e2e-foreign.invalid' \
+  -H "Authorization: Bearer $AGENTMUX_TOKEN" "$AM_BASE/ws/pty/%240" || true)"
+[[ "$xorigin_code" == "403" ]] || fail "cross-origin WebSocket handshake returned $xorigin_code (expected 403)"
 
 # 6. Create temporary tmux session for PTY WebSocket + BEL check
 log "5. Creating temporary tmux session ($TEST_SESSION_NAME)..."
@@ -92,7 +103,7 @@ TEST_TMUX_ID="$("$TMUX_BIN" list-sessions -F '#{session_id} #{session_name}' | a
 [[ "$TEST_TMUX_ID" =~ ^\$[0-9]+$ ]] || fail "failed to resolve tmux_session_id for $TEST_SESSION_NAME"
 log "   Temporary tmux session id: $TEST_TMUX_ID"
 
-tree_json="$(curl -sf "${curl_ca[@]}" -H "Authorization: Bearer $AGENTMUX_TOKEN" "$AV_BASE/term/api/tree?refresh=1")"
+tree_json="$(curl -sf "${curl_ca[@]}" -H "Authorization: Bearer $AGENTMUX_TOKEN" "$AM_BASE/api/tree?refresh=1")"
 python3 -c '
 import json, sys
 tree = json.loads(sys.argv[1])
@@ -103,8 +114,8 @@ def walk(nodes):
         yield from walk(n.get("children"))
 all_nodes = list(walk(tree.get("roots"))) + list(walk(tree.get("collapsed")))
 assert any(n.get("tmux_session_id") == target_id for n in all_nodes), f"{target_id} missing from /api/tree"
-print("   /term/api/tree OK: roots=%d, collapsed=%d, projects=%d" % (len(tree.get("roots") or []), len(tree.get("collapsed") or []), len(tree.get("projects") or [])))
-' "$tree_json" "$TEST_TMUX_ID" || fail "/term/api/tree verification failed"
+print("   /api/tree OK: roots=%d, collapsed=%d, projects=%d" % (len(tree.get("roots") or []), len(tree.get("collapsed") or []), len(tree.get("projects") or [])))
+' "$tree_json" "$TEST_TMUX_ID" || fail "/api/tree verification failed"
 
 # 7. Hook script CLI contract check (offline fail-silent mode)
 log "6. Verifying agy_hook_agentmux.py CLI contract..."
@@ -118,7 +129,7 @@ python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d == {}' "$stop_o
 
 # 8. Live SSE + Hook state machine + PTY WebSocket bidirectional + resize + BEL -> waiting_input + detach
 log "7. Running live SSE + AGY Hooks + PTY WebSocket (wss://) E2E test..."
-TEST_TMUX_ID="$TEST_TMUX_ID" AV_BASE="$AV_BASE" CA_CERT="$CA_CERT" HOOK_SCRIPT="$HOOK_SCRIPT" python3 - <<'PY'
+TEST_TMUX_ID="$TEST_TMUX_ID" AM_BASE="$AM_BASE" CA_CERT="$CA_CERT" HOOK_SCRIPT="$HOOK_SCRIPT" python3 - <<'PY'
 import base64
 import hashlib
 import json
@@ -133,13 +144,14 @@ import time
 import urllib.parse
 import urllib.request
 
-av_base = os.environ["AV_BASE"]
+am_base = os.environ["AM_BASE"].rstrip("/")
 token = os.environ["AGENTMUX_TOKEN"]
 tmux_id = os.environ["TEST_TMUX_ID"]
 ca_cert = os.environ.get("CA_CERT", "")
 hook_script = os.environ["HOOK_SCRIPT"]
 
-parsed = urllib.parse.urlparse(av_base)
+parsed = urllib.parse.urlparse(am_base)
+path_prefix = parsed.path.rstrip("/")
 host = parsed.hostname
 port = parsed.port or (443 if parsed.scheme == "https" else 80)
 use_tls = parsed.scheme == "https"
@@ -160,7 +172,7 @@ sse_ready = threading.Event()
 sse_stop = threading.Event()
 
 def sse_worker():
-    sse_url = f"{av_base}/term/api/events?token={urllib.parse.quote(token)}"
+    sse_url = f"{am_base}/api/events?token={urllib.parse.quote(token)}"
     req = urllib.request.Request(sse_url, headers={"Accept": "text/event-stream"})
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
@@ -345,7 +357,7 @@ class WSClient:
             pass
         self.sock.close()
 
-ws_path = f"/term/ws/pty/{urllib.parse.quote(tmux_id)}?token={urllib.parse.quote(token)}&cols=100&rows=30"
+ws_path = f"{path_prefix}/ws/pty/{urllib.parse.quote(tmux_id)}?token={urllib.parse.quote(token)}&cols=100&rows=30"
 ws = WSClient(ws_path)
 try:
     # Ping / Pong

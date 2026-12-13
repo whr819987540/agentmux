@@ -1,3 +1,27 @@
+# AgentMux is served on its OWN origin (a dedicated subdomain), never under a
+# path of the AgentsView origin. AgentsView renders untrusted agent transcripts;
+# if AgentMux shared its origin (the old https://av.whrpc/term/* layout), any XSS
+# in AgentsView could read AgentMux's token from localStorage and open
+# /ws/pty/{id} as an interactive shell on this host.
+#
+# "agentmux.whrpc" is an example name: it needs a DNS record pointing at this
+# host and must be reachable by the ACME CA (TLS-ALPN-01, HTTP challenge is off).
+# AgentMux checks the WebSocket Origin against the request Host, so keep Caddy's
+# default Host pass-through (no `header_up Host ...`).
+https://agentmux.whrpc {
+	tls {
+		issuer acme {
+			dir https://ca.openwrt:9443/acme/acme/directory
+			trusted_roots /home/whr-pc-ubuntu/.agentsview/tls/openwrt-lan-root-ca.crt
+			disable_http_challenge
+		}
+	}
+	bind 0.0.0.0
+	@blocked not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+	respond @blocked "Forbidden" 403
+	reverse_proxy 127.0.0.1:22180
+}
+
 https://av.whrpc {
 	tls {
 		issuer acme {
@@ -9,11 +33,13 @@ https://av.whrpc {
 	bind 0.0.0.0
 	@blocked not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
 	respond @blocked "Forbidden" 403
+	# Legacy /term links (bookmarks, ?token= URLs) move to the dedicated origin;
+	# AgentMux is no longer proxied same-origin with AgentsView.
 	@termWithQuery expression `{path} == "/term" && {query} != ""`
-	redir @termWithQuery /term/?{query} permanent
-	redir /term /term/ permanent
+	redir @termWithQuery https://agentmux.whrpc/?{query}
+	redir /term https://agentmux.whrpc/
 	handle_path /term/* {
-		reverse_proxy 127.0.0.1:22180
+		redir https://agentmux.whrpc{uri}
 	}
 	handle {
 		reverse_proxy 127.0.0.1:22000

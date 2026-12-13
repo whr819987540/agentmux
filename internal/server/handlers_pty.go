@@ -49,7 +49,15 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 	rowsInt, _ := strconv.Atoi(r.URL.Query().Get("rows"))
 	cols, rows := pty.ClampTerminalSize(colsInt, rowsInt)
 
+	if err := checkWebSocketOrigin(r, s.deps.AllowedOrigins); err != nil {
+		writeJSONError(w, http.StatusForbidden, "forbidden: "+err.Error())
+		return
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		// The Origin was verified by checkWebSocketOrigin above, which also
+		// honours the configured allowlist, X-Forwarded-Host and loopback dev
+		// proxies that coder/websocket's host-only check cannot express.
 		InsecureSkipVerify: true,
 	})
 	if err != nil {

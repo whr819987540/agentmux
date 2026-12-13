@@ -37,6 +37,11 @@ type Config struct {
 	AGYProfilesDir       string `toml:"agy_profiles_dir"`
 	TmuxSocket           string `toml:"tmux_socket"`
 	UpdateRepo           string `toml:"update_repo"`
+	// WSAllowedOrigins lists extra browser origins allowed to open the PTY
+	// WebSocket besides AgentMux's own origin, e.g. ["https://agentmux.example"]
+	// or bare hosts ["agentmux.example:8443"]. Leave empty when AgentMux is
+	// served on its own origin (recommended).
+	WSAllowedOrigins []string `toml:"ws_allowed_origins,omitempty"`
 
 	// Runtime-only fields (never serialized to agentmux config.toml)
 	AVAuthToken string `toml:"-"`
@@ -165,6 +170,23 @@ func applyEnvOverrides(cfg *Config) {
 	if v := os.Getenv(EnvAVAuthToken); v != "" {
 		cfg.AVAuthToken = v
 	}
+	if v := os.Getenv("AGENTMUX_WS_ALLOWED_ORIGINS"); v != "" {
+		cfg.WSAllowedOrigins = splitList(v)
+	}
+}
+
+// splitList parses a comma- or whitespace-separated list, dropping empty items.
+func splitList(v string) []string {
+	fields := strings.FieldsFunc(v, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func expandConfigPaths(cfg *Config) {
