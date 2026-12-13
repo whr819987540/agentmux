@@ -158,7 +158,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 			// Hooks carry no token, so loopback alone must not let a web page in a
 			// local browser forge events: browsers always attach Origin to POSTs
-			// (and Sec-Fetch-* metadata), whereas hook forwarders never do.
+			// (and Sec-Fetch-Site), whereas hook forwarders never do.
 			if isBrowserRequest(r) {
 				writeJSONError(w, http.StatusForbidden, "forbidden: hooks do not accept browser requests")
 				return
@@ -227,10 +227,12 @@ func routingPath(r *http.Request) (string, bool) {
 	return path.Clean("/" + r.URL.Path), true
 }
 
-// isBrowserRequest reports whether r carries headers that only browsers send
-// (Origin on non-GET requests, Fetch Metadata on every request).
+// isBrowserRequest reports whether r carries headers that only browsers send:
+// Origin (attached to every non-GET request) or Sec-Fetch-Site (sent on every
+// request by current browsers). Sec-Fetch-Mode is deliberately not used: Node's
+// built-in fetch (undici) sends it too, e.g. from a Node-based hook forwarder.
 func isBrowserRequest(r *http.Request) bool {
-	for _, h := range []string{"Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest"} {
+	for _, h := range []string{"Origin", "Sec-Fetch-Site"} {
 		if len(r.Header.Values(h)) > 0 {
 			return true
 		}

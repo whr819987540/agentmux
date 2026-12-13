@@ -147,6 +147,7 @@ func TestHooks_RejectBrowserAndNonJSONRequests(t *testing.T) {
 		{name: "opaque origin", contentType: "text/plain", headers: map[string]string{"Origin": "null"}, want: http.StatusForbidden},
 		{name: "fetch metadata only", contentType: "application/json", headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, want: http.StatusForbidden},
 		{name: "hook forwarder", contentType: "application/json", want: http.StatusOK},
+		{name: "node fetch forwarder (sec-fetch-mode only)", contentType: "application/json", headers: map[string]string{"Sec-Fetch-Mode": "cors"}, want: http.StatusOK},
 		{name: "hook forwarder with charset", contentType: "application/json; charset=utf-8", want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
