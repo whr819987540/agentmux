@@ -28,7 +28,7 @@
 
 ## 一、Critical / High 严重度（11 项）
 
-### - [ ] `H-01` [Batch 1] [Desktop / Rust] 4 个同步 `#[tauri::command]` 直接构建 `WebviewWindow`，在 Windows WebView2 下触发重入死锁（`wry#583`）
+### - [x] `H-01` [Batch 1] [Desktop / Rust] 4 个同步 `#[tauri::command]` 直接构建 `WebviewWindow`，在 Windows WebView2 下触发重入死锁（`wry#583`）— PR #24
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:277-285` (`ensure_main_window`)
   - `desktop/src-tauri/src/lib.rs:313-319` (`open_settings_window`)
@@ -38,7 +38,7 @@
 - **触发条件与影响**：首次启动在设置页点「保存并连接」（`open_main_window`），或在主窗口点击打开桌面设置/桌面更新弹窗（`open_settings_dialog` / `open_update_dialog`）时，Windows WebView2 可直接卡死整个客户端进程。
 - **修复方向**：将上述 4 个建窗 command 改为 `async fn`（确保 `WebviewWindowBuilder::build()` 在 Tokio 后台线程调用），并核查托盘回调建窗是否也应派发到异步任务执行。
 
-### - [ ] `H-02` [Batch 1] [Desktop / Rust] `ensure_main_window(..., recreate: true)` 确定性触发 `WindowLabelAlreadyExists("main")` 并误杀现有主窗口
+### - [x] `H-02` [Batch 1] [Desktop / Rust] `ensure_main_window(..., recreate: true)` 确定性触发 `WindowLabelAlreadyExists("main")` 并误杀现有主窗口 — PR #24
 - **位置**：`desktop/src-tauri/src/lib.rs:263-285` (`ensure_main_window`)、`lib.rs:391-402` (`save_desktop_config`)、`desktop/src-tauri/ui/settings.html:599-610`
 - **根因**：`tauri-runtime-wry-2.13.0/src/lib.rs:2183-2190` 中 `existing.destroy()` 永远异步入队 `WindowMessage::Destroy`，`"main"` 直到事件循环处理 `Destroy` → 系统销毁窗口 → `WindowEvent::Destroyed` 后才从 `windows_lock()` 移除。紧随其后调用 `WebviewWindowBuilder::new(app, "main", ...).build()` 必然命中 `tauri-2.13.0/src/manager/window.rs:70-72` 返回 `WindowLabelAlreadyExists("main")`。
 - **触发条件与影响**：主窗口已存在时，在设置页修改 `remote_url` 或 `auth_token` 并保存，必然报错 `"a window with label 'main' already exists"`；且已入队的 `Destroy` 在命令返回后仍会关闭现有主窗口。
@@ -89,12 +89,12 @@
 - **根因**：表单初始化 `$effect` 未使用 `untrack()`，同步读取了 `appStore.tree.roots`、`editingWorkspace`（派生自 `appStore.workspaces`）和 `appStore.workspaces.length`。弹窗打开期间任意 Agent 触发 SSE `state_changed`/`tree_updated` 都会重跑 `$effect`，瞬间重置名称、备注、颜色、勾选项、搜索词与删除确认状态。
 - **修复方向**：仅追踪弹窗打开状态与 `editingWorkspaceId`（或用 `untrack()` 包裹初始化表单字段的读取），避免后台树或工作区刷新重置用户输入。
 
-### - [ ] `H-09` [Batch 1] [Desktop / Rust] 桌面端后台 SSE 客户端无连接/读超时与心跳看门狗，TCP 半开后永久丢失所有通知
+### - [x] `H-09` [Batch 1] [Desktop / Rust] 桌面端后台 SSE 客户端无连接/读超时与心跳看门狗，TCP 半开后永久丢失所有通知 — PR #24
 - **位置**：`desktop/src-tauri/src/sse_client.rs:63-90` (`build_http_client`)、`sse_client.rs:147-189` (`run_single_connection`)；服务端心跳：`internal/state/machine.go:369-383`（每 15s）
 - **根因**：`build_http_client()` 未配置 `connect_timeout` / `tcp_keepalive`；`send().await` 与 `stream.next().await` 均无 `tokio::time::timeout`。系统睡眠唤醒、切网或代理静默断链后连接卡死在半开态，设置页仍显示「已连接」，此后彻底丢失 Windows Toast 与任务栏闪烁。
 - **修复方向**：配置 `connect_timeout(15s)` 与 `tcp_keepalive(30s)`，对 `send().await` 加连接/首包超时（如 20s），并对 `stream.next().await` 加空闲心跳看门狗（如 45s，覆盖 3 个 15s 服务端心跳周期），超时即主动断开重连并更新诊断状态。
 
-### - [ ] `H-10` [Batch 1] [Desktop / Rust] 桌面端更新器 4 处早退卡死 `Checking`、下载流无空闲超时永久持锁、Check/Install TOCTOU 竞态
+### - [x] `H-10` [Batch 1] [Desktop / Rust] 桌面端更新器 4 处早退卡死 `Checking`、下载流无空闲超时永久持锁、Check/Install TOCTOU 竞态 — PR #24
 - **位置**：`desktop/src-tauri/src/updater.rs:119-135` (`build_github_client`)、`updater.rs:166-275` (`check_for_updates_impl`)、`updater.rs:277-317` (`start_install_impl`)、`updater.rs:373-432` (`run_install_task`)、`desktop/src-tauri/ui/update.html:572-573`、`lib.rs:616-620`
 - **根因**：
   1. `check_for_updates_impl` 在 L199 广播 `UpdatePhase::Checking` 后，L201 (`build_github_client()?`)、L256 (`resp.bytes().await`)、L258 (`bytes.len() > MAX_API_BYTES`)、L262 (`serde_json::from_slice`) 直接 `return Err` 未回写 `Error` 也不 emit 事件，导致弹窗按钮永久 `disabled`；
@@ -123,7 +123,7 @@
   2. 超过 16 KiB 的 OSC（如 `OSC 52` 大剪贴板）在 L86 直接退回 `stateNormal` 而非丢弃至配对终止符，结尾 `\x07` 会被误判为独立 `bell`。
 - **修复方向**：增加 `stateOSCDiscard` 状态吞掉超长 OSC 直到 BEL/ST；在 `parseOSCPayload` 中过滤 `9;4` / `9;9`（及常见非通知子命令），并补充单测。
 
-### - [ ] `M-03` [Batch 1] [Desktop / Rust] `win32.rs` 的 `xml_escape` 未剔除 XML 1.0 非法控制字符，导致 WinRT `XmlDocument::LoadXml` 静默丢弃 Toast 通知
+### - [x] `M-03` [Batch 1] [Desktop / Rust] `win32.rs` 的 `xml_escape` 未剔除 XML 1.0 非法控制字符，导致 WinRT `XmlDocument::LoadXml` 静默丢弃 Toast 通知 — PR #24
 - **位置**：`desktop/src-tauri/src/win32.rs:441-480` (`xml_escape`, `dispatch_toast_on_worker`)、`desktop/crates/agentmux-core/src/notify.rs:135-167`、`internal/pty/osc_scanner.go:81-82`
 - **根因**：XML 1.0 仅允许 `0x09` / `0x0A` / `0x0D` 及 `>= 0x20` 的有效 Unicode 标量值。标题、OSC 通知体、Hook 错误文本或 `capture-pane` 摘录若含 `0x00–0x08`、`0x0B`、`0x0C`、`0x0E–0x1F`，`XmlDocument::LoadXml` 会严格拒绝并返回解析错误，直接丢弃通知。
 - **修复方向**：在 `xml_escape`（及 `agentmux-core` 通知格式化层，便于非 Windows 单测验证）过滤所有 XML 1.0 非法控制字符。
@@ -182,7 +182,7 @@
   2. `collapseNode`/`killNode` 在刷新树前清空了 `selectedTmuxSessionID`/`selectedNodeKey`，导致 `applyTreeSnapshot` L1663 跳过 `syncDesktopActiveSession(null)` 和 `clearServerFocus()`，且 30s 心跳在 `silent: true` 下不清除焦点；服务端滞留 90s（`focusLeaseTTL`），桌面端 Rust `active_session` 无 TTL 会**无限期抑制**已收起会话的 `waiting_input` 与 `done` Toast。
 - **修复方向**：`collapseNode`/`killNode` 显式调用 `syncDesktopActiveSession(null)` 与 `clearServerFocus()`；新建/复活切换节点后立即同步 `syncServerFocusForSelected()`。
 
-### - [ ] `M-13` [Batch 1] [Desktop / Rust] 打开设置窗后 `close_to_tray = false` 无法退出进程；隐藏 `settings.html` 保存会静默擦除 `skipped_update_version`
+### - [x] `M-13` [Batch 1] [Desktop / Rust] 打开设置窗后 `close_to_tray = false` 无法退出进程；隐藏 `settings.html` 保存会静默擦除 `skipped_update_version` — PR #24
 - **位置**：`desktop/src-tauri/src/lib.rs:293-324, 529-557, 759-783`、`desktop/src-tauri/ui/settings.html:446, 571-610, 700`
 - **根因**：
   1. `settings` 窗口是 UI 中设置 `close_to_tray = false` 的唯一入口，但关闭 `settings` 时永远 `prevent_close()` + `hide()`，随后关闭 `main` 时隐藏的 `settings` 窗口阻止 Tauri 触发退出，进程沦为幽灵托盘进程；且点击 Toast 时 `focus_main_window` 因 `main` 已销毁而无响应；
@@ -215,11 +215,11 @@
 - [ ] **`L-08` [Batch 3] [CI / Scripts] `release.yml` 手动触发未检出目标 tag + Rust 缓存不保存；`wt.sh merge` 可误删其他 worktree 分支 + `cmd_tag` 允许四段版本号**
   - `.github/workflows/release.yml:95, 168, 181`：`workflow_dispatch` 传 `tag` 时 `actions/checkout` 未设 `ref: ${{ needs.prepare.outputs.tag }}`，会误编 `main` HEAD；`save-if` 仅限 `refs/heads/main` 使 tag 发布不回写 Windows Rust 缓存。
   - `scripts/wt.sh:101-149, 202`：在 worktree A 中执行 `./scripts/wt.sh merge <另一 PR>` 未校验 `branch == pr_branch`，会误删当前 worktree A 并强删未合并分支 A；`cmd_tag` 正则放行四段版本号。
-- [ ] **`L-09` [Batch 1 + Batch 4] [Desktop + Web] 更新弹窗与设置页在 `error` 或并发 `checking` 态误报「已是最新版本」**
+- [ ] **`L-09` [Batch 1 + Batch 4] [Desktop + Web] 更新弹窗与设置页在 `error` 或并发 `checking` 态误报「已是最新版本」**（Desktop 部分已于 PR #24 修复；Web 部分待 Batch 4）
   - `web/src/lib/components/UpdateModal.svelte:170-175`、`desktop/src-tauri/ui/update.html:469-472`、`desktop/src-tauri/src/updater.rs:171-180`、`desktop/src-tauri/ui/settings.html:635-641`、`web/src/lib/components/SettingsModal.svelte:297-305`。
 - [ ] **`L-10` [Batch 4] [Web] `TreeSidebar` 拖拽缩放宽度期间折叠卸载组件会泄漏 `window` 事件监听并残留 `col-resize` 光标**
   - `web/src/lib/components/TreeSidebar.svelte:78-93`：`onDestroy` 未移除 `mousemove`/`mouseup` 监听并恢复 `document.body.style.cursor`。
-- [ ] **`L-11` [Batch 1] [Desktop / Rust] `desktop.toml` 与 `toast-icon.png` 非原子写入**
+- [x] **`L-11` [Batch 1] [Desktop / Rust] `desktop.toml` 与 `toast-icon.png` 非原子写入** — PR #24
   - `desktop/crates/agentmux-core/src/config.rs:117`、`desktop/src-tauri/src/win32.rs:302`：直接 `fs::write` 异常崩溃可能截断配置文件，应改为同目录临时文件 + `rename`。
 - [ ] **`L-12` [Batch 3] [Go] `<DataDir>/uploads/` 剪贴板图片无清理机制，以及 `HTTPClient.sessionsCache` 过期条目不淘汰**
   - `internal/server/handlers_pty.go:132-149`、`internal/agentsview/client.go:250-257`：长期运行会持续占用磁盘/内存。
@@ -227,7 +227,7 @@
   - `internal/server/handlers_tree.go:406-465`。
 - [ ] **`L-14` [Batch 4] [Web] `SettingsModal` 整表单回写可能覆盖期间变更的 `theme`/`skipped_update_version`，且修改本地 Token 未校验即覆写；`ReparentModal` 未过滤自身子孙及副本节点**
   - `web/src/lib/components/SettingsModal.svelte:46-75, 375-379`、`web/src/lib/components/ReparentModal.svelte:13-17`。
-- [ ] **`L-15` [Batch 1] [Desktop / Rust] `focus_main_and_select_node` 与 `notify_main_webview_focus` 同时 `win.eval` + `app.emit`，每次焦点切换触发 2–3 次重复请求**
+- [x] **`L-15` [Batch 1] [Desktop / Rust] `focus_main_and_select_node` 与 `notify_main_webview_focus` 同时 `win.eval` + `app.emit`，每次焦点切换触发 2–3 次重复请求** — PR #24
   - `desktop/src-tauri/src/lib.rs:172-195`、`web/src/lib/components/AuthGate.svelte:132-181`。
 - [ ] **`L-16` [Batch 3] [Go] `EnsureAuthToken()` 首次生成 Token 固化临时 CLI/Env 覆盖；`projects.toml` 启动解析失败丧失热重载**
   - `internal/config/config.go:181-196`、`cmd/agentmux/main.go:45-69`。
