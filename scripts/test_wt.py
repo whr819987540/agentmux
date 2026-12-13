@@ -37,8 +37,46 @@ if len(args) >= 3 and args[0] == "pr" and args[1] == "view":
     print(pr_map[pr_ref])
     raise SystemExit(0)
 
+def _flag(name):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            return args[i + 1]
+    return ""
+
+created_path = os.environ.get("FAKE_GH_CREATED_STATE", "")
+
+if len(args) >= 2 and args[0] == "pr" and args[1] == "list":
+    # Emulates: gh pr list --head <branch> --state open --json number -q '.[0].number // empty'
+    head = _flag("--head")
+    if _flag("--state") != "open":
+        sys.stderr.write("fake gh: expected --state open\\n")
+        raise SystemExit(1)
+    open_prs = json.loads(os.environ.get("FAKE_GH_OPEN_PRS", "{}"))
+    number = open_prs.get(head, "")
+    if not number and created_path and os.path.exists(created_path):
+        created = json.loads(open(created_path, encoding="utf-8").read())
+        number = created.get(head, "")
+    if number:
+        print(number)
+    raise SystemExit(0)
+
+if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
+    head = _flag("--head")
+    number = os.environ.get("FAKE_GH_CREATE_NUMBER", "")
+    if not head or not number or not created_path:
+        sys.stderr.write("fake gh: pr create needs --head, FAKE_GH_CREATE_NUMBER and FAKE_GH_CREATED_STATE\\n")
+        raise SystemExit(1)
+    with open(created_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({head: number}))
+    print(f"https://github.com/owner/repo/pull/{number}")
+    raise SystemExit(0)
+
 if len(args) >= 2 and args[0] == "pr" and args[1] == "checks":
-    print("All checks were successful")
+    if "--json" in args:
+        print("3")
+    else:
+        print("All checks were successful")
     raise SystemExit(0)
 
 if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
@@ -107,12 +145,15 @@ class WtScriptTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _make_env(self, pr_map=None, ci_conclusion="success"):
+    def _make_env(self, pr_map=None, ci_conclusion="success", open_prs=None, create_number=""):
         env = os.environ.copy()
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
         env["FAKE_GH_LOG"] = str(self.gh_log)
         env["FAKE_GH_PR_MAP"] = json.dumps(pr_map or {})
         env["FAKE_GH_CI_CONCLUSION"] = ci_conclusion
+        env["FAKE_GH_OPEN_PRS"] = json.dumps(open_prs or {})
+        env["FAKE_GH_CREATE_NUMBER"] = create_number
+        env["FAKE_GH_CREATED_STATE"] = str(self.root / "gh_created.json")
         return env
 
     def _read_gh_calls(self):
@@ -124,11 +165,16 @@ class WtScriptTest(unittest.TestCase):
             if line.strip()
         ]
 
-    def _wt_cmd(self, args, cwd, pr_map=None, ci_conclusion="success"):
+    def _wt_cmd(self, args, cwd, pr_map=None, ci_conclusion="success", open_prs=None, create_number=""):
         return run_cmd(
             ["bash", str(self.repo / "scripts" / "wt.sh"), *args],
             cwd=cwd,
-            env=self._make_env(pr_map=pr_map, ci_conclusion=ci_conclusion),
+            env=self._make_env(
+                pr_map=pr_map,
+                ci_conclusion=ci_conclusion,
+                open_prs=open_prs,
+                create_number=create_number,
+            ),
             check=False,
         )
 
@@ -313,6 +359,79 @@ class WtScriptTest(unittest.TestCase):
             ["git", "branch", "--list", "feat/unrelated"], cwd=self.repo
         ).stdout.strip()
         self.assertIn("feat/unrelated", branches)
+
+    def _start_pushed_worktree(self, branch):
+        res = self._wt_cmd(["start", branch], cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        wt = self.repo / ".worktrees" / branch.replace("/", "-")
+        (wt / "feature.txt").write_text("feature\n", encoding="utf-8")
+        run_cmd(["git", "add", "feature.txt"], cwd=wt)
+        run_cmd(["git", "commit", "-m", "add feature"], cwd=wt)
+        run_cmd(["git", "push", "-u", "origin", branch], cwd=wt)
+        return wt
+
+    def test_merge_without_pr_arg_uses_open_pr_not_stale_merged_pr(self):
+        # R2-L-09: branch name reused; `gh pr view <branch>` would return the
+        # old merged PR #12, the open PR is #55.
+        wt = self._start_pushed_worktree("feat/reused")
+        res = self._wt_cmd(
+            ["merge"],
+            cwd=wt,
+            pr_map={"feat/reused": "feat/reused", "12": "feat/reused", "55": "feat/reused"},
+            open_prs={"feat/reused": "55"},
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        calls = self._read_gh_calls()
+        self.assertEqual(calls[0][:2], ["pr", "list"])
+        self.assertIn("feat/reused", calls[0])
+        self.assertEqual([c[:3] for c in calls[1:]], [["pr", "view", "55"], ["pr", "checks", "55"], ["pr", "merge", "55"]])
+        self.assertFalse(any(c[:3] == ["pr", "view", "feat/reused"] for c in calls))
+        self.assertFalse(wt.exists())
+
+    def test_merge_without_pr_arg_and_no_open_pr_fails_without_touching_worktree(self):
+        wt = self._start_pushed_worktree("feat/reused")
+        res = self._wt_cmd(
+            ["merge"],
+            cwd=wt,
+            pr_map={"feat/reused": "feat/reused", "12": "feat/reused"},
+            open_prs={},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no open PR found", res.stderr)
+        verbs = [c[:2] for c in self._read_gh_calls()]
+        self.assertEqual(verbs, [["pr", "list"]])
+        self.assertTrue(wt.is_dir())
+
+    def test_pr_creates_new_pr_when_only_stale_pr_reuses_branch_name(self):
+        wt = self._start_pushed_worktree("feat/reused")
+        res = self._wt_cmd(
+            ["pr"],
+            cwd=wt,
+            pr_map={"feat/reused": "feat/reused"},  # what `gh pr view feat/reused` would find
+            open_prs={},
+            create_number="77",
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        calls = self._read_gh_calls()
+        verbs = [c[:2] for c in calls]
+        self.assertEqual(
+            verbs,
+            [["pr", "list"], ["pr", "create"], ["pr", "list"], ["pr", "checks"], ["pr", "checks"]],
+        )
+        self.assertIn("feat/reused", calls[1])
+        self.assertEqual(calls[3][:3], ["pr", "checks", "77"])
+        self.assertEqual(calls[4][:3], ["pr", "checks", "77"])
+        self.assertIn("--watch", calls[4])
+
+    def test_pr_reuses_existing_open_pr(self):
+        wt = self._start_pushed_worktree("feat/open")
+        res = self._wt_cmd(["pr"], cwd=wt, open_prs={"feat/open": "31"})
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        verbs = [c[:3] for c in self._read_gh_calls()]
+        self.assertEqual(verbs[0][:2], ["pr", "list"])
+        self.assertNotIn(["pr", "create"], [v[:2] for v in verbs])
+        self.assertEqual(verbs[-1], ["pr", "checks", "31"])
+        self.assertIn("Existing open PR found: #31", res.stdout)
 
     def test_merge_without_pr_arg_from_main_fails_safely(self):
         res = self._wt_cmd(["merge"], cwd=self.repo)

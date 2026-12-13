@@ -61,6 +61,14 @@ cmd_start() {
   echo "Created worktree: ${wt_path} (branch: ${branch})"
 }
 
+# Print the number of the OPEN pull request whose head is <branch>, or nothing.
+# `gh pr view <branch>` is not used on purpose: when no open PR exists it falls
+# back to an older merged/closed PR that reused the branch name.
+open_pr_for_branch() {
+  local branch="$1"
+  gh pr list --head "${branch}" --state open --json number -q '.[0].number // empty'
+}
+
 cmd_pr() {
   local branch
   branch="$(git rev-parse --abbrev-ref HEAD)"
@@ -76,17 +84,24 @@ cmd_pr() {
 
   git push -u origin "${branch}"
 
-  if gh pr view "${branch}" --json url >/dev/null 2>&1; then
-    echo "Existing PR found: $(gh pr view "${branch}" --json url -q .url)"
+  local pr_number
+  pr_number="$(open_pr_for_branch "${branch}")"
+  if [ -n "${pr_number}" ]; then
+    echo "Existing open PR found: #${pr_number}"
   else
-    gh pr create --base main --fill "$@"
+    gh pr create --base main --head "${branch}" --fill "$@"
+    pr_number="$(open_pr_for_branch "${branch}")"
+    if [ -z "${pr_number}" ]; then
+      echo "error: could not find the open PR for branch '${branch}' after creating it" >&2
+      exit 1
+    fi
   fi
 
-  echo "Waiting for CI checks to register..."
+  echo "Waiting for CI checks to register on PR #${pr_number}..."
   local attempt=0
   local count=0
   while [ "${attempt}" -lt 15 ]; do
-    count="$(gh pr checks "${branch}" --json name -q 'length' 2>/dev/null || echo 0)"
+    count="$(gh pr checks "${pr_number}" --json name -q 'length' 2>/dev/null || echo 0)"
     if [ "${count}" -gt 0 ] 2>/dev/null; then
       break
     fi
@@ -94,8 +109,8 @@ cmd_pr() {
     sleep 2
   done
 
-  echo "Watching PR checks..."
-  gh pr checks "${branch}" --watch
+  echo "Watching PR #${pr_number} checks..."
+  gh pr checks "${pr_number}" --watch
 }
 
 cmd_merge() {
@@ -110,7 +125,11 @@ cmd_merge() {
       echo "error: specify a PR number or run 'merge' from a feature branch worktree" >&2
       exit 1
     fi
-    pr_ref="${branch}"
+    pr_ref="$(open_pr_for_branch "${branch}")"
+    if [ -z "${pr_ref}" ]; then
+      echo "error: no open PR found for branch '${branch}' (merged/closed PRs that reused the name are ignored); run './scripts/wt.sh pr' first or pass a PR number" >&2
+      exit 1
+    fi
   fi
 
   pr_branch="$(gh pr view "${pr_ref}" --json headRefName -q .headRefName)"
