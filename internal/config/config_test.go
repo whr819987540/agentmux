@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestLoadDefaultsAndEnvOverrides(t *testing.T) {
@@ -113,5 +115,166 @@ func TestExpandPath(t *testing.T) {
 	}
 	if got := ExpandPath("/abs/path"); got != "/abs/path" {
 		t.Errorf("ExpandPath(/abs/path) = %q", got)
+	}
+}
+
+func TestEnsureAuthTokenPreservesExistingFileWithoutOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	initial := strings.Join([]string{
+		`listen_addr = "127.0.0.1:22999"`,
+		`data_dir = "~/custom-data"`,
+		`custom_key = "preserve-me"`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envDataDir := filepath.Join(tmp, "env-data")
+	t.Setenv("AGENTMUX_LISTEN_ADDR", "127.0.0.1:23000")
+	t.Setenv("AGENTMUX_DATA_DIR", envDataDir)
+	t.Setenv("AGENTMUX_TMUX_SOCKET", "temp-sock")
+	t.Setenv("AGENTMUX_UPDATE_REPO", "override/repo")
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	// Simulate --listen CLI override.
+	cfg.ListenAddr = "0.0.0.0:24000"
+
+	generated, err := cfg.EnsureAuthToken()
+	if err != nil {
+		t.Fatalf("EnsureAuthToken() error = %v", err)
+	}
+	if !generated {
+		t.Fatalf("expected generated = true")
+	}
+
+	// Runtime overrides must remain active in memory.
+	if cfg.ListenAddr != "0.0.0.0:24000" {
+		t.Errorf("in-memory ListenAddr = %q, want 0.0.0.0:24000", cfg.ListenAddr)
+	}
+	if cfg.DataDir != envDataDir {
+		t.Errorf("in-memory DataDir = %q, want %q", cfg.DataDir, envDataDir)
+	}
+	if cfg.TmuxSocket != "temp-sock" {
+		t.Errorf("in-memory TmuxSocket = %q, want temp-sock", cfg.TmuxSocket)
+	}
+	if cfg.UpdateRepo != "override/repo" {
+		t.Errorf("in-memory UpdateRepo = %q, want override/repo", cfg.UpdateRepo)
+	}
+
+	// Permissions must remain 0600.
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat(%s) error = %v", cfgPath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("config file mode = %o, want 0600", mode)
+	}
+
+	// Persisted TOML must contain generated auth_token and original file keys only,
+	// with zero CLI or env overrides baked in.
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", cfgPath, err)
+	}
+	raw := make(map[string]any)
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		t.Fatalf("decode persisted config: %v\n%s", err, string(data))
+	}
+	if raw["auth_token"] != cfg.AuthToken {
+		t.Errorf("persisted auth_token = %v, want %q", raw["auth_token"], cfg.AuthToken)
+	}
+	if raw["listen_addr"] != "127.0.0.1:22999" {
+		t.Errorf("persisted listen_addr = %v, want 127.0.0.1:22999", raw["listen_addr"])
+	}
+	if raw["data_dir"] != "~/custom-data" {
+		t.Errorf("persisted data_dir = %v, want ~/custom-data", raw["data_dir"])
+	}
+	if raw["custom_key"] != "preserve-me" {
+		t.Errorf("persisted custom_key = %v, want preserve-me", raw["custom_key"])
+	}
+	if _, exists := raw["tmux_socket"]; exists {
+		t.Errorf("unexpected env override tmux_socket persisted: %v", raw["tmux_socket"])
+	}
+	if _, exists := raw["update_repo"]; exists {
+		t.Errorf("unexpected env override update_repo persisted: %v", raw["update_repo"])
+	}
+}
+
+func TestEnsureAuthTokenMissingFileDoesNotPersistOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "nested", "config.toml")
+
+	envDataDir := filepath.Join(tmp, "ephemeral-data")
+	t.Setenv("AGENTMUX_LISTEN_ADDR", "127.0.0.1:23111")
+	t.Setenv("AGENTMUX_DATA_DIR", envDataDir)
+	t.Setenv("AGENTMUX_TMUX_SOCKET", "ephemeral-sock")
+	t.Setenv("AGENTMUX_AGENTSVIEW_URL", "http://127.0.0.1:29999")
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	// Simulate --listen CLI flag.
+	cfg.ListenAddr = "0.0.0.0:25000"
+
+	generated, err := cfg.EnsureAuthToken()
+	if err != nil {
+		t.Fatalf("EnsureAuthToken() error = %v", err)
+	}
+	if !generated {
+		t.Fatalf("expected generated = true")
+	}
+
+	// Runtime overrides remain active in memory.
+	if cfg.ListenAddr != "0.0.0.0:25000" {
+		t.Errorf("in-memory ListenAddr = %q, want 0.0.0.0:25000", cfg.ListenAddr)
+	}
+	if cfg.DataDir != envDataDir {
+		t.Errorf("in-memory DataDir = %q, want %q", cfg.DataDir, envDataDir)
+	}
+	if cfg.TmuxSocket != "ephemeral-sock" {
+		t.Errorf("in-memory TmuxSocket = %q, want ephemeral-sock", cfg.TmuxSocket)
+	}
+	if cfg.AgentsViewURL != "http://127.0.0.1:29999" {
+		t.Errorf("in-memory AgentsViewURL = %q, want http://127.0.0.1:29999", cfg.AgentsViewURL)
+	}
+
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat(%s) error = %v", cfgPath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("config file mode = %o, want 0600", mode)
+	}
+
+	// Persisted file must contain defaults + generated auth_token, NOT env/CLI overrides.
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", cfgPath, err)
+	}
+	var persisted Config
+	if _, err := toml.Decode(string(data), &persisted); err != nil {
+		t.Fatalf("decode persisted config: %v\n%s", err, string(data))
+	}
+	def := DefaultConfig()
+	if persisted.AuthToken != cfg.AuthToken {
+		t.Errorf("persisted AuthToken = %q, want %q", persisted.AuthToken, cfg.AuthToken)
+	}
+	if persisted.ListenAddr != def.ListenAddr {
+		t.Errorf("persisted ListenAddr = %q, want default %q", persisted.ListenAddr, def.ListenAddr)
+	}
+	if persisted.DataDir != def.DataDir {
+		t.Errorf("persisted DataDir = %q, want default %q", persisted.DataDir, def.DataDir)
+	}
+	if persisted.TmuxSocket != "" {
+		t.Errorf("persisted TmuxSocket = %q, want empty", persisted.TmuxSocket)
+	}
+	if persisted.AgentsViewURL != def.AgentsViewURL {
+		t.Errorf("persisted AgentsViewURL = %q, want default %q", persisted.AgentsViewURL, def.AgentsViewURL)
 	}
 }

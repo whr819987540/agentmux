@@ -24,6 +24,29 @@ type ProjectInfo struct {
 	Source       string `json:"source,omitempty"` // "registered" | "discovered"
 }
 
+type fileFingerprint struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+	mode    os.FileMode
+}
+
+func statFingerprint(path string) fileFingerprint {
+	if path == "" {
+		return fileFingerprint{}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileFingerprint{exists: false}
+	}
+	return fileFingerprint{
+		exists:  true,
+		modTime: st.ModTime(),
+		size:    st.Size(),
+		mode:    st.Mode(),
+	}
+}
+
 type ProjectRegistry struct {
 	Projects []ProjectInfo
 	ByName   map[string]ProjectInfo
@@ -33,6 +56,10 @@ type ProjectRegistry struct {
 	dynamic     bool
 	scanRoots   []string
 	lastRefresh time.Time
+	lastFailed  bool
+	failedAt    time.Time
+	failedFP    fileFingerprint
+	nowFn       func() time.Time
 }
 
 const projectRefreshTTL = 2 * time.Second
@@ -54,32 +81,59 @@ var (
 // directories under common project roots (such as ~/projects). Missing projects.toml
 // still returns a registry with discovered projects.
 func LoadProjects(path string) (*ProjectRegistry, error) {
-	reg := &ProjectRegistry{
-		ByName:     make(map[string]ProjectInfo),
-		sourcePath: ExpandPath(path),
-		dynamic:    true,
-	}
+	reg := NewFallbackProjectRegistry(path)
 	if err := reg.refreshLocked(); err != nil {
 		return nil, err
 	}
 	return reg, nil
 }
 
-// Refresh reloads projects.toml and re-scans project roots if the cache TTL has expired.
+// NewFallbackProjectRegistry creates an empty dynamic ProjectRegistry bound to path
+// so hot reload via Refresh/ForceRefresh recovers automatically once projects.toml
+// is fixed and becomes readable.
+func NewFallbackProjectRegistry(path string) *ProjectRegistry {
+	return &ProjectRegistry{
+		ByName:     make(map[string]ProjectInfo),
+		sourcePath: ExpandPath(path),
+		dynamic:    true,
+	}
+}
+
+func (r *ProjectRegistry) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *ProjectRegistry) shouldSkipRefreshLocked(now time.Time) bool {
+	if r.lastFailed {
+		if now.Sub(r.failedAt) >= projectRefreshTTL {
+			return false
+		}
+		return statFingerprint(r.sourcePath) == r.failedFP
+	}
+	return !r.lastRefresh.IsZero() && now.Sub(r.lastRefresh) < projectRefreshTTL
+}
+
+// Refresh reloads projects.toml and re-scans project roots if the cache TTL has expired,
+// or immediately if a prior load failed and projects.toml changed on disk.
 func (r *ProjectRegistry) Refresh() {
 	if r == nil || !r.dynamic {
 		return
 	}
+	now := r.now()
 	r.mu.RLock()
-	fresh := time.Since(r.lastRefresh) < projectRefreshTTL
+	skip := r.shouldSkipRefreshLocked(now)
 	r.mu.RUnlock()
-	if fresh {
+	if skip {
 		return
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if time.Since(r.lastRefresh) < projectRefreshTTL {
+	now = r.now()
+	if r.shouldSkipRefreshLocked(now) {
 		return
 	}
 	_ = r.refreshLocked()
@@ -96,14 +150,21 @@ func (r *ProjectRegistry) ForceRefresh() {
 }
 
 func (r *ProjectRegistry) refreshLocked() error {
+	now := r.now()
 	projects, byName, scanRoots, err := loadAndDiscoverProjects(r.sourcePath)
 	if err != nil {
+		r.lastFailed = true
+		r.failedAt = now
+		r.failedFP = statFingerprint(r.sourcePath)
 		return err
 	}
 	r.Projects = projects
 	r.ByName = byName
 	r.scanRoots = scanRoots
-	r.lastRefresh = time.Now()
+	r.lastRefresh = now
+	r.lastFailed = false
+	r.failedAt = time.Time{}
+	r.failedFP = fileFingerprint{}
 	return nil
 }
 

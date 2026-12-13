@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,18 @@ import (
 	"github.com/whr-pc/agentmux/internal/tmux"
 )
 
-const maxImageUploadBytes = 15 << 20 // 15 MiB
+const (
+	maxImageUploadBytes   = 15 << 20 // 15 MiB
+	defaultUploadTTL      = 24 * time.Hour
+	defaultUploadMaxFiles = 200
+	uploadFilePrefix      = "clip-"
+)
+
+var (
+	uploadNowFn    = time.Now
+	uploadTTL      = defaultUploadTTL
+	uploadMaxFiles = defaultUploadMaxFiles
+)
 
 func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 	tmuxID := r.PathValue("tmuxID")
@@ -44,6 +56,7 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(pty.DefaultWebSocketReadLimit)
 
 	detachOthers := false
 	if s.deps.Store != nil {
@@ -135,9 +148,10 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := uploadNowFn().UTC()
 	randSuffix := make([]byte, 4)
 	_, _ = rand.Read(randSuffix)
-	filename := fmt.Sprintf("clip-%s-%s%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(randSuffix), ext)
+	filename := fmt.Sprintf("%s%s-%s%s", uploadFilePrefix, now.Format("20060102-150405"), hex.EncodeToString(randSuffix), ext)
 	fullPath := filepath.Join(uploadsDir, filename)
 
 	if err := os.WriteFile(fullPath, imgData, 0o600); err != nil {
@@ -145,7 +159,66 @@ func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cleanupExpiredUploads(uploadsDir, now, uploadTTL, uploadMaxFiles, filename)
+
 	writeJSON(w, http.StatusOK, map[string]string{"path": fullPath})
+}
+
+type uploadFileCandidate struct {
+	name    string
+	modTime time.Time
+}
+
+// cleanupExpiredUploads prunes expired or excess regular `clip-*` files inside uploadsDir.
+// Non-regular entries (subdirectories, symlinks) and files without the `clip-` prefix are untouched.
+func cleanupExpiredUploads(uploadsDir string, now time.Time, ttl time.Duration, maxFiles int, keepName string) {
+	entries, err := os.ReadDir(uploadsDir)
+	if err != nil {
+		return
+	}
+
+	var kept []uploadFileCandidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, uploadFilePrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if name != keepName && ttl > 0 && now.Sub(info.ModTime()) > ttl {
+			_ = os.Remove(filepath.Join(uploadsDir, name))
+			continue
+		}
+		kept = append(kept, uploadFileCandidate{
+			name:    name,
+			modTime: info.ModTime(),
+		})
+	}
+
+	if maxFiles <= 0 || len(kept) <= maxFiles {
+		return
+	}
+
+	sort.Slice(kept, func(i, j int) bool {
+		if !kept[i].modTime.Equal(kept[j].modTime) {
+			return kept[i].modTime.Before(kept[j].modTime)
+		}
+		return kept[i].name < kept[j].name
+	})
+
+	excess := len(kept) - maxFiles
+	for _, cand := range kept {
+		if excess <= 0 {
+			break
+		}
+		if cand.name == keepName {
+			continue
+		}
+		_ = os.Remove(filepath.Join(uploadsDir, cand.name))
+		excess--
+	}
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {

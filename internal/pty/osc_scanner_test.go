@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/state"
 )
 
@@ -362,5 +364,185 @@ func TestBridgeWebSocket_ClientDisconnectDoesNotBroadcastSessionEnded(t *testing
 	case evt := <-subCh:
 		t.Fatalf("client disconnect unexpectedly emitted SSE event: %+v", evt)
 	default:
+	}
+}
+
+func TestOSCScanner_OversizedOSCDiscardBELAndST(t *testing.T) {
+	t.Run("oversized OSC terminated by BEL emits no bell and recovers cleanly", func(t *testing.T) {
+		scanner := NewOSCScanner()
+		oversized := "\x1b]52;c;" + strings.Repeat("A", maxOSCBufferBytes+4096) + "\x07"
+		stream := []byte(oversized + "\x1b]9;Real alert\x07" + "after\x07")
+
+		got := scanner.Feed(stream)
+		want := []Signal{
+			{Type: "osc", Code: 9, Body: "Real alert"},
+			{Type: "bell"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("oversized BEL signals = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("oversized OSC terminated by split ST emits no signal and recovers cleanly", func(t *testing.T) {
+		scanner := NewOSCScanner()
+		part1 := []byte("\x1b]52;c;" + strings.Repeat("B", maxOSCBufferBytes+2048) + "\x1b")
+		part2 := []byte("\\normal\x1b]9;After ST\x1b\\")
+
+		var got []Signal
+		got = append(got, scanner.Feed(part1)...)
+		got = append(got, scanner.Feed(part2)...)
+		want := []Signal{
+			{Type: "osc", Code: 9, Body: "After ST"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("oversized split ST signals = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("oversized OSC 9 byte-by-byte emits no bell and recovers on BEL, ST, CAN, and new OSC", func(t *testing.T) {
+		scanner := NewOSCScanner()
+		stream := []byte(
+			"\x1b]9;" + strings.Repeat("X", maxOSCBufferBytes+256) + "\x07" +
+				"\x1b]9;" + strings.Repeat("Y", maxOSCBufferBytes+256) + "\x1b\\" +
+				"\x1b]52;c;" + strings.Repeat("Z", maxOSCBufferBytes+256) + "\x18" +
+				"\x1b]52;c;" + strings.Repeat("W", maxOSCBufferBytes+256) + "\x1b]9;Fresh\x07",
+		)
+		var got []Signal
+		for i := 0; i < len(stream); i++ {
+			got = append(got, scanner.Feed(stream[i:i+1])...)
+		}
+		want := []Signal{
+			{Type: "osc", Code: 9, Body: "Fresh"},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("byte-by-byte oversized signals = %#v, want %#v", got, want)
+		}
+	})
+}
+
+func TestOSCScanner_FiltersOSC9ProgressAndCWD(t *testing.T) {
+	scanner := NewOSCScanner()
+
+	input := []byte(
+		"\x1b]9;4\x07" +
+			"\x1b]9;4;0\x07" +
+			"\x1b]9;4;1;42\x07" +
+			"\x1b]9;4;2;100\x1b\\" +
+			"\x1b]9;4;3;0\x07" +
+			"\x1b]9;9\x07" +
+			"\x1b]9;9;/home/dev/project\x07" +
+			"\x1b]9;9;\"C:\\Users\\dev\\repo\"\x1b\\" +
+			"\x1b]9;Task done\x07" +
+			"\x1b]9;4 tasks done\x07" +
+			"\x1b]9;9 files modified\x1b\\",
+	)
+
+	got := scanner.Feed(input)
+	want := []Signal{
+		{Type: "osc", Code: 9, Body: "Task done"},
+		{Type: "osc", Code: 9, Body: "4 tasks done"},
+		{Type: "osc", Code: 9, Body: "9 files modified"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("OSC 9 filter signals = %#v, want %#v", got, want)
+	}
+}
+
+func TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC(t *testing.T) {
+	fake := newFakePTYSession()
+	mgr := NewManagerWithStarter(func(_ context.Context, _ string, _, _ uint16) (Session, error) {
+		return fake, nil
+	})
+
+	sm := state.NewMachine(nil)
+	sm.SyncLiveSessions([]state.LiveSessionInfo{{
+		NodeKey:       "av:antigravity-cli:m02",
+		TmuxSessionID: "$130",
+		TmuxCreatedAt: 1700000130,
+		AVSessionID:   "antigravity-cli:m02",
+		AgentType:     "agy",
+	}})
+	// Enable Layer 1 hooks (hasHooks=true) and put session into working state.
+	if err := sm.HandleHook(context.Background(), &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:m02",
+		EventName:   "pre_invocation",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bridgeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("accept ws: %v", err)
+			return
+		}
+		bridgeErr <- mgr.BridgeWebSocket(r.Context(), conn, "$130", 100, 30, sm)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, err := websocket.Dial(ctx, "ws"+srv.URL[len("http"):], nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer client.CloseNow()
+
+	// Emit ConEmu/WT progress bar, CWD report, and oversized OSC 52 clipboard payloads
+	// in chunks < 32 KiB (matching fakePTYSession.Read's single-chunk copy behavior).
+	noiseChunks := [][]byte{
+		[]byte("\x1b]9;4;1;50\x07\x1b]9;9;/home/dev/agentmux\x1b\\"),
+		[]byte("\x1b]52;c;" + strings.Repeat("a", maxOSCBufferBytes+1024) + "\x07"),
+		[]byte("\x1b]52;c;" + strings.Repeat("b", maxOSCBufferBytes+1024) + "\x1b\\"),
+	}
+	realChunk := []byte("\x1b]9;Need approval\x07")
+
+	wantBinary := len(realChunk)
+	for _, c := range noiseChunks {
+		wantBinary += len(c)
+		fake.readCh <- c
+	}
+	fake.readCh <- realChunk
+
+	var gotTextMsgs []string
+	var binaryRead int
+	for len(gotTextMsgs) == 0 || binaryRead < wantBinary {
+		mt, data, err := client.Read(ctx)
+		if err != nil {
+			t.Fatalf("read ws: %v", err)
+		}
+		if mt == websocket.MessageBinary {
+			binaryRead += len(data)
+			continue
+		}
+		gotTextMsgs = append(gotTextMsgs, string(data))
+	}
+
+	if len(gotTextMsgs) != 1 {
+		t.Fatalf("expected exactly 1 osc text frame, got %d: %v", len(gotTextMsgs), gotTextMsgs)
+	}
+	var oscMsg struct {
+		Type string `json:"type"`
+		Code int    `json:"code"`
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(gotTextMsgs[0]), &oscMsg); err != nil {
+		t.Fatalf("unmarshal osc frame: %v", err)
+	}
+	if oscMsg.Type != "osc" || oscMsg.Code != 9 || oscMsg.Body != "Need approval" {
+		t.Fatalf("unexpected osc frame: %+v", oscMsg)
+	}
+
+	st := sm.GetNodeState("av:antigravity-cli:m02", "$130", "antigravity-cli:m02", "agy")
+	if st.State != state.StateWaitingInput || st.Detail != "Need approval" {
+		t.Fatalf("expected waiting_input with real OSC detail, got %+v", st)
+	}
+
+	_ = client.Close(websocket.StatusNormalClosure, "done")
+	if err := <-bridgeErr; err != nil {
+		t.Fatalf("BridgeWebSocket error: %v", err)
 	}
 }

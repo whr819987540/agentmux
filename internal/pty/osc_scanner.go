@@ -3,6 +3,7 @@ package pty
 import (
 	"bytes"
 	"strconv"
+	"strings"
 )
 
 const maxOSCBufferBytes = 16 * 1024
@@ -21,6 +22,8 @@ const (
 	stateEsc
 	stateInOSC
 	stateOSCEsc
+	stateOSCDiscard
+	stateOSCDiscardEsc
 )
 
 // OSCScanner incrementally scans terminal output chunks for standalone BEL (\x07)
@@ -81,9 +84,11 @@ func (s *OSCScanner) Feed(chunk []byte) []Signal {
 				if s.buf.Len() < maxOSCBufferBytes {
 					s.buf.WriteByte(b)
 				} else {
-					// Unbounded/malformed OSC: abort cleanly
+					// Oversized OSC payload (e.g. large OSC 52 clipboard): discard all
+					// remaining bytes until the matching BEL/ST terminator so its
+					// terminating BEL is never emitted as a standalone bell.
 					s.buf.Reset()
-					s.state = stateNormal
+					s.state = stateOSCDiscard
 				}
 			}
 
@@ -105,10 +110,42 @@ func (s *OSCScanner) Feed(chunk []byte) []Signal {
 				s.buf.Reset()
 				s.state = stateNormal
 			}
+
+		case stateOSCDiscard:
+			switch b {
+			case 0x07: // BEL terminates the discarded oversized OSC (no bell emitted)
+				s.state = stateNormal
+			case 0x1b: // Potential ST (ESC \) or new OSC (ESC ])
+				s.state = stateOSCDiscardEsc
+			case 0x18, 0x1a: // CAN / SUB aborts discarded OSC
+				s.state = stateNormal
+			}
+
+		case stateOSCDiscardEsc:
+			switch b {
+			case '\\': // ST (ESC \) terminates the discarded oversized OSC
+				s.state = stateNormal
+			case ']': // New OSC starts immediately
+				s.buf.Reset()
+				s.state = stateInOSC
+			case 0x1b:
+				// Stay in stateOSCDiscardEsc
+			default:
+				// Aborted discarded OSC by a different ESC sequence
+				s.state = stateNormal
+			}
 		}
 	}
 
 	return signals
+}
+
+func isIgnoredOSC9Body(body string) bool {
+	// Filter ConEmu / Windows Terminal non-notification OSC 9 subcommands:
+	// - OSC 9;4[;state[;progress]] (progress bar)
+	// - OSC 9;9[;cwd] (current working directory / shell integration)
+	return body == "4" || strings.HasPrefix(body, "4;") ||
+		body == "9" || strings.HasPrefix(body, "9;")
 }
 
 func parseOSCPayload(raw []byte) (Signal, bool) {
@@ -128,7 +165,16 @@ func parseOSCPayload(raw []byte) (Signal, bool) {
 		return Signal{}, false
 	}
 	switch code {
-	case 9, 99, 777, 7501:
+	case 9:
+		if isIgnoredOSC9Body(body) {
+			return Signal{}, false
+		}
+		return Signal{
+			Type: "osc",
+			Code: code,
+			Body: body,
+		}, true
+	case 99, 777, 7501:
 		return Signal{
 			Type: "osc",
 			Code: code,

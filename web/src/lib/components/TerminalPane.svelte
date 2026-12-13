@@ -30,11 +30,20 @@
     type TerminalSyncCoalescer,
   } from '../utils/terminalSyncCoalescer';
   import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
+  import {
+    MAX_WS_INPUT_CHUNK_BYTES,
+    chunkBinaryBytes,
+    chunkUtf8Text,
+    handleClosedControlMessage,
+    shouldScheduleAutoReconnect,
+    type TerminalClosedKind,
+  } from '../utils/terminalTransport';
 
   let { tmuxSessionId }: { tmuxSessionId: string } = $props();
 
   let containerEl: HTMLDivElement | undefined = $state();
   let uploadingImage = $state(false);
+  let closedKind = $state<TerminalClosedKind>('none');
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
   let webglAddon: WebglAddon | null = null;
@@ -46,7 +55,6 @@
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let destroyed = false;
-  let sessionEnded = false;
   let pendingResizeAfterComposition = false;
   let reconnectAttempt = 0;
 
@@ -58,7 +66,11 @@
 
   function sendBinaryText(text: string): void {
     if (!ws || ws.readyState !== WebSocket.OPEN || !text) return;
-    ws.send(textEncoder.encode(text));
+    const chunks = chunkUtf8Text(text, MAX_WS_INPUT_CHUNK_BYTES, textEncoder);
+    for (const chunk of chunks) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) break;
+      ws.send(chunk);
+    }
   }
 
   function sendResize(cols: number, rows: number): void {
@@ -151,6 +163,26 @@
     void fallbackNavigatorClipboardPaste();
   }
 
+  function handleManualReconnect(): void {
+    if (destroyed || !term || !tmuxSessionId) return;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    closedKind = 'none';
+    reconnectAttempt = 0;
+    if (ws) {
+      const prev = ws;
+      ws = null;
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+    connectWebSocket();
+  }
+
   function connectWebSocket(): void {
     if (destroyed || !term || !tmuxSessionId) return;
     const token = getStoredToken();
@@ -171,6 +203,7 @@
         socket.close();
         return;
       }
+      closedKind = 'none';
       reconnectAttempt = 0;
       syncCoalescer?.reset();
       appStore.wsStatus = 'connected';
@@ -200,11 +233,18 @@
         try {
           const msg = JSON.parse(ev.data) as { type?: string; reason?: string };
           if (msg.type === 'closed') {
-            sessionEnded = true;
+            const decision = handleClosedControlMessage(msg.reason);
+            closedKind = decision.closedKind;
+            if (reconnectTimer) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = null;
+            }
             syncCoalescer?.flush();
             appStore.wsStatus = 'disconnected';
-            term.write(`\r\n\x1b[90m[agentmux] terminal closed (${msg.reason || 'ended'})\x1b[0m\r\n`);
-            void appStore.refreshTree(false);
+            term.write(decision.terminalNotice);
+            if (decision.shouldRefreshTree) {
+              void appStore.refreshTree(false);
+            }
           }
         } catch {
           // ignore non-json text
@@ -217,15 +257,19 @@
     };
 
     socket.onclose = () => {
+      if (ws !== socket) {
+        return;
+      }
       syncCoalescer?.flush();
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
       }
-      if (ws === socket) {
-        ws = null;
+      ws = null;
+      if (destroyed) {
+        return;
       }
-      if (destroyed || sessionEnded) {
+      if (!shouldScheduleAutoReconnect(destroyed, closedKind)) {
         appStore.wsStatus = 'disconnected';
         return;
       }
@@ -370,12 +414,15 @@
     });
 
     terminal.onBinary((data) => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN || !data) return;
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i++) {
         bytes[i] = data.charCodeAt(i) & 0xff;
       }
-      ws.send(bytes);
+      for (const chunk of chunkBinaryBytes(bytes, MAX_WS_INPUT_CHUNK_BYTES)) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) break;
+        ws.send(chunk);
+      }
     });
 
     containerEl.addEventListener('paste', handlePasteEvent, true);
@@ -444,6 +491,29 @@
     role="presentation"
   ></div>
 
+  {#if closedKind === 'detached'}
+    <div class="terminal-status-banner detached" role="status" aria-live="polite">
+      <div class="status-copy">
+        <span class="status-dot"></span>
+        <span>终端已被其他客户端接管，已暂停自动重连</span>
+      </div>
+      <button
+        type="button"
+        class="reconnect-btn"
+        onclick={handleManualReconnect}
+      >
+        重新连接
+      </button>
+    </div>
+  {:else if closedKind === 'ended'}
+    <div class="terminal-status-banner ended" role="status" aria-live="polite">
+      <div class="status-copy">
+        <span class="status-dot"></span>
+        <span>终端会话已结束</span>
+      </div>
+    </div>
+  {/if}
+
   {#if uploadingImage}
     <div class="upload-banner">正在上传剪贴板图片...</div>
   {/if}
@@ -479,6 +549,70 @@
   .terminal-container:global(.ime-anchor-locked) :global(.composition-view) {
     left: var(--ime-lock-left) !important;
     top: var(--ime-lock-top) !important;
+  }
+
+  .terminal-status-banner {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    max-width: calc(100% - 32px);
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--ink-primary);
+    font-size: 12.5px;
+    padding: 8px 14px;
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
+    z-index: 25;
+  }
+
+  .terminal-status-banner.detached {
+    border-color: var(--signal-waiting-border);
+  }
+
+  .terminal-status-banner.ended {
+    border-color: var(--border-strong);
+    color: var(--ink-secondary);
+  }
+
+  .status-copy {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    line-height: 1.4;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+    background: var(--signal-idle);
+  }
+
+  .terminal-status-banner.detached .status-dot {
+    background: var(--signal-waiting);
+  }
+
+  .reconnect-btn {
+    flex-shrink: 0;
+    background: var(--accent);
+    color: var(--accent-ink);
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease;
+  }
+
+  .reconnect-btn:hover {
+    background: var(--accent-hover);
   }
 
   .upload-banner {

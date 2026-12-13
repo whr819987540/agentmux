@@ -6,22 +6,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGetSessionsByIDsChunkingAndAuth(t *testing.T) {
 	var requests []string
+	var maxChunkLen int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		requests = append(requests, r.URL.RawQuery)
-		if r.URL.Query().Get("limit") != "100" || r.URL.Query().Get("include_children") != "true" {
-			t.Errorf("missing limit=100 or include_children=true in %q", r.URL.RawQuery)
+		wantLimit := strconv.Itoa(sessionsBatchLimit)
+		if r.URL.Query().Get("limit") != wantLimit || r.URL.Query().Get("include_children") != "true" {
+			t.Errorf("missing limit=%s or include_children=true in %q", wantLimit, r.URL.RawQuery)
 		}
 		ids := strings.Split(r.URL.Query().Get("ids"), ",")
+		if len(ids) > maxChunkLen {
+			maxChunkLen = len(ids)
+		}
 		var out []Session
 		for _, id := range ids {
 			out = append(out, Session{ID: id, Agent: "antigravity-cli", DisplayName: "title-" + id})
@@ -45,8 +53,12 @@ func TestGetSessionsByIDsChunkingAndAuth(t *testing.T) {
 	if len(sessions) != 150 {
 		t.Fatalf("len(sessions) = %d, want 150", len(sessions))
 	}
-	if len(requests) != 2 {
-		t.Fatalf("expected 2 chunked requests for 150 IDs, got %d", len(requests))
+	wantReqs := (len(ids) + sessionsBatchChunkSize - 1) / sessionsBatchChunkSize
+	if len(requests) != wantReqs {
+		t.Fatalf("expected %d chunked requests for %d IDs (chunkSize=%d), got %d", wantReqs, len(ids), sessionsBatchChunkSize, len(requests))
+	}
+	if maxChunkLen > sessionsBatchChunkSize {
+		t.Fatalf("max chunk size = %d, want <= %d", maxChunkLen, sessionsBatchChunkSize)
 	}
 }
 
@@ -107,5 +119,177 @@ func TestContinuationsPutDeleteAndErrors(t *testing.T) {
 
 	if err := client.DeleteContinuation(ctx, "antigravity-cli:ok"); err != nil {
 		t.Fatalf("DeleteContinuation error = %v", err)
+	}
+}
+
+func TestGetSessionsByIDsEvictsExpiredCacheEntries(t *testing.T) {
+	var failRequests atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if failRequests.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
+		ids := strings.Split(r.URL.Query().Get("ids"), ",")
+		var out []Session
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			out = append(out, Session{ID: id, Agent: "antigravity-cli", DisplayName: "title-" + id})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": out})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	client := NewClient(srv.URL, "tok")
+	client.SetCacheTTL(5 * time.Second)
+	client.nowFn = func() time.Time { return now }
+
+	// 1. Populate cache with s1 and s2 at t=0.
+	got, err := client.GetSessionsByIDs(context.Background(), []string{"s1", "s2"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("initial fetch got (%d, %v), want (2, nil)", len(got), err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 HTTP request, got %d", hits.Load())
+	}
+
+	// 2. Cache hit at t=3s makes zero additional HTTP requests.
+	now = now.Add(3 * time.Second)
+	got, err = client.GetSessionsByIDs(context.Background(), []string{"s1"})
+	if err != nil || len(got) != 1 || got[0].ID != "s1" {
+		t.Fatalf("cached fetch got (%+v, %v)", got, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit without HTTP call, got %d requests", hits.Load())
+	}
+
+	// 3. After TTL expires (t=6s), reading an expired key evicts expired entries on read
+	//    even if the backend request fails.
+	now = now.Add(3 * time.Second)
+	failRequests.Store(true)
+	if _, err := client.GetSessionsByIDs(context.Background(), []string{"s1"}); err == nil {
+		t.Fatalf("expected backend 500 error")
+	}
+	client.mu.RLock()
+	cacheLenAfterReadEvict := len(client.sessionsCache)
+	client.mu.RUnlock()
+	if cacheLenAfterReadEvict != 0 {
+		t.Fatalf("expected expired entries to be evicted on read, cache len = %d", cacheLenAfterReadEvict)
+	}
+
+	// 4. Populate stale-1 and stale-2, expire them, then query an unrelated fresh ID;
+	//    writing the new entry sweeps expired stale entries.
+	failRequests.Store(false)
+	now = now.Add(4 * time.Second)
+	if _, err := client.GetSessionsByIDs(context.Background(), []string{"stale-1", "stale-2"}); err != nil {
+		t.Fatalf("populate stale entries: %v", err)
+	}
+	client.mu.RLock()
+	if len(client.sessionsCache) != 2 {
+		client.mu.RUnlock()
+		t.Fatalf("expected 2 cached stale entries, got %d", len(client.sessionsCache))
+	}
+	client.mu.RUnlock()
+
+	now = now.Add(6 * time.Second)
+	got, err = client.GetSessionsByIDs(context.Background(), []string{"fresh-1"})
+	if err != nil || len(got) != 1 || got[0].ID != "fresh-1" {
+		t.Fatalf("fresh fetch got (%+v, %v)", got, err)
+	}
+
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	if len(client.sessionsCache) != 1 {
+		t.Fatalf("expected only fresh-1 in sessionsCache after sweep, got %d entries: %+v", len(client.sessionsCache), client.sessionsCache)
+	}
+	if _, ok := client.sessionsCache["fresh-1"]; !ok {
+		t.Fatalf("expected fresh-1 in sessionsCache")
+	}
+}
+
+func TestGetSessionsByIDsMultiChunkWithChildrenNoTruncation(t *testing.T) {
+	var reqCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		q := r.URL.Query()
+		if q.Get("include_children") != "true" {
+			t.Errorf("expected include_children=true, got %q", q.Get("include_children"))
+		}
+		limit, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < sessionsBatchChunkSize*4 {
+			t.Errorf("unexpected limit=%q (want >= %d)", q.Get("limit"), sessionsBatchChunkSize*4)
+		}
+		ids := strings.Split(q.Get("ids"), ",")
+		if len(ids) > sessionsBatchChunkSize {
+			t.Errorf("chunk size %d exceeds %d", len(ids), sessionsBatchChunkSize)
+		}
+
+		// Simulate each requested parent returning itself plus 3 child sessions,
+		// enforcing the server-side limit cap to prove no silent truncation occurs.
+		var out []Session
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			out = append(out, Session{ID: id, Agent: "antigravity-cli"})
+			for c := 1; c <= 3; c++ {
+				out = append(out, Session{
+					ID:              fmt.Sprintf("%s-child-%d", id, c),
+					ParentSessionID: id,
+					Agent:           "antigravity-cli",
+				})
+			}
+		}
+		if len(out) > limit {
+			out = out[:limit]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": out})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	client.SetCacheTTL(0)
+
+	// 60 parent IDs -> 3 chunks (25 + 25 + 10); each parent has 3 children => 240 total sessions.
+	var parentIDs []string
+	for i := 0; i < 60; i++ {
+		parentIDs = append(parentIDs, fmt.Sprintf("antigravity-cli:p-%02d", i))
+	}
+	// Also request a child ID that was already returned with chunk 1 to verify deduplication.
+	parentIDs = append(parentIDs, "antigravity-cli:p-00-child-1")
+
+	got, err := client.GetSessionsByIDs(context.Background(), parentIDs)
+	if err != nil {
+		t.Fatalf("GetSessionsByIDs error = %v", err)
+	}
+	if reqCount != 3 {
+		t.Fatalf("expected 3 chunked requests for 61 IDs, got %d", reqCount)
+	}
+
+	// Verify all 60 parents + 180 children (plus the 3 children of the explicitly requested child = 3)
+	// are present without duplicates and without hitting limit truncation.
+	seen := make(map[string]int, len(got))
+	for _, s := range got {
+		seen[s.ID]++
+		if seen[s.ID] > 1 {
+			t.Fatalf("duplicate session returned in GetSessionsByIDs: %q", s.ID)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		pid := fmt.Sprintf("antigravity-cli:p-%02d", i)
+		if seen[pid] != 1 {
+			t.Fatalf("missing parent session %s", pid)
+		}
+		for c := 1; c <= 3; c++ {
+			cid := fmt.Sprintf("%s-child-%d", pid, c)
+			if seen[cid] != 1 {
+				t.Fatalf("missing child session %s (truncated?)", cid)
+			}
+		}
 	}
 }
