@@ -53,14 +53,18 @@ type LiveSessionInfo struct {
 	AgentPaneWidth  int
 	AgentPaneHeight int
 	BellFlag        bool
-	ActivityAt      int64
-	AgentType       string
-	ProfileID       string
-	AVSessionID     string
-	RawCID          string
-	Title           string
-	Project         string
-	Hidden          bool
+	// ActivityAt is tmux #{window_activity} of the window holding the agent pane (unix
+	// seconds; #{session_activity} only when that is unknown). It moves with that window's
+	// pane output, whether or not anyone typed through a tmux client (R2-M-11), and gates the
+	// poller's capture-pane: a capture is taken only while working or after it changed.
+	ActivityAt  int64
+	AgentType   string
+	ProfileID   string
+	AVSessionID string
+	RawCID      string
+	Title       string
+	Project     string
+	Hidden      bool
 }
 
 type SessionState struct {
@@ -1293,6 +1297,12 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.project = info.Project
 	}
 	if info.AgentPaneID != "" {
+		if rec.agentPaneID != "" && rec.agentPaneID != info.AgentPaneID {
+			// Another pane (often in another window, with its own activity time) is now the
+			// agent pane: its content and size are new baselines, not a change of the old pane.
+			rec.lastCaptureSum = ""
+			rec.paneWidth, rec.paneHeight = 0, 0
+		}
 		rec.agentPaneID = info.AgentPaneID
 	}
 	rec.hidden = info.Hidden
@@ -2004,8 +2014,14 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		bellRising := info.BellFlag && !rec.bellFlagActive
 		rec.bellFlagActive = info.BellFlag
 		if info.Hidden {
+			// Collapsed sessions are not captured; drop the stale baseline so the first capture
+			// after a restore is a new baseline instead of reading everything printed while
+			// collapsed as fresh activity.
+			rec.lastCaptureSum = ""
 			continue
 		}
+		// ActivityAt follows the agent window's pane output (R2-M-11), so an idle agent that
+		// starts printing without a keypress is captured too.
 		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || (info.ActivityAt != 0 && info.ActivityAt != rec.tmuxActivityAt))
 		if needCapture || bellRising {
 			toCapture = append(toCapture, captureReq{
@@ -2048,6 +2064,11 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 	for _, res := range results {
 		rec := m.byTmux[res.req.tmuxID]
 		if rec == nil {
+			continue
+		}
+		if res.req.paneID != "" && rec.agentPaneID != "" && res.req.paneID != rec.agentPaneID {
+			// A concurrent sync switched the agent pane while this capture ran; the old pane's
+			// content must not become the new pane's baseline.
 			continue
 		}
 
@@ -2101,8 +2122,11 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// never triggers toast/taskbar-flash notifications because a 5s stdout pause does not
 		// prove a turn has actually completed). Activity is only ever the agent pane's own content
 		// changing: the attached clients' byte stream also carries tmux's full-screen repaints
-		// (attach, resize) and status-line refreshes, so it is not used here. A change right after
-		// the pane was resized is the TUI re-rendering at the new size, not the agent working.
+		// (attach, resize) and status-line refreshes, so it is not used here. activityChanged is
+		// the agent window's #{window_activity}, which pane output moves even when nobody typed
+		// through a tmux client (R2-M-11) and which attach / status refreshes leave alone. A change
+		// right after the pane was resized is the TUI re-rendering at the new size, not the agent
+		// working.
 		if rec.layer3Eligible() {
 			resizeRedraw := !rec.paneResizedAt.IsZero() && now.Sub(rec.paneResizedAt) < paneResizeRedrawGrace
 			if activityChanged && captureChanged && !resizeRedraw &&

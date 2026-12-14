@@ -17,7 +17,7 @@
 >
 > **使用说明（串行修复跟踪）**：本文档按模块与 CI 边界聚合为 5 个串行批次。每个修复 PR 合并前，把本批次已完成项的复选框改为 `- [x]` 并注明 PR 号，便于下一会话核对进度（参见 `dev-docs/multi-session-orchestration-paradigm.md`）。
 >
-> **严重度统计**：High 1 项，Medium 10 项，Low 26 项，新需求 1 项。
+> **严重度统计**：High 1 项，Medium 11 项，Low 26 项，新需求 1 项。
 
 ---
 
@@ -26,7 +26,7 @@
 | 批次 | 主题范围 | 包含条目 | 涉及主要目录 |
 |---|---|---|---|
 | **Batch 1** | 运维部署、Go 服务端边缘（SSE 首帧、鉴权、Hook、更新器、PTY）、CI 与脚本 | `R2-H-01`, `R2-M-01`, `R2-M-02`, `R2-L-01` – `R2-L-09` | `deploy/`, `internal/server/`, `internal/pty/`, `internal/updater/`, `internal/tmux/client.go`（环境变量）, `.github/workflows/`, `scripts/wt.sh` |
-| **Batch 2** | Go 核心：状态机、投影树、持久化一致性、Claude Hook 映射 | `R2-M-03` – `R2-M-07`, `R2-L-10` – `R2-L-14` | `internal/state/`, `internal/tree/`, `internal/store/`, `internal/tmux/`（超时）, `internal/provider/claude.go` |
+| **Batch 2** | Go 核心：状态机、投影树、持久化一致性、Claude Hook 映射 | `R2-M-03` – `R2-M-07`, `R2-M-11`, `R2-L-10` – `R2-L-14` | `internal/state/`, `internal/tree/`, `internal/store/`, `internal/tmux/`（超时）, `internal/provider/claude.go` |
 | **Batch 3** | 桌面端：单实例启动竞态、外部拖放导航、配置保存与 SSE 重连、权限回收 | `R2-M-08`, `R2-M-09`, `R2-L-15` – `R2-L-18`（以及 `R2-M-01` 的客户端部分，可选） | `desktop/src-tauri/`, `desktop/crates/agentmux-core/` |
 | **Batch 4** | Web 前端：终端焦点、键盘与输入法、粘贴、更新轮询、通知跳转、新弹窗 | `R2-M-10`, `R2-L-19` – `R2-L-26` | `web/src/` |
 | **Batch 5** | 新需求：tmux 会话档案与崩溃恢复 | `R2-F-01` | `internal/store/`, `internal/state/`, `internal/tree/`, `internal/server/`, `internal/tmux/`, `web/src/` |
@@ -58,7 +58,7 @@
 
 ---
 
-## 二、Medium 严重度（10 项）
+## 二、Medium 严重度（11 项）
 
 ### - [x] `R2-M-01` [Batch 1] [Go + Desktop] SSE 先完整 `Build` 才写首帧；与桌面端 20s 响应头超时冲突，AgentsView 卡顿时桌面端无限重连并丢失全部通知 — PR #42
 - **位置**：
@@ -169,6 +169,23 @@
 - **根因**：弹窗打开时只禁用了终端快捷键，普通按键仍由 xterm 发往 PTY。
 - **触发与影响**：在 Derive、Rename、Workspace、Settings、Reparent、Revive、RelationDrop 等弹窗中输入时，如果 WS 恰好重连（网络抖动、服务端重启、休眠唤醒，或重新登录后 `authGeneration` 变化，见 `:508-534`），焦点会被拉到背后的 xterm，后续字符写入当前 Agent。在 DeriveModal 中按 Enter 更严重：`\r` 发给 PTY，同时弹窗也判定为提交。
 - **修复方向**：仅在 `!appStore.hasBlockingModalOpen`，且 `document.activeElement` 为 body 或位于终端容器内时才 focus。
+
+### - [x] `R2-M-11` [Batch 2] [Go] Layer 3 以 `#{session_activity}` 作为活动门控：无人经 tmux 客户端按键时 Agent 开始输出，永远不会被标为 working — PR #NNN
+- **位置**：
+  - `internal/tree/projection.go:993`：`LiveSessionInfo.ActivityAt` 取自 `list-sessions` 的 `#{session_activity}`（`internal/tmux/client.go:343`）
+  - `internal/state/machine.go:2009`：`needCapture` 只在 working 或 `ActivityAt` 变化时才 `capture-pane`
+  - `internal/state/machine.go:2054, 2108`：Layer 3 的 idle/other/done → working 要求 `activityChanged && captureChanged`
+- **根因**：tmux 只在客户端按键和 attach 时更新 `session_activity`（`server-client.c` 的 `session_update_activity`）；窗格输出只更新所在窗口的 `window_activity`（`input.c` 的 `window_update_activity`）。用独立 socket 实测（tmux 3.7b）：窗格周期输出、无客户端时，`session_activity` 始终停在会话创建时刻，`window_activity` 随输出前进；`send-keys` 不更新 `session_activity`；attach 只更新 `session_activity`；状态栏刷新和单纯 resize 两者都不更新。该门控自 `52ddb23` 起就存在，PR #45 之前被 PTY 桥的字节 burst（`HandlePTYOutput`）掩盖。#45 删除 `HandlePTYOutput` 后，Layer 3 成了无 Hook 的 claude/other 会话进入 working 的唯一途径。
+- **触发与影响**：Agent 在没有客户端按键的情况下开始工作，`session_activity` 不变，既不 capture，也不进入 working，结束时也不会出现 done + 未读，即漏检。典型场景：
+  - `claude '<提示词>'` 带初始提示词启动（包括续聊派生的新会话）；
+  - 通过 `tmux send-keys` 注入输入；
+  - Agent 自行恢复或在后台继续工作。
+- **修复方向**：
+  - `list-panes` 增加 `#{window_activity}`（`tmux.Pane.WindowActivity`）。仍是同一次调用，没有额外的 tmux 开销。
+  - `LiveSessionInfo.ActivityAt` 改为 Agent 窗格所在窗口的 `window_activity`，取不到时回退到 `session_activity`，`needCapture` 和 Layer 3 门控都用它。
+  - 保留 #45 的 resize 重绘宽限（`paneResizedAt` / `paneResizeRedrawGrace`），attach 到不同尺寸客户端引起的重绘仍不算活动。
+  - `window_activity` 按窗口区分，因此 Agent 窗格切换时重置 capture 基线；收起期间丢弃基线，恢复后重新取基线；capture 期间若 Agent 窗格被并发切换，丢弃这次结果。三者都是为了避免把另一窗格或旧内容误当成新活动。
+  - 行为变化：`other`（如普通 shell）会话中无人按键的后台输出，现在同样会触发 working，安静 5s 后变为 done + 未读。这与 `v1-spec.md` 中「PTY 活跃度兜底」的设计一致。
 
 ---
 

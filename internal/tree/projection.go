@@ -990,7 +990,7 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 			AgentPaneWidth:  it.selectedPane.Width,
 			AgentPaneHeight: it.selectedPane.Height,
 			BellFlag:        it.bellFlag,
-			ActivityAt:      it.tmuxSess.ActivityAt,
+			ActivityAt:      agentPaneActivityAt(it),
 			AgentType:       agentType,
 			ProfileID:       profileID,
 			AVSessionID:     avID,
@@ -1001,6 +1001,18 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 		})
 	}
 	return out
+}
+
+// agentPaneActivityAt is the Layer 3 activity time of a live session: #{window_activity} of
+// the window holding the selected agent pane, which tmux bumps on that window's pane output.
+// #{session_activity} is only a fallback (no pane, or a tmux that does not report it): it moves
+// on client key input / attach only, so it misses an agent that starts working without a
+// keypress through a tmux client (R2-M-11).
+func agentPaneActivityAt(it inspectedLive) int64 {
+	if it.selectedPane.PaneID != "" && it.selectedPane.WindowActivity != 0 {
+		return it.selectedPane.WindowActivity
+	}
+	return it.tmuxSess.ActivityAt
 }
 
 // resolveLiveTitle resolves the display title of a live session in priority order:

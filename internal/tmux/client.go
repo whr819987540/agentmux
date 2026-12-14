@@ -102,6 +102,12 @@ type Pane struct {
 	WindowID       string `json:"window_id"`
 	WindowActive   bool   `json:"window_active"`
 	WindowBellFlag bool   `json:"window_bell_flag"`
+	// WindowActivity is #{window_activity} (unix seconds) of the window holding the pane:
+	// tmux bumps it whenever any pane of that window produces output. Unlike
+	// #{session_activity}, which only moves on client key input or attach, it also sees
+	// output nobody typed for (an initial prompt, input sent with send-keys, an agent
+	// resuming on its own).
+	WindowActivity int64  `json:"window_activity"`
 	PaneID         string `json:"pane_id"`
 	PaneActive     bool   `json:"pane_active"`
 	Width          int    `json:"width"`
@@ -384,8 +390,8 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 
 func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 	// Keep #{pane_title} as the LAST column so any literal '\t' inside pane titles
-	// stays in parts[11] with SplitN(..., 12) and never shifts/corrupts CWD or prior fields.
-	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_width}\t#{pane_height}\t#{pane_title}"
+	// stays in parts[12] with SplitN(..., 13) and never shifts/corrupts CWD or prior fields.
+	const format = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_width}\t#{pane_height}\t#{window_activity}\t#{pane_title}"
 	out, err := c.runner.Run(ctx, "list-panes", "-a", "-F", format)
 	if err != nil {
 		if isNoServerError(err) {
@@ -399,18 +405,20 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 12)
-		if len(parts) < 12 {
+		parts := strings.SplitN(line, "\t", 13)
+		if len(parts) < 13 {
 			continue
 		}
 		pid, _ := strconv.Atoi(parts[7])
 		width, _ := strconv.Atoi(parts[9])
 		height, _ := strconv.Atoi(parts[10])
+		windowActivity, _ := strconv.ParseInt(parts[11], 10, 64)
 		panes = append(panes, Pane{
 			SessionID:      parts[0],
 			WindowID:       parts[1],
 			WindowActive:   parts[2] == "1",
 			WindowBellFlag: parts[3] == "1",
+			WindowActivity: windowActivity,
 			PaneID:         parts[4],
 			PaneActive:     parts[5] == "1",
 			Width:          width,
@@ -418,7 +426,7 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 			Command:        parts[6],
 			PID:            pid,
 			CWD:            parts[8],
-			Title:          parts[11],
+			Title:          parts[12],
 		})
 	}
 	return panes, nil
