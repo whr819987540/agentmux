@@ -57,7 +57,13 @@ type LiveSessionInfo struct {
 	// seconds; #{session_activity} only when that is unknown). It moves with that window's
 	// pane output, whether or not anyone typed through a tmux client (R2-M-11), and gates the
 	// poller's capture-pane: a capture is taken only while working or after it changed.
-	ActivityAt    int64
+	ActivityAt int64
+	// InputAt is tmux #{session_activity} (unix seconds): the last key, mouse or focus event
+	// any attached client (the web terminal included) sent to the session, or its last attach.
+	// Layer 3 uses it to tell the TUI echoing the user (scrolling, typing, clicking) from the
+	// agent printing on its own. 0 = unknown, which turns that check off (it is also 0 when
+	// ActivityAt fell back to #{session_activity}, since the two cannot then be compared).
+	InputAt       int64
 	AgentType     string
 	ProfileID     string
 	AVSessionID   string
@@ -121,6 +127,12 @@ const (
 	// paneResizeRedrawGrace covers the poll tick after an agent pane resize: the pane content a
 	// full-screen TUI re-renders at the new size is a redraw, not agent activity.
 	paneResizeRedrawGrace = 5 * time.Second
+	// inputEchoWindowSecs: pane output at most this many seconds (tmux's activity times are
+	// whole seconds) after the session's last client input is the TUI answering that input,
+	// not the agent working. A full-screen TUI redraws the moment the user scrolls, types or
+	// clicks; an agent turn keeps a spinner/timer moving every second, so its output soon
+	// lands past the window and is detected a tick or two later.
+	inputEchoWindowSecs = 2
 
 	bracketedPasteStart       = "\x1b[200~"
 	bracketedPasteEnd         = "\x1b[201~"
@@ -2008,6 +2020,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		tmuxID     string
 		paneID     string
 		activityAt int64
+		inputAt    int64
 		bellRising bool
 	}
 	var toCapture []captureReq
@@ -2060,6 +2073,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 				tmuxID:     info.TmuxSessionID,
 				paneID:     info.AgentPaneID,
 				activityAt: info.ActivityAt,
+				inputAt:    info.InputAt,
 				bellRising: bellRising,
 			})
 		}
@@ -2160,10 +2174,14 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// the agent window's #{window_activity}, which pane output moves even when nobody typed
 		// through a tmux client (R2-M-11) and which attach / status refreshes leave alone. A change
 		// right after the pane was resized is the TUI re-rendering at the new size, not the agent
-		// working.
+		// working. Neither is output that follows the user's own input: a full-screen TUI such as
+		// Claude Code redraws when the user scrolls its transcript, types or clicks, and reading
+		// that as a turn turned a session the user had just looked at into done + unread once
+		// they switched away within the 5 s quiet window.
 		if rec.layer3Eligible() {
 			resizeRedraw := !rec.paneResizedAt.IsZero() && now.Sub(rec.paneResizedAt) < paneResizeRedrawGrace
-			if activityChanged && captureChanged && !resizeRedraw &&
+			inputEcho := res.req.inputAt != 0 && res.req.activityAt <= res.req.inputAt+inputEchoWindowSecs
+			if activityChanged && captureChanged && !resizeRedraw && !inputEcho &&
 				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
 				// Keep a manual / earlier unread mark, like the hook paths do (R2-L-14).
 				if evt := m.applyTransitionLocked(rec, StateWorking, "", rec.unreadDone, false); evt != nil {
@@ -2175,6 +2193,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			// through the web terminal. A single-key answer ("1", Esc) or one given from a
 			// native tmux / SSH client shows up as the pane moving on from the screen it
 			// was waiting on. Redraws of the prompt itself (moving through a menu) keep it.
+			// inputEcho does not apply here: the user's keypress is the answer.
 			if rec.state == StateWaitingInput && res.captureSum != "" {
 				if rec.waitingSum == "" {
 					// Only a capture requested after the session started waiting shows the
