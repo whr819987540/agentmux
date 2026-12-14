@@ -342,7 +342,13 @@
     - backfill 只在 tmux → AV 映射首次出现或变化时执行；
     - 两次 hidden 查询合并为一次；
     - reconcile 使用内存中的 active 集合，或只 SELECT 标识列。
-- [ ] **`R3-L-24` [Batch B] [Go] continuation syncer 用独立的 3 s 定时器，重复 list 和 inspect**
+- [x] **`R3-L-24` [Batch B] [Go] continuation syncer 用独立的 3 s 定时器，重复 list 和 inspect** — PR #88
+  - 修复（PR #88）：
+    - poller 每次把 tmux 列表交给 syncer（`OfferSnapshot`），syncer 不再自己 fork。没有 pending 行时连查询都不跑，`Trigger` 仍立即跑一轮并自行 list。
+    - 在列表之后（含之前 1 s 内）写入的行留到下一轮处理，避免先建会话、后写行的 derive 被旧列表判成已关闭。
+    - PUT 遇到 404 或错误时退避重试：3 s 起翻倍，最长 1 min。pair 变化或 `Trigger` 时立即推送。
+    - continuation 写入后只让相关会话和 continuation 列表的缓存失效。
+    - 单元级计数：有 pending 行时 syncer 额外的 tmux 进程从每 3 s 2 个降到 0；404 持续 9 min 时 PUT 从 180 次降到 13 次。
   - 位置：`internal/tree/continuation_sync.go:14-16, 69-112, 185-207`
   - 现象：
     - 有 pending 行时，每 3 s 多出 2 次 fork 和一次 inspect，最长持续 30 min；
@@ -354,7 +360,12 @@
   - 位置：`internal/provider/claude.go:24, 989-1020`
   - 修复方向：记住上次读到的 offset，只扫描新增字节，并保留已找到的标题。
   - 置信度：plausible
-- [ ] **`R3-L-26` [Batch B] [Go] 零碎项**
+- [x] **`R3-L-26` [Batch B] [Go] 零碎项** — PR #88
+  - 修复（PR #88）：
+    - Broadcast 对每个事件只编码一次（`SSEEvent.EncodedData`），N 个订阅者从 N 次编码降到 1 次。
+    - PTY 泵直接发送读缓冲，不再每次读都复制。每帧的 context 保留：换成看门狗反而会让空闲终端多出定时器开销。
+    - syncer 每小时清理一次：synced 行保留 1 天，failed 行保留到归档保留期（30 天），因为恢复时会把 failed 行迁到新会话。
+    - 未做：可选的 pprof 端点。Caddy 会把整个 AgentMux 源都代理到 tailnet，暴露面不值得。
   - SSE 为每个订阅者重复编码 JSON（`internal/server/handlers_hooks.go:316-324`）：改为在 Broadcast 中只编码一次。
   - PTY 泵每次读都分配新缓冲、每帧新建 context（`internal/pty/manager.go:362, 381-386`）：writeFrame 是同步的，可以直接复用读缓冲。
   - `pending_continuations` 中 synced / failed 的行从不清理，Build 每次都会读取 failed 行：按时间清理。
