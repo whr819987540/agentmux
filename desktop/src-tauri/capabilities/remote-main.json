@@ -6,15 +6,13 @@
   "local": false,
   "remote": {
     "urls": [
-      "https://av.whrpc/*",
       "http://127.0.0.1:22180/*",
       "http://localhost:22180/*"
     ]
   },
   "permissions": [
-    "core:default",
-    "core:event:default",
-    "core:window:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-set-active-session",
     "allow-get-update-status",
     "allow-check-for-updates",

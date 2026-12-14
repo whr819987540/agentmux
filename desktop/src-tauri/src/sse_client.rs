@@ -1,8 +1,9 @@
 use agentmux_core::{
-    parse_state_changed, DesktopConfig, NotificationRouter, ReconnectBackoff, SseParser,
+    parse_state_changed, remote_url_from_redirect, DesktopConfig, NotificationRouter,
+    ReconnectBackoff, SseParser,
 };
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use std::pin::Pin;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -173,6 +174,10 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
 
 fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
+        // R3-H-02: never follow redirects. reqwest drops `Authorization` on a cross-host hop,
+        // so following `av.whrpc/term/*` -> `agentmux.whrpc` turned into an endless 401 that
+        // blamed the token. A 3xx is reported as "service moved" instead.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(SSE_CONNECT_TIMEOUT)
         .tcp_keepalive(Some(SSE_TCP_KEEPALIVE))
         .http2_keep_alive_interval(Some(SSE_HTTP2_KEEPALIVE_INTERVAL))
@@ -236,6 +241,19 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
         format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）")
     } else {
         format!("SSE 连接失败: {base}")
+    }
+}
+
+/// Error text for an SSE request answered with a redirect (R3-H-02).
+fn sse_redirect_message(code: u16, location: &str, suggestion: Option<&str>) -> String {
+    match suggestion {
+        Some(target) => format!(
+            "远端服务已迁移到 {target}（HTTP {code}），请在设置中把远端地址更新为该地址"
+        ),
+        None if !location.is_empty() => format!(
+            "远端地址返回重定向 (HTTP {code} -> {location})，请检查远端地址配置"
+        ),
+        None => format!("远端地址返回重定向 (HTTP {code})，请检查远端地址配置"),
     }
 }
 
@@ -309,6 +327,26 @@ async fn run_single_connection(
             return;
         }
     };
+
+    if resp.status().is_redirection() {
+        let code = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let suggestion = remote_url_from_redirect(resp.url(), &location);
+        let msg = sse_redirect_message(code, &location, suggestion.as_deref());
+        update_notification_status(app, |st| {
+            st.sse_state = "error".to_string();
+            st.sse_error = Some(msg);
+            if suggestion.is_some() {
+                st.suggested_remote_url = suggestion;
+            }
+        });
+        return;
+    }
 
     if !resp.status().is_success() {
         let code = resp.status();
@@ -523,6 +561,47 @@ mod tests {
         // Closing the channel reports `false` so the subscriber loop can exit.
         drop(tx);
         assert!(!wait_for_sse_reconfigure(&mut rx, &initial).await);
+    }
+
+    #[test]
+    fn redirect_message_points_at_migration_instead_of_the_token() {
+        let moved = sse_redirect_message(302, "https://agentmux.whrpc/api/events", Some("https://agentmux.whrpc/"));
+        assert!(moved.contains("已迁移到 https://agentmux.whrpc/"), "{moved}");
+        assert!(!moved.contains("令牌"));
+        let odd = sse_redirect_message(307, "ftp://x", None);
+        assert!(odd.contains("ftp://x"));
+        assert!(sse_redirect_message(301, "", None).contains("301"));
+    }
+
+    #[tokio::test]
+    async fn sse_client_does_not_follow_redirects() {
+        // R3-H-02: a local one-shot server answers 302 to another host; the client must
+        // surface the 302 (not follow it and lose the Authorization header).
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://moved.invalid/api/events\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let client = build_http_client(&DesktopConfig::default()).unwrap();
+        let resp = client
+            .get(format!("http://{addr}/term/api/events"))
+            .header(AUTHORIZATION, "Bearer tok")
+            .send()
+            .await
+            .expect("a redirect response is not an error");
+        assert_eq!(resp.status().as_u16(), 302);
+        let location = resp.headers().get(LOCATION).unwrap().to_str().unwrap().to_string();
+        assert_eq!(
+            remote_url_from_redirect(resp.url(), &location).as_deref(),
+            Some("http://moved.invalid/")
+        );
+        server.join().unwrap();
     }
 
     #[test]

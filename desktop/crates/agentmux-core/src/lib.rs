@@ -5,9 +5,11 @@ pub mod update;
 
 pub use config::{
     allowed_remote_origin, atomic_write_file, build_init_script, decide_main_navigation,
-    normalize_external_http_url, normalize_remote_url, remote_origin, sse_events_url,
-    trusted_main_origins, webview_url, webview_url_with_focus, ConfigError, DesktopConfig,
-    MainNavigationDecision, DEFAULT_REMOTE_URL, STATIC_TRUSTED_ORIGINS,
+    load_from_path_with_recovery, load_with_recovery, normalize_external_http_url,
+    normalize_remote_url, remote_origin, remote_url_from_redirect, sse_events_url,
+    trusted_main_origins, webview_url, webview_url_with_focus, ConfigError, ConfigLoadReport,
+    ConfigNotice, DesktopConfig, MainNavigationDecision, MainNavigationTracker,
+    DEFAULT_REMOTE_URL, LEGACY_DEFAULT_REMOTE_URLS, MAIN_REDIRECT_WINDOW, STATIC_TRUSTED_ORIGINS,
 };
 pub use notify::{
     build_toast_xml, is_valid_xml_1_0_char, sanitize_notification_text, xml_escape, ActiveSession,

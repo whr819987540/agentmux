@@ -239,6 +239,32 @@
       word-break: break-word;
     }
     .notif-diag-err.hidden { display: none; }
+    .notice {
+      font-size: 11.5px;
+      border-radius: 7px;
+      padding: 7px 9px;
+      line-height: 1.5;
+      word-break: break-word;
+      margin-bottom: 10px;
+    }
+    .notice.error {
+      color: var(--danger);
+      background: rgba(240, 101, 101, 0.1);
+      border: 1px solid rgba(240, 101, 101, 0.28);
+    }
+    .notice.info {
+      color: var(--ink-secondary);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+    }
+    .migrate-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .migrate-row.hidden { display: none; }
     .version-actions {
       display: flex;
       align-items: center;
@@ -310,6 +336,8 @@
       </div>
     </div>
 
+    <div id="configNotices"></div>
+
     <form id="settingsForm">
       <div class="section">
         <div class="section-title">版本与自动更新</div>
@@ -338,8 +366,12 @@
         <div class="section-box">
           <div class="field">
             <label class="field-label" for="remote_url">远端地址 (Remote URL)</label>
-            <input id="remote_url" type="url" placeholder="https://av.whrpc/term/" required />
-            <div class="hint">默认 https://av.whrpc/term/（会自动规范化末尾斜杠）</div>
+            <input id="remote_url" type="url" placeholder="https://agentmux.whrpc/" required />
+            <div class="hint">默认 https://agentmux.whrpc/（会自动规范化末尾斜杠）</div>
+            <div class="migrate-row notice info hidden" id="migrateRow">
+              <span id="migrateText"></span>
+              <button type="button" class="small" id="migrateBtn">改用新地址</button>
+            </div>
           </div>
 
           <div class="field">
@@ -442,7 +474,42 @@
       submitBtn: document.querySelector('#settingsForm button[type="submit"]'),
       cancelBtn: document.getElementById('cancelBtn'),
       status: document.getElementById('statusText'),
+      configNotices: document.getElementById('configNotices'),
+      migrateRow: document.getElementById('migrateRow'),
+      migrateText: document.getElementById('migrateText'),
+      migrateBtn: document.getElementById('migrateBtn'),
     };
+    const DEFAULT_REMOTE_URL = 'https://agentmux.whrpc/';
+    let suggestedRemoteUrl = null;
+
+    // R3-M-18 / R3-H-02: load problems (with backup path) and automatic migrations.
+    function renderConfigNotices(notices) {
+      els.configNotices.textContent = '';
+      (Array.isArray(notices) ? notices : []).forEach((n) => {
+        if (!n || !n.message) return;
+        const div = document.createElement('div');
+        div.className = 'notice ' + (n.level === 'error' ? 'error' : 'info');
+        div.setAttribute('role', n.level === 'error' ? 'alert' : 'status');
+        div.textContent = n.message;
+        els.configNotices.appendChild(div);
+      });
+    }
+
+    function sameRemote(a, b) {
+      const norm = (v) => String(v || '').trim().replace(/\/+$/, '').toLowerCase();
+      return norm(a) === norm(b);
+    }
+
+    // R3-H-02: the server redirected the SSE request or the workbench to another origin.
+    function renderMigration() {
+      const target = suggestedRemoteUrl;
+      if (target && !sameRemote(target, els.remote_url.value)) {
+        els.migrateText.textContent = '远端服务已迁移到 ' + target;
+        els.migrateRow.className = 'migrate-row notice info';
+      } else {
+        els.migrateRow.className = 'migrate-row notice info hidden';
+      }
+    }
 
     let preservedSkippedVersion = null;
     let latestSnap = null;
@@ -564,7 +631,11 @@
       }
       els.notifDiagMeta.textContent = parts.join(' · ');
 
+      suggestedRemoteUrl = snap.suggested_remote_url || null;
+      renderMigration();
+
       const errs = [];
+      if (snap.main_window_error) errs.push('工作台: ' + snap.main_window_error);
       if (snap.sse_error) errs.push('SSE: ' + snap.sse_error);
       if (snap.last_toast_error) errs.push('Toast: ' + snap.last_toast_error);
       if (snap.windows_setting && snap.windows_setting.startsWith('error:')) {
@@ -592,7 +663,9 @@
     async function loadConfig() {
       try {
         const cfg = await tauriInvoke('get_desktop_config');
-        els.remote_url.value = cfg.remote_url || 'https://av.whrpc/term/';
+        els.remote_url.value = cfg.remote_url || DEFAULT_REMOTE_URL;
+        renderConfigNotices(cfg.config_notices);
+        renderMigration();
         els.auth_token.value = cfg.auth_token || '';
         els.ca_cert_path.value = cfg.ca_cert_path || '';
         els.notify_on_waiting.checked = Boolean(cfg.notify_on_waiting);
@@ -625,6 +698,8 @@
       try {
         const saved = await tauriInvoke('save_desktop_config', { config: readForm() });
         els.remote_url.value = saved.remote_url;
+        renderConfigNotices([]);
+        renderMigration();
         preservedSkippedVersion = saved.skipped_update_version || null;
         if (saved.main_window_warning) {
           // Config is persisted; only the main window rebuild failed (retrying in background).
@@ -656,6 +731,14 @@
       els.auth_token.type = hidden ? 'text' : 'password';
       els.toggleTokenBtn.textContent = hidden ? '隐藏' : '显示';
     });
+
+    els.migrateBtn.addEventListener('click', () => {
+      if (!suggestedRemoteUrl) return;
+      els.remote_url.value = suggestedRemoteUrl;
+      renderMigration();
+      setStatus('已填入新地址，点击「保存」后生效', false);
+    });
+    els.remote_url.addEventListener('input', renderMigration);
 
     els.saveOnlyBtn.addEventListener('click', () => saveConfig(false));
     els.form.addEventListener('submit', (e) => {

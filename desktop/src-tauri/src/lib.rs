@@ -3,20 +3,21 @@ mod updater;
 mod win32;
 
 use agentmux_core::{
-    build_init_script, decide_main_navigation, normalize_external_http_url, normalize_tag,
-    ActiveSession, DesktopConfig, MainNavigationDecision, NotificationStatusSnapshot,
-    UpdateStatusSnapshot, STATIC_TRUSTED_ORIGINS,
+    build_init_script, normalize_external_http_url, normalize_tag,
+    remote_url_from_redirect, ActiveSession, ConfigNotice, DesktopConfig, MainNavigationDecision,
+    MainNavigationTracker, NotificationStatusSnapshot, UpdateStatusSnapshot,
+    STATIC_TRUSTED_ORIGINS,
 };
 use serde::Serialize;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
@@ -36,10 +37,15 @@ const MAIN_WINDOW_REPAIR_BASE_DELAY: Duration = Duration::from_secs(2);
 
 const APP_STATE_UNAVAILABLE: &str = "应用状态尚未初始化，请稍后重试";
 
+/// Must match `capabilities/remote-main.json`. R3-L-02: the remote page only needs to listen
+/// to desktop events (`agentmux://focus-node`, `agentmux://window-focus`,
+/// `agentmux://notification-status`) on top of the app commands below. `core:default` also
+/// granted `core:image:default` (`from_path` reads any PNG on disk), `core:tray:default`
+/// (`remove_by_id`), `core:event:default` (`emit`/`emit_to`, i.e. forging desktop events) and
+/// the window/webview/menu/app/path/resources sets, none of which the Web UI uses.
 const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
-    "core:default",
-    "core:event:default",
-    "core:window:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "allow-set-active-session",
     "allow-get-update-status",
     "allow-check-for-updates",
@@ -274,6 +280,9 @@ pub(crate) struct AppState {
     /// injected token are baked in at build time). Used to detect a stale main window.
     pub(crate) main_window_config: Mutex<Option<DesktopConfig>>,
     pub(crate) single_instance: Mutex<Option<win32::SingleInstanceGuard>>,
+    /// Problems found while loading `desktop.toml` (R3-M-18) and automatic migrations
+    /// (R3-H-02), shown by the settings page until the next successful save.
+    pub(crate) config_notices: RwLock<Vec<ConfigNotice>>,
 }
 
 impl AppState {
@@ -557,20 +566,65 @@ fn handle_new_window_request(url: url::Url) -> NewWindowResponse<tauri::Wry> {
 
 /// Top-level navigation guard for `"main"` (R2-M-09 / R2-L-17): only trusted origins load
 /// inside the webview; other `http(s)` links open in the default browser (mirroring
-/// `handle_new_window_request`), everything else is cancelled.
-fn handle_main_navigation_with(
-    url: &url::Url,
-    trusted_origins: &[String],
+/// `handle_new_window_request`), everything else is cancelled. A redirect away from a
+/// trusted origin is cancelled too and handed to `redirected_fn` (R3-H-02).
+fn apply_main_navigation_decision(
+    decision: MainNavigationDecision,
     open_fn: impl FnOnce(String),
+    redirected_fn: impl FnOnce(String),
 ) -> bool {
-    match decide_main_navigation(url, trusted_origins) {
+    match decision {
         MainNavigationDecision::Allow => true,
         MainNavigationDecision::OpenExternally(validated) => {
             open_fn(validated);
             false
         }
+        MainNavigationDecision::RedirectedAway(target) => {
+            redirected_fn(target);
+            false
+        }
         MainNavigationDecision::Deny => false,
     }
+}
+
+/// [`apply_main_navigation_decision`] for a page that finished loading (no redirect pending).
+#[cfg(test)]
+fn handle_main_navigation_with(
+    url: &url::Url,
+    trusted_origins: &[String],
+    open_fn: impl FnOnce(String),
+) -> bool {
+    let decision = agentmux_core::decide_main_navigation(url, trusted_origins);
+    apply_main_navigation_decision(decision, open_fn, |_| {})
+}
+
+fn main_window_redirect_message(configured: &str, target: &str, suggestion: Option<&str>) -> String {
+    match suggestion {
+        Some(new_url) => format!(
+            "工作台地址 {configured} 被重定向到 {target}，未在主窗口中打开。远端服务可能已迁移到 {new_url}，可在设置中改用新地址"
+        ),
+        None => format!(
+            "工作台地址 {configured} 被重定向到 {target}，未在主窗口中打开。请检查远端地址配置"
+        ),
+    }
+}
+
+/// The configured workbench redirected `"main"` to another origin (R3-H-02). Instead of the
+/// old behaviour (cancel + open the target in the browser on every window build, leaving a
+/// blank main window), surface the redirect in the settings page and offer to migrate.
+fn report_main_window_redirect(app: &AppHandle, configured: &url::Url, target: String) {
+    let suggestion = remote_url_from_redirect(configured, &target);
+    let message = main_window_redirect_message(configured.as_str(), &target, suggestion.as_deref());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        update_notification_status(&handle, |st| {
+            st.main_window_error = Some(message);
+            if suggestion.is_some() {
+                st.suggested_remote_url = suggestion;
+            }
+        });
+        let _ = open_settings_window_async(handle).await;
+    });
 }
 
 fn static_remote_origin_patterns() -> Vec<String> {
@@ -655,6 +709,22 @@ fn build_main_window_blocking(
     let token_origin = cfg.remote_origin().map_err(|e| e.to_string())?;
     let trusted_origins = cfg.trusted_main_origins().map_err(|e| e.to_string())?;
     let init_script = build_init_script(&cfg.auth_token, &token_origin);
+    let configured_url = cfg.webview_url().map_err(|e| e.to_string())?;
+
+    // R3-H-02: tells a redirect of the configured workbench apart from a followed link.
+    let nav_tracker = Arc::new(Mutex::new(MainNavigationTracker::with_initial_navigation(
+        Instant::now(),
+    )));
+    let load_tracker = nav_tracker.clone();
+    let nav_app = app.clone();
+
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut guard = state
+            .notif_status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.main_window_error = None;
+    }
 
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("AgentMux")
@@ -665,7 +735,21 @@ fn build_main_window_blocking(
         .focused(visible && focus && !minimized)
         .initialization_script(&init_script)
         .on_navigation(move |url| {
-            handle_main_navigation_with(url, &trusted_origins, open_external_url_in_background)
+            let decision = nav_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .decide(url, &trusted_origins, Instant::now());
+            apply_main_navigation_decision(decision, open_external_url_in_background, |target| {
+                report_main_window_redirect(&nav_app, &configured_url, target)
+            })
+        })
+        .on_page_load(move |_win, payload| {
+            if matches!(payload.event(), PageLoadEvent::Started | PageLoadEvent::Finished) {
+                load_tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .page_load_event();
+            }
         })
         .on_new_window(|url, _features| handle_new_window_request(url))
         // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them, drop
@@ -944,13 +1028,32 @@ pub(crate) async fn open_update_window_async(app: AppHandle) -> Result<(), Strin
         .map_err(|e| format!("创建更新窗口任务异常: {e}"))?
 }
 
+/// Result of `get_desktop_config`: the config fields stay flat (the settings page reads
+/// `cfg.remote_url` etc.) and `config_notices` carries load problems / migrations
+/// (R3-M-18, R3-H-02).
+#[derive(Debug, Clone, Serialize)]
+struct DesktopConfigView {
+    #[serde(flatten)]
+    config: DesktopConfig,
+    config_notices: Vec<ConfigNotice>,
+}
+
 #[tauri::command]
-fn get_desktop_config(state: State<'_, AppState>) -> Result<DesktopConfig, String> {
-    state
+fn get_desktop_config(state: State<'_, AppState>) -> Result<DesktopConfigView, String> {
+    let config = state
         .config
         .read()
         .map(|guard| guard.clone())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let config_notices = state
+        .config_notices
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    Ok(DesktopConfigView {
+        config,
+        config_notices,
+    })
 }
 
 /// Result of `save_desktop_config`. The saved config is flattened so existing callers
@@ -998,6 +1101,17 @@ async fn save_desktop_config(
             {
                 let mut guard = state.config.write().map_err(|e| e.to_string())?;
                 *guard = merged.clone();
+            }
+            // The file on disk is valid again (R3-M-18); load notices no longer apply.
+            if let Ok(mut notices) = state.config_notices.write() {
+                notices.clear();
+            }
+            if current.remote_url != merged.remote_url {
+                // A redirect hint (R3-H-02) was for the previous address.
+                let _ = update_notification_status(&app_for_save, |st| {
+                    st.suggested_remote_url = None;
+                    st.main_window_error = None;
+                });
             }
 
             state
@@ -1306,7 +1420,16 @@ pub fn run() {
         return;
     };
 
-    let initial_config = agentmux_core::config::load().unwrap_or_default();
+    // R3-M-18: never silently replace an unreadable config with defaults (the next save
+    // used to overwrite the user's file): back it up and report it in the settings page.
+    let load_report = agentmux_core::load_with_recovery();
+    if load_report.should_persist_migration() {
+        // R3-H-02: write the migrated default URL back so the file matches what runs.
+        let _ = agentmux_core::config::save(&load_report.config);
+    }
+    let config_load_failed = load_report.error.is_some();
+    let initial_config_notices = load_report.notices();
+    let initial_config = load_report.config;
     let (config_tx, config_rx) = watch::channel(initial_config.clone());
 
     let app = tauri::Builder::default()
@@ -1366,6 +1489,7 @@ pub fn run() {
                 main_focus_dedup: FocusDeduplicator::default(),
                 main_window_config: Mutex::new(None),
                 single_instance: Mutex::new(Some(single_instance)),
+                config_notices: RwLock::new(initial_config_notices),
             });
 
             grant_remote_origin_capability(&handle, &initial_config)
@@ -1382,6 +1506,10 @@ pub fn run() {
                     None,
                 )
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                if config_load_failed {
+                    // R3-M-18: the file could not be used as-is; show what happened.
+                    let _ = build_settings_window_blocking(&handle);
+                }
             }
 
             setup_tray(app)?;
@@ -1494,6 +1622,7 @@ mod tests {
         "open_settings_dialog",
         "open_external_url",
         "plugin:event|listen",
+        "plugin:event|unlisten",
     ];
 
     const REMOTE_DENIED_COMMANDS: &[&str] = &[
@@ -1504,6 +1633,26 @@ mod tests {
         "dismiss_update_window",
         "open_main_window",
         "close_settings_window",
+        // R3-L-02: core plugin commands the old `core:default` grant exposed.
+        "plugin:image|from_path",
+        "plugin:image|from_bytes",
+        "plugin:image|new",
+        "plugin:tray|remove_by_id",
+        "plugin:tray|new",
+        "plugin:tray|set_icon",
+        "plugin:event|emit",
+        "plugin:event|emit_to",
+        "plugin:window|close",
+        "plugin:window|destroy",
+        "plugin:window|set_title",
+        "plugin:window|hide",
+        "plugin:webview|create_webview_window",
+        "plugin:webview|set_webview_zoom",
+        "plugin:menu|new",
+        "plugin:app|version",
+        "plugin:app|app_hide",
+        "plugin:path|resolve_directory",
+        "plugin:resources|close",
     ];
 
     #[test]
@@ -1512,9 +1661,8 @@ mod tests {
         let authority = ctx.runtime_authority_mut();
 
         for raw_url in [
-            "https://av.whrpc/term/",
-            "https://av.whrpc/term/?token=abc#focus=proj:1",
             "http://127.0.0.1:22180/",
+            "http://127.0.0.1:22180/?token=abc#focus=proj:1",
             "http://localhost:22180/term/",
         ] {
             let origin = Origin::Remote {
@@ -1538,17 +1686,38 @@ mod tests {
             }
         }
 
-        let untrusted = Origin::Remote {
-            url: Url::parse("https://evil.example.com/term/").unwrap(),
-        };
-        for cmd in REMOTE_ALLOWED_COMMANDS {
-            assert!(
-                authority
-                    .resolve_access(cmd, "main", "main", &untrusted)
-                    .is_none(),
-                "expected untrusted remote origin to deny '{cmd}'"
-            );
+        // R3-H-02: AgentsView (untrusted transcripts) is no longer statically trusted.
+        for raw_url in ["https://evil.example.com/term/", "https://av.whrpc/term/"] {
+            let untrusted = Origin::Remote {
+                url: Url::parse(raw_url).unwrap(),
+            };
+            for cmd in REMOTE_ALLOWED_COMMANDS {
+                assert!(
+                    authority
+                        .resolve_access(cmd, "main", "main", &untrusted)
+                        .is_none(),
+                    "expected untrusted remote origin {raw_url} to deny '{cmd}'"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn remote_main_permission_list_matches_capability_file() {
+        let raw = include_str!("../capabilities/remote-main.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let perms: Vec<String> = parsed["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<String> = REMOTE_MAIN_PERMISSIONS.iter().map(|p| p.to_string()).collect();
+        assert_eq!(perms, expected, "remote-main.json and REMOTE_MAIN_PERMISSIONS drifted");
+        assert!(
+            !perms.iter().any(|p| p == "core:default" || p.ends_with(":default")),
+            "R3-L-02: no blanket core:*:default sets for the remote page"
+        );
     }
 
     #[test]
@@ -1718,13 +1887,50 @@ mod tests {
         assert!(navigate(
             "https://lan.example.local:8443/term/#focus=tmux%3A%241"
         ));
-        assert!(navigate("https://av.whrpc/term/"));
+        assert!(navigate("http://127.0.0.1:22180/"));
         // A dragged/clicked external link never loads in "main"; it opens in the browser.
         assert!(!navigate("https://evil.example.com/steal"));
+        // R3-H-02: AgentsView is an ordinary external site now.
+        assert!(!navigate("https://av.whrpc/term/"));
         // Non-http(s) targets are cancelled without opening anything.
         assert!(!navigate("file:///C:/Users/me/secret.txt"));
         assert!(!navigate("data:text/html,hi"));
-        assert_eq!(opened, vec!["https://evil.example.com/steal".to_string()]);
+        assert_eq!(
+            opened,
+            vec![
+                "https://evil.example.com/steal".to_string(),
+                "https://av.whrpc/term/".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn main_window_redirect_is_reported_not_opened_in_the_browser() {
+        // R3-H-02: the configured workbench 302s to another origin while loading.
+        let cfg = DesktopConfig {
+            remote_url: "https://old.example/term/".to_string(),
+            auth_token: "tok".to_string(),
+            ..Default::default()
+        };
+        let trusted = cfg.trusted_main_origins().unwrap();
+        let t0 = Instant::now();
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        let mut opened = Vec::new();
+        let mut redirected = Vec::new();
+        let mut step = |raw: &str, tracker: &mut MainNavigationTracker| {
+            let decision = tracker.decide(&Url::parse(raw).unwrap(), &trusted, Instant::now());
+            apply_main_navigation_decision(decision, |u| opened.push(u), |u| redirected.push(u))
+        };
+        assert!(step("https://old.example/term/", &mut tracker));
+        assert!(!step("https://new.example/", &mut tracker));
+        assert!(opened.is_empty(), "a redirect must not pop up the browser");
+        assert_eq!(redirected, vec!["https://new.example/".to_string()]);
+
+        let configured = cfg.webview_url().unwrap();
+        let suggestion = remote_url_from_redirect(&configured, "https://new.example/");
+        assert_eq!(suggestion.as_deref(), Some("https://new.example/"));
+        let msg = main_window_redirect_message(configured.as_str(), "https://new.example/", suggestion.as_deref());
+        assert!(msg.contains("https://new.example/") && msg.contains("设置"));
     }
 
     #[test]
