@@ -206,17 +206,27 @@ func TestSessionCookie_RejectsTamperedExpiredAndRotatedSessions(t *testing.T) {
 		t.Fatalf("fresh cookie = %d, want 200", code)
 	}
 
+	// v2.<epoch>.<session id>.<expiry>.<mac>
 	parts := strings.Split(c.Value, ".")
-	farFuture := "v1.4102444800." + parts[2] // expiry changed, old MAC
+	if len(parts) != 5 || parts[0] != "v2" {
+		t.Fatalf("cookie = %q, want v2.<epoch>.<id>.<expiry>.<mac>", c.Value)
+	}
+	join := func(p ...string) string { return strings.Join(p, ".") }
+	otherID := strings.Repeat("B", len(parts[2]))
 	for name, v := range map[string]string{
-		"empty":           "",
-		"garbage":         "not-a-session",
-		"forged expiry":   farFuture,
-		"flipped mac":     parts[0] + "." + parts[1] + "." + strings.Repeat("A", len(parts[2])),
-		"padded expiry":   parts[0] + ".+" + parts[1] + "." + parts[2],
-		"unknown version": "v2." + parts[1] + "." + parts[2],
-		"raw token":       env.token,
-		"extra segment":   c.Value + ".x",
+		"empty":            "",
+		"garbage":          "not-a-session",
+		"forged expiry":    join(parts[0], parts[1], parts[2], "4102444800", parts[4]),
+		"forged epoch":     join(parts[0], "1", parts[2], parts[3], parts[4]),
+		"forged id":        join(parts[0], parts[1], otherID, parts[3], parts[4]),
+		"flipped mac":      join(parts[0], parts[1], parts[2], parts[3], strings.Repeat("A", len(parts[4]))),
+		"padded expiry":    join(parts[0], parts[1], parts[2], "+"+parts[3], parts[4]),
+		"padded epoch":     join(parts[0], "0"+parts[1], parts[2], parts[3], parts[4]),
+		"short id":         join(parts[0], parts[1], parts[2][:10], parts[3], parts[4]),
+		"unknown version":  join("v3", parts[1], parts[2], parts[3], parts[4]),
+		"v1 shape, v2 mac": join("v1", parts[3], parts[4]),
+		"raw token":        env.token,
+		"extra segment":    c.Value + ".x",
 	} {
 		if code := check(v); code != http.StatusUnauthorized {
 			t.Fatalf("%s cookie = %d, want 401", name, code)

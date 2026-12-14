@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -49,6 +50,9 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 	now  func() time.Time
+	// sessions holds which session cookies were revoked and which requests each
+	// cookie session has open (R3-L-03).
+	sessions *sessionRegistry
 }
 
 func New(deps Deps) *Server {
@@ -57,6 +61,7 @@ func New(deps Deps) *Server {
 		mux:  http.NewServeMux(),
 		now:  time.Now,
 	}
+	s.sessions = newSessionRegistry(deps.Store, s.now())
 	s.registerRoutes()
 	return s
 }
@@ -70,6 +75,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth/check", s.handleAuthCheck)
 	s.mux.HandleFunc("POST /api/auth/session", s.handleCreateSession)
 	s.mux.HandleFunc("DELETE /api/auth/session", s.handleDeleteSession)
+	s.mux.HandleFunc("DELETE /api/auth/sessions", s.handleDeleteAllSessions)
 
 	s.mux.HandleFunc("GET /api/tree", s.handleGetTree)
 	s.mux.HandleFunc("POST /api/sessions/derive", s.handleDeriveSession)
@@ -184,7 +190,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		if strings.HasPrefix(p, "/api/") || p == "/api" || strings.HasPrefix(p, "/ws/") || p == "/ws" {
-			method := s.authenticate(r)
+			method, session := s.authenticate(r)
 			if method == authNone {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
@@ -196,6 +202,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					writeJSONError(w, http.StatusForbidden, "forbidden: "+err.Error())
 					return
 				}
+				// R3-L-03: the request lives only as long as its session. A logout
+				// cancels its context, which ends SSE streams and WebSocket
+				// terminals the session opened.
+				ctx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				id, ok := s.sessions.track(session, cancel, s.now())
+				if !ok {
+					writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				defer s.sessions.untrack(id)
+				r = r.WithContext(ctx)
+				s.renewSessionCookie(w, r, session)
 			}
 			r = withAuthMethod(r, method)
 		}
