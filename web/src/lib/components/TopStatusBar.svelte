@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
+  import { describeDesktopChannel, openDesktopSettings } from '../utils/desktopBridge';
 
   let {
     onRequestKill,
@@ -48,6 +49,20 @@
   const jumpKeyHint = $derived(
     appStore.shortcuts.jump_urgent ? appStore.getShortcutLabel('jump_urgent') : '',
   );
+
+  // R3-M-09: waiting for input and finished-but-unread are counted (and colored) apart; only
+  // a session that waits for input turns the button orange.
+  const attention = $derived(appStore.attentionCounts);
+  const jumpTitle = $derived.by(() => {
+    const keyHint = jumpKeyHint ? ` (${jumpKeyHint})` : '';
+    return (
+      `${attention.waiting} 个会话等待输入 / 审批，${attention.unread} 个会话已完成未读。` +
+      `点击跳到下一个（等待输入优先）${keyHint}`
+    );
+  });
+
+  // R3-H-04 (Web): the desktop client's notification channel is down (desktop client only).
+  const desktopChannelAlert = $derived(appStore.desktopChannel?.alert === true);
   const zoomInHint = $derived(
     appStore.shortcuts.font_zoom_in ? ` (${appStore.getShortcutLabel('font_zoom_in')})` : '',
   );
@@ -154,13 +169,25 @@
   </div>
 
   <div class="topbar-right">
+    {#if desktopChannelAlert && appStore.desktopChannel}
+      <button
+        type="button"
+        class="desktop-channel-pill"
+        data-testid="desktop-channel-alert"
+        title="{describeDesktopChannel(appStore.desktopChannel)}。点击打开客户端设置"
+        onclick={() => void openDesktopSettings()}
+      >
+        <Icon name="bell" size={12} />
+        <span>桌面通知离线</span>
+      </button>
+    {/if}
     {#if appStore.sseLost}
       <!-- R3-H-03: the live event stream is down: states and badges may be stale. -->
       <span
         class="sse-lost-pill"
         role="status"
         data-testid="sse-lost"
-        title="实时事件通道已断开：会话状态、待处理提醒可能不是最新的。正在自动重连"
+        title="实时事件通道已断开：会话状态、等待输入与未读提醒可能不是最新的。正在自动重连"
       >
         <span class="ws-dot"></span>
         <span>实时通道断开</span>
@@ -208,13 +235,21 @@
     <button
       type="button"
       class="jump-btn"
-      class:has-unread={appStore.tree.unread_count > 0}
+      class:has-waiting={attention.waiting > 0}
+      class:has-unread={attention.waiting === 0 && attention.unread > 0}
+      data-testid="attention-jump"
       onclick={() => void appStore.jumpToNextUrgent()}
-      title="跳转到下一个待处理会话{jumpKeyHint ? ` (${jumpKeyHint})` : ''}"
+      title={jumpTitle}
+      aria-label="跳到下一个提醒：{attention.waiting} 个等待输入，{attention.unread} 个未读"
     >
       <Icon name="bell" size={13} />
-      <span>待处理</span>
-      <span class="unread-count">{appStore.tree.unread_count}</span>
+      <span class="attn-seg" class:attn-waiting={attention.waiting > 0} data-testid="attention-waiting">
+        等待 <span class="unread-count">{attention.waiting}</span>
+      </span>
+      <span class="attn-sep" aria-hidden="true">|</span>
+      <span class="attn-seg" class:attn-unread={attention.unread > 0} data-testid="attention-unread">
+        未读 <span class="unread-count">{attention.unread}</span>
+      </span>
       {#if jumpKeyHint}
         <kbd class="kbd-hint">{jumpKeyHint}</kbd>
       {/if}
@@ -265,17 +300,17 @@
           type="button"
           class="tool-btn clear-pending-btn"
           onclick={() => void appStore.clearPendingNode(active)}
-          title="手动清除当前终端的待处理状态"
+          title="清除当前终端的提醒（等待输入 / 未读）"
         >
           <Icon name="check" size={13} strokeWidth={2.1} />
-          <span>清除待处理</span>
+          <span>清除提醒</span>
         </button>
       {:else}
         <button
           type="button"
           class="tool-btn mark-unread-btn"
           onclick={() => void appStore.markUnreadNode(active)}
-          title="将当前终端设为未读（待处理 +1）"
+          title="将当前终端设为未读（未读 +1）"
         >
           <Icon name="mail-unread" size={13} />
           <span>设为未读</span>
@@ -582,11 +617,43 @@
     color: var(--ink-primary);
   }
 
-  .jump-btn.has-unread {
+  .jump-btn.has-waiting {
     border-color: var(--signal-waiting-border);
     background: var(--signal-waiting-bg);
     color: var(--signal-waiting);
     font-weight: 600;
+  }
+
+  .jump-btn.has-unread {
+    border-color: var(--signal-done-border);
+    background: var(--signal-done-bg);
+    color: var(--signal-done);
+    font-weight: 600;
+  }
+
+  .attn-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .attn-sep {
+    opacity: 0.45;
+  }
+
+  .desktop-channel-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    cursor: pointer;
+    color: var(--signal-danger);
+    border: 1px solid var(--signal-danger-border);
+    background: var(--signal-danger-bg);
   }
 
   .update-pill-btn {
@@ -630,9 +697,15 @@
     line-height: 1.45;
   }
 
-  .jump-btn.has-unread .kbd-hint {
+  .jump-btn.has-waiting .kbd-hint {
     color: var(--signal-waiting);
     border-color: var(--signal-waiting-border);
+    background: transparent;
+  }
+
+  .jump-btn.has-unread .kbd-hint {
+    color: var(--signal-done);
+    border-color: var(--signal-done-border);
     background: transparent;
   }
 

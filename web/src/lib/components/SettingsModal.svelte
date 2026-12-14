@@ -4,6 +4,7 @@
   import { deleteSession } from '../api';
   import { appStore } from '../stores/app.svelte';
   import { isModalEscapeKey } from '../utils/modalKeys';
+  import { notificationPermissionLabel } from '../utils/attention';
   import type { Preferences, ShortcutActionId } from '../types';
   import {
     classifyDesktopUpdateBadge,
@@ -101,6 +102,10 @@
 
   let notifPermission = $state<NotificationPermission>(
     typeof Notification !== 'undefined' ? Notification.permission : 'default',
+  );
+  // R3-L-10: the permission in words, with what to do when the browser blocked it.
+  const notifPermissionInfo = $derived(
+    notificationPermissionLabel(typeof Notification === 'undefined' ? 'unsupported' : notifPermission),
   );
   let saving = $state(false);
   let errorText = $state('');
@@ -299,6 +304,7 @@
     } catch {
       // ignore
     }
+    appStore.syncBrowserNotificationPermission();
   }
 
   async function handleServerAutoUpdate(): Promise<void> {
@@ -756,13 +762,23 @@
                     {:else}
                       <span class="field-caption">浏览器桌面通知权限</span>
                       <div class="perm-inline">
-                        <span class="perm-state">{notifPermission}</span>
-                        {#if typeof Notification !== 'undefined' && notifPermission !== 'granted'}
+                        <span
+                          class="perm-state"
+                          class:denied={notifPermission === 'denied'}
+                          data-testid="notification-permission"
+                          title={notifPermissionInfo.hint || undefined}
+                        >{notifPermissionInfo.text}</span>
+                        {#if typeof Notification !== 'undefined' && notifPermission === 'default'}
                           <button type="button" class="btn small" onclick={requestNotificationPermission}>
                             授权通知
                           </button>
                         {/if}
                       </div>
+                      {#if notifPermissionInfo.hint}
+                        <span class="perm-hint" data-testid="notification-permission-hint">
+                          {notifPermissionInfo.hint}
+                        </span>
+                      {/if}
                     {/if}
                   </div>
                 </div>
@@ -1316,6 +1332,18 @@
     font-size: 12px;
     font-weight: 500;
     color: var(--ink-primary);
+  }
+
+  .perm-state.denied {
+    color: var(--signal-danger);
+  }
+
+  .perm-hint {
+    display: block;
+    margin-top: 4px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-muted);
   }
 
   .check-stack {

@@ -29,7 +29,7 @@
 > - 只完成了一部分的项保持 `- [ ]`，并补一行“部分完成（PR #xx）：已做…；未做…，原因…”。
 > - 跨会话交接方式见 `dev-docs/multi-session-orchestration-paradigm.md`。
 >
-> **严重度统计**：High 6 项，Medium 29 项，Low 26 项，共 61 项。分类为：系统 Bug / 安全 13 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。
+> **严重度统计**：High 6 项，Medium 29 项，Low 27 项，共 62 项。分类为：系统 Bug / 安全 14 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目。）
 
 ---
 
@@ -71,7 +71,7 @@
 | Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
 | Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
 | Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
-| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22` | `web/src/` |
+| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
 | Web | **G** | 窄屏与触屏 | `R3-M-12` | `web/src/` |
 | Desktop | **E** | 桌面端：默认地址、通知链路、托盘、窗口、更新、ACL | `R3-H-02`, `R3-H-04`（桌面）, `R3-M-05`（桌面）, `R3-M-14`–`R3-M-18`, `R3-M-27`, `R3-L-02`, `R3-L-03`（桌面）, `R3-L-06`, `R3-L-15`, `R3-L-20` | `desktop/` |
 
@@ -539,7 +539,7 @@
   - 加一个 `?` 或命令面板形式的快捷键速查入口。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-07` [Batch D] [Web] 折叠的子树把“待处理”藏起来；跳转后不展开、不滚动；折叠状态不持久化；跳转会静默改掉筛选条件
+### - [x] `R3-M-07` [Batch D] [Web] 折叠的子树把“待处理”藏起来；跳转后不展开、不滚动；折叠状态不持久化；跳转会静默改掉筛选条件 — PR #84
 - **位置**：
   - `web/src/lib/components/TreeSidebar.svelte:27,41-49`：`collapsedNodeKeys` 只在内存中
   - `web/src/lib/components/TreeNodeItem.svelte:270-283,555`
@@ -552,7 +552,7 @@
   - 跳转导致切换工作区或重置筛选时，用 toast 说明。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-08` [Batch D] [Web] 每次加载或重载都自动选中第一个 live 节点，并顺手清掉它的未读；也不记得上次选中的会话
+### - [x] `R3-M-08` [Batch D] [Web] 每次加载或重载都自动选中第一个 live 节点，并顺手清掉它的未读；也不记得上次选中的会话 — PR #84
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:2095-2106`：`hasAutoSelectedInitial`
   - `:2305-2327`：`selectNode` 会 `clearDoneOnNodeInTree` 并 `postFocus`
@@ -565,7 +565,7 @@
   - 自动选中不触发清除未读，只有用户显式选择后才清除。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-09` [Batch D] [Web] “待处理”一词指两件事：顶栏计数把 waiting 和 done 加在一起，只要有已完成就常亮审批橙色
+### - [x] `R3-M-09` [Batch D] [Web] “待处理”一词指两件事：顶栏计数把 waiting 和 done 加在一起，只要有已完成就常亮审批橙色 — PR #84
 - **位置**：
   - `web/src/lib/components/TopStatusBar.svelte:158-171`、`:486-491`（`has-unread` 使用 `--signal-waiting` 橙色）、`:213-232`
   - `web/src/lib/stores/app.svelte.ts:676-682`
@@ -619,13 +619,13 @@
   - 加一个 Ctrl+K 式的快速切换面板，waiting 的会话排在前面。
 - **置信度**：confirmed（功能缺失）
 
-### - [ ] `R3-H-04`（Web）[Batch D] [Web] 桌面端通知通道离线时，Web 顶栏没有任何提示
+### - [x] `R3-H-04`（Web）[Batch D] [Web] 桌面端通知通道离线时，Web 顶栏没有任何提示 — PR #84
 - **说明**：主问题见 Batch E 的 `R3-H-04`。远端主窗口已获准 listen 桌面事件。
 - 契约：桌面端（PR #74）通过 `app.emit` 向包括远端 `main` 在内的所有 webview 广播 `agentmux://notification-status`，载荷为 `NotificationStatusSnapshot`，新增可选字段 `channel_state`（`'unconfigured'|'connecting'|'connected'|'reconnecting'|'auth_failed'|'tls_error'|'redirected'|'error'`）、`channel_detail`（string|null，原因说明）、`channel_alert`（boolean）、`unread_count`（number|null）、`muted_for_secs`（number|null）；初始状态用 `window.__TAURI__.core.invoke('get_notification_status')` 获取（远端主窗口已获准，返回同一对象）。Web 仅当 `channel_alert === true` 时在顶栏常显“桌面通知离线”，文案可附 `channel_detail`，可选按钮调用已获准的 `invoke('open_settings_dialog')`；字段缺失、旧版桌面或无 `window.__TAURI__` 时不显示。
 - **修复方向**：在桌面端（存在 Tauri 桥接时），Web 监听桌面端的通知状态事件（`agentmux://notification-status`，事件名以 Batch E 的实现为准），通道异常时在顶栏常显“桌面通知离线”。纯浏览器环境下不显示。
 - **依赖**：必须做成可选，在事件不存在或桌面端为旧版本时静默无效果。
 
-### - [ ] `R3-M-20`（Web）[Batch D] [Web] AgentsView 不可用时，树静默变平
+### - [x] `R3-M-20`（Web）[Batch D] [Web] AgentsView 不可用时，树静默变平 — PR #84
 - **修复方向**：`TreeResponse.agentsview_ok === false` 时（字段由 Batch F 添加；作为可选字段处理，缺失时视为正常），在侧栏顶部提示“AgentsView 不可用，父子关系暂不完整”。
 
 - [ ] **`R3-L-09` [Batch D] [Web] 深树或窄侧栏时，行内按钮和 ⋯ 菜单被挤出可视区；底部行的菜单溢出；Esc 关不掉菜单（#56）**
@@ -639,7 +639,7 @@
     - 行内操作使用 `position: sticky; right: 0`；
     - Esc 关闭菜单；
     - 工作区归属收进子菜单。
-- [ ] **`R3-L-10` [Batch D] [Web] 浏览器端的注意力提示偏弱**
+- [x] **`R3-L-10` [Batch D] [Web] 浏览器端的注意力提示偏弱** — PR #84
   - 位置：
     - `web/index.html:6`：静态标题，没有 favicon
     - `web/src/lib/components/SettingsModal.svelte:726-736`：权限状态直接显示英文原值，被拒绝时没有指引
@@ -650,7 +650,7 @@
     - 第一次出现 waiting 时，在应用内横幅引导用户授权；
     - 窗口在前台时只用应用内 toast；
     - 权限状态文案中文化。
-- [ ] **`R3-L-11` [Batch D] [Web] 加载中、出错、降级时显示成“空”或原始报错**
+- [x] **`R3-L-11` [Batch D] [Web] 加载中、出错、降级时显示成“空”或原始报错** — PR #84
   - 位置：`web/src/lib/components/TreeSidebar.svelte:317-352`（加载中也显示“没有匹配的活跃会话”）、`web/src/App.svelte:176-212`、`web/src/lib/stores/app.svelte.ts:2033-2036`（直接显示 `err.message` 原文）
   - 修复方向：
     - 首屏使用骨架屏；
@@ -687,6 +687,14 @@
   - 位置：`web/src/lib/components/TreeNodeItem.svelte:333-381, 944-954`
   - 量化：200 行时约 5,555 个元素，平均每行 27 个。
   - 修复方向：只为悬停、聚焦或选中的行渲染 `row-actions`，或改为一个浮动操作条。
+- [x] **`R3-L-27` [Batch D] [Web] 服务端更新后，已打开页面的懒加载 chunk 失效，弹窗和终端只剩“刷新页面”** — PR #84
+  - 背景：#78（`R3-L-19` / `R3-L-21`）之后，弹窗和 TerminalPane 通过 `import()` 懒加载。服务端二进制被替换后（自更新、重新部署），旧页面引用的带哈希的 chunk 在新服务上已不存在。
+  - 位置：`web/src/lib/lazyComponents.ts`（`lazyModule`）、`web/src/lib/components/LazyLoadError.svelte`
+  - 影响：打开任意弹窗或切换到终端时只显示“加载失败 + 刷新页面”，需要用户自己判断并手动刷新。
+  - 修复方向：
+    - chunk 加载失败时自动 reload 一次；
+    - 用 sessionStorage 标记防止循环 reload；reload 后仍失败，再显示提示；
+    - 服务不可达（断网、服务重启中）时不 reload，以免页面变成浏览器错误页。
 
 ---
 

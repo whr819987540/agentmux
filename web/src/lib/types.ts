@@ -50,6 +50,13 @@ export interface TreeResponse {
   synced_at: string;
   /** Sessions lost together with the tmux server that can be restored (R2-F-01). */
   recoverable_sessions?: RecoverableSession[];
+  /**
+   * R3-M-20: whether AgentsView answered while the tree was built (added by a later server
+   * version). Only `false` means the parent / child links may be missing; absent = fine.
+   */
+  agentsview_ok?: boolean;
+  /** R3-M-20: why AgentsView could not be reached, when `agentsview_ok` is false. */
+  agentsview_error?: string;
 }
 
 /** How a restore brings a session back: resume the conversation, start the agent bare, or open a shell. */

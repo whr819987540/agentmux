@@ -76,7 +76,7 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
     target.remove();
   });
 
-  it('marks an idle terminal unread from TreeNodeItem, increments 待处理 count, and jumps to it on click', async () => {
+  it('marks an idle terminal unread from TreeNodeItem, increments the 未读 count (R3-M-09), and jumps to it on click', async () => {
     const nodeA = makeNode({
       node_key: 'tmux:$1:100',
       tmux_session_id: '$1',
@@ -141,7 +141,11 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
       rowBWrap,
     );
 
-    const unreadCountEl = () => topWrap.querySelector('.unread-count')?.textContent?.trim();
+    // R3-M-09: the top bar counts waiting and unread apart.
+    const unreadCountEl = () =>
+      topWrap.querySelector('[data-testid="attention-unread"] .unread-count')?.textContent?.trim();
+    const waitingCountEl = () =>
+      topWrap.querySelector('[data-testid="attention-waiting"] .unread-count')?.textContent?.trim();
     const jumpBtn = () => topWrap.querySelector<HTMLButtonElement>('.jump-btn');
 
     expect(unreadCountEl()).toBe('0');
@@ -153,14 +157,17 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
     markBtn!.click();
     await flushPromises();
 
-    // Pending count is now 1, jump button highlighted, Term B shows "未读" tag & clear button
+    // Unread count is now 1 (waiting stays 0), the button turns green (not the approval
+    // orange), Term B shows "未读" tag & clear button
     expect(unreadCountEl()).toBe('1');
+    expect(waitingCountEl()).toBe('0');
     expect(jumpBtn()?.classList.contains('has-unread')).toBe(true);
+    expect(jumpBtn()?.classList.contains('has-waiting')).toBe(false);
     expect(rowBWrap.querySelector('.unread-tag')?.textContent?.trim()).toBe('未读');
     expect(rowBWrap.querySelector('.clear-pending-quick')).not.toBeNull();
     expect(appStore.selectedTmuxSessionID).toBe('$1');
 
-    // Click "待处理" button in TopStatusBar -> jumps to Term B and clears unread
+    // Click the attention button in TopStatusBar -> jumps to Term B and clears unread
     jumpBtn()!.click();
     await flushPromises();
 
@@ -172,7 +179,7 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
     expect(rowBWrap.querySelector('.unread-tag')).toBeNull();
   });
 
-  it('toggles 设为未读 / 清除待处理 on the active terminal from TopStatusBar', async () => {
+  it('toggles 设为未读 / 清除提醒 on the active terminal from TopStatusBar', async () => {
     const nodeA = makeNode({
       node_key: 'tmux:$10:100',
       tmux_session_id: '$10',
@@ -231,16 +238,20 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
     markBtn!.click();
     await flushPromises();
 
-    expect(target.querySelector('.unread-count')?.textContent?.trim()).toBe('1');
+    expect(
+      target.querySelector('[data-testid="attention-unread"] .unread-count')?.textContent?.trim(),
+    ).toBe('1');
     expect(target.querySelector('.mark-unread-btn')).toBeNull();
     const clearBtn = target.querySelector<HTMLButtonElement>('.clear-pending-btn');
     expect(clearBtn).not.toBeNull();
-    expect(clearBtn?.textContent).toContain('清除待处理');
+    expect(clearBtn?.textContent).toContain('清除提醒');
 
     clearBtn!.click();
     await flushPromises();
 
-    expect(target.querySelector('.unread-count')?.textContent?.trim()).toBe('0');
+    expect(
+      target.querySelector('[data-testid="attention-unread"] .unread-count')?.textContent?.trim(),
+    ).toBe('0');
     expect(target.querySelector('.mark-unread-btn')).not.toBeNull();
   });
 });
