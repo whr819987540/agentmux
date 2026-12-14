@@ -3,6 +3,7 @@ import type {
   CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
+  DismissArchiveResponse,
   FocusRequest,
   FocusResponse,
   FsDirsResponse,
@@ -12,6 +13,9 @@ import type {
   Preferences,
   PreferencesResponse,
   RemoveWorkspaceMembersRequest,
+  RecoverableSession,
+  RestoreArchiveRequest,
+  RestoreArchiveResponse,
   ReviveRequest,
   ReviveResponse,
   SetSessionProjectResponse,
@@ -289,6 +293,34 @@ export function markUnreadSession(tmuxId: string, nodeKey = ''): Promise<MarkUnr
 export function killSession(tmuxId: string): Promise<void> {
   return request<void>(`./api/sessions/${encodeURIComponent(tmuxId)}`, {
     method: 'DELETE',
+  });
+}
+
+/** Sessions lost with the tmux server that can still be restored (R2-F-01). */
+export function fetchRecoverableSessions(): Promise<{ sessions: RecoverableSession[] }> {
+  return request<{ sessions: RecoverableSession[] }>('./api/session-archive/recoverable', {
+    method: 'GET',
+  });
+}
+
+/** Restores lost sessions (`ids`, or every lost session with `all`). */
+export function restoreArchivedSessions(
+  payload: RestoreArchiveRequest,
+): Promise<RestoreArchiveResponse> {
+  return request<RestoreArchiveResponse>('./api/session-archive/restore', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/** Stops offering lost sessions for restore (`ids`, or all of them with `all`). */
+export function dismissArchivedSessions(payload: {
+  ids?: number[];
+  all?: boolean;
+}): Promise<DismissArchiveResponse> {
+  return request<DismissArchiveResponse>('./api/session-archive/dismiss', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

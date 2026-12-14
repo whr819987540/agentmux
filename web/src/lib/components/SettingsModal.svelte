@@ -737,6 +737,13 @@
 
                 <div class="check-stack">
                   <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.auto_restore_sessions} />
+                    <span>
+                      AgentMux 启动时自动恢复随 tmux 服务器一起丢失的会话（默认关闭；只恢复 Agent 所在的
+                      pane：Agent 以原账号 --resume，Shell 在原目录新开，其他窗口 / pane 与滚动历史不会恢复）
+                    </span>
+                  </label>
+                  <label class="checkbox-row">
                     <input type="checkbox" bind:checked={form.inject_parent_context} />
                     <span>派生时默认勾选「携带父会话上下文参考」</span>
                   </label>

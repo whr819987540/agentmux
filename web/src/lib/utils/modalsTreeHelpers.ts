@@ -234,6 +234,7 @@ const SCALAR_PREFERENCE_KEYS: readonly ScalarPreferenceKey[] = [
   'notify_on_done',
   'detach_other_clients',
   'auto_check_updates',
+  'auto_restore_sessions',
   'skipped_update_version',
 ];
 

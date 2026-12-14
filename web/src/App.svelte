@@ -6,6 +6,7 @@
   import Icon from './lib/components/Icon.svelte';
   import RenameModal from './lib/components/RenameModal.svelte';
   import ProjectModal from './lib/components/ProjectModal.svelte';
+  import RecoveryModal from './lib/components/RecoveryModal.svelte';
   import RelationDropModal from './lib/components/RelationDropModal.svelte';
   import ReparentModal from './lib/components/ReparentModal.svelte';
   import ReviveModal from './lib/components/ReviveModal.svelte';
@@ -126,6 +127,45 @@
               aria-label="稍后提醒"
               title="稍后提醒"
               onclick={() => appStore.dismissUpdateBanner()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if appStore.showRecoveryBanner}
+        <div class="recovery-strip" role="status" data-testid="recovery-banner">
+          <div class="update-strip-text">
+            <Icon name="alert-triangle" size={14} />
+            <span>
+              有 <strong>{appStore.recoverableSessions.length}</strong>
+              个会话在 tmux 服务器停止时丢失，可以恢复（只恢复 Agent 所在的 pane，其他窗口 / pane 和滚动历史不会恢复）。
+            </span>
+          </div>
+          <div class="update-strip-actions">
+            <button
+              type="button"
+              class="update-strip-btn primary"
+              disabled={appStore.recoveryBusy}
+              onclick={() => void appStore.restoreRecoverableSessions({ all: true })}
+            >
+              {appStore.recoveryBusy ? '恢复中...' : '全部恢复'}
+            </button>
+            <button
+              type="button"
+              class="update-strip-btn"
+              disabled={appStore.recoveryBusy}
+              onclick={() => appStore.openRecoveryModal()}
+            >
+              选择恢复...
+            </button>
+            <button
+              type="button"
+              class="update-strip-close"
+              aria-label="暂不恢复"
+              title="暂不恢复（可在侧边栏底部「可恢复」重新打开）"
+              onclick={() => appStore.dismissRecoveryBanner()}
             >
               <Icon name="x" size={14} />
             </button>
@@ -279,6 +319,10 @@
     <ReviveModal node={appStore.reviveTargetNode} />
   {/if}
 
+  {#if appStore.recoveryModalOpen}
+    <RecoveryModal />
+  {/if}
+
   {#if killConfirmNode}
     <div
       class="modal-backdrop"
@@ -374,6 +418,23 @@
     color: var(--ink-primary);
     background: var(--accent-soft);
     border-bottom: 1px solid var(--accent-border);
+  }
+
+  .recovery-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    background: color-mix(in srgb, #d97706 12%, var(--surface-panel));
+    border-bottom: 1px solid color-mix(in srgb, #d97706 36%, transparent);
+  }
+
+  .update-strip-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .update-strip-text {
