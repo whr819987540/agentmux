@@ -19,6 +19,8 @@ import type {
   ReviveRequest,
   ReviveResponse,
   SetSessionProjectResponse,
+  SessionAgentsResponse,
+  RenameAgentSessionResponse,
   TreeResponse,
   UpdateStatus,
   UpdateWorkspaceRequest,
@@ -294,6 +296,33 @@ export function renameSession(tmuxId: string, name: string, full = false): Promi
     method: 'PATCH',
     body: JSON.stringify({ name, full }),
   });
+}
+
+/** Lists the agent sessions running in the panes of a tmux session. */
+export function listSessionAgents(tmuxId: string): Promise<SessionAgentsResponse> {
+  return request<SessionAgentsResponse>(
+    `./api/sessions/${encodeURIComponent(tmuxId)}/agents`,
+    {},
+    { timeoutMs: 15000 },
+  );
+}
+
+/**
+ * Renames one agent session of a tmux session in AgentsView (its display name).
+ * An empty name clears the rename, so AgentsView shows the agent's own title.
+ */
+export function renameAgentSession(
+  tmuxId: string,
+  avSessionId: string,
+  name: string,
+): Promise<RenameAgentSessionResponse> {
+  return request<RenameAgentSessionResponse>(
+    `./api/sessions/${encodeURIComponent(tmuxId)}/agent-name`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ av_session_id: avSessionId, name }),
+    },
+  );
 }
 
 export function setSessionProject(

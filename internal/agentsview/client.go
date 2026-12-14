@@ -79,6 +79,9 @@ type Client interface {
 	GetContinuations(ctx context.Context) ([]Continuation, error)
 	PutContinuation(ctx context.Context, sessionID, previousSessionID string) error
 	DeleteContinuation(ctx context.Context, sessionID string) error
+	// RenameSession sets the session's display name in AgentsView. An empty
+	// name clears the override, so AgentsView shows the agent's own title again.
+	RenameSession(ctx context.Context, sessionID, displayName string) (*Session, error)
 	InvalidateCache()
 }
 
@@ -400,4 +403,33 @@ func (c *HTTPClient) DeleteContinuation(ctx context.Context, sessionID string) e
 		return nil
 	}
 	return parseAPIError(status, body)
+}
+
+// RenameSession calls PATCH /api/v1/sessions/{id}/rename. AgentsView stores the
+// name as the session's display_name, a user override that its own re-syncs of
+// the transcript never replace. An empty displayName sends null, which clears it.
+func (c *HTTPClient) RenameSession(ctx context.Context, sessionID, displayName string) (*Session, error) {
+	if sessionID == "" {
+		return nil, errors.New("sessionID is required")
+	}
+	var name *string
+	if displayName != "" {
+		name = &displayName
+	}
+	reqURL := c.baseURL + "/api/v1/sessions/" + url.PathEscape(sessionID) + "/rename"
+	body, status, err := c.doRequest(ctx, http.MethodPatch, reqURL, map[string]*string{
+		"display_name": name,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, parseAPIError(status, body)
+	}
+	c.InvalidateCache()
+	var sess Session
+	if err := json.Unmarshal(body, &sess); err != nil {
+		return nil, fmt.Errorf("decode renamed session %s: %w", sessionID, err)
+	}
+	return &sess, nil
 }

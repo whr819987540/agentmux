@@ -314,6 +314,45 @@ export interface SetSessionProjectResponse {
   renamed: boolean;
 }
 
+/** One agent (Claude / AGY) running in a pane of a tmux session. */
+export interface SessionAgent {
+  pane_id: string;
+  window_id: string;
+  /** The pane is the active pane of the active window. */
+  active: boolean;
+  agent_type: string;
+  profile_id?: string;
+  av_session_id?: string;
+  cwd?: string;
+  /** The name AgentsView shows: the user's rename, else the agent's own title. */
+  display_name?: string;
+  first_message?: string;
+  /** Title read from the agent's local files. */
+  detected_title?: string;
+  /** Only sessions AgentsView has indexed can be renamed. */
+  in_agentsview: boolean;
+}
+
+export interface SessionAgentsResponse {
+  tmux_session_id: string;
+  tmux_session_name: string;
+  agents: SessionAgent[];
+  /** Set when AgentsView could not be read, so names are missing. */
+  agentsview_error?: string;
+}
+
+/** What a rename from the session menu changes: the tmux name, one agent's name, or both. */
+export interface RenamePlan {
+  tmux?: { name: string; full: boolean };
+  /** An empty name clears the AgentsView rename. */
+  agent?: { avSessionId: string; name: string };
+}
+
+export interface RenameAgentSessionResponse {
+  av_session_id: string;
+  display_name: string;
+}
+
 export interface JumpNextResponse {
   node_key?: string;
   tmux_session_id?: string;
