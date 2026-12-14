@@ -130,7 +130,12 @@ describe('RecoveryModal', () => {
     const note = target.querySelector('[data-testid="recovery-scope-note"]');
     expect(note?.textContent).toContain('只恢复 Agent 所在的 pane');
     expect(note?.textContent).toContain('滚动历史不会恢复');
-    expect(target.textContent).toContain('已选 3 / 3');
+    // R3-M-11: nothing is selected until the user picks.
+    expect(target.textContent).toContain('已选 0 / 3');
+    const dismiss = Array.from(target.querySelectorAll<HTMLButtonElement>('.btn')).find((b) =>
+      b.textContent?.includes('忽略所选'),
+    );
+    expect(dismiss?.disabled).toBe(true);
   });
 
   it('restores only the checked sessions and sends a changed account', async () => {
@@ -160,7 +165,8 @@ describe('RecoveryModal', () => {
     mountModal();
 
     const boxes = target.querySelectorAll<HTMLInputElement>('.session-row > input[type="checkbox"]');
-    boxes[0].click();
+    boxes[1].click();
+    boxes[2].click();
     flushSync();
     expect(target.textContent).toContain('已选 2 / 3');
 
@@ -221,7 +227,7 @@ describe('RecoveryModal', () => {
     expect(target.textContent).toContain('已选 1 / 1');
   });
 
-  it('dismisses the checked sessions', async () => {
+  it('dismisses the checked sessions only after a second confirmation that shows the count (R3-M-11)', async () => {
     const posts: Record<string, unknown>[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -238,13 +244,50 @@ describe('RecoveryModal', () => {
     mountModal();
 
     const boxes = target.querySelectorAll<HTMLInputElement>('.session-row > input[type="checkbox"]');
-    boxes[0].click();
+    boxes[2].click();
+    flushSync();
+    const dismiss = () =>
+      Array.from(target.querySelectorAll<HTMLButtonElement>('.btn')).find((b) =>
+        b.textContent?.includes('忽略所选'),
+      )!;
+    expect(dismiss().textContent).toContain('忽略所选（1）');
+    dismiss().click();
+    await flushPromises();
+    // Nothing sent yet: a confirmation with the count, focused on 取消.
+    expect(posts).toEqual([]);
+    const confirm = target.querySelector('[data-testid="recovery-dismiss-confirm"]');
+    expect(confirm?.textContent).toContain('确定忽略所选的 1 个会话');
+    expect(document.activeElement?.textContent?.trim()).toBe('取消');
+
+    // 取消 backs out.
+    (document.activeElement as HTMLButtonElement).click();
+    flushSync();
+    expect(target.querySelector('[data-testid="recovery-dismiss-confirm"]')).toBeNull();
+    expect(posts).toEqual([]);
+
+    // Esc takes back the confirmation first; the dialog itself stays open.
+    dismiss().click();
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    flushSync();
+    expect(target.querySelector('[data-testid="recovery-dismiss-confirm"]')).toBeNull();
+    expect(appStore.recoveryModalOpen).toBe(true);
+    expect(posts).toEqual([]);
+
+    // Changing the selection withdraws a pending confirmation.
+    dismiss().click();
+    await flushPromises();
     boxes[1].click();
     flushSync();
-    const dismiss = Array.from(target.querySelectorAll<HTMLButtonElement>('.btn')).find((b) =>
-      b.textContent?.includes('忽略所选'),
-    );
-    dismiss!.click();
+    expect(target.querySelector('[data-testid="recovery-dismiss-confirm"]')).toBeNull();
+    boxes[1].click();
+    flushSync();
+
+    dismiss().click();
+    await flushPromises();
+    Array.from(target.querySelectorAll<HTMLButtonElement>('.dismiss-confirm .btn'))
+      .find((b) => b.textContent?.includes('确认忽略 1 个'))!
+      .click();
     await flushPromises();
 
     expect(posts).toEqual([{ ids: [3] }]);

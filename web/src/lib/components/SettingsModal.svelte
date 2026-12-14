@@ -3,7 +3,8 @@
   import Icon from './Icon.svelte';
   import { deleteSession } from '../api';
   import { appStore } from '../stores/app.svelte';
-  import { isModalEscapeKey } from '../utils/modalKeys';
+  import { modalShell } from '../utils/modalShell';
+  import { pageActions, suppressDesktopTokenHandover } from '../utils/desktopAuth';
   import { notificationPermissionLabel } from '../utils/attention';
   import type { Preferences, ShortcutActionId } from '../types';
   import {
@@ -26,6 +27,7 @@
     SHORTCUT_CATEGORIES,
     areShortcutsDefault,
     captureShortcutFromEvent,
+    describeTerminalKeyCapture,
     findAppConflicts,
     formatHeldModifiers,
     formatShortcutLabel,
@@ -48,7 +50,10 @@
     return win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke ?? null;
   }
 
-  let activeTab = $state<SettingsTab>('general');
+  // R3-M-06: the cheat sheet's "在设置中修改" opens the shortcuts tab.
+  // svelte-ignore state_referenced_locally
+  let activeTab = $state<SettingsTab>(appStore.settingsInitialTab);
+  appStore.settingsInitialTab = 'general';
   const initialPreferences: Preferences = {
     ...appStore.preferences,
     shortcuts: mergeShortcuts(appStore.preferences.shortcuts),
@@ -65,6 +70,8 @@
     ),
     shortcuts: { ...initialPreferences.shortcuts },
   });
+  // R3-M-10: what the form looked like when the dialog opened (for the backdrop's dirty check).
+  const pristineForm = JSON.stringify(form);
   let syncedFontSize = initialPreferences.font_size;
   let loggingOut = $state(false);
 
@@ -432,6 +439,12 @@
     }
   }
 
+  // R3-M-10: no closing while saving (the error would vanish with the dialog).
+  function close(): void {
+    if (saving) return;
+    appStore.settingsModalOpen = false;
+  }
+
   async function handleLogout(): Promise<void> {
     if (loggingOut) return;
     loggingOut = true;
@@ -444,24 +457,23 @@
       loggingOut = false;
       return;
     }
+    // R3-L-03 (Web): the desktop client must not sign straight back in after the reload.
+    suppressDesktopTokenHandover();
     appStore.disconnectSSE();
-    window.location.reload();
+    pageActions.reload();
   }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (isModalEscapeKey(e) && !recordingActionId) {
-      appStore.settingsModalOpen = false;
-    }
-  }}
-/>
-
 <div
   class="modal-backdrop"
-  onclick={() => (appStore.settingsModalOpen = false)}
   role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !saving,
+    escape: () => !recordingActionId,
+    dirty: () => JSON.stringify(form) !== pristineForm,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -487,7 +499,8 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
-          onclick={() => (appStore.settingsModalOpen = false)}
+          disabled={saving}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -880,6 +893,7 @@
                     {@const conflicts = appConflicts.get(action.id) ?? []}
                     {@const hasConflict = conflicts.length > 0}
                     {@const reservedWarn = !hasConflict ? getReservedShortcutWarning(binding) : null}
+                    {@const terminalCapture = describeTerminalKeyCapture(binding)}
                     {@const isModified = binding !== action.defaultBinding}
 
                     {#if idx > 0}
@@ -893,6 +907,15 @@
                             <span class="shortcut-label">{action.label}</span>
                             {#if isModified}
                               <span class="modified-pill">已自定义</span>
+                            {/if}
+                            {#if terminalCapture}
+                              <span
+                                class="terminal-capture-pill"
+                                data-testid="terminal-capture-{action.id}"
+                                title={terminalCapture}
+                              >
+                                会截走终端按键
+                              </span>
                             {/if}
                           </div>
                           <p class="shortcut-help">{action.description}</p>
@@ -985,6 +1008,11 @@
                           <Icon name="alert-triangle" size={12} />
                           <span>{reservedWarn.message}</span>
                         </div>
+                      {:else if terminalCapture}
+                        <div class="shortcut-feedback info">
+                          <Icon name="alert-triangle" size={12} />
+                          <span>{terminalCapture}（快捷键先于终端处理）</span>
+                        </div>
                       {/if}
                     </div>
                   {/each}
@@ -1003,7 +1031,8 @@
         <button
           type="button"
           class="btn"
-          onclick={() => (appStore.settingsModalOpen = false)}
+          disabled={saving}
+          onclick={close}
         >
           取消
         </button>
@@ -1026,7 +1055,6 @@
     inset: 0;
     z-index: 200;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1502,6 +1530,17 @@
     font-size: 12.5px;
     font-weight: 600;
     color: var(--ink-primary);
+  }
+
+  .terminal-capture-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--signal-waiting);
+    background: var(--signal-waiting-bg);
+    border: 1px solid var(--signal-waiting-border);
+    cursor: help;
   }
 
   .modified-pill {

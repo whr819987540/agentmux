@@ -63,6 +63,7 @@ import type {
 } from '../types';
 import {
   DEFAULT_SHORTCUTS,
+  MIGRATED_SHORTCUT_ACTIONS,
   formatShortcutLabel,
   mergeShortcuts,
   type ShortcutDispatchHandlers,
@@ -1352,6 +1353,24 @@ function writeStoredActiveWorkspace(id: string): void {
 }
 
 const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
+/** R3-M-06: the "shortcuts changed" notice was read in this browser. */
+export const SHORTCUT_DEFAULTS_NOTICE_KEY = 'agentmux_shortcut_defaults_notice_seen';
+
+function readLocalFlag(key: string): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeLocalFlag(key: string): void {
+  try {
+    localStorage.setItem(key, '1');
+  } catch {
+    // ignore
+  }
+}
 
 function isDesktopWebview(): boolean {
   if (typeof window === 'undefined') return false;
@@ -1366,11 +1385,7 @@ function readBrowserNotificationPermission(): NotificationPermission | 'unsuppor
 }
 
 function readNotificationPromptDismissed(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(NOTIFICATION_PROMPT_DISMISSED_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return readLocalFlag(NOTIFICATION_PROMPT_DISMISSED_KEY);
 }
 
 export class AppStore {
@@ -1417,7 +1432,11 @@ export class AppStore {
   selectedTmuxCreatedAt = $state<number>(0);
   /** R3-M-04: bumped when the selected `$N` turns out to be a different session. */
   private terminalGeneration = $state<number>(0);
-  wsStatus = $state<WsConnectionStatus>('disconnected');
+  /**
+   * R3-L-13: starts as 'connecting': on page load the selected terminal is shown before its
+   * lazy TerminalPane chunk has even opened a socket, and that is not "已断开".
+   */
+  wsStatus = $state<WsConnectionStatus>('connecting');
   sseConnected = $state<boolean>(false);
   /**
    * R3-H-03: the live event stream broke (error or a stall the watchdog caught) and has not
@@ -1435,6 +1454,8 @@ export class AppStore {
   treeLoadError = $state<string>('');
   actionError = $state<string>('');
   toastMessage = $state<string>('');
+  /** R3-M-11: an action offered next to the toast message (e.g. 撤销). */
+  toastAction = $state.raw<{ label: string; run: () => void } | null>(null);
   /** R3-H-04 (Web): the desktop client's notification channel (null outside the client). */
   desktopChannel = $state<DesktopChannelStatus | null>(null);
   /**
@@ -1446,12 +1467,21 @@ export class AppStore {
   );
   /** R3-L-10: the user closed the "allow notifications" banner for good. */
   notificationPromptDismissed = $state<boolean>(readNotificationPromptDismissed());
+  /**
+   * R3-M-06: actions now on their new, terminal-safe default, announced once per browser
+   * (the server moved stored old defaults; see internal/store migrateLegacyShortcutDefaults).
+   */
+  shortcutDefaultsNotice = $state.raw<ShortcutActionId[]>([]);
+  /** R3-M-06: the shortcut cheat sheet. */
+  shortcutsHelpOpen = $state<boolean>(false);
 
   // Modal & layout state
   sidebarCollapsed = $state<boolean>(false);
   deriveModalOpen = $state<boolean>(false);
   deriveParentNode = $state<TreeNode | null>(null);
   settingsModalOpen = $state<boolean>(false);
+  /** The tab SettingsModal opens on (read once when it mounts). */
+  settingsInitialTab = $state<'general' | 'shortcuts'>('general');
   updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
   /**
@@ -1491,6 +1521,8 @@ export class AppStore {
   checkingUpdates = $state<boolean>(false);
   applyingUpdate = $state<boolean>(false);
   restartingAfterUpdate = $state<boolean>(false);
+  /** R3-M-10: the user collapsed the update dialog while the update runs (top-bar pill). */
+  updateModalCollapsed = $state<boolean>(false);
   updateActionError = $state<string>('');
 
   // Pending focus target from URL (?focus= / #focus=) or Tauri notification click.
@@ -1776,6 +1808,15 @@ export class AppStore {
 
   authLocked = $derived.by(() => this.authChecking || !this.authAuthenticated);
 
+  /** R3-M-10: a server update is downloading, installing or waiting for the restart. */
+  updateInProgress = $derived(
+    this.applyingUpdate ||
+      this.restartingAfterUpdate ||
+      this.updateStatus?.state === 'downloading' ||
+      this.updateStatus?.state === 'installing' ||
+      this.updateStatus?.state === 'restarting',
+  );
+
   hasBlockingModalOpen = $derived.by(
     () =>
       this.authLocked ||
@@ -1790,6 +1831,7 @@ export class AppStore {
       Boolean(this.reviveTargetNode) ||
       this.recoveryModalOpen ||
       this.killConfirmOpen ||
+      this.shortcutsHelpOpen ||
       this.shortcutRecordingActive,
   );
 
@@ -1991,12 +2033,30 @@ export class AppStore {
     return true;
   }
 
-  showToast(msg: string, durationMs = 3500): void {
+  showToast(
+    msg: string,
+    durationMs = 3500,
+    action: { label: string; run: () => void } | null = null,
+  ): void {
     this.toastMessage = msg;
+    this.toastAction = action;
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.toastMessage = '';
+      this.toastAction = null;
     }, durationMs);
+  }
+
+  /** R3-M-11: runs the toast's action once and closes the toast. */
+  runToastAction(): void {
+    const action = this.toastAction;
+    this.toastAction = null;
+    this.toastMessage = '';
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    action?.run();
   }
 
   applyThemeToDocument(): void {
@@ -2111,17 +2171,16 @@ export class AppStore {
 
   openUpdateModal(): void {
     this.updateActionError = '';
+    this.updateModalCollapsed = false;
     this.updateModalOpen = true;
   }
 
+  /**
+   * R3-M-10: always closes. While an update downloads, installs or waits for the restart it
+   * only collapses: the top bar shows its progress, and the page still reloads when done.
+   */
   closeUpdateModal(): void {
-    if (
-      this.restartingAfterUpdate &&
-      this.restartPollTimer !== null &&
-      this.updateStatus?.update_available
-    ) {
-      return;
-    }
+    this.updateModalCollapsed = this.updateInProgress;
     this.updateModalOpen = false;
   }
 
@@ -2204,7 +2263,7 @@ export class AppStore {
       this.applyingUpdate = true;
       this.startUpdateProgressPolling();
     } else if (status.state === 'restarting') {
-      this.updateModalOpen = true;
+      if (!this.updateModalCollapsed) this.updateModalOpen = true;
       this.beginRestartWait(status.current_version || '', status.latest_version || '');
     } else if (
       status.state === 'idle' ||
@@ -2213,11 +2272,15 @@ export class AppStore {
       status.state === 'up_to_date'
     ) {
       const wasRestarting = this.restartingAfterUpdate;
+      const wasCollapsed = this.updateModalCollapsed;
       this.applyingUpdate = false;
+      this.updateModalCollapsed = false;
       this.stopUpdateProgressPolling();
       this.clearRestartWaitState();
       if (status.state === 'error' && status.last_error) {
         this.updateActionError = status.last_error;
+        // R3-M-10: an update collapsed to the top bar that failed comes back to say why.
+        if (wasCollapsed) this.updateModalOpen = true;
       } else if (wasRestarting && versionUpdatedSinceRestart) {
         this.reloadWindowAfterUpdate();
       }
@@ -2467,6 +2530,7 @@ export class AppStore {
           ...res.preferences,
           shortcuts: mergeShortcuts(res.preferences.shortcuts),
         };
+        this.announceShortcutDefaults();
       }
       if (res.profiles?.length) {
         this.profiles = res.profiles;
@@ -3323,11 +3387,38 @@ export class AppStore {
 
   dismissNotificationPrompt(): void {
     this.notificationPromptDismissed = true;
-    try {
-      localStorage.setItem(NOTIFICATION_PROMPT_DISMISSED_KEY, '1');
-    } catch {
-      // ignore
-    }
+    writeLocalFlag(NOTIFICATION_PROMPT_DISMISSED_KEY);
+  }
+
+  /** R3-M-06: lists the actions that now use the new defaults, unless already announced. */
+  private announceShortcutDefaults(): void {
+    if (readLocalFlag(SHORTCUT_DEFAULTS_NOTICE_KEY)) return;
+    this.shortcutDefaultsNotice = MIGRATED_SHORTCUT_ACTIONS.filter(
+      (id) => this.preferences.shortcuts[id] === DEFAULT_SHORTCUTS[id],
+    );
+  }
+
+  dismissShortcutDefaultsNotice(): void {
+    this.shortcutDefaultsNotice = [];
+    writeLocalFlag(SHORTCUT_DEFAULTS_NOTICE_KEY);
+  }
+
+  /** R3-M-10: a backdrop click did not close a dialog because something was typed in it. */
+  hintUnsavedModalInput(): void {
+    this.showToast('对话框里有未保存的输入：按 Esc 或点「取消」才会关闭', 2500);
+  }
+
+  openSettings(tab: 'general' | 'shortcuts' = 'general'): void {
+    this.settingsInitialTab = tab;
+    this.settingsModalOpen = true;
+  }
+
+  openShortcutsHelp(): void {
+    this.shortcutsHelpOpen = true;
+  }
+
+  closeShortcutsHelp(): void {
+    this.shortcutsHelpOpen = false;
   }
 
   async refreshProjects(): Promise<void> {
@@ -3602,7 +3693,11 @@ export class AppStore {
         void this.clearServerFocus();
       }
       await this.refreshTree(true);
-      this.showToast(`已收起 ${node.title || node.tmux_session_name}`);
+      // R3-M-11: one click brings it back.
+      this.showToast(`已收起 ${node.title || node.tmux_session_name}`, 6000, {
+        label: '撤销',
+        run: () => void this.restoreNode(node, { focus: wasSelected }),
+      });
       return true;
     } catch (err) {
       this.reportActionError('收起终端失败', err);
@@ -3610,13 +3705,13 @@ export class AppStore {
     }
   }
 
-  async restoreNode(node: TreeNode): Promise<boolean> {
+  async restoreNode(node: TreeNode, options: { focus?: boolean } = {}): Promise<boolean> {
     if (!node.tmux_session_id) return false;
     try {
       await restoreSession(node.tmux_session_id);
       this.actionError = '';
       await this.refreshTree(true);
-      await this.focusNodeByKey(node.tmux_session_id);
+      if (options.focus ?? true) await this.focusNodeByKey(node.tmux_session_id);
       this.showToast(`已恢复 ${node.title || node.tmux_session_name}`);
       return true;
     } catch (err) {
@@ -3861,15 +3956,39 @@ export class AppStore {
 
   async unparentNode(node: TreeNode): Promise<boolean> {
     const key = node.av_session_id || node.node_key;
+    // R3-M-11: the relation is written back to AgentsView at once; remember the parent so the
+    // toast can undo it.
+    const parentAvId = node.parent_node_key
+      ? (findNodeInTree(this.tree.roots, (n) => n.node_key === node.parent_node_key)?.av_session_id ?? '')
+      : '';
     try {
       await deleteContinuation(key);
       this.actionError = '';
       await this.refreshTree(true);
-      this.showToast('已解除父子关系');
+      if (parentAvId) {
+        this.showToast('已解除父子关系', 8000, {
+          label: '撤销',
+          run: () => void this.restoreParentLink(key, parentAvId),
+        });
+      } else {
+        this.showToast('已解除父子关系');
+      }
       return true;
     } catch (err) {
       this.reportActionError('解除父子关系失败', err);
       return false;
+    }
+  }
+
+  /** R3-M-11: undoes "解除父子关系". */
+  private async restoreParentLink(childKey: string, parentAvId: string): Promise<void> {
+    try {
+      await setContinuation(childKey, parentAvId);
+      this.actionError = '';
+      await this.refreshTree(true);
+      this.showToast('已恢复父子关系');
+    } catch (err) {
+      this.reportActionError('恢复父子关系失败', err);
     }
   }
 

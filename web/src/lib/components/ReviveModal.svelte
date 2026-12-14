@@ -4,6 +4,7 @@
   import { appStore } from '../stores/app.svelte';
   import type { Profile, TreeNode } from '../types';
   import { decideDeriveModalKeyAction } from '../utils/deriveModalKeys';
+  import { modalShell } from '../utils/modalShell';
   import {
     buildDefaultReviveCommand,
     buildReviveProfileOptions,
@@ -136,7 +137,16 @@
 
 <svelte:window onkeydown={handleWindowKeyDown} />
 
-<div class="modal-backdrop" onclick={close} role="presentation">
+<div
+  class="modal-backdrop"
+  role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !submitting,
+    escape: false,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
+>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -323,7 +333,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

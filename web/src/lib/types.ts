@@ -403,7 +403,8 @@ export interface SseTreeUpdatedEvent {
   timestamp: string;
 }
 
-export type WsConnectionStatus = 'connected' | 'reconnecting' | 'disconnected';
+/** R3-L-13: 'connecting' is the first attempt for a newly selected terminal. */
+export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 export type UpdateState =
   | 'idle'
