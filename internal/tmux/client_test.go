@@ -51,7 +51,7 @@ func TestListSessionsAndPanes(t *testing.T) {
 			case "list-sessions":
 				return "$117\tautodl-tmp-10\t1796960006\t1797008683\t1\tautodl-tmp\tauto:autodl-tmp-10\n$81\tagentsview-1\t1796782461\t1796789119\t0\t\n", nil
 			case "list-panes":
-				return "$117\t@1\t1\t0\t%175\t1\tagy\t12345\t/home/user/proj\t162\t47\tagy title\n$117\t@2\t0\t1\t%176\t1\tzsh\t12346\t/home/user/proj\t80\t24\tzsh\n", nil
+				return "$117\t@1\t1\t0\t%175\t1\tagy\t12345\t/home/user/proj\t162\t47\t1797008690\tagy title\n$117\t@2\t0\t1\t%176\t1\tzsh\t12346\t/home/user/proj\t80\t24\t1797008600\tzsh\n", nil
 			default:
 				return "", nil
 			}
@@ -80,10 +80,10 @@ func TestListSessionsAndPanes(t *testing.T) {
 	if len(panes) != 2 {
 		t.Fatalf("len(panes) = %d, want 2", len(panes))
 	}
-	if panes[0].CWD != "/home/user/proj" || panes[0].Title != "agy title" || panes[0].Width != 162 || panes[0].Height != 47 {
+	if panes[0].CWD != "/home/user/proj" || panes[0].Title != "agy title" || panes[0].Width != 162 || panes[0].Height != 47 || panes[0].WindowActivity != 1797008690 {
 		t.Fatalf("unexpected pane[0]: %+v", panes[0])
 	}
-	if panes[1].WindowBellFlag != true || panes[1].PaneID != "%176" || panes[1].PID != 12346 || panes[1].CWD != "/home/user/proj" || panes[1].Title != "zsh" || panes[1].Width != 80 || panes[1].Height != 24 {
+	if panes[1].WindowBellFlag != true || panes[1].PaneID != "%176" || panes[1].PID != 12346 || panes[1].CWD != "/home/user/proj" || panes[1].Title != "zsh" || panes[1].Width != 80 || panes[1].Height != 24 || panes[1].WindowActivity != 1797008600 {
 		t.Fatalf("unexpected pane[1]: %+v", panes[1])
 	}
 }
@@ -94,7 +94,7 @@ func TestListPanes_TabInPaneTitlePreservesCWD(t *testing.T) {
 		fn: func(args []string) (string, error) {
 			if args[0] == "list-panes" {
 				// pane_title is the last column and contains multiple literal tabs
-				return "$12\t@1\t1\t0\t%55\t1\tagy\t4242\t/home/user/my-project\t120\t40\ttitle\twith\ttabs\n", nil
+				return "$12\t@1\t1\t0\t%55\t1\tagy\t4242\t/home/user/my-project\t120\t40\t1797008690\ttitle\twith\ttabs\n", nil
 			}
 			return "", nil
 		},
@@ -108,8 +108,8 @@ func TestListPanes_TabInPaneTitlePreservesCWD(t *testing.T) {
 	if len(panes) != 1 {
 		t.Fatalf("len(panes) = %d, want 1", len(panes))
 	}
-	if panes[0].CWD != "/home/user/my-project" {
-		t.Fatalf("pane.CWD = %q, want %q", panes[0].CWD, "/home/user/my-project")
+	if panes[0].CWD != "/home/user/my-project" || panes[0].WindowActivity != 1797008690 {
+		t.Fatalf("pane = %+v, want CWD %q and window activity 1797008690", panes[0], "/home/user/my-project")
 	}
 	if panes[0].Title != "title\twith\ttabs" {
 		t.Fatalf("pane.Title = %q, want %q", panes[0].Title, "title\twith\ttabs")
@@ -513,6 +513,68 @@ func TestExecClient_RealTmuxLifecycle(t *testing.T) {
 			t.Fatalf("after KillSession, ListSessions = (%+v, %v), want empty", sessions, err)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// R2-M-11: Layer 3 detects hook-less agents starting to work from #{window_activity},
+// because tmux moves it on any output of a pane in that window, while
+// #{session_activity} only moves on client key input / attach: output nobody typed for
+// (initial prompt, send-keys, an agent resuming on its own) leaves it untouched.
+func TestExecClient_RealTmuxWindowActivityTracksPaneOutput(t *testing.T) {
+	bin := ResolveTmuxBinary()
+	if _, err := exec.LookPath(bin); err != nil {
+		t.Skipf("tmux binary %q unavailable: %v", bin, err)
+	}
+
+	sock := fmt.Sprintf("agentmux-unit-wa-%d-%d", os.Getpid(), time.Now().UnixNano())
+	c := NewClient(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	defer func() {
+		_, _ = c.runner.Run(context.Background(), "kill-server")
+	}()
+
+	sess, err := c.NewSession(ctx, NewSessionOpts{
+		Name:    "window-activity",
+		CWD:     t.TempDir(),
+		Command: "while :; do echo tick; sleep 0.2; done",
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	// A second, silent window of the same session keeps its own activity time.
+	if _, err := c.runner.Run(ctx, "new-window", "-d", "-t", sess.ID, "sleep 60"); err != nil {
+		t.Fatalf("new-window failed: %v", err)
+	}
+
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		sessions, err := c.ListSessions(ctx)
+		if err != nil || len(sessions) != 1 {
+			t.Fatalf("ListSessions = (%+v, %v), want 1 session", sessions, err)
+		}
+		panes, err := c.ListPanes(ctx)
+		if err != nil || len(panes) != 2 {
+			t.Fatalf("ListPanes = (%+v, %v), want 2 panes", panes, err)
+		}
+		var busy, silent Pane
+		for _, p := range panes {
+			if p.WindowActive {
+				busy = p
+			} else {
+				silent = p
+			}
+		}
+		if sessions[0].ActivityAt != sess.ActivityAt {
+			t.Fatalf("session_activity moved from %d to %d without any client input", sess.ActivityAt, sessions[0].ActivityAt)
+		}
+		if busy.WindowActivity > sess.ActivityAt && busy.WindowActivity > silent.WindowActivity && silent.WindowActivity != 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("window_activity did not follow pane output: session_activity=%d busy=%+v silent=%+v", sess.ActivityAt, busy, silent)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
