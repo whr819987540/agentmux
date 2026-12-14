@@ -5,7 +5,7 @@
   import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
   import { collapsedItemKey, createSidebarResizeController } from '../utils/modalsTreeHelpers';
-  import { collectActivePathKeys, treeCanvasMinWidthPx } from '../utils/treeLayout';
+  import { collectActivePathKeys, reuseKeySet, treeCanvasMinWidthPx } from '../utils/treeLayout';
 
   let {
     width = 304,
@@ -25,13 +25,20 @@
   let collapsedDrawerOpen = $state(false);
   let resizing = $state(false);
 
-  const activePathKeys = $derived(
-    collectActivePathKeys(
-      appStore.filteredRoots,
-      appStore.selectedTmuxSessionID,
-      appStore.selectedNodeKey,
-    ),
-  );
+  // R3-H-06: an SSE event that leaves the selection path as it was keeps the previous Set, so
+  // the rows (which all receive it) do not re-evaluate their guide highlighting.
+  let lastActivePathKeys: ReadonlySet<string> = new Set();
+  const activePathKeys = $derived.by(() => {
+    lastActivePathKeys = reuseKeySet(
+      lastActivePathKeys,
+      collectActivePathKeys(
+        appStore.filteredRoots,
+        appStore.selectedTmuxSessionID,
+        appStore.selectedNodeKey,
+      ),
+    );
+    return lastActivePathKeys;
+  });
 
   const canvasMinWidthPx = $derived(
     treeCanvasMinWidthPx(appStore.filteredRoots, appStore.treeFoldedKeys),

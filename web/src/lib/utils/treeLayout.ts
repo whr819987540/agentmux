@@ -123,6 +123,15 @@ export function collectActivePathKeys(
   return active;
 }
 
+/** R3-H-06: returns `prev` when `next` holds the same keys, so unchanged sets keep one identity. */
+export function reuseKeySet(prev: ReadonlySet<string>, next: ReadonlySet<string>): ReadonlySet<string> {
+  if (prev.size !== next.size) return next;
+  for (const key of next) {
+    if (!prev.has(key)) return next;
+  }
+  return prev;
+}
+
 /** Index of the last direct child in `children` that lies on the active selection path, or -1. */
 export function findLastActiveChildIndex(
   children: readonly TreeNode[],
