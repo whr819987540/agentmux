@@ -427,6 +427,7 @@
 
 - [x] **`R3-L-03`（服务端）[Batch F] [Go] [安全] 登出不会吊销会话** — PR #89
   - 修复（PR #89）：cookie 改为 `v2.<epoch>.<会话 ID>.<过期时间>.<mac>`。`DELETE /api/auth/session` 在服务端吊销该 cookie 的会话 ID（持久化到 `state.db`，重启后仍有效），并关闭该会话已打开的 SSE、PTY WebSocket 和进行中的请求。新增 `DELETE /api/auth/sessions`（需鉴权）：递增 `session_epoch`，此前签发的 cookie 全部失效，所有 cookie 连接一并关闭；Bearer 客户端和 `auth_token` 本身不受影响。旧的 v1 cookie 升级后仍可用，下次请求时换成 v2，第一次任何登出后作废。吊销状态读不出时 cookie 一律拒绝（fail-closed）。桌面端窗口在 epoch 递增后靠 token 交接重新登录，登录本身不递增 epoch，因此不会循环（有测试覆盖）。存储没有放进 preferences 表，因为 `GET/PUT /api/preferences` 会读写整张表。
+  - 补充说明（Batch D 发现，第 3 个 Batch F PR 写进文档）：“登出所有会话”只吊销浏览器 cookie，不吊销访问权。桌面端持有 token，epoch 递增后它的窗口遇到 401 会 reload 一次并重新交接 token 登录（#87 的预期行为），所以踢不掉桌面端。要彻底吊销持有 token 的客户端，必须 `agentmux --rotate-token`、重启服务，再在浏览器和桌面端设置中填入新 token。#89 的 README 原文“a desktop window signs in again by itself”没有点明这意味着桌面端不会被踢出，已在 README 鉴权一节、`--rotate-token` 帮助文本和 `agentmux --help` 中改写清楚。`DELETE /api/auth/sessions` 的处理函数注释原本就写明 Bearer 客户端不受影响，接口没有误导性的 UI 文案（Web 端尚未提供该按钮）。
   - 位置：
     - `internal/server/session.go:115-161`：HMAC 无状态 cookie，在 `auth_token` 轮换前一直有效
     - `:267-275`：`handleDeleteSession` 只清除当前浏览器的 cookie

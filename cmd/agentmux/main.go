@@ -32,13 +32,34 @@ import (
 )
 
 func main() {
+	// Subcommands (R3-M-21, R3-L-16) come before the server's flags.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "doctor":
+			home, _ := os.UserHomeDir()
+			os.Exit(runDoctor(os.Args[2:], os.Stdout, os.Stderr, defaultDoctorDeps(home)))
+		case "hooks":
+			home, err := homeDir()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			os.Exit(runHooks(os.Args[2:], os.Stdout, os.Stderr, home, os.Getenv("CLAUDE_CONFIG_DIR")))
+		case "help":
+			printUsage(os.Stdout, flag.CommandLine)
+			return
+		}
+	}
+
 	var (
-		configPath  = flag.String("config", "", "Path to agentmux config.toml")
+		configPath  = flag.String("config", "", "Path to agentmux config.toml (default $AGENTMUX_CONFIG or ~/.config/agentmux/config.toml)")
 		listenAddr  = flag.String("listen", "", "Override HTTP listen address (e.g. 127.0.0.1:22180)")
 		initToken   = flag.Bool("init-token", false, "Ensure auth_token exists in config, print it, and exit")
+		rotateToken = flag.Bool("rotate-token", false, "Replace auth_token in config with a new one, print it, and exit; restart the service and update every client afterwards")
 		showVersion = flag.Bool("version", false, "Print AgentMux server version and exit")
 		rollback    = flag.Bool("rollback", false, "Swap the binary with the copy the last self-update kept (<binary>.prev) and exit; restart the service afterwards")
 	)
+	flag.Usage = func() { printUsage(flag.CommandLine.Output(), flag.CommandLine) }
 	flag.Parse()
 
 	if *showVersion {
@@ -56,8 +77,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	for _, w := range cfg.Warnings {
+		log.Printf("warning: %s", w)
+	}
 	if *listenAddr != "" {
 		cfg.ListenAddr = *listenAddr
+	}
+	if *rotateToken {
+		os.Exit(runRotateToken(os.Stdout, os.Stderr, cfg))
 	}
 
 	generated, err := cfg.EnsureAuthToken()

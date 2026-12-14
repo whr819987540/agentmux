@@ -113,11 +113,21 @@ func (p SystemdProbe) Check(ctx context.Context) SupervisorStatus {
 		st.Fix = "run agentmux from its systemd unit (deploy/agentmux.service), or check `systemctl --user status agentmux.service`"
 		return st
 	}
+	return p.checkUnit(ctx, st)
+}
+
+// CheckUnit checks a named unit from outside it (agentmux doctor): the same
+// rules as Check, for the unit's current settings.
+func (p SystemdProbe) CheckUnit(ctx context.Context, unit string, user bool) SupervisorStatus {
+	return p.checkUnit(ctx, SupervisorStatus{UnderSystemd: true, Unit: unit, UserUnit: user})
+}
+
+func (p SystemdProbe) checkUnit(ctx context.Context, st SupervisorStatus) SupervisorStatus {
 	if p.Systemctl == nil {
 		st.Problems = append(st.Problems, "systemctl is unavailable")
 		return st
 	}
-	args := []string{"show", st.Unit, "-p", "KillMode", "-p", "Restart", "-p", "RestartForceExitStatus"}
+	args := []string{"show", st.Unit, "-p", "LoadState", "-p", "KillMode", "-p", "Restart", "-p", "RestartForceExitStatus"}
 	if st.UserUnit {
 		args = append([]string{"--user"}, args...)
 	}
@@ -130,6 +140,11 @@ func (p SystemdProbe) Check(ctx context.Context) SupervisorStatus {
 		return st
 	}
 	props := parseShowOutput(out)
+	if props["LoadState"] == "not-found" {
+		st.Problems = append(st.Problems, fmt.Sprintf("unit %s is not installed", st.Unit))
+		st.Fix = "install deploy/agentmux.service (see README, Host Deployment)"
+		return st
+	}
 	st.KillMode = props["KillMode"]
 	st.Restart = props["Restart"]
 	st.RestartForceExitStatus = props["RestartForceExitStatus"]
