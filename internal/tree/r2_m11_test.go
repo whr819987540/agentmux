@@ -47,9 +47,15 @@ func TestR2M11_LiveActivityIsAgentWindowActivity(t *testing.T) {
 			if info.AgentPaneID != "%1" || info.ActivityAt != 1050 {
 				t.Fatalf("$1 = pane %s activity %d, want pane %%1 with its window's activity 1050", info.AgentPaneID, info.ActivityAt)
 			}
+			if info.InputAt != 1000 {
+				t.Fatalf("$1 input = %d, want session_activity 1000", info.InputAt)
+			}
 		case "$2":
 			if info.ActivityAt != 2000 {
 				t.Fatalf("$2 activity = %d, want session_activity fallback 2000", info.ActivityAt)
+			}
+			if info.InputAt != 0 {
+				t.Fatalf("$2 input = %d, want 0 when activity already is session_activity", info.InputAt)
 			}
 		}
 	}

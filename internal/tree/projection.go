@@ -1214,6 +1214,7 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 			AgentPaneHeight: it.selectedPane.Height,
 			BellFlag:        it.bellFlag,
 			ActivityAt:      agentPaneActivityAt(it),
+			InputAt:         clientInputAt(it),
 			AgentType:       agentType,
 			ProfileID:       profileID,
 			AVSessionID:     avID,
@@ -1237,6 +1238,18 @@ func agentPaneActivityAt(it inspectedLive) int64 {
 		return it.selectedPane.WindowActivity
 	}
 	return it.tmuxSess.ActivityAt
+}
+
+// clientInputAt is the last client input of a live session: #{session_activity}, which tmux moves
+// on key / mouse / focus events from any attached client (the web terminal is one) and on attach,
+// but not on pane output. Layer 3 reads pane output that closely follows it as the TUI echoing the
+// user, not the agent working. 0 when agentPaneActivityAt itself fell back to #{session_activity}:
+// output and input times are then the same number and cannot be told apart.
+func clientInputAt(it inspectedLive) int64 {
+	if it.selectedPane.PaneID != "" && it.selectedPane.WindowActivity != 0 {
+		return it.tmuxSess.ActivityAt
+	}
+	return 0
 }
 
 // resolveLiveTitle resolves the display title of a live session in priority order:
