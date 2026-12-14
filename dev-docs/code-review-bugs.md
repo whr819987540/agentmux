@@ -413,7 +413,11 @@
   - 新增需要鉴权的 `/api/diagnostics` 或 `agentmux doctor` 子命令，内容包括：tmux 是否可达及其版本、AV 是否可达及鉴权是否通过、各 provider 最近一次收到 Hook 的时间、has_hooks 的比例、KillMode、数据目录、监听地址。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-21` [Batch F] [Ops] Hook 接入全靠手工：没有 hooks.json 模板，没有 Claude 转发器或配置片段；转发器写死端口，失败时静默丢弃
+### - [x] `R3-M-21` [Batch F] [Ops] Hook 接入全靠手工：没有 hooks.json 模板，没有 Claude 转发器或配置片段；转发器写死端口，失败时静默丢弃 — PR #92
+- **修复（PR #92）**：
+  - 新的通用转发器 `deploy/agentmux_hook.py`，`agy_hook_agentmux.py` 改为指向它的符号链接，现有 AGY 配置调用的路径不变。支持 `--agent claude|agy`；URL 依次取 `--url` / `AGENTMUX_HOOK_URL`（完整 URL 或基础 URL）、配置中的 `listen_addr`、默认值；从 `$TMUX_PANE` 取值发送 `X-Tmux-Pane`；失败时在 `~/.local/state/agentmux/hook-forward.log` 记一行（不含 payload，256 KiB 轮转）。对 Claude Code 不输出任何内容，对 AGY 输出它要求的 JSON。
+  - `deploy/hooks/claude-settings.json`（provider 能解析的 10 个 Claude 事件）和 `deploy/hooks/agy-hooks.json`（AGY 全部 6 个事件），由测试保证与生成器一致。
+  - `agentmux hooks print|install claude|agy`：幂等、保守地合并（已转发的事件不动，其他内容和键顺序保持不变，用户禁用的 AGY 块不会被重新启用），修改前先备份，支持 `--dry-run` / `--settings`。只在临时 HOME 中测试过；线上的 hooks.json 和 settings.json 没有改动。
 - **位置**：
   - `README.md:64`
   - `deploy/`：只有 `agy_hook_agentmux.py`，第 15-16 行写死 `HOOK_URL` 为 22180 端口，第 46-47 行 0.15 s 失败后直接丢弃、不留日志
@@ -444,7 +448,8 @@
   - 现象：页面或桌面窗口连续开 30 天，期间没有出过 SSE 错误，之后会被锁在外面。
   - 修复方向：对 cookie 鉴权的请求，在中间件中按天节流续期。
   - Web 端部分见 Batch C。
-- [ ] **`R3-L-16` [Batch F] [Go] 配置与 CLI 的易用性**
+- [x] **`R3-L-16` [Batch F] [Go] 配置与 CLI 的易用性** — PR #92
+  - 修复（PR #92）：未知键只告警（附最接近的正确键名），不会报错退出；`config.EnvVars` 一张表同时驱动环境变量覆盖、`--help` 和 README 检查；自定义 `flag.Usage`，写明配置路径、所有 `AGENTMUX_*` 变量、“只在启动时读取，修改后需重启”以及常见操作；新增 `--rotate-token`，只改写 `auth_token` 这一行，`AGENTMUX_AUTH_TOKEN` 生效时拒绝执行（只在临时配置上测试，线上 token 未轮换）；新增只读的 `agentmux doctor`。文档写明“登出所有会话”踢不掉持有 token 的桌面端，必须轮换 token。
   - 位置：
     - `internal/config/config.go:116`：丢弃了 `toml.MetaData`，未检查 `Undecoded()`
     - `:136-176`：13 个 `AGENTMUX_*` 环境变量没有文档
@@ -455,7 +460,8 @@
     - 自定义 `flag.Usage`，列出配置路径、环境变量和常见操作；
     - 新增 `--rotate-token`；
     - 说明配置不支持热加载。
-- [ ] **`R3-L-17` [Batch F] [Ops] `deploy/verify-e2e.sh` 依赖本机路径，没有预检，也不检查最常出错的项**
+- [x] **`R3-L-17` [Batch F] [Ops] `deploy/verify-e2e.sh` 依赖本机路径，没有预检，也不检查最常出错的项** — PR #92
+  - 修复（PR #92）：新增 `--help`（列出所有可覆盖的变量）和 `--preflight`；工具按“覆盖值 → 默认路径 → `command -v`”的顺序查找并打印实际路径；Python 低于 3.11、没有 tomllib 时也能读出 token；新增断言：unit 的 `KillMode` / `Restart`（附修复命令），以及 AGY hooks.json 是否为全部 6 个事件注册了转发器（`ALLOW_NO_AGY_HOOKS=1` 时只告警）；Claude 的注册情况只做提示。没有对线上运行，由 `scripts/test_deploy_hooks.py` 用假工具和临时 HOME 覆盖。
   - 位置：`deploy/verify-e2e.sh:6-18`（写死 tmux / caddy / Caddyfile / CA 路径）、`:36-48`（没有依赖预检；tomllib 需要 Python ≥3.11）、`:142`
   - 修复方向：
     - 开头用 `command -v` 做预检，失败时回退到 PATH，并打印实际使用的路径；
