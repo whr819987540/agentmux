@@ -596,11 +596,24 @@
       }
     }
 
+    // R3-H-04: channel_state is more specific than sse_state (auth / TLS / redirect).
+    const CHANNEL_LABELS = {
+      auth_failed: '通知: 令牌被拒绝',
+      tls_error: '通知: 证书错误',
+      redirected: '通知: 地址已迁移',
+      reconnecting: '通知: 重连中...',
+    };
+    let tokenFocusedForAuthFailure = false;
+
     function applyNotifStatus(snap) {
       if (!snap) return;
 
       const sseState = snap.sse_state || 'idle';
-      if (sseState === 'connected') {
+      const channelState = snap.channel_state || '';
+      if (CHANNEL_LABELS[channelState]) {
+        els.sseStatePill.textContent = (snap.channel_alert ? '已断开 · ' : '') + CHANNEL_LABELS[channelState];
+        els.sseStatePill.className = 'ver-pill ' + (channelState === 'reconnecting' && !snap.channel_alert ? 'warn' : 'err');
+      } else if (sseState === 'connected') {
         els.sseStatePill.textContent = 'SSE: 已连接';
         els.sseStatePill.className = 'ver-pill ok';
       } else if (sseState === 'connecting') {
@@ -618,11 +631,29 @@
       els.winNotifPill.textContent = winPill.text;
       els.winNotifPill.className = winPill.cls;
 
+      // R3-M-14 / R3-H-04: a rejected token is the most common cause; put the cursor there
+      // once (not on every status event, so typing is never interrupted).
+      if (channelState === 'auth_failed') {
+        if (!tokenFocusedForAuthFailure && document.activeElement !== els.auth_token) {
+          tokenFocusedForAuthFailure = true;
+          els.auth_token.focus();
+          els.auth_token.select();
+        }
+      } else {
+        tokenFocusedForAuthFailure = false;
+      }
+
       const parts = [
         'AUMID: ' + (snap.aumid || 'com.whrpc.agentmux'),
         '已收状态事件: ' + (snap.events_received || 0),
         '已发送 Toast: ' + (snap.toasts_sent || 0),
       ];
+      if (typeof snap.unread_count === 'number') {
+        parts.push('待处理会话: ' + snap.unread_count);
+      }
+      if (typeof snap.muted_for_secs === 'number' && snap.muted_for_secs > 0) {
+        parts.push('通知已暂停 ' + Math.ceil(snap.muted_for_secs / 60) + ' 分钟');
+      }
       if (snap.last_event_summary) {
         parts.push('最近事件: ' + snap.last_event_summary);
       }

@@ -1,9 +1,77 @@
 use crate::config::DesktopConfig;
 use crate::sse::StateChangedEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 const MAX_DEDUP_ENTRIES: usize = 512;
+
+/// A repeated notification for the same session and state is dropped for this long unless
+/// the session went through another state in between (R3-M-15).
+pub const NOTIFY_DEDUP_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Toasts that arrive within this window are merged into one summary toast (R3-M-15).
+pub const TOAST_BURST_WINDOW: Duration = Duration::from_millis(1200);
+
+/// Toast `Group` shared by every AgentMux notification (R3-M-15).
+pub const TOAST_GROUP: &str = "agentmux";
+/// Tag of the merged burst / offline summary toast.
+pub const TOAST_TAG_SUMMARY: &str = "summary";
+/// Tag of the "notifications disconnected" alert (R3-H-04).
+pub const TOAST_TAG_CHANNEL: &str = "channel";
+
+/// Stable toast `Tag` for a session (R3-M-15). WinRT caps tags at 64 characters and node
+/// keys can be longer, so the key is hashed. A new toast with the same tag and group
+/// replaces the previous one in the Action Center instead of piling up.
+pub fn toast_tag_for_node(node_key: &str) -> String {
+    format!("n-{}", &crate::update::sha256_hex(node_key.trim().as_bytes())[..16])
+}
+
+/// Whether a session in `state` no longer needs its toast (R3-M-15): anything but
+/// `waiting_input` / `done` / an unread completion means the user (or the agent) moved on
+/// (the server turns `done` into `idle` when a client focuses the session).
+pub fn should_retract_toast(state: &str, unread_done: bool) -> bool {
+    !matches!(state, "waiting_input" | "done") && !unread_done
+}
+
+/// What clicking a toast does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastClick {
+    /// Bring up the workbench.
+    Main,
+    /// Bring up the workbench and select this session.
+    Node(String),
+    /// Open the settings window (channel alerts, R3-H-04).
+    Settings,
+}
+
+impl ToastClick {
+    pub fn for_node(node_key: &str) -> Self {
+        if node_key.trim().is_empty() {
+            ToastClick::Main
+        } else {
+            ToastClick::Node(node_key.to_string())
+        }
+    }
+
+    /// `launch` attribute of the toast XML (informational: clicks are handled in-process).
+    pub fn launch_arg(&self) -> &str {
+        match self {
+            ToastClick::Main => "agentmux:main",
+            ToastClick::Node(key) => key,
+            ToastClick::Settings => "agentmux:settings",
+        }
+    }
+}
+
+/// Presentation options of a toast (R3-M-14 / R3-M-15).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToastXmlOptions {
+    /// `duration="long"` (~25 s on screen): used for `waiting_input`, which blocks an agent.
+    pub long_duration: bool,
+    /// `<audio silent="true"/>`: used for informational toasts (done, summaries).
+    pub silent: bool,
+}
 
 /// Returns `true` if `ch` is permitted by the W3C XML 1.0 `Char` production:
 /// `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
@@ -45,8 +113,28 @@ pub fn xml_escape(raw: &str) -> String {
 
 /// Builds a WinRT ToastGeneric XML payload with all fields sanitized and XML-escaped.
 pub fn build_toast_xml(launch_arg: &str, title: &str, body: &str) -> String {
+    build_toast_xml_with(launch_arg, title, body, ToastXmlOptions::default())
+}
+
+/// [`build_toast_xml`] with duration / audio options (R3-M-14, R3-M-15).
+pub fn build_toast_xml_with(
+    launch_arg: &str,
+    title: &str,
+    body: &str,
+    options: ToastXmlOptions,
+) -> String {
+    let duration = if options.long_duration {
+        " duration=\"long\""
+    } else {
+        ""
+    };
+    let audio = if options.silent {
+        "<audio silent=\"true\"/>"
+    } else {
+        ""
+    };
     format!(
-        "<toast activationType=\"foreground\" launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        "<toast activationType=\"foreground\" launch=\"{}\"{duration}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
         xml_escape(launch_arg),
         xml_escape(title),
         xml_escape(body)
@@ -109,6 +197,19 @@ pub struct NotificationStatusSnapshot {
     /// Problem loading the workbench in the `"main"` window (e.g. a redirect away from the
     /// configured origin, R3-H-02).
     pub main_window_error: Option<String>,
+    /// Notification channel state for the Web UI and the tray (R3-H-04), one of
+    /// `unconfigured | connecting | connected | reconnecting | auth_failed | tls_error |
+    /// redirected | error` (see `ChannelState`).
+    pub channel_state: String,
+    /// Human-readable reason for a non-connected `channel_state`.
+    pub channel_detail: Option<String>,
+    /// `true` while the desktop considers notifications down long or persistently enough to
+    /// warn the user (tray "通知已断开", one toast per outage, Web banner).
+    pub channel_alert: bool,
+    /// Sessions waiting for the user according to the server (`unread_count`, R3-M-14).
+    pub unread_count: Option<u64>,
+    /// Toasts are paused from the tray for this many more seconds (R3-M-15).
+    pub muted_for_secs: Option<u64>,
 }
 
 impl Default for NotificationStatusSnapshot {
@@ -126,6 +227,11 @@ impl Default for NotificationStatusSnapshot {
             aumid: String::new(),
             suggested_remote_url: None,
             main_window_error: None,
+            channel_state: "connecting".to_string(),
+            channel_detail: None,
+            channel_alert: false,
+            unread_count: None,
+            muted_for_secs: None,
         }
     }
 }
@@ -135,15 +241,104 @@ pub struct NotificationAction {
     pub node_key: String,
     pub title: String,
     pub body: String,
+    /// `waiting_input`, `done`, or `summary` for a merged toast.
     pub state: String,
     pub flash_taskbar: bool,
     pub show_toast: bool,
+    /// Toast tag (see [`toast_tag_for_node`]); toasts with the same tag replace each other.
+    pub tag: String,
+    pub click: ToastClick,
+    pub options: ToastXmlOptions,
+}
+
+impl NotificationAction {
+    /// Toast presentation for a session notification in `state`.
+    pub fn options_for_state(state: &str) -> ToastXmlOptions {
+        ToastXmlOptions {
+            long_duration: state == "waiting_input",
+            silent: state != "waiting_input",
+        }
+    }
+}
+
+/// Joins display names for a summary body, keeping it short.
+fn join_names(names: &[String], max: usize) -> String {
+    let mut out = names.iter().take(max).cloned().collect::<Vec<_>>().join("、");
+    if names.len() > max {
+        out.push_str(&format!(" 等 {} 个", names.len()));
+    }
+    out
+}
+
+fn display_name_of_title(title: &str) -> String {
+    title
+        .strip_prefix("等待确认 · ")
+        .or_else(|| title.strip_prefix("任务完成 · "))
+        .unwrap_or(title)
+        .to_string()
+}
+
+/// Merges the toasts collected during one [`TOAST_BURST_WINDOW`] (R3-M-15): repeated
+/// toasts of one session keep only the latest; two or more sessions become a single summary
+/// toast that opens the first waiting session. Summaries (offline catch-up, alerts) are
+/// never merged with each other.
+pub fn coalesce_burst(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
+    let mut passthrough = Vec::new();
+    let mut per_node: Vec<NotificationAction> = Vec::new();
+    for action in actions {
+        if action.state != "waiting_input" && action.state != "done" {
+            passthrough.push(action);
+            continue;
+        }
+        if let Some(existing) = per_node.iter_mut().find(|a| a.node_key == action.node_key) {
+            *existing = action;
+        } else {
+            per_node.push(action);
+        }
+    }
+    if per_node.len() <= 1 {
+        per_node.extend(passthrough);
+        return per_node;
+    }
+
+    let waiting: Vec<&NotificationAction> =
+        per_node.iter().filter(|a| a.state == "waiting_input").collect();
+    let done: Vec<&NotificationAction> = per_node.iter().filter(|a| a.state == "done").collect();
+    let names = |list: &[&NotificationAction]| -> Vec<String> {
+        list.iter().map(|a| display_name_of_title(&a.title)).collect()
+    };
+    let mut parts = Vec::new();
+    if !waiting.is_empty() {
+        parts.push(format!("等待确认：{}", join_names(&names(&waiting), 3)));
+    }
+    if !done.is_empty() {
+        parts.push(format!("已完成：{}", join_names(&names(&done), 3)));
+    }
+    let first = waiting.first().or(done.first()).copied().expect("non-empty");
+    let summary = NotificationAction {
+        node_key: first.node_key.clone(),
+        title: format!("{} 个会话需要处理", per_node.len()),
+        body: parts.join("\n"),
+        state: "summary".to_string(),
+        flash_taskbar: per_node.iter().any(|a| a.flash_taskbar),
+        show_toast: true,
+        tag: TOAST_TAG_SUMMARY.to_string(),
+        click: ToastClick::for_node(&first.node_key),
+        options: ToastXmlOptions {
+            long_duration: !waiting.is_empty(),
+            silent: waiting.is_empty(),
+        },
+    };
+    let mut out = vec![summary];
+    out.extend(passthrough);
+    out
 }
 
 #[derive(Debug, Default)]
 pub struct NotificationRouter {
-    seen_order: VecDeque<String>,
-    seen_set: HashSet<String>,
+    /// Last notified state per node and when (R3-M-15).
+    last_notified: HashMap<String, (String, Instant)>,
+    notified_order: VecDeque<String>,
 }
 
 impl NotificationRouter {
@@ -158,6 +353,44 @@ impl NotificationRouter {
         window_focused_and_active: bool,
         active_session: Option<&ActiveSession>,
     ) -> Option<NotificationAction> {
+        self.evaluate_at(
+            event,
+            config,
+            window_focused_and_active,
+            active_session,
+            Instant::now(),
+        )
+    }
+
+    /// Records that `node_key` was already announced in `state` by other means (an offline
+    /// summary toast, R3-M-05), so a re-announcement right after does not toast again.
+    pub fn mark_notified(&mut self, node_key: &str, state: &str, now: Instant) {
+        let node = node_key.trim();
+        if !node.is_empty() {
+            self.record_notified(node.to_string(), state.to_string(), now);
+        }
+    }
+
+    /// Forgets the dedup entry of a node whose state moved on, so the next time it waits or
+    /// finishes it notifies again (R3-M-15).
+    fn observe(&mut self, event: &StateChangedEvent) {
+        let key = event.node_key.trim();
+        if let Some((state, _)) = self.last_notified.get(key) {
+            if state != &event.state {
+                self.last_notified.remove(key);
+            }
+        }
+    }
+
+    pub fn evaluate_at(
+        &mut self,
+        event: &StateChangedEvent,
+        config: &DesktopConfig,
+        window_focused_and_active: bool,
+        active_session: Option<&ActiveSession>,
+        now: Instant,
+    ) -> Option<NotificationAction> {
+        self.observe(event);
         if !event.should_notify || event.tmux_session_id.trim().is_empty() {
             return None;
         }
@@ -181,13 +414,16 @@ impl NotificationRouter {
             return None;
         }
 
-        let dedup_key = format!("{}|{}|{}", event.node_key, event.timestamp, event.state);
-        if !event.timestamp.is_empty() && self.seen_set.contains(&dedup_key) {
-            return None;
+        // R3-M-15: the key used to include the event timestamp, which differs for every
+        // event, so nothing was ever deduplicated. Now a session notifies once per state
+        // episode (a different state in between re-arms it) and at most once per window.
+        let node = event.node_key.trim().to_string();
+        if let Some((state, at)) = self.last_notified.get(&node) {
+            if state == &event.state && now.saturating_duration_since(*at) < NOTIFY_DEDUP_WINDOW {
+                return None;
+            }
         }
-        if !event.timestamp.is_empty() {
-            self.record_seen(dedup_key);
-        }
+        self.record_notified(node, event.state.clone(), now);
 
         let clean_title = sanitize_notification_text(&event.title);
         let clean_project = sanitize_notification_text(&event.project);
@@ -236,17 +472,28 @@ impl NotificationRouter {
             state: event.state.clone(),
             flash_taskbar: config.flash_taskbar && !window_focused_and_active,
             show_toast: true,
+            tag: toast_tag_for_node(&event.node_key),
+            click: ToastClick::for_node(&event.node_key),
+            options: NotificationAction::options_for_state(&event.state),
         })
     }
 
-    fn record_seen(&mut self, key: String) {
-        if self.seen_set.insert(key.clone()) {
-            self.seen_order.push_back(key);
-            while self.seen_order.len() > MAX_DEDUP_ENTRIES {
-                if let Some(evicted) = self.seen_order.pop_front() {
-                    self.seen_set.remove(&evicted);
+    fn record_notified(&mut self, node: String, state: String, now: Instant) {
+        if self.last_notified.insert(node.clone(), (state, now)).is_none() {
+            self.notified_order.push_back(node);
+        }
+        while self.last_notified.len() > MAX_DEDUP_ENTRIES {
+            match self.notified_order.pop_front() {
+                Some(evicted) => {
+                    self.last_notified.remove(&evicted);
                 }
+                None => break,
             }
+        }
+        // Drop order entries whose node was already forgotten by `observe`.
+        if self.notified_order.len() > MAX_DEDUP_ENTRIES * 2 {
+            let live = &self.last_notified;
+            self.notified_order.retain(|k| live.contains_key(k));
         }
     }
 }
@@ -352,16 +599,152 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_by_node_key_and_timestamp() {
+    fn deduplicates_repeated_state_even_when_timestamps_differ() {
+        // R3-M-15: the dedup key used to contain the per-event timestamp, so a session
+        // re-announcing the same waiting state toasted every time.
         let mut router = NotificationRouter::new();
         let cfg = DesktopConfig::default();
+        let t0 = Instant::now();
         let ev = sample_event("waiting_input", "2026-12-11T10:00:00Z");
-
-        assert!(router.evaluate(&ev, &cfg, false, None).is_some());
-        assert!(router.evaluate(&ev, &cfg, false, None).is_none());
+        assert!(router.evaluate_at(&ev, &cfg, false, None, t0).is_some());
+        assert!(router.evaluate_at(&ev, &cfg, false, None, t0).is_none());
 
         let later = sample_event("waiting_input", "2026-12-11T10:00:05Z");
-        assert!(router.evaluate(&later, &cfg, false, None).is_some());
+        assert!(router
+            .evaluate_at(&later, &cfg, false, None, t0 + Duration::from_secs(5))
+            .is_none());
+
+        // ...but notifies again once the dedup window passed.
+        assert!(router
+            .evaluate_at(&later, &cfg, false, None, t0 + NOTIFY_DEDUP_WINDOW)
+            .is_some());
+    }
+
+    #[test]
+    fn a_different_state_in_between_re_arms_the_session() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let t0 = Instant::now();
+        assert!(router
+            .evaluate_at(&sample_event("waiting_input", "a"), &cfg, false, None, t0)
+            .is_some());
+        // The user approved: working (not notified, but observed).
+        let mut working = sample_event("working", "b");
+        working.should_notify = false;
+        assert!(router.evaluate_at(&working, &cfg, false, None, t0).is_none());
+        // A second approval request a few seconds later is a new episode.
+        assert!(router
+            .evaluate_at(&sample_event("waiting_input", "c"), &cfg, false, None, t0 + Duration::from_secs(3))
+            .is_some());
+        // waiting -> done is a state change too.
+        assert!(router
+            .evaluate_at(&sample_event("done", "d"), &cfg, false, None, t0 + Duration::from_secs(4))
+            .is_some());
+    }
+
+    #[test]
+    fn summarised_sessions_are_not_announced_again_right_away() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let t0 = Instant::now();
+        router.mark_notified("av:antigravity-cli:abc", "waiting_input", t0);
+        assert!(router
+            .evaluate_at(&sample_event("waiting_input", "x"), &cfg, false, None, t0)
+            .is_none());
+    }
+
+    #[test]
+    fn actions_carry_stable_tag_click_target_and_presentation() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let waiting = router
+            .evaluate(&sample_event("waiting_input", "x"), &cfg, false, None)
+            .unwrap();
+        assert_eq!(waiting.tag, toast_tag_for_node("av:antigravity-cli:abc"));
+        assert_eq!(waiting.click, ToastClick::Node("av:antigravity-cli:abc".to_string()));
+        assert!(waiting.options.long_duration && !waiting.options.silent);
+        let done = router
+            .evaluate(&sample_event("done", "y"), &cfg, false, None)
+            .unwrap();
+        assert_eq!(done.tag, waiting.tag, "same session -> same tag (replaces)");
+        assert!(!done.options.long_duration && done.options.silent);
+    }
+
+    #[test]
+    fn toast_tags_fit_winrt_limits_and_differ_per_session() {
+        let long_key = format!("av:antigravity-cli:{}", "x".repeat(200));
+        let tag = toast_tag_for_node(&long_key);
+        assert!(tag.len() <= 64);
+        assert_eq!(tag, toast_tag_for_node(&format!(" {long_key} ")));
+        assert_ne!(tag, toast_tag_for_node("tmux:$1:1"));
+        assert!(should_retract_toast("working", false));
+        assert!(should_retract_toast("idle", false));
+        assert!(!should_retract_toast("idle", true), "unread completion still pending");
+        assert!(!should_retract_toast("waiting_input", false));
+        assert!(!should_retract_toast("done", false));
+    }
+
+    fn action(node: &str, state: &str, title: &str) -> NotificationAction {
+        NotificationAction {
+            node_key: node.to_string(),
+            title: title.to_string(),
+            body: "b".to_string(),
+            state: state.to_string(),
+            flash_taskbar: false,
+            show_toast: true,
+            tag: toast_tag_for_node(node),
+            click: ToastClick::for_node(node),
+            options: NotificationAction::options_for_state(state),
+        }
+    }
+
+    #[test]
+    fn burst_of_several_sessions_becomes_one_summary() {
+        let single = coalesce_burst(vec![
+            action("a", "waiting_input", "等待确认 · A"),
+            action("a", "done", "任务完成 · A"),
+        ]);
+        assert_eq!(single.len(), 1, "same session keeps only the latest");
+        assert_eq!(single[0].state, "done");
+
+        let merged = coalesce_burst(vec![
+            action("a", "done", "任务完成 · A"),
+            action("b", "waiting_input", "等待确认 · B"),
+            action("c", "waiting_input", "等待确认 · C"),
+        ]);
+        assert_eq!(merged.len(), 1);
+        let summary = &merged[0];
+        assert_eq!(summary.title, "3 个会话需要处理");
+        assert_eq!(summary.body, "等待确认：B、C\n已完成：A");
+        assert_eq!(summary.tag, TOAST_TAG_SUMMARY);
+        assert_eq!(summary.click, ToastClick::Node("b".to_string()), "opens the first waiting one");
+        assert!(summary.options.long_duration);
+
+        let many: Vec<_> = (0..6)
+            .map(|i| action(&format!("n{i}"), "done", &format!("任务完成 · S{i}")))
+            .collect();
+        let merged = coalesce_burst(many);
+        assert_eq!(merged[0].body, "已完成：S0、S1、S2 等 6 个");
+        assert!(merged[0].options.silent);
+
+        let mut alert = action("", "summary", "AgentMux 通知已断开");
+        alert.tag = TOAST_TAG_CHANNEL.to_string();
+        let kept = coalesce_burst(vec![alert.clone(), action("a", "done", "任务完成 · A")]);
+        assert_eq!(kept.len(), 2, "alerts and summaries pass through");
+    }
+
+    #[test]
+    fn toast_xml_options_render_duration_and_audio() {
+        let plain = build_toast_xml("k", "t", "b");
+        assert!(!plain.contains("duration") && !plain.contains("<audio"));
+        let xml = build_toast_xml_with(
+            "k",
+            "t",
+            "b",
+            ToastXmlOptions { long_duration: true, silent: true },
+        );
+        assert!(xml.starts_with("<toast activationType=\"foreground\" launch=\"k\" duration=\"long\">"));
+        assert!(xml.ends_with("<audio silent=\"true\"/></toast>"));
     }
 
     #[test]
@@ -404,11 +787,12 @@ mod tests {
         let mut router = NotificationRouter::new();
         let cfg = DesktopConfig::default();
         for i in 0..(MAX_DEDUP_ENTRIES + 50) {
-            let ev = sample_event("waiting_input", &format!("2026-12-11T10:00:{i:04}"));
+            let mut ev = sample_event("waiting_input", "2026-12-11T10:00:00Z");
+            ev.node_key = format!("tmux:${i}:1");
             assert!(router.evaluate(&ev, &cfg, false, None).is_some());
         }
-        assert_eq!(router.seen_order.len(), MAX_DEDUP_ENTRIES);
-        assert_eq!(router.seen_set.len(), MAX_DEDUP_ENTRIES);
+        assert_eq!(router.notified_order.len(), MAX_DEDUP_ENTRIES);
+        assert_eq!(router.last_notified.len(), MAX_DEDUP_ENTRIES);
     }
 
     #[test]

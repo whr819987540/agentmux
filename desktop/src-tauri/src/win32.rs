@@ -9,12 +9,26 @@ pub struct ToastDispatchReport {
     pub windows_setting: String,
 }
 
+/// One toast to show (R3-M-15: tagged so a session's toasts replace each other and can be
+/// retracted once handled).
+#[derive(Debug, Clone)]
+pub struct ToastSpec {
+    pub title: String,
+    pub body: String,
+    pub click: agentmux_core::ToastClick,
+    /// Toast tag within [`agentmux_core::TOAST_GROUP`]; `None` for one-off toasts.
+    pub tag: Option<String>,
+    pub options: agentmux_core::ToastXmlOptions,
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{
-        ToastDispatchReport, AUMID, SINGLE_INSTANCE_ACTIVATE_EVENT, SINGLE_INSTANCE_MUTEX,
+        ToastDispatchReport, ToastSpec, AUMID, SINGLE_INSTANCE_ACTIVATE_EVENT,
+        SINGLE_INSTANCE_MUTEX,
     };
-    use std::collections::VecDeque;
+    use agentmux_core::{ToastClick, TOAST_GROUP};
+    use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::{mpsc, Once, OnceLock};
     use std::time::Duration;
@@ -50,7 +64,12 @@ mod imp {
         FLASHW_TIMERNOFG, SW_SHOWNORMAL,
     };
 
-    const MAX_RETAINED_TOASTS: usize = 32;
+    /// Untagged toasts kept alive for their in-process click handlers.
+    const MAX_RETAINED_UNTAGGED: usize = 32;
+    /// Tagged toasts (one per session) kept alive; a new toast with the same tag replaces
+    /// the old one in the Action Center, so this bounds the live set instead of dropping
+    /// the handlers of toasts that are still visible (R3-M-15).
+    const MAX_RETAINED_TAGGED: usize = 256;
     const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
     const ACTIVATE_EVENT_RETRY_COUNT: usize = 20;
     const ACTIVATE_EVENT_RETRY_DELAY_MS: u64 = 25;
@@ -275,14 +294,68 @@ mod imp {
     enum ToastWorkerRequest {
         ShowToast {
             app: AppHandle,
-            title: String,
-            body: String,
-            node_key: String,
+            spec: ToastSpec,
             reply: mpsc::Sender<Result<ToastDispatchReport, String>>,
+        },
+        RemoveToast {
+            tag: String,
         },
         QuerySetting {
             reply: mpsc::Sender<String>,
         },
+    }
+
+    /// Keeps `ToastNotification` objects alive so their Activated/Failed handlers fire.
+    #[derive(Default)]
+    struct RetainedToasts {
+        tagged: HashMap<String, ToastNotification>,
+        tagged_order: VecDeque<String>,
+        untagged: VecDeque<ToastNotification>,
+    }
+
+    impl RetainedToasts {
+        fn keep(&mut self, tag: Option<&str>, toast: ToastNotification) {
+            match tag {
+                Some(tag) => {
+                    if self.tagged.insert(tag.to_string(), toast).is_none() {
+                        self.tagged_order.push_back(tag.to_string());
+                    }
+                    while self.tagged.len() > MAX_RETAINED_TAGGED {
+                        match self.tagged_order.pop_front() {
+                            Some(old) => {
+                                self.tagged.remove(&old);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                None => {
+                    self.untagged.push_back(toast);
+                    while self.untagged.len() > MAX_RETAINED_UNTAGGED {
+                        self.untagged.pop_front();
+                    }
+                }
+            }
+        }
+
+        fn forget(&mut self, tag: &str) {
+            if self.tagged.remove(tag).is_some() {
+                self.tagged_order.retain(|t| t != tag);
+            }
+        }
+    }
+
+    /// Removes a toast from the Action Center (R3-M-15: the session was focused or left
+    /// `waiting_input`/`done`).
+    fn remove_toast_on_worker(tag: &str, retained: &mut RetainedToasts) {
+        retained.forget(tag);
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ = history.RemoveGroupedTagWithId(
+                &HSTRING::from(tag),
+                &HSTRING::from(TOAST_GROUP),
+                &HSTRING::from(AUMID),
+            );
+        }
     }
 
     fn wide_null(s: &str) -> Vec<u16> {
@@ -456,33 +529,41 @@ mod imp {
 
     fn dispatch_toast_on_worker(
         app: &AppHandle,
-        title: &str,
-        body: &str,
-        node_key: &str,
-        active_toasts: &mut VecDeque<ToastNotification>,
+        spec: &ToastSpec,
+        retained: &mut RetainedToasts,
     ) -> Result<ToastDispatchReport, String> {
         init_process_aumid();
 
-        let launch_arg = if node_key.is_empty() {
-            "agentmux:test"
-        } else {
-            node_key
-        };
-        let xml = agentmux_core::build_toast_xml(launch_arg, title, body);
+        let xml = agentmux_core::build_toast_xml_with(
+            spec.click.launch_arg(),
+            &spec.title,
+            &spec.body,
+            spec.options,
+        );
 
         let doc = XmlDocument::new().map_err(|e| format!("创建 Toast XML 文档失败: {e}"))?;
         doc.LoadXml(&HSTRING::from(xml))
             .map_err(|e| format!("解析 Toast XML 失败: {e}"))?;
         let toast = ToastNotification::CreateToastNotification(&doc)
             .map_err(|e| format!("创建 ToastNotification 对象失败: {e}"))?;
+        if let Some(tag) = spec.tag.as_deref() {
+            // R3-M-15: same tag + group replaces the previous toast of this session.
+            let _ = toast.SetTag(&HSTRING::from(tag));
+            let _ = toast.SetGroup(&HSTRING::from(TOAST_GROUP));
+        }
 
         let app_for_click = app.clone();
-        let node_for_click = node_key.to_string();
+        let click = spec.click.clone();
         let activated_handler = TypedEventHandler::new(move |_sender, _args| {
-            if node_for_click.is_empty() {
-                crate::focus_main_window(&app_for_click);
-            } else {
-                crate::focus_main_and_select_node(&app_for_click, &node_for_click);
+            match &click {
+                ToastClick::Main => crate::focus_main_window(&app_for_click),
+                ToastClick::Node(key) => crate::focus_main_and_select_node(&app_for_click, key),
+                ToastClick::Settings => {
+                    let target = app_for_click.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::open_settings_window_async(target).await;
+                    });
+                }
             }
             Ok(())
         });
@@ -527,10 +608,7 @@ mod imp {
             .map_err(|e| format!("ToastNotifier::Show 失败: {e}"))?;
 
         // Retain ToastNotification handles so in-process Activated / Failed callbacks stay alive.
-        active_toasts.push_back(toast);
-        while active_toasts.len() > MAX_RETAINED_TOASTS {
-            active_toasts.pop_front();
-        }
+        retained.keep(spec.tag.as_deref(), toast);
 
         Ok(ToastDispatchReport {
             aumid: AUMID.to_string(),
@@ -546,24 +624,15 @@ mod imp {
                 .spawn(move || {
                     let _com = ComMtaGuard::init();
                     init_process_aumid();
-                    let mut active_toasts: VecDeque<ToastNotification> = VecDeque::new();
+                    let mut retained = RetainedToasts::default();
                     while let Ok(req) = rx.recv() {
                         match req {
-                            ToastWorkerRequest::ShowToast {
-                                app,
-                                title,
-                                body,
-                                node_key,
-                                reply,
-                            } => {
-                                let res = dispatch_toast_on_worker(
-                                    &app,
-                                    &title,
-                                    &body,
-                                    &node_key,
-                                    &mut active_toasts,
-                                );
+                            ToastWorkerRequest::ShowToast { app, spec, reply } => {
+                                let res = dispatch_toast_on_worker(&app, &spec, &mut retained);
                                 let _ = reply.send(res);
+                            }
+                            ToastWorkerRequest::RemoveToast { tag } => {
+                                remove_toast_on_worker(&tag, &mut retained);
                             }
                             ToastWorkerRequest::QuerySetting { reply } => {
                                 let setting = query_notification_setting_on_worker();
@@ -577,18 +646,16 @@ mod imp {
         })
     }
 
-    pub fn show_toast_with_click(
-        app: AppHandle,
-        title: String,
-        body: String,
-        node_key: String,
-    ) -> Result<ToastDispatchReport, String> {
+    /// Retracts a tagged toast from the Action Center (fire-and-forget).
+    pub fn remove_toast(tag: String) {
+        let _ = toast_worker_sender().send(ToastWorkerRequest::RemoveToast { tag });
+    }
+
+    pub fn show_toast(app: AppHandle, spec: ToastSpec) -> Result<ToastDispatchReport, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         let req = ToastWorkerRequest::ShowToast {
             app,
-            title,
-            body,
-            node_key,
+            spec,
             reply: reply_tx,
         };
         toast_worker_sender()
@@ -689,7 +756,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{ToastDispatchReport, AUMID};
+    use super::{ToastDispatchReport, ToastSpec, AUMID};
     use tauri::AppHandle;
 
     pub struct SingleInstanceGuard;
@@ -726,21 +793,18 @@ mod imp {
         Ok(())
     }
 
-    pub fn show_toast_with_click(
-        _app: AppHandle,
-        _title: String,
-        _body: String,
-        _node_key: String,
-    ) -> Result<ToastDispatchReport, String> {
+    pub fn show_toast(_app: AppHandle, _spec: ToastSpec) -> Result<ToastDispatchReport, String> {
         Err(format!(
             "当前非 Windows 平台，无法触发 Windows Toast (AUMID={AUMID})"
         ))
     }
+
+    pub fn remove_toast(_tag: String) {}
 }
 
 pub use imp::{
     acquire_single_instance, configure_webview2, flash_window, init_process_aumid,
-    open_external_url, query_notification_setting, show_toast_with_click, SingleInstanceGuard,
+    open_external_url, query_notification_setting, remove_toast, show_toast, SingleInstanceGuard,
 };
 #[cfg(windows)]
 pub use imp::launch_installer;
@@ -841,6 +905,30 @@ mod tests {
         let doc = XmlDocument::new().expect("XmlDocument::new should succeed");
         doc.LoadXml(&HSTRING::from(xml))
             .expect("sanitized Toast XML must be accepted by WinRT XmlDocument::LoadXml");
+    }
+
+    #[test]
+    fn toast_xml_with_duration_and_audio_loads_and_accepts_tag_and_group() {
+        use windows::core::HSTRING;
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::UI::Notifications::ToastNotification;
+
+        let xml = agentmux_core::build_toast_xml_with(
+            "tmux:$1:1",
+            "等待确认 · <A>",
+            "body",
+            agentmux_core::ToastXmlOptions {
+                long_duration: true,
+                silent: true,
+            },
+        );
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(xml)).unwrap();
+        let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
+        let tag = agentmux_core::toast_tag_for_node("tmux:$1:1");
+        toast.SetTag(&HSTRING::from(tag.as_str())).unwrap();
+        toast.SetGroup(&HSTRING::from(agentmux_core::TOAST_GROUP)).unwrap();
+        assert_eq!(toast.Tag().unwrap().to_string(), tag);
     }
 
     #[test]

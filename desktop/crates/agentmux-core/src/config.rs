@@ -56,6 +56,8 @@ pub struct DesktopConfig {
     pub close_to_tray: bool,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
+    /// The one-time "still running in the tray" toast was shown (R3-M-14). Backend-managed.
+    pub tray_hint_shown: bool,
 }
 
 impl Default for DesktopConfig {
@@ -70,6 +72,7 @@ impl Default for DesktopConfig {
             close_to_tray: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            tray_hint_shown: false,
         }
     }
 }
@@ -153,6 +156,7 @@ impl DesktopConfig {
     pub fn merge_user_settings(&self, incoming: DesktopConfig) -> Result<Self, ConfigError> {
         let mut merged = incoming.normalized()?;
         merged.skipped_update_version = self.skipped_update_version.clone();
+        merged.tray_hint_shown = self.tray_hint_shown;
         Ok(merged)
     }
 }
@@ -959,6 +963,7 @@ mod tests {
             close_to_tray: false,
             auto_check_updates: false,
             skipped_update_version: Some("  0.1.3 ".to_string()),
+            tray_hint_shown: true,
         };
         save_to_path(&path, &cfg).unwrap();
 
@@ -970,6 +975,7 @@ mod tests {
         assert!(!loaded.close_to_tray);
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version.as_deref(), Some("v0.1.3"));
+        assert!(loaded.tray_hint_shown);
     }
 
     #[test]
@@ -1318,6 +1324,7 @@ close_to_tray = true
             auth_token: "old-tok".to_string(),
             close_to_tray: true,
             skipped_update_version: Some("v0.3.0".to_string()),
+            tray_hint_shown: true,
             ..Default::default()
         };
 
@@ -1340,6 +1347,10 @@ close_to_tray = true
             merged.skipped_update_version.as_deref(),
             Some("v0.3.0"),
             "backend-managed skipped_update_version must not be clobbered by settings save"
+        );
+        assert!(
+            merged.tray_hint_shown,
+            "R3-M-14: the settings form must not re-arm the one-time tray hint"
         );
     }
 

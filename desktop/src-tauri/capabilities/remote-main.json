@@ -14,6 +14,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-set-active-session",
+    "allow-get-notification-status",
     "allow-get-update-status",
     "allow-check-for-updates",
     "allow-open-update-dialog",
