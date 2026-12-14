@@ -50,7 +50,8 @@ func TestProbeServerWithFakeRunner(t *testing.T) {
 		want    ServerProbe
 		wantErr bool
 	}{
-		{name: "sessions", out: "$1\t1700000001\n$7\t1700000007\n", want: ServerProbe{Running: true, Sessions: []SessionIdentity{{"$1", 1700000001}, {"$7", 1700000007}}}},
+		{name: "sessions", out: "$1\t1700000001\t1700000000\n$7\t1700000007\t1700000000\n", want: ServerProbe{Running: true, Sessions: []SessionIdentity{{"$1", 1700000001}, {"$7", 1700000007}}, ServerStarted: 1700000000}},
+		{name: "no start time", out: "$1\t1700000001\n", want: ServerProbe{Running: true, Sessions: []SessionIdentity{{"$1", 1700000001}}}},
 		{name: "stale socket", err: errors.New("exit status 1 (no server running on /tmp/tmux-1000/default)"), want: ServerProbe{Running: false}},
 		{name: "never started", err: errors.New("exit status 1 (error connecting to /tmp/tmux-1000/x (No such file or directory))"), want: ServerProbe{Running: false}},
 		{name: "empty server", err: errors.New("exit status 1 (no sessions)"), want: ServerProbe{Running: true}},
@@ -75,7 +76,7 @@ func TestProbeServerWithFakeRunner(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ProbeServer() error = %v", err)
 			}
-			if got.Running != tc.want.Running || len(got.Sessions) != len(tc.want.Sessions) {
+			if got.Running != tc.want.Running || got.ServerStarted != tc.want.ServerStarted || len(got.Sessions) != len(tc.want.Sessions) {
 				t.Fatalf("ProbeServer() = %+v, want %+v", got, tc.want)
 			}
 			for i := range got.Sessions {
@@ -123,7 +124,8 @@ func TestProbeServerRealTmuxIsolatedSocket(t *testing.T) {
 	}
 	id, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\t")
 	probe, err = c.ProbeServer(ctx)
-	if err != nil || !probe.Running || len(probe.Sessions) != 1 || probe.Sessions[0].ID != id || probe.Sessions[0].CreatedAt <= 0 {
+	if err != nil || !probe.Running || len(probe.Sessions) != 1 || probe.Sessions[0].ID != id || probe.Sessions[0].CreatedAt <= 0 ||
+		probe.ServerStarted <= 0 || probe.ServerStarted > probe.Sessions[0].CreatedAt {
 		t.Fatalf("running server: ProbeServer() = %+v, %v", probe, err)
 	}
 

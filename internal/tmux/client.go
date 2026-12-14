@@ -573,6 +573,10 @@ type SessionIdentity struct {
 type ServerProbe struct {
 	Running  bool
 	Sessions []SessionIdentity
+	// ServerStarted is the running server's #{start_time} (Unix seconds; 0 when
+	// unknown, e.g. a server without sessions). A session created before it cannot
+	// belong to this server: its own server has gone away since (R3-L-07).
+	ServerStarted int64
 }
 
 // Has reports whether the probe saw the session generation (id, createdAt).
@@ -594,7 +598,7 @@ type ServerProber interface {
 // explicitly reports that no server runs (IsNoServerRunning); every other failure,
 // including timeouts, is returned as an error so callers can retry later.
 func (c *ExecClient) ProbeServer(ctx context.Context) (ServerProbe, error) {
-	out, err := c.runner.Run(ctx, "list-sessions", "-F", "#{session_id}\t#{session_created}")
+	out, err := c.runner.Run(ctx, "list-sessions", "-F", "#{session_id}\t#{session_created}\t#{start_time}")
 	if err != nil {
 		if IsNoServerRunning(err) {
 			return ServerProbe{Running: false}, nil
@@ -611,9 +615,13 @@ func (c *ExecClient) ProbeServer(ctx context.Context) (ServerProbe, error) {
 		if line == "" {
 			continue
 		}
-		id, createdRaw, _ := strings.Cut(line, "\t")
+		id, rest, _ := strings.Cut(line, "\t")
+		createdRaw, startRaw, _ := strings.Cut(rest, "\t")
 		created, _ := strconv.ParseInt(strings.TrimSpace(createdRaw), 10, 64)
 		probe.Sessions = append(probe.Sessions, SessionIdentity{ID: strings.TrimSpace(id), CreatedAt: created})
+		if started, err := strconv.ParseInt(strings.TrimSpace(startRaw), 10, 64); err == nil && started > 0 {
+			probe.ServerStarted = started
+		}
 	}
 	return probe, nil
 }
