@@ -6,41 +6,79 @@
   import { canReparentNode } from '../utils/modalsTreeHelpers';
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
+  import {
+    collectActivePathKeys,
+    elbowLeftPx as computeElbowLeftPx,
+    elbowWidthPx as computeElbowWidthPx,
+    findLastActiveChildIndex,
+    getChildGuideHighlight,
+    guideXPx,
+    isTreeNodeSelected,
+    rowPaddingLeftPx as computeRowPaddingLeftPx,
+    shouldShowProjectTag,
+  } from '../utils/treeLayout';
 
   let {
     node,
     depth = 0,
+    isLastChild = true,
+    parentProject = '',
+    activePathKeys,
+    upperStemActive = false,
+    elbowActive = false,
+    lowerStemActive = false,
+    collapsedKeys,
+    onToggleExpand,
     openMenuKey = '',
     onToggleMenu,
     onRequestKill,
   }: {
     node: TreeNode;
     depth?: number;
+    isLastChild?: boolean;
+    parentProject?: string;
+    activePathKeys?: ReadonlySet<string>;
+    upperStemActive?: boolean;
+    elbowActive?: boolean;
+    lowerStemActive?: boolean;
+    collapsedKeys?: ReadonlySet<string>;
+    onToggleExpand?: (nodeKey: string) => void;
     openMenuKey?: string;
     onToggleMenu: (nodeKey: string) => void;
     onRequestKill: (node: TreeNode) => void;
   } = $props();
 
-  let expanded = $state(true);
+  let localExpanded = $state(true);
+  const expanded = $derived(onToggleExpand ? !(collapsedKeys?.has(node.node_key) ?? false) : localExpanded);
+
+  function toggleExpanded(): void {
+    if (onToggleExpand) {
+      onToggleExpand(node.node_key);
+    } else {
+      localExpanded = !localExpanded;
+    }
+  }
 
   const isSelected = $derived(
-    (node.kind === 'live' &&
-      Boolean(node.tmux_session_id) &&
-      node.tmux_session_id === appStore.selectedTmuxSessionID) ||
-      node.node_key === appStore.selectedNodeKey,
+    isTreeNodeSelected(node, appStore.selectedTmuxSessionID, appStore.selectedNodeKey),
   );
 
-  const INDENT_STEP_PX = 14;
-  const LEAF_BASE_PADDING_PX = 6;
-  const BRANCH_BASE_PADDING_PX = 3;
-  const CHEVRON_CENTER_OFFSET_PX = 9;
+  const resolvedActivePathKeys = $derived(
+    activePathKeys ??
+      collectActivePathKeys([node], appStore.selectedTmuxSessionID, appStore.selectedNodeKey),
+  );
+  const hasActiveDescendant = $derived(
+    !isSelected && resolvedActivePathKeys.has(node.node_key),
+  );
 
   const hasChildren = $derived((node.children?.length ?? 0) > 0);
-  const rowPaddingLeftPx = $derived(
-    (hasChildren ? BRANCH_BASE_PADDING_PX : LEAF_BASE_PADDING_PX) + depth * INDENT_STEP_PX,
+  const rowPaddingLeftPx = $derived(computeRowPaddingLeftPx(depth, hasChildren));
+  const parentGuideX = $derived(depth > 0 ? guideXPx(depth - 1) : 0);
+  const elbowLeftPx = $derived(computeElbowLeftPx(depth));
+  const elbowWidthPx = $derived(computeElbowWidthPx(depth, hasChildren));
+  const lastActiveChildIndex = $derived(
+    hasChildren ? findLastActiveChildIndex(node.children ?? [], resolvedActivePathKeys) : -1,
   );
-  const elbowLeftPx = $derived(CHEVRON_CENTER_OFFSET_PX + (depth - 1) * INDENT_STEP_PX);
-  const guideX = $derived(CHEVRON_CENTER_OFFSET_PX + depth * INDENT_STEP_PX);
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
   const isPending = $derived(isNodePending(node));
@@ -53,9 +91,14 @@
         : titleText,
   );
   const showProjectBadge = $derived(
-    appStore.showProjectTags &&
-      Boolean(node.project) &&
-      (!appStore.projectFilter || Boolean(activeWs)),
+    shouldShowProjectTag({
+      showProjectTags: appStore.showProjectTags,
+      project: node.project,
+      parentProject,
+      depth,
+      projectFilter: appStore.projectFilter,
+      hasActiveWorkspace: Boolean(activeWs),
+    }),
   );
 
   function badgeColor(n: TreeNode): string {
@@ -167,54 +210,77 @@
   }
 </script>
 
-<div class="tree-branch">
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="tree-row"
-    class:selected={isSelected}
-    class:ghost={node.kind === 'ghost'}
-    class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
-    class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
-    class:dragging={isDragging}
-    class:drop-target={isDropTarget}
-    style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
-    draggable={isDraggable ? 'true' : 'false'}
-    ondragstart={handleDragStart}
-    ondragend={() => appStore.endNodeDrag()}
-    ondragenter={handleDragOver}
-    ondragover={handleDragOver}
-    ondragleave={handleDragLeave}
-    ondrop={handleDrop}
-    onclick={handleSelect}
-    oncontextmenu={handleContextMenu}
-    role="treeitem"
-    aria-selected={isSelected}
-    tabindex="0"
-    onkeydown={(e) => {
-      // Keys on inline buttons / menu items keep their native activation (R2-L-19).
-      if (shouldActivateRowFromKey(e)) {
-        e.preventDefault();
-        handleSelect();
-      }
-    }}
-  >
+<div
+  class="tree-branch"
+  class:last-child={isLastChild}
+  style={depth > 0 ? `--parent-guide-x: ${parentGuideX}px` : undefined}
+>
+  <div class="tree-row-slot">
     {#if depth > 0}
-      <span class="elbow-tick" style="left: {elbowLeftPx}px" aria-hidden="true"></span>
+      <span
+        class="guide-stem-upper"
+        class:active={upperStemActive}
+        aria-hidden="true"
+      ></span>
+      {#if !isLastChild}
+        <span
+          class="guide-stem-lower"
+          class:active={lowerStemActive}
+          aria-hidden="true"
+        ></span>
+      {/if}
+      <span
+        class="guide-elbow"
+        class:active={elbowActive}
+        style="left: {elbowLeftPx}px; width: {elbowWidthPx}px"
+        aria-hidden="true"
+      ></span>
     {/if}
 
-    {#if hasChildren}
-      <button
-        type="button"
-        class="chevron-btn"
-        onclick={(e) => {
-          e.stopPropagation();
-          expanded = !expanded;
-        }}
-        aria-label={expanded ? '折叠子节点' : '展开子节点'}
-      >
-        <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={11} strokeWidth={2.2} />
-      </button>
-    {/if}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="tree-row"
+      class:selected={isSelected}
+      class:ghost={node.kind === 'ghost'}
+      class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
+      class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
+      class:dragging={isDragging}
+      class:drop-target={isDropTarget}
+      style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
+      draggable={isDraggable ? 'true' : 'false'}
+      ondragstart={handleDragStart}
+      ondragend={() => appStore.endNodeDrag()}
+      ondragenter={handleDragOver}
+      ondragover={handleDragOver}
+      ondragleave={handleDragLeave}
+      ondrop={handleDrop}
+      onclick={handleSelect}
+      oncontextmenu={handleContextMenu}
+      role="treeitem"
+      aria-selected={isSelected}
+      tabindex="0"
+      onkeydown={(e) => {
+        // Keys on inline buttons / menu items keep their native activation (R2-L-19).
+        if (shouldActivateRowFromKey(e)) {
+          e.preventDefault();
+          handleSelect();
+        }
+      }}
+    >
+      {#if hasChildren}
+        <button
+          type="button"
+          class="chevron-btn"
+          class:active-ancestor={hasActiveDescendant}
+          onclick={(e) => {
+            e.stopPropagation();
+            toggleExpanded();
+          }}
+          aria-label={expanded ? '折叠子节点' : '展开子节点'}
+        >
+          <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={11} strokeWidth={2.2} />
+        </button>
+      {/if}
 
     {#if node.kind === 'live'}
       <span
@@ -483,23 +549,43 @@
         {/if}
       </div>
     {/if}
+    </div>
   </div>
 
   {#if hasChildren && expanded}
-    <div
-      class="tree-children"
-      role="group"
-      style="--guide-x: {guideX}px"
-    >
-      {#each node.children as child (child.node_key)}
-        <TreeNodeItem
-          node={child}
-          depth={depth + 1}
-          {openMenuKey}
-          {onToggleMenu}
-          {onRequestKill}
-        />
-      {/each}
+    <div class="tree-subtree">
+      {#if depth > 0 && !isLastChild}
+        <span
+          class="guide-stem-passthrough"
+          class:active={lowerStemActive}
+          aria-hidden="true"
+        ></span>
+      {/if}
+      <div class="tree-children" role="group">
+        {#each node.children ?? [] as child, idx (child.node_key)}
+          {@const childGuide = getChildGuideHighlight(
+            idx,
+            lastActiveChildIndex,
+            child.node_key,
+            resolvedActivePathKeys,
+          )}
+          <TreeNodeItem
+            node={child}
+            depth={depth + 1}
+            isLastChild={idx === (node.children?.length ?? 0) - 1}
+            parentProject={node.project ?? ''}
+            activePathKeys={resolvedActivePathKeys}
+            upperStemActive={childGuide.upperStemActive}
+            elbowActive={childGuide.elbowActive}
+            lowerStemActive={childGuide.lowerStemActive}
+            {collapsedKeys}
+            {onToggleExpand}
+            {openMenuKey}
+            {onToggleMenu}
+            {onRequestKill}
+          />
+        {/each}
+      </div>
     </div>
   {/if}
 </div>
@@ -509,25 +595,68 @@
     position: relative;
   }
 
-  .tree-children {
+  .tree-row-slot {
+    position: relative;
+    padding: 1px 0;
+  }
+
+  .tree-subtree {
     position: relative;
   }
 
-  /* Precision architectural vertical tree guide */
-  .tree-children::before {
-    content: '';
+  .tree-children {
+    position: relative;
+    --branch-guide: var(--tree-guide);
+  }
+
+  .tree-branch:hover > .tree-subtree > .tree-children {
+    --branch-guide: var(--tree-guide-hover);
+  }
+
+  /* Precision architectural ├─ / └─ tree guides with active ancestry path highlighting */
+  .guide-stem-upper,
+  .guide-stem-lower,
+  .guide-stem-passthrough,
+  .guide-elbow {
     position: absolute;
-    left: var(--guide-x);
-    top: 0;
-    bottom: 8px;
-    width: 1px;
-    background: var(--tree-guide);
+    background: var(--branch-guide, var(--tree-guide));
     pointer-events: none;
+    z-index: 1;
     transition: background-color 0.14s ease;
   }
 
-  .tree-branch:hover > .tree-children::before {
-    background: var(--tree-guide-hover);
+  .guide-stem-upper {
+    left: var(--parent-guide-x);
+    top: 0;
+    height: calc(50% + 1px);
+    width: 1px;
+  }
+
+  .guide-stem-lower {
+    left: var(--parent-guide-x);
+    top: calc(50% + 1px);
+    bottom: 0;
+    width: 1px;
+  }
+
+  .guide-stem-passthrough {
+    left: var(--parent-guide-x);
+    top: 0;
+    bottom: 0;
+    width: 1px;
+  }
+
+  .guide-elbow {
+    top: 50%;
+    height: 1px;
+  }
+
+  .guide-stem-upper.active,
+  .guide-stem-lower.active,
+  .guide-stem-passthrough.active,
+  .guide-elbow.active {
+    background: var(--tree-guide-active);
+    z-index: 2;
   }
 
   .tree-row {
@@ -535,24 +664,15 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    min-height: 31px;
+    min-height: 30px;
     padding: 4px 6px 4px 6px;
     border-radius: 6px;
-    margin: 1px 0;
+    margin: 0;
     cursor: pointer;
     user-select: none;
     font-size: 12.5px;
     color: var(--ink-primary);
     transition: background-color 0.12s ease;
-  }
-
-  .elbow-tick {
-    position: absolute;
-    top: 50%;
-    width: 8px;
-    height: 1px;
-    background: var(--tree-guide);
-    pointer-events: none;
   }
 
   .tree-row:hover {
@@ -619,6 +739,10 @@
     justify-content: center;
     flex-shrink: 0;
     border-radius: 3px;
+  }
+
+  .chevron-btn.active-ancestor {
+    color: var(--tree-guide-active);
   }
 
   .chevron-btn:hover {

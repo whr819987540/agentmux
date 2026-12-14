@@ -5,6 +5,7 @@
   import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
   import { collapsedItemKey, createSidebarResizeController } from '../utils/modalsTreeHelpers';
+  import { collectActivePathKeys, treeCanvasMinWidthPx } from '../utils/treeLayout';
 
   let {
     width = 304,
@@ -23,6 +24,29 @@
   let openMenuKey = $state('');
   let collapsedDrawerOpen = $state(false);
   let resizing = $state(false);
+  let collapsedNodeKeys = $state<Set<string>>(new Set());
+
+  const activePathKeys = $derived(
+    collectActivePathKeys(
+      appStore.filteredRoots,
+      appStore.selectedTmuxSessionID,
+      appStore.selectedNodeKey,
+    ),
+  );
+
+  const canvasMinWidthPx = $derived(
+    treeCanvasMinWidthPx(appStore.filteredRoots, collapsedNodeKeys),
+  );
+
+  function handleToggleExpand(nodeKey: string): void {
+    const next = new Set(collapsedNodeKeys);
+    if (next.has(nodeKey)) {
+      next.delete(nodeKey);
+    } else {
+      next.add(nodeKey);
+    }
+    collapsedNodeKeys = next;
+  }
 
   const filterChips: Array<{ id: AgentTypeFilter; label: string }> = [
     { id: 'all', label: '全部' },
@@ -327,15 +351,24 @@
           {/if}
         </div>
       {:else}
-        {#each appStore.filteredRoots as root (root.node_key)}
-          <TreeNodeItem
-            node={root}
-            depth={0}
-            {openMenuKey}
-            onToggleMenu={handleToggleMenu}
-            {onRequestKill}
-          />
-        {/each}
+        <div
+          class="tree-canvas"
+          style={canvasMinWidthPx > 0 ? `min-width: max(100%, ${canvasMinWidthPx}px)` : undefined}
+        >
+          {#each appStore.filteredRoots as root, idx (root.node_key)}
+            <TreeNodeItem
+              node={root}
+              depth={0}
+              isLastChild={idx === appStore.filteredRoots.length - 1}
+              {activePathKeys}
+              collapsedKeys={collapsedNodeKeys}
+              onToggleExpand={handleToggleExpand}
+              {openMenuKey}
+              onToggleMenu={handleToggleMenu}
+              {onRequestKill}
+            />
+          {/each}
+        </div>
       {/if}
     </div>
 
@@ -733,8 +766,12 @@
 
   .tree-scroll {
     flex: 1;
-    overflow-y: auto;
+    overflow: auto;
     padding: 8px 4px;
+  }
+
+  .tree-canvas {
+    min-width: 100%;
   }
 
   .empty-tree {
@@ -913,7 +950,8 @@
   .drag-hint {
     position: sticky;
     top: 0;
-    z-index: 2;
+    left: 0;
+    z-index: 5;
     display: flex;
     align-items: center;
     gap: 6px;
