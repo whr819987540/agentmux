@@ -181,6 +181,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   auto_check_updates: true,
   auto_restore_sessions: false,
   type_filter_whole_tree: true,
+  upload_max_mb: 100,
   skipped_update_version: '',
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };

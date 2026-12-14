@@ -14,6 +14,11 @@
     type DesktopUpdateSnapshot,
   } from '../utils/modalsTreeHelpers';
   import {
+    MAX_UPLOAD_MAX_MB,
+    MIN_UPLOAD_MAX_MB,
+    isValidUploadMaxMb,
+  } from '../utils/fileUpload';
+  import {
     DEFAULT_SHORTCUTS,
     SHORTCUT_ACTIONS,
     SHORTCUT_ACTION_MAP,
@@ -396,6 +401,12 @@
       errorText = '存在快捷键冲突，请修改或点击「覆盖原绑定」解决冲突后再保存';
       return;
     }
+    // An emptied number input binds to null; never send that (or a fraction) to the server.
+    if (!isValidUploadMaxMb(form.upload_max_mb)) {
+      activeTab = 'general';
+      errorText = `终端上传文件大小上限需为 ${MIN_UPLOAD_MAX_MB}–${MAX_UPLOAD_MAX_MB} 之间的整数 (MB)`;
+      return;
+    }
     saving = true;
     errorText = '';
     try {
@@ -648,6 +659,24 @@
                     max="24"
                     bind:value={form.font_size}
                   />
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="pref-upload-max-mb">终端上传文件大小上限 (MB)</label>
+                    <input
+                      id="pref-upload-max-mb"
+                      type="number"
+                      inputmode="numeric"
+                      min={MIN_UPLOAD_MAX_MB}
+                      max={MAX_UPLOAD_MAX_MB}
+                      step="1"
+                      bind:value={form.upload_max_mb}
+                    />
+                  </div>
+                  <p class="setting-note upload-note">
+                    把文件拖进终端或在终端里粘贴（任意类型，可多选）会上传到服务器的 uploads 目录，并在光标处插入服务器路径；单个文件不得超过此上限，24 小时后自动清理。
+                  </p>
                 </div>
 
                 <p class="setting-note">
@@ -1382,6 +1411,10 @@
     font-size: 12px;
     color: var(--ink-muted);
     line-height: 1.45;
+  }
+
+  .upload-note {
+    align-self: end;
   }
 
   .shortcuts-desc {

@@ -91,7 +91,17 @@ type Preferences struct {
 	// TypeFilterWholeTree keeps an entire session tree visible under an agent type
 	// filter whenever any node in that tree matches the selected type. On by default.
 	TypeFilterWholeTree bool `json:"type_filter_whole_tree"`
+	// UploadMaxMB caps one file uploaded into a terminal (drag & drop or paste), in MiB.
+	UploadMaxMB int `json:"upload_max_mb"`
 }
+
+const (
+	// DefaultUploadMaxMB is the default per-file terminal upload limit (MiB).
+	DefaultUploadMaxMB = 100
+	// MinUploadMaxMB and MaxUploadMaxMB bound the configurable upload limit (MiB).
+	MinUploadMaxMB = 1
+	MaxUploadMaxMB = 4096
+)
 
 var shortcutActionOrder = []string{
 	"font_zoom_in",
@@ -148,6 +158,7 @@ func DefaultPreferences() Preferences {
 		Shortcuts:             DefaultShortcuts(),
 		AutoRestoreSessions:   false,
 		TypeFilterWholeTree:   true,
+		UploadMaxMB:           DefaultUploadMaxMB,
 	}
 }
 
@@ -823,7 +834,8 @@ func isAllowedPreferenceKey(k string) bool {
 		"inject_parent_context", "context_prompt_template",
 		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients", "auto_check_updates", "skipped_update_version",
-		"shortcuts", "auto_restore_sessions", "type_filter_whole_tree":
+		"shortcuts", "auto_restore_sessions", "type_filter_whole_tree",
+		"upload_max_mb":
 		return true
 	default:
 		return false
@@ -1092,6 +1104,21 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 			return fmt.Errorf("invalid type_filter_whole_tree: %w", err)
 		}
 		p.TypeFilterWholeTree = v
+	case "upload_max_mb":
+		var pv *int
+		if err := json.Unmarshal(raw, &pv); err != nil {
+			return fmt.Errorf("invalid upload_max_mb: %w", err)
+		}
+		if pv == nil {
+			return errors.New("upload_max_mb cannot be null")
+		}
+		v := *pv
+		if v < MinUploadMaxMB {
+			v = MinUploadMaxMB
+		} else if v > MaxUploadMaxMB {
+			v = MaxUploadMaxMB
+		}
+		p.UploadMaxMB = v
 	case "shortcuts":
 		var incoming map[string]string
 		if err := json.Unmarshal(raw, &incoming); err != nil {
@@ -1169,6 +1196,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.AutoRestoreSessions)
 	case "type_filter_whole_tree":
 		return json.Marshal(p.TypeFilterWholeTree)
+	case "upload_max_mb":
+		return json.Marshal(p.UploadMaxMB)
 	case "shortcuts":
 		return json.Marshal(p.Shortcuts)
 	default:

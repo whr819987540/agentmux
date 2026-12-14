@@ -152,7 +152,7 @@ describe('terminalKeys', () => {
       ],
       getData: () => '',
     });
-    expect(imagePaste).toEqual({ kind: 'image', file: mockFile });
+    expect(imagePaste).toEqual({ kind: 'files', files: [mockFile] });
 
     const textPaste = extractPastePayload({
       items: [],
@@ -179,7 +179,7 @@ describe('terminalKeys', () => {
       items: [{ type: 'image/png', getAsFile: () => bitmap }],
       getData: () => '\n',
     });
-    expect(screenshotWithNewline).toEqual({ kind: 'image', file: bitmap });
+    expect(screenshotWithNewline).toEqual({ kind: 'files', files: [bitmap] });
 
     // ...but is still pasted when it is all there is
     expect(extractPastePayload({ items: [], getData: () => '  ' })).toEqual({
@@ -189,10 +189,43 @@ describe('terminalKeys', () => {
 
     // Image only via files
     expect(extractPastePayload({ files: [bitmap], getData: () => '' })).toEqual({
-      kind: 'image',
-      file: bitmap,
+      kind: 'files',
+      files: [bitmap],
     });
     expect(extractPastePayload({ items: [], getData: () => '' })).toEqual({ kind: 'empty' });
+  });
+
+  it('uploads files copied in a file manager, of any type, even next to text', () => {
+    const pdf = new File(['%PDF'], 'report.pdf', { type: 'application/pdf' });
+    const noType = new File(['x'], 'Makefile', { type: '' });
+    const photo = new File(['jpg'], 'photo.jpg', { type: 'image/jpeg' });
+
+    // Explorer copy of several files: all of them, images included, in order
+    expect(
+      extractPastePayload({ files: [pdf, photo, noType], getData: () => '' }),
+    ).toEqual({ kind: 'files', files: [pdf, photo, noType] });
+
+    // A file manager that also puts the names on the clipboard as text: files still win
+    expect(
+      extractPastePayload({ files: [noType], getData: (fmt) => (fmt === 'text/plain' ? 'Makefile' : '') }),
+    ).toEqual({ kind: 'files', files: [noType] });
+
+    // Only `items` populated: file-kind items are used, string items ignored
+    expect(
+      extractPastePayload({
+        items: [
+          { kind: 'string', type: 'text/plain', getAsFile: () => null },
+          { kind: 'file', type: 'application/pdf', getAsFile: () => pdf },
+        ],
+        getData: () => '',
+      }),
+    ).toEqual({ kind: 'files', files: [pdf] });
+
+    // Copied image files (not a rendered bitmap next to text) upload as files too
+    expect(extractPastePayload({ files: [photo], getData: () => '' })).toEqual({
+      kind: 'files',
+      files: [photo],
+    });
   });
 
   it('R2-L-20: async Clipboard API items also prefer text over images', async () => {

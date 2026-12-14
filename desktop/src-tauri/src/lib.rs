@@ -668,12 +668,13 @@ fn build_main_window_blocking(
             handle_main_navigation_with(url, &trusted_origins, open_external_url_in_background)
         })
         .on_new_window(|url, _features| handle_new_window_request(url))
-        // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them);
-        // Tauri's native drop handler replaces WebView2's and swallows those events on Windows.
-        // The app consumes no Tauri file-drop events, so nothing else depends on it.
-        // Without it WebView2 keeps `AllowExternalDrop = true` (`configure_webview2`; FALSE
-        // would block in-page drags too). The page's window-level guard stops unhandled
-        // drops from navigating, and `on_navigation` is the backstop.
+        // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them, drop
+        // files from Explorer onto a terminal to upload them); Tauri's native drop handler
+        // replaces WebView2's and swallows those events on Windows. The app consumes no Tauri
+        // file-drop events, so nothing else depends on it. Without it WebView2 keeps
+        // `AllowExternalDrop = true` (`configure_webview2`; FALSE would block in-page drags
+        // too). The page's window-level guard stops unhandled drops from navigating, and
+        // `on_navigation` is the backstop.
         .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?;

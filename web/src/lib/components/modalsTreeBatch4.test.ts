@@ -660,6 +660,49 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(savePrefsSpy).toHaveBeenCalledWith({ type_filter_whole_tree: false });
   });
 
+  it('SettingsModal edits the terminal upload limit (default 100 MB) and refuses an empty or out-of-range value', async () => {
+    appStore.preferences = {
+      ...DEFAULT_PREFERENCES,
+      default_profile: 'agy',
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+    };
+    appStore.settingsModalOpen = true;
+
+    const savePrefsSpy = vi.spyOn(appStore, 'savePreferences').mockResolvedValue();
+    mountComponent(SettingsModal);
+
+    const input = target.querySelector<HTMLInputElement>('#pref-upload-max-mb')!;
+    expect(input).toBeTruthy();
+    expect(input.value).toBe('100');
+    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
+    const setValue = (v: string) => {
+      input.value = v;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+    const submit = () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      flushSync();
+    };
+
+    for (const bad of ['', '0', '5000', '1.5']) {
+      setValue(bad);
+      submit();
+      await Promise.resolve();
+      expect(target.textContent).toContain('终端上传文件大小上限需为 1–4096 之间的整数 (MB)');
+      expect(savePrefsSpy).not.toHaveBeenCalled();
+      expect(appStore.settingsModalOpen).toBe(true);
+    }
+
+    setValue('250');
+    submit();
+    await vi.waitFor(() => {
+      expect(appStore.settingsModalOpen).toBe(false);
+    });
+    expect(savePrefsSpy).toHaveBeenCalledTimes(1);
+    expect(savePrefsSpy).toHaveBeenCalledWith({ upload_max_mb: 250 });
+  });
+
   it('R2-M-02: SettingsModal logout expires the session cookie server-side before reloading, and stays put on failure', async () => {
     appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
     appStore.settingsModalOpen = true;
