@@ -31,6 +31,7 @@
   } from '../utils/terminalSyncCoalescer';
   import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
   import { shouldAutoFocusTerminal } from '../utils/terminalFocus';
+  import { KEY_BAR_BUTTONS, keyBarSequence, type KeyBarKey } from '../utils/terminalKeyBar';
   import { createTerminalClipboardProvider } from '../utils/terminalClipboard';
   import {
     collectDroppedFiles,
@@ -255,10 +256,26 @@
         activeElement: typeof document !== 'undefined' ? document.activeElement : null,
         container: containerEl,
         explicitIntent,
+        touchInput: appStore.touchInput,
       })
     ) {
       term.focus();
     }
+  }
+
+  // R3-M-12: the key bar (touch screens and narrow windows) sends what a soft keyboard lacks,
+  // on the same path as typed input. Pressing it must not take focus from the terminal (that
+  // would close the soft keyboard), nor give it focus (that would open one).
+  const showKeyBar = $derived(appStore.touchInput || appStore.narrowLayout);
+
+  function sendKeyBarKey(id: KeyBarKey): void {
+    if (!term || destroyed) return;
+    sendBinaryText(keyBarSequence(id, term.modes?.applicationCursorKeysMode ?? false));
+    term.scrollToBottom?.();
+  }
+
+  function keepFocus(e: Event): void {
+    e.preventDefault();
   }
 
   function enqueueUploads(files: File[]): void {
@@ -1064,6 +1081,28 @@
   {/if}
 </div>
 
+{#if showKeyBar}
+  <!-- R3-M-12: right above the soft keyboard (or the bottom edge), where the thumbs are. -->
+  <div class="term-keybar" role="toolbar" aria-label="终端按键" data-testid="terminal-keybar">
+    {#each KEY_BAR_BUTTONS as key (key.id)}
+      <button
+        type="button"
+        class="keybar-btn"
+        class:danger={key.id === 'ctrl-c'}
+        tabindex="-1"
+        title={key.title}
+        aria-label={key.title}
+        data-key={key.id}
+        onpointerdown={keepFocus}
+        onmousedown={keepFocus}
+        onclick={() => sendKeyBarKey(key.id)}
+      >
+        {key.label}
+      </button>
+    {/each}
+  </div>
+{/if}
+
 <style>
   .terminal-outer {
     position: relative;
@@ -1229,6 +1268,49 @@
   .file-drop-sub {
     font-size: 12px;
     color: var(--ink-secondary);
+  }
+
+  .term-keybar {
+    flex-shrink: 0;
+    display: flex;
+    gap: 6px;
+    padding: 6px max(8px, env(safe-area-inset-right, 0px)) 6px max(8px, env(safe-area-inset-left, 0px));
+    background: var(--surface-panel);
+    border-top: 1px solid var(--border-hairline);
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  .term-keybar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .keybar-btn {
+    flex: 1 0 auto;
+    min-width: 44px;
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .keybar-btn:active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .keybar-btn.danger {
+    color: var(--signal-danger);
   }
 
   .upload-banner {

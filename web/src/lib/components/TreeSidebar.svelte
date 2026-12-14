@@ -18,16 +18,31 @@
   let {
     width = 304,
     collapsed = false,
+    overlay = false,
     onToggleCollapse,
     onResizeWidth,
+    onResizeEnd,
     onRequestKill,
   }: {
     width?: number;
     collapsed?: boolean;
+    /** R3-M-12: shown in the narrow layout's drawer (no resize handle; the button closes it). */
+    overlay?: boolean;
     onToggleCollapse: () => void;
     onResizeWidth: (w: number) => void;
+    /** R3-M-12: a resize drag ended (the width is remembered then). */
+    onResizeEnd?: () => void;
     onRequestKill: (node: TreeNode) => void;
   } = $props();
+
+  // R3-M-12: in the drawer the sidebar leaves a strip of the page to tap for closing it.
+  const sidebarStyle = $derived(
+    overlay ? `width: min(${width}px, calc(100vw - 96px))` : `width: ${width}px`,
+  );
+  const toggleTitle = $derived(
+    (overlay ? '关闭会话列表' : '折叠侧边栏') +
+      (appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''),
+  );
 
   let openMenuKey = $state('');
   let collapsedDrawerOpen = $state(false);
@@ -243,7 +258,9 @@
   const resizeController = createSidebarResizeController({
     onResizeWidth: (w) => onResizeWidth(w),
     onResizingChange: (active) => {
+      const ended = resizing && !active;
       resizing = active;
+      if (ended) onResizeEnd?.();
     },
   });
 
@@ -268,7 +285,7 @@
 </script>
 
 {#if !collapsed}
-  <aside class="sidebar" style="width: {width}px">
+  <aside class="sidebar" class:overlay style={sidebarStyle}>
     <div class="sidebar-header">
       {#if activeWs}
         <div class="scope-head">
@@ -305,10 +322,12 @@
             <button
               type="button"
               class="icon-btn"
-              title="折叠侧边栏{appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''}"
+              title={toggleTitle}
+              aria-label={overlay ? '关闭会话列表' : '折叠侧边栏'}
+              data-testid="sidebar-toggle"
               onclick={onToggleCollapse}
             >
-              <Icon name="panel-close" size={14} />
+              <Icon name={overlay ? 'x' : 'panel-close'} size={14} />
             </button>
           </div>
         </div>
@@ -374,10 +393,12 @@
             <button
               type="button"
               class="icon-btn"
-              title="折叠侧边栏{appStore.shortcuts.toggle_sidebar ? ` (${appStore.getShortcutLabel('toggle_sidebar')})` : ''}"
+              title={toggleTitle}
+              aria-label={overlay ? '关闭会话列表' : '折叠侧边栏'}
+              data-testid="sidebar-toggle"
               onclick={onToggleCollapse}
             >
-              <Icon name="panel-close" size={14} />
+              <Icon name={overlay ? 'x' : 'panel-close'} size={14} />
             </button>
           </div>
         </div>
@@ -665,14 +686,16 @@
       {/if}
     </div>
 
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div
-      class="resize-handle"
-      class:active={resizing}
-      onmousedown={startResize}
-      role="separator"
-      aria-orientation="vertical"
-    ></div>
+    {#if !overlay}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="resize-handle"
+        class:active={resizing}
+        onmousedown={startResize}
+        role="separator"
+        aria-orientation="vertical"
+      ></div>
+    {/if}
   </aside>
 {/if}
 
@@ -686,6 +709,7 @@
     background: var(--surface-sidebar);
     border-right: 1px solid var(--border-hairline);
   }
+
 
   .sidebar-header {
     padding: 12px 12px 10px;
@@ -1300,5 +1324,31 @@
     border: 1px dashed var(--accent-border);
     box-shadow: var(--shadow-popover);
     pointer-events: none;
+  }
+
+  /* R3-M-12: bigger targets for fingers in the header (touch screens only). */
+  @media (pointer: coarse) {
+    .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+
+    .project-select,
+    .tree-search {
+      height: 36px;
+    }
+
+    .seg-btn {
+      padding: 7px 2px;
+      font-size: 12.5px;
+    }
+
+    .drawer-toggle {
+      padding: 12px;
+    }
+
+    .restore-btn {
+      padding: 6px 12px;
+    }
   }
 </style>

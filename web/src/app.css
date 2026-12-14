@@ -155,11 +155,49 @@ body,
   -moz-osx-font-smoothing: grayscale;
 }
 
+/*
+ * R3-M-12: phones and tablets.
+ * - The notch / home indicator (index.html: viewport-fit=cover): `#app` keeps its content out
+ *   of the unsafe areas. Every inset is 0 on a desktop.
+ * - The iOS soft keyboard (utils/viewportFit.ts): while it covers the bottom of the page, `#app`
+ *   is pinned to the part still visible, so the terminal re-fits above it. The keyboard covers
+ *   the home indicator, so no bottom inset then.
+ */
+#app {
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+:root.vv-fit #app {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vv-top, 0px);
+  height: var(--vv-height, 100%);
+  padding-bottom: 0;
+}
+
 button,
 input,
 select,
 textarea {
   font-family: inherit;
+}
+
+/*
+ * R3-M-12: touch screens. iOS zooms the page into a focused field whose text is under 16 px (and
+ * stays zoomed); a tap flashes the platform's highlight over every button.
+ */
+@media (pointer: coarse) {
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
 }
 
 code,

@@ -86,4 +86,14 @@ describe('terminalFocus (R2-M-10)', () => {
       shouldAutoFocusTerminal({ blockingModalOpen: false, activeElement: search, container, explicitIntent: true }),
     ).toBe(false);
   });
+
+  it('R3-M-12: never on a touch screen (focusing the terminal would pop up the soft keyboard)', () => {
+    const container = el('div');
+    const row = el('div', { tabindex: '0' });
+    for (const activeElement of [document.body, row]) {
+      expect(
+        shouldAutoFocusTerminal({ blockingModalOpen: false, activeElement, container, explicitIntent: true, touchInput: true }),
+      ).toBe(false);
+    }
+  });
 });

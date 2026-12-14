@@ -110,11 +110,17 @@ import {
 import {
   foldedAncestorKeys,
   pickInitialSelection,
+  clampSidebarWidth,
   readStoredFoldedKeys,
   readStoredSelection,
+  readStoredSidebarCollapsed,
+  readStoredSidebarWidth,
   writeStoredFoldedKeys,
   writeStoredSelection,
+  writeStoredSidebarCollapsed,
+  writeStoredSidebarWidth,
 } from '../utils/sidebarMemory';
+import { readLayoutMedia } from '../utils/responsiveLayout';
 import { describeLoadError } from '../utils/loadError';
 import type { DesktopChannelStatus } from '../utils/desktopBridge';
 
@@ -1479,7 +1485,22 @@ export class AppStore {
   shortcutsHelpOpen = $state<boolean>(false);
 
   // Modal & layout state
-  sidebarCollapsed = $state<boolean>(false);
+  /** The desktop sidebar is folded away. R3-M-12: remembered across reloads. */
+  sidebarCollapsed = $state<boolean>(readStoredSidebarCollapsed());
+  /** The desktop sidebar's width in px. R3-M-12: remembered across reloads. */
+  sidebarWidth = $state<number>(readStoredSidebarWidth());
+  /**
+   * R3-M-12: phone / touch-tablet-portrait layout (utils/responsiveLayout.ts): the rail and the
+   * sidebar are a drawer over the terminal. Kept in sync by App.svelte.
+   */
+  narrowLayout = $state<boolean>(readLayoutMedia().narrow);
+  /** R3-M-12: the primary pointer cannot hover (touch screen). Kept in sync by App.svelte. */
+  touchInput = $state<boolean>(readLayoutMedia().touch);
+  /**
+   * R3-M-12: the narrow layout's drawer is open. Not remembered: a reload opens on the
+   * terminal, and choosing a session closes it.
+   */
+  sidebarDrawerOpen = $state<boolean>(false);
   deriveModalOpen = $state<boolean>(false);
   deriveParentNode = $state<TreeNode | null>(null);
   settingsModalOpen = $state<boolean>(false);
@@ -1906,12 +1927,45 @@ export class AppStore {
     return formatShortcutLabel(this.shortcuts[action] ?? '');
   }
 
-  toggleSidebar(): void {
-    this.sidebarCollapsed = !this.sidebarCollapsed;
+  /**
+   * R3-M-12: whether the session list is on screen: the drawer in the narrow layout, the
+   * docked sidebar otherwise.
+   */
+  get sidebarShown(): boolean {
+    return this.narrowLayout ? this.sidebarDrawerOpen : !this.sidebarCollapsed;
   }
 
+  toggleSidebar(): void {
+    this.setSidebarCollapsed(this.sidebarShown);
+  }
+
+  /**
+   * Shows or hides the session list. In the narrow layout this opens / closes the drawer and
+   * leaves the desktop sidebar's remembered state alone.
+   */
   setSidebarCollapsed(collapsed: boolean): void {
+    if (this.narrowLayout) {
+      this.sidebarDrawerOpen = !collapsed;
+      return;
+    }
     this.sidebarCollapsed = collapsed;
+    writeStoredSidebarCollapsed(collapsed);
+  }
+
+  /** R3-M-12: the sidebar was resized; `persist` once the drag ends. */
+  setSidebarWidth(width: number, persist = false): void {
+    this.sidebarWidth = clampSidebarWidth(width);
+    if (persist) writeStoredSidebarWidth(this.sidebarWidth);
+  }
+
+  /** R3-M-12: App.svelte reports the layout media queries (and their changes). */
+  setLayoutMedia(media: { narrow: boolean; touch: boolean }): void {
+    if (this.narrowLayout !== media.narrow) {
+      this.narrowLayout = media.narrow;
+      // Leaving the narrow layout drops the drawer; the docked sidebar shows as remembered.
+      if (!media.narrow) this.sidebarDrawerOpen = false;
+    }
+    this.touchInput = media.touch;
   }
 
   executeShortcutAction(action: ShortcutActionId): void {
@@ -2932,6 +2986,9 @@ export class AppStore {
       node.kind === 'live' ? (node.tmux_created_at ?? 0) : 0,
     );
     this.hasAutoSelectedInitial = true;
+    // R3-M-12: choosing a session (row, filter, quick switch, jump, notification) shows it: the
+    // narrow layout's drawer gets out of the way. The page's own initial pick leaves it alone.
+    if (!options?.passive && this.narrowLayout) this.sidebarDrawerOpen = false;
     this.syncDesktopActiveSession(node);
     this.revealNodeInTree(node);
 

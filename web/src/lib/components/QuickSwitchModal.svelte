@@ -170,12 +170,14 @@
     align-items: flex-start;
     justify-content: center;
     padding: 12vh 16px 16px;
+    padding: 12dvh 16px 16px; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
   }
 
   .modal-card {
     width: 100%;
     max-width: 560px;
     max-height: 70vh;
+    max-height: 70dvh; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
     display: flex;
     flex-direction: column;
     background: var(--surface-panel);

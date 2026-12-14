@@ -5,6 +5,8 @@
  */
 
 export interface FakeTerminalRecord {
+  /** The fake terminal itself (modes, focus / scroll counters). */
+  terminal?: FakeTerminal;
   onDataCb: ((data: string) => void) | null;
   onBinaryCb: ((data: string) => void) | null;
   writes: Array<string | Uint8Array>;
@@ -21,6 +23,10 @@ class FakeTerminal {
   rows = 40;
   options: Record<string, unknown>;
   unicode = { activeVersion: '6' };
+  /** DECCKM as the program in the pane set it (R3-M-12 key bar arrows). */
+  modes = { applicationCursorKeysMode: false };
+  scrolledToBottom = 0;
+  focusCalls = 0;
   record: FakeTerminalRecord;
 
   constructor(opts: Record<string, unknown> = {}) {
@@ -32,6 +38,7 @@ class FakeTerminal {
       options: this.options,
       disposed: false,
       element: null,
+      terminal: this,
     };
     terminalRecords.push(this.record);
   }
@@ -42,7 +49,12 @@ class FakeTerminal {
   open(element?: HTMLElement): void {
     this.record.element = element ?? null;
   }
-  focus(): void {}
+  focus(): void {
+    this.focusCalls += 1;
+  }
+  scrollToBottom(): void {
+    this.scrolledToBottom += 1;
+  }
   paste(text: string): void {
     this.record.onDataCb?.(text);
   }

@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { Workspace } from '../types';
+  import { longPress } from '../utils/longPress';
 
   let {
     sidebarCollapsed = false,
@@ -101,9 +102,13 @@
           class="rail-item ws-item"
           class:active={isActive}
           style="--ws-color: {ws.color || '#6e8efb'}"
-          title="{ws.name}（{treeCount} 棵活跃树 · 右键编辑）"
+          title="{ws.name}（{treeCount} 棵活跃树 · {appStore.touchInput ? '长按' : '右键'}编辑）"
           onclick={() => handleSelectWorkspace(ws)}
           oncontextmenu={(e) => handleWorkspaceContextMenu(e, ws)}
+          use:longPress={{
+            enabled: appStore.touchInput,
+            onLongPress: () => appStore.openEditWorkspaceModal(ws.id),
+          }}
         >
           <span class="active-bar"></span>
           <span class="ws-monogram">{monogram(ws.name)}</span>
@@ -341,5 +346,20 @@
   .rail-util:hover {
     background: var(--surface-hover);
     color: var(--ink-primary);
+  }
+
+  /* R3-M-12: a long press edits the workspace; no iOS callout or text selection on it. */
+  @media (pointer: coarse) {
+    .rail-item,
+    .rail-util {
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    .rail-util {
+      width: 40px;
+      height: 40px;
+    }
   }
 </style>
