@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setStoredToken, setUnauthorizedHandler } from '../api';
+import { setUnauthorizedHandler } from '../api';
 import type { Profile, TreeNode, TreeResponse, UpdateStatus, Workspace } from '../types';
 import {
   AppStore,
@@ -336,7 +336,6 @@ describe('tree filtering, projection, priority jump, and derive payload', () => 
 
 describe('AppStore integration with mocked fetch', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -707,7 +706,6 @@ describe('auto-update prompt helpers', () => {
 
 describe('live terminal navigation history and same-project quick terminal creation', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -1017,7 +1015,6 @@ describe('live terminal navigation history and same-project quick terminal creat
 
 describe('window focus lifecycle and desktop active session sync', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -1144,7 +1141,6 @@ describe('per-workspace sidebar project tag toggle and Ctrl+P shortcut', () => {
         storageMap.delete(key);
       },
     });
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -1249,7 +1245,6 @@ describe('per-workspace sidebar project tag toggle and Ctrl+P shortcut', () => {
 
 describe('jumpToNextUrgent cross-workspace cycling and manual clearPendingNode', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -1346,7 +1341,6 @@ describe('jumpToNextUrgent cross-workspace cycling and manual clearPendingNode',
 
 describe('server self-update restart polling and modal close lifecycle', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -1726,7 +1720,6 @@ describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus 
 
   beforeEach(() => {
     MockEventSource.instances = [];
-    setStoredToken('tok-initial');
     setUnauthorizedHandler(null);
   });
 
@@ -2096,11 +2089,15 @@ describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus 
 
     store1.connectSSE();
     expect(MockEventSource.instances).toHaveLength(1);
+    // R2-M-02: the stream is authenticated by the session cookie; no token in the URL.
+    expect(MockEventSource.instances[0].url).toBe('http://127.0.0.1:22180/api/events');
     MockEventSource.instances[0].onerror?.();
     await vi.advanceTimersByTimeAsync(30_000);
 
     expect(fetch401).toHaveBeenCalledTimes(1);
     expect(fetch401.mock.calls[0][0]).toBe('./api/auth/check');
+    // The probe checks the cookie session; it has no token to send.
+    expect(((fetch401.mock.calls[0][1] as RequestInit).headers as Headers).has('Authorization')).toBe(false);
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(store1.authAuthenticated).toBe(false);
     expect(store1.authLocked).toBe(true);
@@ -2598,7 +2595,6 @@ describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus 
 
 describe('markUnreadNode, markUnreadOnNodeInTree, and jump-to-unread workflow', () => {
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -2998,7 +2994,6 @@ describe('Round 2 Batch 4: R2-L-21 update polling and R2-L-23 focus targets', ()
   }
 
   beforeEach(() => {
-    setStoredToken('tok');
   });
 
   afterEach(() => {

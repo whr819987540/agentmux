@@ -87,13 +87,9 @@ impl DesktopConfig {
         webview_url_with_focus(&self.remote_url, focus_node_key)
     }
 
-    pub fn sse_events_url(&self, include_token_query: bool) -> Result<Url, ConfigError> {
-        let token = if include_token_query {
-            Some(self.auth_token.as_str())
-        } else {
-            None
-        };
-        sse_events_url(&self.remote_url, token)
+    /// The SSE endpoint. The token travels in the `Authorization` header, never in the URL.
+    pub fn sse_events_url(&self) -> Result<Url, ConfigError> {
+        sse_events_url(&self.remote_url)
     }
 
     pub fn allowed_origin(&self) -> Result<String, ConfigError> {
@@ -368,17 +364,10 @@ pub fn webview_url_with_focus(
     Ok(url)
 }
 
-pub fn sse_events_url(remote_url: &str, token: Option<&str>) -> Result<Url, ConfigError> {
-    let base = webview_url(remote_url)?;
-    let mut events_url = base
+pub fn sse_events_url(remote_url: &str) -> Result<Url, ConfigError> {
+    webview_url(remote_url)?
         .join("api/events")
-        .map_err(|e| ConfigError::InvalidUrl(e.to_string()))?;
-
-    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        events_url.query_pairs_mut().append_pair("token", t);
-    }
-
-    Ok(events_url)
+        .map_err(|e| ConfigError::InvalidUrl(e.to_string()))
 }
 
 pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
@@ -438,7 +427,7 @@ pub enum MainNavigationDecision {
 /// Decides whether the `"main"` window may navigate to `url`. Only origins in
 /// `trusted_origins` (see [`trusted_main_origins`]) are loaded inside the webview, so an
 /// external page (e.g. a link dragged into the window) can never receive the desktop
-/// bridge capabilities or the injected auth token.
+/// bridge capabilities or the auth token hand-over.
 pub fn decide_main_navigation(url: &Url, trusted_origins: &[String]) -> MainNavigationDecision {
     if let Some(origin) = tuple_origin(url) {
         if trusted_origins.iter().any(|trusted| trusted == &origin) {
@@ -485,10 +474,14 @@ pub fn normalize_external_http_url(raw: &str) -> Result<String, String> {
 
 /// Builds the Tauri WebView initialization script injected into the remote cockpit page.
 ///
-/// - Seeds `localStorage['agentmux_token']` when `token` is non-empty **and** the page's
-///   `location.origin` equals `token_origin` (the configured remote origin, see
+/// - Hands the auth token over to the web UI (R2-M-02) when `token` is non-empty **and** the
+///   page's `location.origin` equals `token_origin` (the configured remote origin, see
 ///   [`DesktopConfig::remote_origin`]). The script runs on every main-frame document, so
-///   without this check any page the window ends up on would receive the token.
+///   without this check any page the window ends up on would receive the token. The token is
+///   only reachable through a one-shot `window.__agentmuxTakeDesktopToken()`, which the web UI
+///   calls once at startup to exchange it for an HttpOnly session cookie: the function forgets
+///   the token and removes itself on the first call. The token is never written to
+///   `localStorage` (builds up to v0.5.3 did, and the web UI still migrates such leftovers).
 /// - Defines `window.__agentmuxFocusNode` dispatching `#focus=...` and `agentmux://focus-node`.
 /// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, `Ctrl+Tab`, and `Ctrl+P`
 ///   without interfering with `Alt+N`, `Ctrl+Shift+U`, or web app shortcut listeners.
@@ -501,7 +494,19 @@ pub fn build_init_script(token: &str, token_origin: &str) -> String {
     var tok = {token_json};
     var tokOrigin = {origin_json};
     if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {{
-      localStorage.setItem('agentmux_token', tok);
+      Object.defineProperty(window, '__agentmuxTakeDesktopToken', {{
+        configurable: true,
+        enumerable: false,
+        writable: false,
+        value: function() {{
+          var t = tok;
+          tok = '';
+          try {{ delete window.__agentmuxTakeDesktopToken; }} catch (_) {{}}
+          return t;
+        }}
+      }});
+    }} else {{
+      tok = '';
     }}
   }} catch (_) {{}}
 
@@ -574,21 +579,21 @@ mod tests {
     }
 
     #[test]
-    fn sse_events_url_builds_clean_path_and_optional_token() {
-        let no_token = sse_events_url("https://av.whrpc/term", None).unwrap();
-        assert_eq!(no_token.as_str(), "https://av.whrpc/term/api/events");
+    fn sse_events_url_builds_clean_path_without_token() {
+        let url = sse_events_url("https://av.whrpc/term").unwrap();
+        assert_eq!(url.as_str(), "https://av.whrpc/term/api/events");
 
-        let with_token = sse_events_url("https://av.whrpc/term/", Some("tok-123")).unwrap();
-        assert_eq!(
-            with_token.as_str(),
-            "https://av.whrpc/term/api/events?token=tok-123"
-        );
+        let root_url = sse_events_url("http://127.0.0.1:22180/?token=abc").unwrap();
+        assert_eq!(root_url.as_str(), "http://127.0.0.1:22180/api/events");
 
-        let root_url = sse_events_url("http://127.0.0.1:22180", Some("abc")).unwrap();
-        assert_eq!(
-            root_url.as_str(),
-            "http://127.0.0.1:22180/api/events?token=abc"
-        );
+        let cfg = DesktopConfig {
+            remote_url: "https://agentmux.whrpc/".to_string(),
+            auth_token: "tok-123".to_string(),
+            ..DesktopConfig::default()
+        };
+        let from_cfg = cfg.sse_events_url().unwrap();
+        assert_eq!(from_cfg.as_str(), "https://agentmux.whrpc/api/events");
+        assert!(!from_cfg.as_str().contains("tok-123"));
     }
 
     #[test]
@@ -709,7 +714,6 @@ close_to_tray = true
     #[test]
     fn init_script_intercepts_browser_shortcuts_without_blocking_jump_shortcuts() {
         let script = build_init_script("tok-\"abc\"", "https://av.whrpc");
-        assert!(script.contains("localStorage.setItem('agentmux_token', tok)"));
         assert!(script.contains("tok-\\\"abc\\\""));
         assert!(script.contains("new CustomEvent('agentmux://focus-node'"));
         assert!(script.contains("key === 'w' || key === 't' || key === 'n' || key === 'tab'"));
@@ -720,25 +724,37 @@ close_to_tray = true
     }
 
     #[test]
-    fn init_script_writes_token_only_for_configured_origin() {
+    fn init_script_hands_token_over_once_and_only_for_configured_origin() {
         let script = build_init_script("tok-1", "https://lan.example:8443");
-        let guard = "if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {\n      localStorage.setItem('agentmux_token', tok);";
+        let guard = "if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {\n      Object.defineProperty(window, '__agentmuxTakeDesktopToken', {";
         assert!(
             script.contains(guard),
-            "token write must be guarded by an exact location.origin check:\n{script}"
+            "token hand-over must be guarded by an exact location.origin check:\n{script}"
         );
         assert!(script.contains("var tokOrigin = \"https://lan.example:8443\";"));
         assert_eq!(
-            script.matches("localStorage.setItem").count(),
-            1,
-            "there must be no unguarded token write"
+            script.matches("__agentmuxTakeDesktopToken").count(),
+            2,
+            "the hook is defined once (guarded) and deletes itself, nothing else exposes it"
         );
+
+        // R2-M-02: the token never goes to storage page script could read later, and the
+        // one-shot getter forgets it and removes itself on first use.
+        assert!(!script.contains("localStorage"));
+        assert!(!script.contains("sessionStorage"));
+        assert!(!script.contains("document.cookie"));
+        assert!(script.contains("var t = tok;\n          tok = '';"));
+        assert!(script.contains("delete window.__agentmuxTakeDesktopToken;"));
+        assert!(script.contains("enumerable: false"));
+        assert!(script.contains("writable: false"));
+        // Other origins drop the token right away.
+        assert!(script.contains("} else {\n      tok = '';\n    }"));
 
         // Origin is JSON-escaped, so a hostile value cannot break out of the string literal.
         let hostile = build_init_script("tok", "\";alert(1);//");
         assert!(hostile.contains("var tokOrigin = \"\\\";alert(1);//\";"));
 
-        // Empty origin disables the token write entirely (`tokOrigin` is falsy).
+        // Empty origin disables the hand-over entirely (`tokOrigin` is falsy).
         let none = build_init_script("tok", "");
         assert!(none.contains("var tokOrigin = \"\";"));
     }

@@ -94,23 +94,35 @@ export function hrefWithoutFocusHash(href: string): string | null {
 }
 
 export interface StartupTokenCandidate {
-  source: 'url' | 'stored';
+  /**
+   * `url`: `?token=` in the page URL; `desktop`: handed over by the desktop client's init script;
+   * `stored`: left in localStorage by an older web UI or desktop build (R2-M-02 migration).
+   */
+  source: 'url' | 'desktop' | 'stored';
   token: string;
 }
 
 /**
- * R2-L-26: Tokens to verify at startup, in order: the `?token=` from the URL, then the
- * locally stored one (skipped when identical). Callers persist a token only after it
- * passed verification.
+ * R2-L-26 / R2-M-02: Tokens to try at startup when the browser holds no valid session cookie,
+ * in order: the `?token=` from the URL, the desktop client's token, then a legacy stored one.
+ * Blank and duplicate tokens are skipped. Each is exchanged for the session cookie; none is
+ * ever persisted by the web UI.
  */
-export function resolveStartupTokenCandidates(
-  urlToken: string | null | undefined,
-  storedToken: string | null | undefined,
-): StartupTokenCandidate[] {
+export function resolveStartupTokenCandidates(sources: {
+  url?: string | null;
+  desktop?: string | null;
+  stored?: string | null;
+}): StartupTokenCandidate[] {
   const out: StartupTokenCandidate[] = [];
-  const fromUrl = (urlToken ?? '').trim();
-  const stored = (storedToken ?? '').trim();
-  if (fromUrl) out.push({ source: 'url', token: fromUrl });
-  if (stored && stored !== fromUrl) out.push({ source: 'stored', token: stored });
+  const seen = new Set<string>();
+  const add = (source: StartupTokenCandidate['source'], raw: string | null | undefined) => {
+    const token = (raw ?? '').trim();
+    if (!token || seen.has(token)) return;
+    seen.add(token);
+    out.push({ source, token });
+  };
+  add('url', sources.url);
+  add('desktop', sources.desktop);
+  add('stored', sources.stored);
   return out;
 }

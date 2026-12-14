@@ -1,12 +1,6 @@
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  clearStoredToken,
-  getStoredToken,
-  setStoredToken,
-  setUnauthorizedHandler,
-  triggerUnauthorized,
-} from '../api';
+import { LEGACY_TOKEN_STORAGE_KEY, setUnauthorizedHandler, triggerUnauthorized } from '../api';
 import { appStore } from '../stores/app.svelte';
 import { MAX_WS_INPUT_CHUNK_BYTES } from '../utils/terminalTransport';
 
@@ -194,13 +188,14 @@ function makeChildrenSnippet(text = 'APP_MOUNTED') {
 describe('AuthGate.svelte & App.svelte (M-10)', () => {
   let host: HTMLDivElement;
   let mounted: Array<Record<string, unknown>> = [];
+  let storage: Storage;
 
   beforeEach(() => {
     mounted = [];
     host = document.createElement('div');
     document.body.appendChild(host);
-    vi.stubGlobal('localStorage', createStorageMock());
-    clearStoredToken();
+    storage = createStorageMock();
+    vi.stubGlobal('localStorage', storage);
     setUnauthorizedHandler(null);
     window.history.replaceState({}, '', 'http://localhost:3000/');
     appStore.disconnectSSE();
@@ -217,7 +212,7 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     appStore.disconnectSSE();
     appStore.setAuthState({ checking: false, authenticated: true });
     setUnauthorizedHandler(null);
-    clearStoredToken();
+    delete (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken;
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -225,7 +220,7 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
 
   it('survives malformed #focus=%zz in initial URL and hashchange without hanging checking=true', async () => {
     window.history.replaceState({}, '', 'http://localhost:3000/#focus=%zz');
-    vi.stubGlobal('fetch', vi.fn());
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('unauthorized', { status: 401 })));
 
     const comp = mount(AuthGate, {
       target: host,
@@ -269,38 +264,95 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     return null;
   }
 
-  it('R2-L-26: verifies URL ?token= BEFORE touching storage and falls back to the valid stored token when it is invalid', async () => {
-    setStoredToken('existing-good-token');
-    window.history.replaceState({}, '', 'http://localhost:3000/?token=bad-url-token');
-
-    const observedStoredDuringCheck: string[] = [];
-    const checkedTokens: string[] = [];
+  /**
+   * Fake server for the R2-M-02 cookie flow: POST /api/auth/session accepts `validTokens` and
+   * then "sets" the session cookie, which GET /api/auth/check honours. Records every token sent.
+   */
+  function sessionServer(opts: { validTokens: string[]; cookie?: boolean; keepCookie?: boolean }) {
+    const state = {
+      cookie: Boolean(opts.cookie),
+      sessionTokens: [] as string[],
+      checkAuthHeaders: [] as string[],
+    };
     const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('/api/auth/check')) {
-        observedStoredDuringCheck.push(getStoredToken());
-        const auth = (init?.headers as Headers | undefined)?.get('Authorization') ?? '';
-        checkedTokens.push(auth);
-        if (auth === 'Bearer bad-url-token') {
-          return new Response('unauthorized', { status: 401 });
+      const auth = (init?.headers as Headers | undefined)?.get('Authorization') ?? '';
+      if (url.includes('/api/auth/session') && init?.method === 'POST') {
+        state.sessionTokens.push(auth);
+        if (opts.validTokens.some((t) => auth === `Bearer ${t}`)) {
+          state.cookie = opts.keepCookie ?? true;
+          return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
         }
-        return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+        return new Response('unauthorized', { status: 401 });
+      }
+      if (url.includes('/api/auth/check')) {
+        state.checkAuthHeaders.push(auth);
+        return state.cookie
+          ? new Response(JSON.stringify({ authenticated: true }), { status: 200 })
+          : new Response('unauthorized', { status: 401 });
       }
       return bootstrapResponse(url) ?? new Response(JSON.stringify({}), { status: 200 });
     });
     vi.stubGlobal('fetch', fetchMock);
+    return { state, fetchMock };
+  }
 
+  function mountGate(): void {
     const comp = mount(AuthGate, {
       target: host,
       props: { children: makeChildrenSnippet() },
     });
     mounted.push(comp);
+  }
+
+  it('R2-M-02: a valid session cookie wins: no token is sent, the desktop hand-over is consumed and a legacy token dropped', async () => {
+    storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'legacy-tok');
+    const take = vi.fn(() => 'desk-tok');
+    (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = take;
+    const setItem = vi.spyOn(storage, 'setItem');
+    const { state } = sessionServer({ validTokens: ['desk-tok', 'legacy-tok'], cookie: true });
+
+    mountGate();
     await flushAsync(10);
 
-    // URL token checked first, then the stored token; storage never held the bad token
-    expect(checkedTokens).toEqual(['Bearer bad-url-token', 'Bearer existing-good-token']);
-    expect(observedStoredDuringCheck).toEqual(['existing-good-token', 'existing-good-token']);
-    expect(getStoredToken()).toBe('existing-good-token');
+    expect(state.sessionTokens).toEqual([]);
+    expect(state.checkAuthHeaders).toEqual(['']);
+    expect(take).toHaveBeenCalledTimes(1);
+    expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(appStore.authAuthenticated).toBe(true);
+    expect(host.querySelector('[data-testid="protected-child"]')).not.toBeNull();
+  });
+
+  it('R2-M-02: without a cookie, the desktop hand-over token is exchanged for the session cookie and never stored', async () => {
+    (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = () => 'desk-tok';
+    const setItem = vi.spyOn(storage, 'setItem');
+    const { state } = sessionServer({ validTokens: ['desk-tok'] });
+
+    mountGate();
+    await flushAsync(10);
+
+    expect(state.sessionTokens).toEqual(['Bearer desk-tok']);
+    // Startup probe, then the post-login check; neither carries the token.
+    expect(state.checkAuthHeaders).toEqual(['', '']);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(appStore.authAuthenticated).toBe(true);
+    expect(host.querySelector('#agentmux-token-input')).toBeNull();
+  });
+
+  it('R2-L-26 / R2-M-02: an invalid URL ?token= falls back to a legacy stored token, which is migrated to the cookie and removed', async () => {
+    storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'existing-good-token');
+    window.history.replaceState({}, '', 'http://localhost:3000/?token=bad-url-token');
+    const setItem = vi.spyOn(storage, 'setItem');
+    const { state } = sessionServer({ validTokens: ['existing-good-token'] });
+
+    mountGate();
+    await flushAsync(10);
+
+    // URL token tried first, then the legacy stored token
+    expect(state.sessionTokens).toEqual(['Bearer bad-url-token', 'Bearer existing-good-token']);
+    expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(setItem).not.toHaveBeenCalled();
     // Logged in with the stored token instead of stopping at the login screen
     expect(appStore.authAuthenticated).toBe(true);
     expect(appStore.hasBlockingModalOpen).toBe(false);
@@ -311,27 +363,16 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
   });
 
   it('R2-L-26: shows the login screen without pre-filling a rejected URL token when both tokens are invalid', async () => {
-    setStoredToken('stale-stored-token');
+    storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'stale-stored-token');
     window.history.replaceState({}, '', 'http://localhost:3000/?token=bad-url-token');
+    const { state } = sessionServer({ validTokens: [] });
 
-    const fetchMock = vi.fn().mockImplementation(async (input: string) => {
-      if (String(input).includes('/api/auth/check')) {
-        return new Response('unauthorized', { status: 401 });
-      }
-      return new Response(JSON.stringify({}), { status: 200 });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const comp = mount(AuthGate, {
-      target: host,
-      props: { children: makeChildrenSnippet() },
-    });
-    mounted.push(comp);
+    mountGate();
     await flushAsync(10);
 
-    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/auth/check'))).toHaveLength(2);
-    // Nothing unverified is persisted; the stale stored token is left as it was
-    expect(getStoredToken()).toBe('stale-stored-token');
+    expect(state.sessionTokens).toEqual(['Bearer bad-url-token', 'Bearer stale-stored-token']);
+    // R2-M-02: the rejected legacy token does not linger in localStorage
+    expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
     expect(appStore.authAuthenticated).toBe(false);
     expect(appStore.hasBlockingModalOpen).toBe(true);
     const input = host.querySelector('#agentmux-token-input') as HTMLInputElement;
@@ -341,9 +382,34 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     expect(host.querySelector('[data-testid="protected-child"]')).toBeNull();
   });
 
+  it('R2-M-02: an unreachable server keeps the legacy token for the next attempt and pre-fills it', async () => {
+    storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'legacy-tok');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Failed to fetch')));
+
+    mountGate();
+    await flushAsync(10);
+
+    expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBe('legacy-tok');
+    expect(appStore.authAuthenticated).toBe(false);
+    expect((host.querySelector('#agentmux-token-input') as HTMLInputElement).value).toBe('legacy-tok');
+    expect(host.querySelector('.auth-error')?.textContent).toContain('Failed to fetch');
+  });
+
+  it('R2-M-02: reports a session cookie the browser did not keep instead of looping on 401', async () => {
+    (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = () => 'desk-tok';
+    const { state } = sessionServer({ validTokens: ['desk-tok'], keepCookie: false });
+
+    mountGate();
+    await flushAsync(10);
+
+    expect(state.sessionTokens).toEqual(['Bearer desk-tok']);
+    expect(appStore.authAuthenticated).toBe(false);
+    expect(host.querySelector('.auth-error')?.textContent).toContain('会话 Cookie');
+  });
+
   it('R2-L-23: strips a consumed #focus= hash on startup and on hashchange, and parks it with a TTL while locked', async () => {
     window.history.replaceState({}, '', 'http://localhost:3000/?keep=1#focus=tmux%3A%245%3A100');
-    vi.stubGlobal('fetch', vi.fn());
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('unauthorized', { status: 401 })));
 
     const comp = mount(AuthGate, {
       target: host,
@@ -364,56 +430,16 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     expect(appStore.pendingFocusTarget?.nodeKey).toBe('av:antigravity-cli:c9');
   });
 
-  it('persists URL ?token= only AFTER verifyToken succeeds, then locks on 401 and unlocks on re-login', async () => {
-    setStoredToken('old-token');
+  it('exchanges URL ?token= for the session cookie without persisting it, then locks on 401 and unlocks on re-login', async () => {
     window.history.replaceState({}, '', 'http://localhost:3000/?token=fresh-valid-token');
+    const setItem = vi.spyOn(storage, 'setItem');
+    const { state } = sessionServer({ validTokens: ['fresh-valid-token', 'relogin-token'] });
 
-    let storedAtCheckTime = '';
-    const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes('/api/auth/check')) {
-        storedAtCheckTime = getStoredToken();
-        const auth = (init?.headers as Headers | undefined)?.get('Authorization');
-        if (auth === 'Bearer fresh-valid-token' || auth === 'Bearer relogin-token') {
-          return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
-        }
-        return new Response('unauthorized', { status: 401 });
-      }
-      if (url.includes('/api/tree')) {
-        return new Response(
-          JSON.stringify({ roots: [], collapsed: [], unread_count: 0, projects: [], synced_at: '' }),
-          { status: 200 },
-        );
-      }
-      if (url.includes('/api/workspaces')) {
-        return new Response(JSON.stringify({ workspaces: [] }), { status: 200 });
-      }
-      if (url.includes('/api/preferences')) {
-        return new Response(JSON.stringify({ preferences: {}, profiles: [], projects: [] }), {
-          status: 200,
-        });
-      }
-      if (url.includes('/api/update/status')) {
-        return new Response(
-          JSON.stringify({ current_version: 'v0.2.8', update_available: false, state: 'up_to_date', can_self_update: false }),
-          { status: 200 },
-        );
-      }
-      return new Response(JSON.stringify({}), { status: 200 });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const comp = mount(AuthGate, {
-      target: host,
-      props: { children: makeChildrenSnippet() },
-    });
-    mounted.push(comp);
+    mountGate();
     await flushAsync(10);
 
-    // At the moment checkAuth ran, localStorage STILL held old-token (not prematurely overwritten)
-    expect(storedAtCheckTime).toBe('old-token');
-    // After checkAuth passed, fresh-valid-token was saved and app mounted
-    expect(getStoredToken()).toBe('fresh-valid-token');
+    expect(state.sessionTokens).toEqual(['Bearer fresh-valid-token']);
+    expect(setItem).not.toHaveBeenCalled();
     expect(appStore.authAuthenticated).toBe(true);
     expect(appStore.authChecking).toBe(false);
     expect(appStore.hasBlockingModalOpen).toBe(false);
@@ -449,7 +475,8 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushAsync(10);
 
-    expect(getStoredToken()).toBe('relogin-token');
+    expect(state.sessionTokens).toEqual(['Bearer fresh-valid-token', 'Bearer relogin-token']);
+    expect(setItem).not.toHaveBeenCalled();
     expect(appStore.authAuthenticated).toBe(true);
     expect(appStore.hasBlockingModalOpen).toBe(false);
     expect(appStore.authGeneration).toBeGreaterThan(genBeforeLock);
@@ -459,7 +486,8 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     const fetchMock = vi.fn().mockImplementation(async (input: string) => {
       const url = String(input);
       if (url.includes('/api/auth/check')) {
-        return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+        // No session cookie yet
+        return new Response('unauthorized', { status: 401 });
       }
       if (url.includes('/api/tree')) {
         return new Response(
@@ -485,7 +513,7 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    // Mount App with no stored token -> AuthGate stays locked (authAuthenticated = false)
+    // Mount App without a session cookie or token -> AuthGate stays locked (authAuthenticated = false)
     const comp = mount(App, { target: host });
     mounted.push(comp);
     await flushAsync(8);
@@ -529,7 +557,6 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
     vi.stubGlobal('WebSocket', FakeWebSocket);
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
 
-    setStoredToken('tok-1');
     appStore.setAuthState({ checking: false, authenticated: true });
     appStore.wsStatus = 'disconnected';
     appStore.selectedTmuxSessionID = '$1';
@@ -541,7 +568,6 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
       unmount(inst);
     }
     host.remove();
-    clearStoredToken();
     appStore.setAuthState({ checking: false, authenticated: true });
     appStore.wsStatus = 'disconnected';
     appStore.selectedTmuxSessionID = '';
@@ -633,7 +659,7 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
     expect(appStore.wsStatus).toBe('disconnected');
   });
 
-  it('M-10: closes PTY WS & suppresses reconnects on 401 auth lock, then auto-reconnects with fresh token on re-auth', async () => {
+  it('M-10: closes PTY WS & suppresses reconnects on 401 auth lock, then auto-reconnects on re-auth', async () => {
     vi.useFakeTimers();
 
     const pane = mount(TerminalPane, {
@@ -645,7 +671,8 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
 
     expect(FakeWebSocket.instances).toHaveLength(1);
     const ws1 = FakeWebSocket.instances[0];
-    expect(ws1.url).toContain('token=tok-1');
+    // R2-M-02: the handshake is authenticated by the session cookie; no token in the URL.
+    expect(ws1.url).toMatch(/^ws:\/\/[^/?#]+\/ws\/pty\/%241\?cols=120&rows=40$/);
     ws1.emitOpen();
     expect(appStore.wsStatus).toBe('connected');
 
@@ -661,14 +688,13 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
     await vi.advanceTimersByTimeAsync(30_000);
     expect(FakeWebSocket.instances).toHaveLength(1);
 
-    // Re-authenticate with fresh token -> automatically reconnects using tok-2
-    setStoredToken('tok-2');
+    // Re-authenticate -> automatically reconnects
     appStore.setAuthState({ checking: false, authenticated: true, bumpGeneration: true });
     flushSync();
 
     expect(FakeWebSocket.instances).toHaveLength(2);
     const ws2 = FakeWebSocket.instances[1];
-    expect(ws2.url).toContain('token=tok-2');
+    expect(ws2.url).not.toContain('token');
     ws2.emitOpen();
     expect(appStore.wsStatus).toBe('connected');
 
@@ -713,17 +739,16 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
 
     appStore.setAuthState({ checking: false, authenticated: false });
     flushSync();
-    setStoredToken('tok-reauth');
     appStore.setAuthState({ checking: false, authenticated: true, bumpGeneration: true });
     flushSync();
     expect(FakeWebSocket.instances).toHaveLength(1);
 
-    // One-click manual reconnect button restores connection with fresh token
+    // One-click manual reconnect button restores the connection
     reconnectBtn.click();
     flushSync();
     expect(FakeWebSocket.instances).toHaveLength(2);
     const ws2 = FakeWebSocket.instances[1];
-    expect(ws2.url).toContain('token=tok-reauth');
+    expect(ws2.url).not.toContain('token');
     ws2.emitOpen();
     flushSync();
     expect(appStore.wsStatus).toBe('connected');

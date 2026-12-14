@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
-  import { checkAuth, clearStoredToken, getStoredToken, setStoredToken } from '../api';
+  import { deleteSession } from '../api';
   import { appStore } from '../stores/app.svelte';
   import { isModalEscapeKey } from '../utils/modalKeys';
   import type { Preferences, ShortcutActionId } from '../types';
@@ -60,7 +60,7 @@
     shortcuts: { ...initialPreferences.shortcuts },
   });
   let syncedFontSize = initialPreferences.font_size;
-  let localToken = $state(getStoredToken());
+  let loggingOut = $state(false);
 
   // Shortcut recording state
   let recordingActionId = $state<ShortcutActionId | null>(null);
@@ -399,22 +399,12 @@
     saving = true;
     errorText = '';
     try {
-      const result = await saveSettingsChanges({
+      await saveSettingsChanges({
         baseline,
         draft: { ...form, shortcuts: { ...form.shortcuts } },
         agyProfiles: appStore.agyProfiles,
-        localToken,
-        getStoredToken,
-        setStoredToken,
-        checkAuth,
-        onTokenUpdated: () => appStore.setAuthState({ authenticated: true, bumpGeneration: true }),
-        connectSSE: () => appStore.connectSSE(),
         savePreferences: (patch) => appStore.savePreferences(patch),
       });
-      if (!result.ok) {
-        errorText = result.error;
-        return;
-      }
 
       appStore.settingsModalOpen = false;
       appStore.showToast('设置已保存');
@@ -425,8 +415,18 @@
     }
   }
 
-  function handleLogout(): void {
-    clearStoredToken();
+  async function handleLogout(): Promise<void> {
+    if (loggingOut) return;
+    loggingOut = true;
+    errorText = '';
+    try {
+      // R2-M-02: the session lives in an HttpOnly cookie that only the server can expire.
+      await deleteSession();
+    } catch (err) {
+      errorText = `退出登录失败: ${err instanceof Error ? err.message : String(err)}`;
+      loggingOut = false;
+      return;
+    }
     appStore.disconnectSSE();
     window.location.reload();
   }
@@ -760,10 +760,19 @@
 
               <div class="section-card">
                 <div class="field">
-                  <label for="local-token">本地访问令牌</label>
+                  <span class="field-caption">浏览器会话</span>
                   <div class="token-row">
-                    <input id="local-token" type="password" bind:value={localToken} />
-                    <button type="button" class="btn danger" onclick={handleLogout}>退出登录</button>
+                    <p class="session-note">
+                      访问令牌只在登录时用于换取 HttpOnly 会话 Cookie，页面不会保存令牌。退出登录会清除此浏览器的会话。
+                    </p>
+                    <button
+                      type="button"
+                      class="btn danger"
+                      disabled={loggingOut}
+                      onclick={() => void handleLogout()}
+                    >
+                      退出登录
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1320,7 +1329,20 @@
 
   .token-row {
     display: flex;
+    align-items: center;
     gap: 8px;
+  }
+
+  .session-note {
+    flex: 1;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+  }
+
+  .token-row .btn {
+    flex-shrink: 0;
   }
 
   /* --- Shortcuts Subpage --- */

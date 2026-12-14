@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkAuth, clearStoredToken, getStoredToken, setStoredToken } from '../api';
 import type { Preferences, Profile, TreeNode, UpdateStatus } from '../types';
 import { DEFAULT_PREFERENCES } from '../stores/app.svelte';
 import { DEFAULT_SHORTCUTS } from './shortcuts';
@@ -523,122 +522,10 @@ describe('L-10: createSidebarResizeController', () => {
   });
 });
 
-describe('L-14: saveSettingsChanges token verification gate & minimal diff', () => {
-  it('blocks invalid token via checkAuth without overwriting stored token or calling savePreferences', async () => {
-    clearStoredToken();
-    setStoredToken('existing-valid-token');
+describe('L-14: saveSettingsChanges minimal diff', () => {
+  it('saves a minimal preference diff excluding untouched theme/skipped_update_version and never touches auth', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const savePreferences = vi.fn().mockResolvedValue(undefined);
-    const connectSSE = vi.fn();
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
-
-    const baseline = makePrefs();
-    const draft = makePrefs({ notify_on_done: false });
-
-    const res = await saveSettingsChanges({
-      baseline,
-      draft,
-      agyProfiles: AGY_PROFILES,
-      localToken: 'bad-token',
-      getStoredToken,
-      setStoredToken,
-      checkAuth,
-      connectSSE,
-      savePreferences,
-    });
-
-    expect(res).toEqual({ ok: false, error: '访问令牌无效，已保留原有本地凭证' });
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(getStoredToken()).toBe('existing-valid-token');
-    expect(connectSSE).not.toHaveBeenCalled();
-    expect(savePreferences).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-  });
-
-  it('keeps stored token intact when checkAuth throws a network error', async () => {
-    setStoredToken('existing-valid-token');
-    const savePreferences = vi.fn().mockResolvedValue(undefined);
-    const connectSSE = vi.fn();
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockRejectedValueOnce(new Error('network unreachable'));
-
-    const res = await saveSettingsChanges({
-      baseline: makePrefs(),
-      draft: makePrefs(),
-      agyProfiles: AGY_PROFILES,
-      localToken: 'another-token',
-      getStoredToken,
-      setStoredToken,
-      checkAuth,
-      connectSSE,
-      savePreferences,
-    });
-
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.error).toContain('校验访问令牌失败');
-      expect(res.error).toContain('network unreachable');
-    }
-    expect(getStoredToken()).toBe('existing-valid-token');
-    expect(connectSSE).not.toHaveBeenCalled();
-    expect(savePreferences).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-  });
-
-  it('blocks clearing an existing token without overwriting stored token', async () => {
-    setStoredToken('existing-valid-token');
-    const checkAuthSpy = vi.fn();
-    const savePreferences = vi.fn();
-    const connectSSE = vi.fn();
-
-    const res = await saveSettingsChanges({
-      baseline: makePrefs(),
-      draft: makePrefs(),
-      agyProfiles: AGY_PROFILES,
-      localToken: '   ',
-      getStoredToken,
-      setStoredToken,
-      checkAuth: checkAuthSpy,
-      connectSSE,
-      savePreferences,
-    });
-
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.error).toContain('访问令牌不能为空');
-    }
-    expect(getStoredToken()).toBe('existing-valid-token');
-    expect(checkAuthSpy).not.toHaveBeenCalled();
-    expect(connectSSE).not.toHaveBeenCalled();
-    expect(savePreferences).not.toHaveBeenCalled();
-  });
-
-  it('updates token only after checkAuth returns true and saves minimal preference diff excluding untouched theme/skipped_update_version', async () => {
-    setStoredToken('old-token');
-    const callOrder: string[] = [];
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      callOrder.push('checkAuth');
-      return new Response(JSON.stringify({ authenticated: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    });
-
-    const savePreferences = vi.fn(async () => {
-      callOrder.push('savePreferences');
-    });
-    const onTokenUpdated = vi.fn(() => {
-      callOrder.push('onTokenUpdated');
-    });
-    const connectSSE = vi.fn(() => {
-      callOrder.push('connectSSE');
-    });
-    const trackedSetToken = (tok: string) => {
-      callOrder.push(`setStoredToken:${tok}`);
-      setStoredToken(tok);
-    };
 
     const baseline = makePrefs({
       theme: 'dark',
@@ -653,60 +540,34 @@ describe('L-14: saveSettingsChanges token verification gate & minimal diff', () 
       notify_on_done: false,
     });
 
-    const res = await saveSettingsChanges({
+    const patch = await saveSettingsChanges({
       baseline,
       draft,
       agyProfiles: AGY_PROFILES,
-      localToken: '  new-valid-token  ',
-      getStoredToken,
-      setStoredToken: trackedSetToken,
-      checkAuth,
-      onTokenUpdated,
-      connectSSE,
       savePreferences,
     });
 
-    expect(res).toEqual({
-      ok: true,
-      tokenUpdated: true,
-      patch: { default_profile: 'agy', notify_on_done: false },
-    });
-    expect(callOrder).toEqual([
-      'checkAuth',
-      'setStoredToken:new-valid-token',
-      'onTokenUpdated',
-      'connectSSE',
-      'savePreferences',
-    ]);
-    expect(getStoredToken()).toBe('new-valid-token');
+    expect(patch).toEqual({ default_profile: 'agy', notify_on_done: false });
     expect(savePreferences).toHaveBeenCalledWith({
       default_profile: 'agy',
       notify_on_done: false,
     });
+    // R2-M-02: saving settings never sends or re-verifies an access token.
+    expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
 
   it('skips savePreferences when nothing changed', async () => {
-    setStoredToken('same-token');
-    const checkAuthSpy = vi.fn();
     const savePreferences = vi.fn();
-    const connectSSE = vi.fn();
 
-    const res = await saveSettingsChanges({
+    const patch = await saveSettingsChanges({
       baseline: makePrefs({ default_profile: 'agy' }),
       draft: makePrefs({ default_profile: 'agy' }),
       agyProfiles: AGY_PROFILES,
-      localToken: 'same-token',
-      getStoredToken,
-      setStoredToken,
-      checkAuth: checkAuthSpy,
-      connectSSE,
       savePreferences,
     });
 
-    expect(res).toEqual({ ok: true, tokenUpdated: false, patch: {} });
-    expect(checkAuthSpy).not.toHaveBeenCalled();
-    expect(connectSSE).not.toHaveBeenCalled();
+    expect(patch).toEqual({});
     expect(savePreferences).not.toHaveBeenCalled();
   });
 });

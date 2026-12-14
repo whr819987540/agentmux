@@ -7,7 +7,7 @@
   import { WebglAddon } from '@xterm/addon-webgl';
   import '@xterm/xterm/css/xterm.css';
 
-  import { buildWsUrl, getStoredToken, uploadClipboardImage } from '../api';
+  import { buildWsUrl, uploadClipboardImage } from '../api';
   import { appStore } from '../stores/app.svelte';
   import {
     CSI_U_SHIFT_ENTER,
@@ -250,13 +250,8 @@
       appStore.wsStatus = 'disconnected';
       return;
     }
-    const token = getStoredToken();
-    if (!token) {
-      appStore.wsStatus = 'disconnected';
-      return;
-    }
-
-    const url = buildWsUrl(paneTmuxSessionId, token, term.cols || 120, term.rows || 40);
+    // R2-M-02: the handshake is authenticated by the HttpOnly session cookie, never a URL token.
+    const url = buildWsUrl(paneTmuxSessionId, term.cols || 120, term.rows || 40);
     appStore.wsStatus = reconnectAttempt > 0 ? 'reconnecting' : 'disconnected';
 
     const socket = new WebSocket(url);

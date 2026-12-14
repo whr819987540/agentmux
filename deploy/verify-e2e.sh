@@ -94,6 +94,27 @@ xorigin_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "${curl_ca[@
   -H "Authorization: Bearer $AGENTMUX_TOKEN" "$AM_BASE/ws/pty/%240" || true)"
 [[ "$xorigin_code" == "403" ]] || fail "cross-origin WebSocket handshake returned $xorigin_code (expected 403)"
 
+# Browser login (R2-M-02): the token is exchanged for an HttpOnly, SameSite=Strict session
+# cookie; cookie-authenticated requests must come from AgentMux's own origin.
+session_headers="$(curl -s -o /dev/null -D - "${curl_ca[@]}" -X POST -H 'Sec-Fetch-Site: same-origin' \
+  -H "Authorization: Bearer $AGENTMUX_TOKEN" "$AM_BASE/api/auth/session" | tr -d '\r')"
+session_cookie_line="$(grep -i '^set-cookie: agentmux_session=' <<<"$session_headers" || true)"
+[[ -n "$session_cookie_line" ]] || fail "POST $AM_BASE/api/auth/session did not set the session cookie"
+session_attrs=(HttpOnly SameSite=Strict)
+[[ "$AM_BASE" == https://* ]] && session_attrs+=(Secure)
+for attr in "${session_attrs[@]}"; do
+  grep -qi "; $attr" <<<"$session_cookie_line" || fail "session cookie lacks $attr"
+done
+session_cookie="$(sed -E 's/^[Ss]et-[Cc]ookie: (agentmux_session=[^;]*).*/\1/' <<<"$session_cookie_line")"
+cookie_tree_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" -H "Cookie: $session_cookie" \
+  -H 'Sec-Fetch-Site: same-origin' "$AM_BASE/api/tree")"
+[[ "$cookie_tree_code" == "200" ]] || fail "cookie-authenticated $AM_BASE/api/tree returned $cookie_tree_code (expected 200)"
+csrf_code="$(curl -s -o /dev/null -w '%{http_code}' "${curl_ca[@]}" -X POST -H "Cookie: $session_cookie" \
+  -H 'Origin: https://agentmux-e2e-foreign.invalid' -H 'Content-Type: application/json' -d '{}' \
+  "$AM_BASE/api/sessions/%240/clear-pending")"
+[[ "$csrf_code" == "403" ]] || fail "cross-origin cookie POST returned $csrf_code (expected 403)"
+unset session_headers session_cookie_line session_cookie
+
 # 6. Create temporary tmux session for PTY WebSocket + BEL check
 log "5. Creating temporary tmux session ($TEST_SESSION_NAME)..."
 "$TMUX_BIN" new-session -d -s "$TEST_SESSION_NAME" -- \
@@ -172,8 +193,9 @@ sse_ready = threading.Event()
 sse_stop = threading.Event()
 
 def sse_worker():
-    sse_url = f"{am_base}/api/events?token={urllib.parse.quote(token)}"
-    req = urllib.request.Request(sse_url, headers={"Accept": "text/event-stream"})
+    # The token goes in the Authorization header, never in the URL (R2-M-02).
+    sse_url = f"{am_base}/api/events"
+    req = urllib.request.Request(sse_url, headers={"Accept": "text/event-stream", "Authorization": f"Bearer {token}"})
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         *( [urllib.request.HTTPSHandler(context=ssl_ctx)] if ssl_ctx else [] )
@@ -277,7 +299,8 @@ class WSClient:
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {token}\r\n\r\n"
         )
         self.sock.sendall(req.encode())
         buf = b""
@@ -357,7 +380,7 @@ class WSClient:
             pass
         self.sock.close()
 
-ws_path = f"{path_prefix}/ws/pty/{urllib.parse.quote(tmux_id)}?token={urllib.parse.quote(token)}&cols=100&rows=30"
+ws_path = f"{path_prefix}/ws/pty/{urllib.parse.quote(tmux_id)}?cols=100&rows=30"
 ws = WSClient(ws_path)
 try:
     # Ping / Pong

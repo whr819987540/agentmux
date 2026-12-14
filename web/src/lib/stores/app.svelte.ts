@@ -2,8 +2,8 @@ import {
   addWorkspaceMembers,
   applyServerUpdate,
   buildEventsUrl,
-  checkAuth,
   checkForUpdates,
+  checkSession,
   clearPendingSession,
   collapseSession,
   createWorkspace,
@@ -16,7 +16,6 @@ import {
   fetchUpdateStatus,
   fetchWorkspaces,
   getJumpNext,
-  getStoredToken,
   killSession,
   markUnreadSession,
   postFocus,
@@ -2101,7 +2100,7 @@ export class AppStore {
   }
 
   private async clearServerFocus(opts: { keepalive?: boolean } = {}): Promise<void> {
-    if (!this.authAuthenticated || !getStoredToken()) return;
+    if (!this.authAuthenticated) return;
     try {
       await postFocus({ client_id: this.clientId, clear: true }, opts);
     } catch {
@@ -2141,7 +2140,7 @@ export class AppStore {
   }
 
   private async syncServerFocusForSelected(opts: { silent?: boolean } = {}): Promise<void> {
-    if (!this.authAuthenticated || !getStoredToken()) return;
+    if (!this.authAuthenticated) return;
     const node = this.selectedNode;
     if (!node || node.kind !== 'live') {
       if (!opts.silent) {
@@ -2356,17 +2355,12 @@ export class AppStore {
   }
 
   private async handleSSEErrorProbe(connSeq: number): Promise<void> {
-    const activeToken = getStoredToken();
     let authValid: boolean | null = null;
-    if (!activeToken) {
-      authValid = false;
-    } else {
-      try {
-        authValid = await checkAuth(activeToken);
-      } catch {
-        // Transient network / 5xx / server restart error — not a 401.
-        authValid = null;
-      }
+    try {
+      authValid = await checkSession();
+    } catch {
+      // Transient network / 5xx / server restart error — not a 401.
+      authValid = null;
     }
 
     if (this.sseConnectionSeq !== connSeq) {
@@ -2394,11 +2388,12 @@ export class AppStore {
   connectSSE(): void {
     this.closeSSEStream();
     if (!this.authAuthenticated) return;
-    const token = getStoredToken();
-    if (!token || typeof EventSource === 'undefined') return;
+    if (typeof EventSource === 'undefined') return;
 
     const connSeq = this.sseConnectionSeq;
-    const es = new EventSource(buildEventsUrl(token));
+    // R2-M-02: the stream is authenticated by the HttpOnly session cookie, never a URL token.
+    // onerror closes the stream and reconnects manually after probing the session.
+    const es = new EventSource(buildEventsUrl());
     this.eventSource = es;
 
     es.onopen = () => {

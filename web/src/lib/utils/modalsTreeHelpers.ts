@@ -466,57 +466,18 @@ export interface SaveSettingsOptions {
   baseline: Preferences;
   draft: Preferences;
   agyProfiles: Profile[];
-  localToken: string;
-  getStoredToken: () => string;
-  setStoredToken: (token: string) => void;
-  checkAuth: (token: string) => Promise<boolean>;
-  onTokenUpdated?: () => void;
-  connectSSE: () => void;
   savePreferences: (patch: Partial<Preferences>) => Promise<void>;
 }
 
-export type SaveSettingsResult =
-  | { ok: true; tokenUpdated: boolean; patch: Partial<Preferences> }
-  | { ok: false; error: string };
-
 /**
- * L-14: Saves SettingsModal changes safely:
- * 1. If localToken changed, validates non-empty and verifies via checkAuth(nextToken)
- *    BEFORE calling setStoredToken(nextToken). Never overwrites existing token on failure.
- * 2. Computes minimal diffPreferences(baseline, normalizedDraft) so untouched fields
- *    (such as theme or skipped_update_version) are never overwritten.
+ * L-14: Saves SettingsModal changes safely: computes the minimal
+ * diffPreferences(baseline, normalizedDraft) so untouched fields (such as theme or
+ * skipped_update_version) are never overwritten, and returns the saved patch. (R2-M-02: the
+ * access token is no longer editable here; the page never holds it.)
  */
 export async function saveSettingsChanges(
   opts: SaveSettingsOptions,
-): Promise<SaveSettingsResult> {
-  const nextToken = opts.localToken.trim();
-  const currentToken = opts.getStoredToken();
-  const tokenChanged = nextToken !== currentToken;
-
-  if (tokenChanged) {
-    if (!nextToken) {
-      return {
-        ok: false,
-        error: '访问令牌不能为空；如需退出登录请点击右侧「退出登录」按钮',
-      };
-    }
-    let valid = false;
-    try {
-      valid = await opts.checkAuth(nextToken);
-    } catch (err) {
-      return {
-        ok: false,
-        error: `校验访问令牌失败: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    if (!valid) {
-      return {
-        ok: false,
-        error: '访问令牌无效，已保留原有本地凭证',
-      };
-    }
-  }
-
+): Promise<Partial<Preferences>> {
   const normalizedDraft: Preferences = {
     ...opts.draft,
     default_profile: normalizeDefaultAgyProfile(opts.draft.default_profile, opts.agyProfiles),
@@ -524,15 +485,9 @@ export async function saveSettingsChanges(
   };
   const patch = diffPreferences(opts.baseline, normalizedDraft);
 
-  if (tokenChanged) {
-    opts.setStoredToken(nextToken);
-    opts.onTokenUpdated?.();
-    opts.connectSSE();
-  }
-
   if (Object.keys(patch).length > 0) {
     await opts.savePreferences(patch);
   }
 
-  return { ok: true, tokenUpdated: tokenChanged, patch };
+  return patch;
 }

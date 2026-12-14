@@ -23,7 +23,12 @@ import type {
   WorkspacesResponse,
 } from './types';
 
-export const TOKEN_STORAGE_KEY = 'agentmux_token';
+/**
+ * localStorage key under which older web UI builds kept the access token, and which desktop
+ * clients up to v0.5.3 still seed on every page load. The current UI never writes it: it reads a
+ * leftover value once, exchanges it for the session cookie and removes it (R2-M-02).
+ */
+export const LEGACY_TOKEN_STORAGE_KEY = 'agentmux_token';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -38,7 +43,6 @@ export class ApiError extends Error {
 }
 
 let unauthorizedHandler: (() => void) | null = null;
-let memoryToken = '';
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
@@ -50,73 +54,79 @@ export function triggerUnauthorized(): void {
   }
 }
 
-export function getStoredToken(): string {
+// R2-M-02: the long-lived access token never stays where page script can read it. It is
+// exchanged once (POST /api/auth/session) for an HttpOnly, SameSite=Strict session cookie that
+// the browser attaches to every same-origin fetch, EventSource and WebSocket handshake, so no
+// request below carries the token, and no URL contains it.
+
+/** Returns a token left in localStorage by an older UI or desktop build, without removing it. */
+export function readLegacyStoredToken(): string {
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
-      const val = localStorage.getItem(TOKEN_STORAGE_KEY);
-      if (val !== null) {
-        memoryToken = val;
-        return val;
-      }
+      return (localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY) ?? '').trim();
     }
   } catch {
     // ignore storage errors
   }
-  return memoryToken;
+  return '';
 }
 
-export function setStoredToken(token: string): void {
-  memoryToken = token;
+export function clearLegacyStoredToken(): void {
   try {
-    if (typeof localStorage !== 'undefined') {
-      if (token && typeof localStorage.setItem === 'function') {
-        localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      } else if (!token && typeof localStorage.removeItem === 'function') {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-      }
+    if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') {
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
     }
   } catch {
     // ignore storage errors
   }
 }
 
-export function clearStoredToken(): void {
-  setStoredToken('');
+/**
+ * Takes the token the desktop client hands over for its configured origin. Its init script
+ * defines a one-shot `window.__agentmuxTakeDesktopToken()` that forgets the token after the first
+ * call (desktop/crates/agentmux-core/src/config.rs `build_init_script`).
+ */
+export function takeDesktopToken(): string {
+  if (typeof window === 'undefined') return '';
+  const take = (window as unknown as { __agentmuxTakeDesktopToken?: unknown })
+    .__agentmuxTakeDesktopToken;
+  if (typeof take !== 'function') return '';
+  try {
+    const tok: unknown = take();
+    return typeof tok === 'string' ? tok.trim() : '';
+  } catch {
+    return '';
+  }
 }
 
 export function buildWsUrl(
   tmuxSessionId: string,
-  token: string,
   cols: number,
   rows: number,
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:22180/',
 ): string {
   const url = new URL('./ws/pty/' + encodeURIComponent(tmuxSessionId), baseHref);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.searchParams.set('token', token);
   url.searchParams.set('cols', String(Math.max(10, Math.floor(cols))));
   url.searchParams.set('rows', String(Math.max(5, Math.floor(rows))));
   return url.toString();
 }
 
 export function buildEventsUrl(
-  token: string,
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:22180/',
 ): string {
-  const url = new URL('./api/events', baseHref);
-  url.searchParams.set('token', token);
-  return url.toString();
+  return new URL('./api/events', baseHref).toString();
 }
 
 async function request<T>(
   path: string,
   init: RequestInit = {},
-  options: { tokenOverride?: string; skipUnauthorizedHook?: boolean } = {},
+  options: { bearerToken?: string; skipUnauthorizedHook?: boolean } = {},
 ): Promise<T> {
-  const token = options.tokenOverride ?? getStoredToken();
   const headers = new Headers(init.headers ?? {});
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+  // Only the login exchange sends the token; everything else relies on the session cookie.
+  if (options.bearerToken) {
+    headers.set('Authorization', `Bearer ${options.bearerToken}`);
   }
   if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -125,6 +135,7 @@ async function request<T>(
   const res = await fetch(path, {
     ...init,
     headers,
+    credentials: 'same-origin',
   });
 
   if (res.status === 401) {
@@ -158,12 +169,38 @@ async function request<T>(
   return JSON.parse(text) as T;
 }
 
-export async function checkAuth(tokenOverride?: string): Promise<boolean> {
+/**
+ * Exchanges the access token for the HttpOnly session cookie. Resolves true when the server
+ * accepted the token, false on 401; other failures (network, 5xx, 403) throw.
+ */
+export async function createSession(token: string): Promise<boolean> {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  try {
+    await request<unknown>(
+      './api/auth/session',
+      { method: 'POST', cache: 'no-store' },
+      { bearerToken: trimmed, skipUnauthorizedHook: true },
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Whether the browser holds a valid session cookie. Resolves false on 401; transient errors
+ * throw so callers (like the SSE error probe) do not mistake them for a revoked session.
+ */
+export async function checkSession(): Promise<boolean> {
   try {
     const res = await request<{ authenticated: boolean }>(
       './api/auth/check',
-      { method: 'GET' },
-      { tokenOverride, skipUnauthorizedHook: true },
+      { method: 'GET', cache: 'no-store' },
+      { skipUnauthorizedHook: true },
     );
     return Boolean(res?.authenticated);
   } catch (err) {
@@ -172,6 +209,15 @@ export async function checkAuth(tokenOverride?: string): Promise<boolean> {
     }
     throw err;
   }
+}
+
+/** Logs out: the server expires the session cookie. */
+export function deleteSession(): Promise<void> {
+  return request<void>(
+    './api/auth/session',
+    { method: 'DELETE', cache: 'no-store' },
+    { skipUnauthorizedHook: true },
+  );
 }
 
 export function fetchTree(refresh = false): Promise<TreeResponse> {
