@@ -122,6 +122,19 @@ export function buildEventsUrl(
   return new URL('./api/events', baseHref).toString();
 }
 
+/** Error text for a failed response: the JSON `error` / `message` field, else the raw body. */
+function errorMessageFromBody(status: number, text: string): string {
+  let msg = text || `HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(text) as { error?: string; message?: string };
+    if (parsed.error) msg = parsed.error;
+    else if (parsed.message) msg = parsed.message;
+  } catch {
+    // keep raw text
+  }
+  return msg;
+}
+
 async function request<T>(
   path: string,
   init: RequestInit = {},
@@ -151,15 +164,7 @@ async function request<T>(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    let msg = text || `HTTP ${res.status}`;
-    try {
-      const parsed = JSON.parse(text) as { error?: string; message?: string };
-      if (parsed.error) msg = parsed.error;
-      else if (parsed.message) msg = parsed.message;
-    } catch {
-      // keep raw text
-    }
-    throw new ApiError(res.status, msg, text);
+    throw new ApiError(res.status, errorMessageFromBody(res.status, text), text);
   }
 
   if (res.status === 204) {
@@ -412,14 +417,58 @@ export function removeWorkspaceMembers(
   });
 }
 
-export async function uploadClipboardImage(blob: Blob, filename = 'clipboard.png'): Promise<string> {
-  const form = new FormData();
-  form.append('file', blob, filename);
-  const res = await request<{ path: string }>('./api/uploads/image', {
-    method: 'POST',
-    body: form,
+export interface UploadedFile {
+  /** Absolute path of the stored file on the AgentMux server. */
+  path: string;
+  /** Sanitized original name the server kept (after the `clip-<time>-<random>-` prefix). */
+  name: string;
+  size: number;
+}
+
+/**
+ * Uploads one file of any type for a terminal (drag & drop or paste) and resolves with its
+ * server-side path. Uses XMLHttpRequest rather than fetch so large files can report upload
+ * progress; `onProgress` receives bytes sent and the request total.
+ */
+export function uploadFile(
+  blob: Blob,
+  filename: string,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<UploadedFile> {
+  return new Promise<UploadedFile>((resolve, reject) => {
+    const form = new FormData();
+    form.append('file', blob, filename);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', './api/uploads/file');
+    xhr.withCredentials = true;
+    if (onProgress) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) onProgress(ev.loaded, ev.total);
+      };
+    }
+    xhr.onload = () => {
+      const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+      if (xhr.status === 401) {
+        triggerUnauthorized();
+        reject(new ApiError(401, 'Unauthorized'));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new ApiError(xhr.status, errorMessageFromBody(xhr.status, text), text));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(text) as Partial<UploadedFile>;
+        if (!parsed.path) throw new Error('missing path');
+        resolve({ path: parsed.path, name: parsed.name ?? filename, size: parsed.size ?? blob.size });
+      } catch {
+        reject(new ApiError(xhr.status, '上传响应无效', text));
+      }
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+    xhr.send(form);
   });
-  return res.path;
 }
 
 export function fetchHealth(): Promise<HealthResponse> {

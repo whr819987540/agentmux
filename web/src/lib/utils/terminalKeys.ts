@@ -212,58 +212,68 @@ export function isCtrlV(ev: KeyLikeEvent): boolean {
 }
 
 export interface ClipboardDataLike {
-  items?: ArrayLike<{ type: string; getAsFile(): File | null }>;
+  items?: ArrayLike<{ type: string; kind?: string; getAsFile(): File | null }>;
   files?: ArrayLike<File>;
   getData?(format: string): string;
 }
 
-export interface PastePayload {
-  kind: 'image' | 'text' | 'empty';
-  file?: File;
-  text?: string;
-}
+export type PastePayload =
+  | { kind: 'text'; text: string }
+  | { kind: 'files'; files: File[] }
+  | { kind: 'empty' };
 
 /** Clipboard text counts as present only when it has non-whitespace content. */
 function hasPasteableText(text: string | null | undefined): text is string {
   return typeof text === 'string' && text.trim() !== '';
 }
 
+function isImageFile(file: File): boolean {
+  return !!file.type && file.type.startsWith('image/');
+}
+
+/** Files on the clipboard: `files` when the browser fills it, else file-kind `items`. */
+function clipboardFiles(data: ClipboardDataLike): File[] {
+  const out: File[] = [];
+  if (data.files) {
+    for (let i = 0; i < data.files.length; i++) {
+      if (data.files[i]) out.push(data.files[i]);
+    }
+  }
+  if (out.length > 0 || !data.items) return out;
+  for (let i = 0; i < data.items.length; i++) {
+    const item = data.items[i];
+    if (!item) continue;
+    const isFileItem = item.kind ? item.kind === 'file' : !!item.type && item.type.startsWith('image/');
+    if (!isFileItem) continue;
+    const file = item.getAsFile();
+    if (file) out.push(file);
+  }
+  return out;
+}
+
 /**
- * Extracts either plain text or an image File from a DataTransfer / paste event.
+ * Extracts plain text or files from a paste event.
  *
- * R2-L-20: non-empty `text/plain` wins. Office suites, spreadsheets and chat apps put a
- * rendered bitmap next to the copied text; uploading that PNG instead of pasting the
- * text is never what the user wants. An image is uploaded only when there is no text.
+ * - Files copied in a file manager (any non-image file on the clipboard) are uploaded,
+ *   even when the clipboard also carries text such as their names.
+ * - R2-L-20: otherwise non-empty `text/plain` wins. Office suites, spreadsheets and chat
+ *   apps put a rendered bitmap next to the copied text; uploading that PNG instead of
+ *   pasting the text is never what the user wants. Images are uploaded only without text.
  */
 export function extractPastePayload(data: ClipboardDataLike | null | undefined): PastePayload {
   if (!data) return { kind: 'empty' };
 
   const text = data.getData ? data.getData('text/plain') : '';
+  const files = clipboardFiles(data);
+  if (files.some((f) => !isImageFile(f))) {
+    return { kind: 'files', files };
+  }
   if (hasPasteableText(text)) {
     return { kind: 'text', text };
   }
-
-  if (data.items) {
-    for (let i = 0; i < data.items.length; i++) {
-      const item = data.items[i];
-      if (item && item.type && item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          return { kind: 'image', file };
-        }
-      }
-    }
+  if (files.length > 0) {
+    return { kind: 'files', files };
   }
-
-  if (data.files) {
-    for (let i = 0; i < data.files.length; i++) {
-      const file = data.files[i];
-      if (file && file.type && file.type.startsWith('image/')) {
-        return { kind: 'image', file };
-      }
-    }
-  }
-
   if (text) {
     return { kind: 'text', text };
   }

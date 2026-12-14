@@ -236,6 +236,7 @@ const SCALAR_PREFERENCE_KEYS: readonly ScalarPreferenceKey[] = [
   'auto_check_updates',
   'auto_restore_sessions',
   'type_filter_whole_tree',
+  'upload_max_mb',
   'skipped_update_version',
 ];
 

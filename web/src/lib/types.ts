@@ -226,6 +226,8 @@ export interface Preferences {
   auto_restore_sessions: boolean;
   /** Keep an entire session tree under a type filter when any node in it matches (default on). */
   type_filter_whole_tree: boolean;
+  /** Per-file limit (MiB, 1–4096) for files dropped or pasted into a terminal (default 100). */
+  upload_max_mb: number;
   skipped_update_version: string;
   shortcuts: ShortcutMap;
 }

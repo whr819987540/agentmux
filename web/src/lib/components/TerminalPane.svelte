@@ -7,7 +7,7 @@
   import { WebglAddon } from '@xterm/addon-webgl';
   import '@xterm/xterm/css/xterm.css';
 
-  import { buildWsUrl, uploadClipboardImage } from '../api';
+  import { ApiError, buildWsUrl, uploadFile } from '../api';
   import { appStore } from '../stores/app.svelte';
   import {
     CSI_U_SHIFT_ENTER,
@@ -15,7 +15,6 @@
     decideCtrlC,
     extractClipboardItemsPayload,
     extractPastePayload,
-    formatUploadedPathForTerminal,
     isCtrlV,
     isShiftEnter,
     isTerminalPassthroughShortcut,
@@ -34,6 +33,16 @@
   import { shouldAutoFocusTerminal } from '../utils/terminalFocus';
   import { createTerminalClipboardProvider } from '../utils/terminalClipboard';
   import {
+    collectDroppedFiles,
+    describeUploadProgress,
+    effectiveUploadMaxMb,
+    formatUploadedPathsForTerminal,
+    hasDraggedFiles,
+    joinNamesForToast,
+    splitBySizeLimit,
+    uploadFileName,
+  } from '../utils/fileUpload';
+  import {
     MAX_WS_INPUT_CHUNK_BYTES,
     chunkBinaryBytes,
     chunkUtf8Text,
@@ -47,8 +56,13 @@
   // reactive prop getter cannot change out from under us during {#key} swaps (M-11).
   const paneTmuxSessionId = untrack(() => tmuxSessionId);
 
+  let outerEl: HTMLDivElement | undefined = $state();
   let containerEl: HTMLDivElement | undefined = $state();
-  let uploadingImage = $state(false);
+  let uploadStatus = $state<string | null>(null);
+  let fileDragActive = $state(false);
+  let fileDragWatchdog: ReturnType<typeof setTimeout> | null = null;
+  // Uploads run one batch at a time so paths from separate drops/pastes never interleave.
+  let uploadQueue: Promise<void> = Promise.resolve();
   let closedKind = $state<TerminalClosedKind>('none');
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
@@ -76,6 +90,7 @@
   const activeTheme = $derived(
     resolveTerminalTheme(appStore.preferences.terminal_theme, appStore.preferences.theme),
   );
+  const uploadMaxMb = $derived(effectiveUploadMaxMb(appStore.preferences.upload_max_mb));
 
   function sendBinaryText(text: string): void {
     if (!ws || ws.readyState !== WebSocket.OPEN || !text) return;
@@ -131,23 +146,69 @@
     }
   }
 
-  async function uploadAndInsertImage(blob: Blob, filename = 'clipboard.png'): Promise<void> {
-    uploadingImage = true;
-    try {
-      const remotePath = await uploadClipboardImage(blob, filename);
-      const formatted = formatUploadedPathForTerminal(remotePath);
-      if (formatted) {
-        sendBinaryText(formatted);
-      }
-      appStore.showToast(`图片已上传: ${remotePath}`, 2500);
-    } catch (err) {
-      appStore.showToast(
-        err instanceof Error ? `图片上传失败: ${err.message}` : '图片上传失败',
+  function enqueueUploads(files: File[]): void {
+    if (files.length === 0) return;
+    uploadQueue = uploadQueue.then(() => uploadAndInsertFiles(files)).catch(() => {});
+  }
+
+  /**
+   * Uploads files dropped or pasted into the terminal, one after another, then types their
+   * server paths at the cursor in one go. Files over the configured limit are skipped.
+   */
+  async function uploadAndInsertFiles(files: File[]): Promise<void> {
+    if (destroyed) return;
+    const limitMb = uploadMaxMb;
+    const { accepted, oversized } = splitBySizeLimit(files, limitMb * 1024 * 1024);
+    const problems: string[] = [];
+    if (oversized.length > 0) {
+      problems.push(
+        `${joinNamesForToast(oversized.map((f) => f.name))} 超过上传上限 ${limitMb} MB（可在设置中调整）`,
       );
-    } finally {
-      uploadingImage = false;
-      maybeAutoFocusTerminal(false);
     }
+
+    const paths: string[] = [];
+    const failed: string[] = [];
+    let failReason = '';
+    try {
+      for (let i = 0; i < accepted.length && !destroyed; i++) {
+        const file = accepted[i];
+        const name = uploadFileName(file);
+        uploadStatus = describeUploadProgress(name, i, accepted.length, 0, file.size);
+        try {
+          const res = await uploadFile(file, name, (loaded, total) => {
+            uploadStatus = describeUploadProgress(name, i, accepted.length, loaded / total, file.size);
+          });
+          paths.push(res.path);
+        } catch (err) {
+          failed.push(name);
+          failReason = err instanceof Error ? err.message : String(err);
+          if (err instanceof ApiError && err.status === 401) break;
+        }
+      }
+    } finally {
+      uploadStatus = null;
+    }
+    if (destroyed) return;
+
+    const notes: string[] = [];
+    if (paths.length > 0) {
+      const connected = !!ws && ws.readyState === WebSocket.OPEN;
+      sendBinaryText(formatUploadedPathsForTerminal(paths));
+      if (!connected) {
+        notes.push(`终端未连接，路径未插入: ${paths.join(' ')}`);
+      } else if (paths.length === 1) {
+        notes.push(`已上传: ${paths[0]}`);
+      } else {
+        notes.push(`已上传 ${paths.length} 个文件，路径已插入终端`);
+      }
+    }
+    if (failed.length > 0) {
+      problems.push(`${joinNamesForToast(failed)} 上传失败: ${failReason}`);
+    }
+    if (notes.length > 0 || problems.length > 0) {
+      appStore.showToast([...notes, ...problems].join('；'), problems.length > 0 ? 6000 : 2500);
+    }
+    maybeAutoFocusTerminal(false);
   }
 
   async function fallbackNavigatorClipboardPaste(): Promise<void> {
@@ -161,10 +222,8 @@
           return;
         }
         if (payload.kind === 'image') {
-          await uploadAndInsertImage(
-            payload.blob,
-            `clipboard.${payload.type.split('/')[1] || 'png'}`,
-          );
+          const name = uploadFileName({ type: payload.type });
+          enqueueUploads([new File([payload.blob], name, { type: payload.type })]);
           return;
         }
       }
@@ -181,10 +240,10 @@
 
   function handlePasteEvent(ev: ClipboardEvent): void {
     const payload = extractPastePayload(ev.clipboardData);
-    if (payload.kind === 'image' && payload.file) {
+    if (payload.kind === 'files') {
       ev.preventDefault();
       ev.stopPropagation();
-      void uploadAndInsertImage(payload.file, payload.file.name || 'clipboard.png');
+      enqueueUploads(payload.files);
       return;
     }
     if (payload.kind === 'text' && payload.text) {
@@ -196,6 +255,44 @@
     ev.preventDefault();
     ev.stopPropagation();
     void fallbackNavigatorClipboardPaste();
+  }
+
+  function clearFileDrag(): void {
+    fileDragActive = false;
+    if (fileDragWatchdog) {
+      clearTimeout(fileDragWatchdog);
+      fileDragWatchdog = null;
+    }
+  }
+
+  // Files dragged from outside the page; in-page tree drags carry no `Files` type and are
+  // left alone (App.svelte's window-level guard still blocks stray drops elsewhere).
+  function handleFileDragOver(ev: DragEvent): void {
+    if (!hasDraggedFiles(ev.dataTransfer?.types)) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+    fileDragActive = true;
+    // dragover keeps firing while the pointer is over the pane; when it stops without a
+    // dragleave (pointer left the window, Esc), hide the hint anyway.
+    if (fileDragWatchdog) clearTimeout(fileDragWatchdog);
+    fileDragWatchdog = setTimeout(clearFileDrag, 400);
+  }
+
+  function handleFileDragLeave(ev: DragEvent): void {
+    const next = ev.relatedTarget as Node | null;
+    if (next && outerEl?.contains(next)) return;
+    clearFileDrag();
+  }
+
+  function handleFileDrop(ev: DragEvent): void {
+    if (!hasDraggedFiles(ev.dataTransfer?.types)) return;
+    ev.preventDefault();
+    clearFileDrag();
+    const { files, directories } = collectDroppedFiles(ev.dataTransfer);
+    if (directories.length > 0) {
+      appStore.showToast(`暂不支持上传文件夹: ${joinNamesForToast(directories)}`, 4000);
+    }
+    enqueueUploads(files);
   }
 
   function suspendWebSocketForAuthLock(): void {
@@ -508,6 +605,10 @@
     });
 
     containerEl.addEventListener('paste', handlePasteEvent, true);
+    outerEl?.addEventListener('dragenter', handleFileDragOver);
+    outerEl?.addEventListener('dragover', handleFileDragOver);
+    outerEl?.addEventListener('dragleave', handleFileDragLeave);
+    outerEl?.addEventListener('drop', handleFileDrop);
 
     fit.fit();
     resizeObserver = new ResizeObserver(() => {
@@ -592,6 +693,11 @@
     if (pingTimer) clearInterval(pingTimer);
     resizeObserver?.disconnect();
     containerEl?.removeEventListener('paste', handlePasteEvent, true);
+    outerEl?.removeEventListener('dragenter', handleFileDragOver);
+    outerEl?.removeEventListener('dragover', handleFileDragOver);
+    outerEl?.removeEventListener('dragleave', handleFileDragLeave);
+    outerEl?.removeEventListener('drop', handleFileDrop);
+    clearFileDrag();
     if (ws) {
       try {
         ws.close();
@@ -617,7 +723,11 @@
   });
 </script>
 
-<div class="terminal-outer" style="--term-bg: {activeTheme.background || '#faf9de'}">
+<div
+  class="terminal-outer"
+  bind:this={outerEl}
+  style="--term-bg: {activeTheme.background || '#faf9de'}"
+>
   <div
     class="terminal-container"
     bind:this={containerEl}
@@ -648,8 +758,17 @@
     </div>
   {/if}
 
-  {#if uploadingImage}
-    <div class="upload-banner">正在上传剪贴板图片...</div>
+  {#if fileDragActive}
+    <div class="file-drop-overlay" aria-hidden="true">
+      <div class="file-drop-card">
+        <span class="file-drop-title">松开以上传到服务器</span>
+        <span class="file-drop-sub">路径会插入到光标处 · 单个文件上限 {uploadMaxMb} MB</span>
+      </div>
+    </div>
+  {/if}
+
+  {#if uploadStatus}
+    <div class="upload-banner" role="status" aria-live="polite">{uploadStatus}</div>
   {/if}
 </div>
 
@@ -749,10 +868,50 @@
     background: var(--accent-hover);
   }
 
+  .file-drop-overlay {
+    position: absolute;
+    inset: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px dashed var(--accent);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--surface-elevated) 72%, transparent);
+    pointer-events: none;
+    z-index: 30;
+  }
+
+  .file-drop-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 14px 20px;
+    border-radius: var(--radius-md);
+    background: var(--surface-elevated);
+    border: 1px solid var(--accent-border);
+    box-shadow: var(--shadow-popover);
+    color: var(--ink-primary);
+  }
+
+  .file-drop-title {
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .file-drop-sub {
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+
   .upload-banner {
     position: absolute;
     right: 16px;
     bottom: 16px;
+    max-width: calc(100% - 32px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     background: var(--surface-elevated);
     border: 1px solid var(--accent-border);
     color: var(--ink-primary);

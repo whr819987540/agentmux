@@ -273,6 +273,36 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 		t.Errorf("expected error for invalid type_filter_whole_tree")
 	}
 
+	// upload_max_mb: default 100 MiB, clamped to [1, 4096], persisted, rejects non-integers.
+	if prefs.UploadMaxMB != DefaultUploadMaxMB || DefaultUploadMaxMB != 100 {
+		t.Fatalf("default upload_max_mb = %d, want 100", prefs.UploadMaxMB)
+	}
+	for _, tc := range []struct {
+		in   any
+		want int
+	}{
+		{250, 250},
+		{0, MinUploadMaxMB},
+		{-5, MinUploadMaxMB},
+		{1_000_000, MaxUploadMaxMB},
+	} {
+		got, err := st.UpdatePreferences(ctx, map[string]any{"upload_max_mb": tc.in})
+		if err != nil || got.UploadMaxMB != tc.want {
+			t.Fatalf("upload_max_mb %v -> %d (err=%v), want %d", tc.in, got.UploadMaxMB, err, tc.want)
+		}
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"upload_max_mb": 64}); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded, err := st.GetPreferences(ctx); err != nil || reloaded.UploadMaxMB != 64 {
+		t.Fatalf("expected persisted upload_max_mb=64, got %d (err=%v)", reloaded.UploadMaxMB, err)
+	}
+	for _, bad := range []any{"100", 1.5, nil, true} {
+		if _, err := st.UpdatePreferences(ctx, map[string]any{"upload_max_mb": bad}); err == nil {
+			t.Errorf("expected error for invalid upload_max_mb %#v", bad)
+		}
+	}
+
 	if _, err := st.UpdatePreferences(ctx, map[string]any{"launch_mode": "invalid"}); err == nil {
 		t.Errorf("expected error for invalid launch_mode")
 	}

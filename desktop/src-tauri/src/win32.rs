@@ -420,7 +420,8 @@ mod imp {
             // works. `AllowExternalDrop` must stay TRUE (WebView2's default, set explicitly so
             // nobody turns it off again): despite its name, FALSE makes WebView2 refuse every
             // OLE drop, including drags that start inside the page, so dragging a session onto
-            // another showed the no-drop cursor and never fired dragover/drop.
+            // another showed the no-drop cursor and never fired dragover/drop. It also lets
+            // files dragged from Explorer reach the page, which uploads them into the terminal.
             // A drop nothing in the page handles would navigate the window (R2-M-09); that is
             // covered by the page's window-level guard (`web/src/lib/utils/strayDrop.ts`
             // blocks every file drop and links outside text fields), the `on_navigation`

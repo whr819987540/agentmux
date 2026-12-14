@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEGACY_TOKEN_STORAGE_KEY, setUnauthorizedHandler, triggerUnauthorized } from '../api';
 import { appStore } from '../stores/app.svelte';
 import { MAX_WS_INPUT_CHUNK_BYTES } from '../utils/terminalTransport';
+import { installFakeXhr } from '../testing/fakeXhr';
 
 interface FakeTerminalRecord {
   onDataCb: ((data: string) => void) | null;
@@ -919,13 +920,10 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
 
   it('R2-L-20 + R2-M-10: pastes text instead of uploading the bitmap, and image upload completion does not steal focus behind a modal', async () => {
     const uploads: string[] = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: string) => {
-        uploads.push(String(input));
-        return new Response(JSON.stringify({ path: '/tmp/up/clip.png' }), { status: 200 });
-      }),
-    );
+    installFakeXhr((xhr) => {
+      uploads.push(xhr.url);
+      xhr.reply(200, { path: '/tmp/up/clip.png' });
+    });
     const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
     mounted.push(pane);
     flushSync();
@@ -948,10 +946,125 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
     try {
       container.dispatchEvent(pasteEvent({ image: bitmap }));
       await flushAsync(5);
-      expect(uploads.some((u) => u.includes('/api/uploads/image'))).toBe(true);
+      expect(uploads.some((u) => u.includes('/api/uploads/file'))).toBe(true);
       expect(rec.focusCalls).toBe(focusBefore);
     } finally {
       appStore.renameTargetNode = null;
     }
+  });
+
+  function typedText(ws: FakeWebSocket): string {
+    const dec = new TextDecoder();
+    // Terminal input goes out as binary frames (TextEncoder output may come from another realm).
+    return ws.sent
+      .filter((f): f is Uint8Array => ArrayBuffer.isView(f))
+      .map((f) => dec.decode(f))
+      .join('');
+  }
+
+  function dragEvent(
+    type: 'dragenter' | 'dragover' | 'dragleave' | 'drop',
+    data: { types: string[]; items?: unknown[] },
+  ): Event {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, 'dataTransfer', {
+      value: { types: data.types, items: data.items ?? [], files: [], dropEffect: 'none' },
+    });
+    return ev;
+  }
+
+  function fileItem(file: File, isDirectory = false) {
+    return {
+      kind: 'file',
+      getAsFile: () => file,
+      webkitGetAsEntry: () => ({ isDirectory, name: file.name }),
+    };
+  }
+
+  it('drops files onto the terminal: shows the hint, uploads in order, types the paths, skips oversized files and folders', async () => {
+    const prevPrefs = appStore.preferences;
+    appStore.preferences = { ...prevPrefs, upload_max_mb: 1 };
+    const Xhr = installFakeXhr((xhr) => {
+      xhr.progress(1, 2);
+      xhr.reply(200, { path: `/srv/uploads/clip-${xhr.file?.name}` });
+    });
+    try {
+      const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+      mounted.push(pane);
+      flushSync();
+      const ws = FakeWebSocket.instances[0];
+      ws.emitOpen();
+      const container = host.querySelector('.terminal-container') as HTMLElement;
+
+      // In-page tree drags are not claimed by the terminal
+      const treeDrag = dragEvent('dragover', { types: ['application/x-agentmux-node'] });
+      container.dispatchEvent(treeDrag);
+      expect(treeDrag.defaultPrevented).toBe(false);
+
+      const over = dragEvent('dragover', { types: ['Files'] });
+      container.dispatchEvent(over);
+      flushSync();
+      expect(over.defaultPrevented).toBe(true);
+      const overlay = host.querySelector('.file-drop-overlay');
+      expect(overlay?.textContent).toContain('单个文件上限 1 MB');
+
+      const a = new File(['%PDF'], 'a.pdf', { type: 'application/pdf' });
+      const b = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+      const big = new File([new Uint8Array(1024 * 1024 + 1)], 'big.bin');
+      const folder = new File([], 'photos');
+      const drop = dragEvent('drop', {
+        types: ['Files'],
+        items: [fileItem(a), fileItem(big), fileItem(folder, true), fileItem(b)],
+      });
+      container.dispatchEvent(drop);
+      flushSync();
+      expect(drop.defaultPrevented).toBe(true);
+      expect(host.querySelector('.file-drop-overlay')).toBeNull();
+
+      await flushAsync(5);
+      expect(Xhr.instances.map((x) => x.file?.name)).toEqual(['a.pdf', 'notes.txt']);
+      expect(Xhr.instances.every((x) => x.url === './api/uploads/file')).toBe(true);
+      expect(typedText(ws)).toBe('/srv/uploads/clip-a.pdf /srv/uploads/clip-notes.txt ');
+      expect(appStore.toastMessage).toContain('已上传 2 个文件');
+      expect(appStore.toastMessage).toContain('big.bin 超过上传上限 1 MB');
+      expect(host.querySelector('.upload-banner')).toBeNull();
+    } finally {
+      appStore.preferences = prevPrefs;
+    }
+  });
+
+  it('pastes files copied in a file manager and reports a rejected upload without typing anything', async () => {
+    const Xhr = installFakeXhr((xhr) => xhr.reply(200, { path: '/srv/uploads/clip-report.pdf' }));
+    const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+    mounted.push(pane);
+    flushSync();
+    const ws = FakeWebSocket.instances[0];
+    ws.emitOpen();
+    const container = host.querySelector('.terminal-container') as HTMLElement;
+    const pdf = new File(['%PDF'], 'report.pdf', { type: 'application/pdf' });
+
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', {
+      value: { items: [], files: [pdf], getData: () => '' },
+    });
+    container.dispatchEvent(paste);
+    await flushAsync(5);
+    expect(paste.defaultPrevented).toBe(true);
+    expect(Xhr.instances[0].file?.name).toBe('report.pdf');
+    expect(typedText(ws)).toBe('/srv/uploads/clip-report.pdf ');
+    expect(appStore.toastMessage).toBe('已上传: /srv/uploads/clip-report.pdf');
+
+    ws.sent.length = 0;
+    installFakeXhr((xhr) => xhr.reply(413, { error: 'file exceeds the upload limit of 100 MB' }));
+    const paste2 = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste2, 'clipboardData', {
+      value: { items: [], files: [pdf], getData: () => '' },
+    });
+    container.dispatchEvent(paste2);
+    await flushAsync(5);
+    expect(typedText(ws)).toBe('');
+    expect(appStore.toastMessage).toBe(
+      'report.pdf 上传失败: file exceeds the upload limit of 100 MB',
+    );
   });
 });

@@ -14,8 +14,9 @@ import {
   setUnauthorizedHandler,
   takeDesktopToken,
   triggerUnauthorized,
-  uploadClipboardImage,
+  uploadFile,
 } from './api';
+import { installFakeXhr } from './testing/fakeXhr';
 
 function createStorageMock(): Storage {
   const map = new Map<string, string>();
@@ -207,18 +208,51 @@ describe('api URL builders and auth handling', () => {
     expect(takeDesktopToken()).toBe('');
   });
 
-  it('uploads clipboard image via multipart FormData', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(
-      new Response(JSON.stringify({ path: '/home/u/.local/share/agentmux/uploads/clip-1.png' }), {
-        status: 200,
-      }),
-    );
-    vi.stubGlobal('fetch', fetchMock);
+  it('uploads any file as multipart FormData with progress and resolves the server path', async () => {
+    const Xhr = installFakeXhr((xhr) => {
+      xhr.progress(50, 200);
+      xhr.progress(200, 200);
+      xhr.reply(200, { path: '/srv/uploads/clip-1-report.pdf', name: 'report.pdf', size: 4 });
+    });
+    const progress: Array<[number, number]> = [];
 
-    const blob = new Blob(['fake-png'], { type: 'image/png' });
-    const uploaded = await uploadClipboardImage(blob, 'shot.png');
-    expect(uploaded).toBe('/home/u/.local/share/agentmux/uploads/clip-1.png');
-    expect(fetchMock.mock.calls[0][0]).toBe('./api/uploads/image');
+    const file = new File(['%PDF'], 'report.pdf', { type: 'application/pdf' });
+    const uploaded = await uploadFile(file, 'report.pdf', (loaded, total) => progress.push([loaded, total]));
+
+    expect(uploaded).toEqual({ path: '/srv/uploads/clip-1-report.pdf', name: 'report.pdf', size: 4 });
+    const xhr = Xhr.instances[0];
+    expect(xhr.method).toBe('POST');
+    expect(xhr.url).toBe('./api/uploads/file');
+    expect(xhr.withCredentials).toBe(true);
+    expect(xhr.file?.name).toBe('report.pdf');
+    expect(progress).toEqual([
+      [50, 200],
+      [200, 200],
+    ]);
+  });
+
+  it('rejects uploads with the server error, routes 401 to the unauthorized hook, and reports network errors', async () => {
+    installFakeXhr((xhr) =>
+      xhr.reply(413, { error: 'file exceeds the upload limit of 100 MB' }),
+    );
+    const blob = new Blob(['x']);
+    const tooBig = await uploadFile(blob, 'big.bin').catch((e: unknown) => e);
+    expect(tooBig).toBeInstanceOf(ApiError);
+    expect((tooBig as ApiError).status).toBe(413);
+    expect((tooBig as ApiError).message).toBe('file exceeds the upload limit of 100 MB');
+
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    installFakeXhr((xhr) => xhr.reply(401, 'Unauthorized'));
+    const unauthorized = await uploadFile(blob, 'a.bin').catch((e: unknown) => e);
+    expect((unauthorized as ApiError).status).toBe(401);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+    installFakeXhr((xhr) => xhr.fail());
+    await expect(uploadFile(blob, 'a.bin')).rejects.toThrow('网络错误');
+
+    installFakeXhr((xhr) => xhr.reply(200, 'not json'));
+    await expect(uploadFile(blob, 'a.bin')).rejects.toThrow('上传响应无效');
   });
 
   it('queries server directory browser endpoint with optional path and show_hidden', async () => {

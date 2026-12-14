@@ -177,8 +177,9 @@ type uploadFileCandidate struct {
 	modTime time.Time
 }
 
-// cleanupExpiredUploads prunes expired or excess regular `clip-*` files inside uploadsDir.
-// Non-regular entries (subdirectories, symlinks) and files without the `clip-` prefix are untouched.
+// cleanupExpiredUploads prunes expired or excess regular `clip-*` files inside uploadsDir,
+// plus `.clip-partial-*` temp files a crashed streaming upload left behind for over ttl.
+// Non-regular entries (subdirectories, symlinks) and files without those prefixes are untouched.
 func cleanupExpiredUploads(uploadsDir string, now time.Time, ttl time.Duration, maxFiles int, keepName string) {
 	entries, err := os.ReadDir(uploadsDir)
 	if err != nil {
@@ -188,11 +189,19 @@ func cleanupExpiredUploads(uploadsDir string, now time.Time, ttl time.Duration, 
 	var kept []uploadFileCandidate
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(name, uploadFilePrefix) {
+		partial := strings.HasPrefix(name, uploadPartialPrefix)
+		if !partial && !strings.HasPrefix(name, uploadFilePrefix) {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if partial {
+			// An upload in progress keeps touching its temp file, so only abandoned ones age out.
+			if ttl > 0 && now.Sub(info.ModTime()) > ttl {
+				_ = os.Remove(filepath.Join(uploadsDir, name))
+			}
 			continue
 		}
 		if name != keepName && ttl > 0 && now.Sub(info.ModTime()) > ttl {
