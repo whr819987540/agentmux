@@ -304,6 +304,14 @@ type sessionRecord struct {
 	// waitingSum is taken from the next capture requested after waitingSince.
 	waitingSince time.Time
 	waitingSum   string
+
+	// l3TurnFromSum / l3TurnFromState: the capture and state a Layer 3 turn started from,
+	// recorded when pane activity took the session to working. Agent TUIs flash transient
+	// notices on their own (Claude Code's periodic "Checking for updates…" for about a
+	// second); a turn that goes quiet with the pane back on exactly the screen it started
+	// from printed nothing that stayed, so it returns to that state instead of done + unread.
+	l3TurnFromSum   string
+	l3TurnFromState string
 }
 
 // runtimeRow is the SQLite representation of rec (caller holds m.mu).
@@ -2119,7 +2127,8 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		}
 
 		activityChanged := res.req.activityAt != 0 && res.req.activityAt != rec.tmuxActivityAt
-		captureChanged := rec.lastCaptureSum != "" && res.captureSum != "" && res.captureSum != rec.lastCaptureSum
+		prevCaptureSum := rec.lastCaptureSum
+		captureChanged := prevCaptureSum != "" && res.captureSum != "" && res.captureSum != prevCaptureSum
 		if res.req.activityAt != 0 {
 			rec.tmuxActivityAt = res.req.activityAt
 		}
@@ -2184,9 +2193,11 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			if activityChanged && captureChanged && !resizeRedraw && !inputEcho &&
 				(rec.state == StateIdle || rec.state == StateOther || rec.state == StateDone) {
 				// Keep a manual / earlier unread mark, like the hook paths do (R2-L-14).
+				fromState := rec.state
 				if evt := m.applyTransitionLocked(rec, StateWorking, "", rec.unreadDone, false); evt != nil {
 					events = append(events, *evt)
 				}
+				rec.l3TurnFromSum, rec.l3TurnFromState = prevCaptureSum, fromState
 				continue
 			}
 			// R3-M-02: without hooks, waiting_input used to end only on an Enter typed
@@ -2210,6 +2221,19 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 				}
 			}
 			if rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= 5*time.Second {
+				// The pane is back on the screen the turn started from: a transient notice
+				// came and went, nothing was printed. Return to where it was, keeping (but
+				// never adding) an unread mark.
+				if rec.l3TurnFromSum != "" && res.captureSum == rec.l3TurnFromSum {
+					back := rec.l3TurnFromState
+					if back == StateDone && !rec.unreadDone {
+						back = defaultStateForAgent(rec.agentType) // read while it blinked
+					}
+					if evt := m.applyTransitionLocked(rec, back, "", rec.unreadDone, false); evt != nil {
+						events = append(events, *evt)
+					}
+					continue
+				}
 				// R3-M-03: Layer 2's "silent + approval prompt -> waiting_input" (8 s) is
 				// checked here first; Layer 3's 5 s quiet rule used to turn the prompt into
 				// a passive done before it could fire.
@@ -2273,6 +2297,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 		rec.lastOutputAt = now
 	} else {
 		rec.restoredWorking = false
+		rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
 	}
 
 	if !changed || rec.tmuxSessionID == "" {
