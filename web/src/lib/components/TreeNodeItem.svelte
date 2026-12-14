@@ -7,6 +7,7 @@
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
   import { revealTreeRow } from '../utils/listNavigation';
+  import { countAttention } from '../utils/attention';
   import {
     collectActivePathKeys,
     elbowLeftPx as computeElbowLeftPx,
@@ -81,6 +82,11 @@
   );
 
   const hasChildren = $derived((node.children?.length ?? 0) > 0);
+  // R3-M-07: a folded row says how many sessions under it wait for input / are unread, so
+  // folding a subtree never hides that something needs attention.
+  const foldedAttention = $derived(
+    hasChildren && !expanded ? countAttention(node.children) : null,
+  );
   const rowPaddingLeftPx = $derived(computeRowPaddingLeftPx(depth, hasChildren));
   const parentGuideX = $derived(depth > 0 ? guideXPx(depth - 1) : 0);
   const elbowLeftPx = $derived(computeElbowLeftPx(depth));
@@ -130,9 +136,9 @@
       case 'working':
         return n.unread_done ? '运行中（未读）' : '运行中';
       case 'waiting_input':
-        return '待审批或输入';
+        return '等待审批或输入';
       case 'done':
-        return '未读';
+        return '已完成未读';
       case 'idle':
         return n.unread_done ? '未读' : '空闲';
       case 'shell':
@@ -326,9 +332,24 @@
     {/if}
 
     {#if node.kind === 'live' && node.state === 'waiting_input'}
-      <span class="urgent-tag">待处理</span>
+      <span class="urgent-tag" title="等待审批或输入">等待输入</span>
     {:else if node.kind === 'live' && (node.state === 'done' || node.unread_done)}
-      <span class="unread-tag">未读</span>
+      <span class="unread-tag" title="本轮已完成，尚未查看">未读</span>
+    {/if}
+
+    {#if foldedAttention && (foldedAttention.waiting > 0 || foldedAttention.unread > 0)}
+      <span
+        class="fold-attention"
+        data-testid="fold-attention"
+        title="折叠的子会话中：{foldedAttention.waiting} 个等待输入，{foldedAttention.unread} 个未读"
+      >
+        {#if foldedAttention.waiting > 0}
+          <span class="fold-waiting">{foldedAttention.waiting}</span>
+        {/if}
+        {#if foldedAttention.unread > 0}
+          <span class="fold-unread">{foldedAttention.unread}</span>
+        {/if}
+      </span>
     {/if}
 
     {#if showProjectBadge}
@@ -345,8 +366,8 @@
         <button
           type="button"
           class="quick-btn clear-pending-quick"
-          title="手动清除待处理"
-          aria-label="手动清除待处理"
+          title="清除提醒（等待输入 / 未读）"
+          aria-label="清除提醒"
           onclick={(e) => {
             e.stopPropagation();
             void appStore.clearPendingNode(node);
@@ -400,7 +421,7 @@
             onclick={() => runAction(() => void appStore.clearPendingNode(node))}
           >
             <Icon name="check" size={13} strokeWidth={2.2} />
-            <span>清除待处理</span>
+            <span>清除提醒</span>
           </button>
           <div class="menu-sep"></div>
         {:else if node.kind === 'live' && node.tmux_session_id}
@@ -944,6 +965,37 @@
     border-radius: 4px;
     padding: 0 4px;
     flex-shrink: 0;
+  }
+
+  .fold-attention {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .fold-waiting,
+  .fold-unread {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.4;
+    min-width: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fold-waiting {
+    color: var(--signal-waiting);
+    background: var(--signal-waiting-bg);
+    border: 1px solid var(--signal-waiting-border);
+  }
+
+  .fold-unread {
+    color: var(--signal-done);
+    background: var(--signal-done-bg);
+    border: 1px solid var(--signal-done-border);
   }
 
   .project-tag {

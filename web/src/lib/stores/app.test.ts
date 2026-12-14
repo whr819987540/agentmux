@@ -555,7 +555,7 @@ describe('AppStore integration with mocked fetch', () => {
     vi.restoreAllMocks();
   });
 
-  it('preserves selectedTmuxSessionID when refreshTree upgrades node_key and clears done on select', async () => {
+  it('preserves selectedTmuxSessionID when refreshTree upgrades node_key; the initial auto-select keeps done unread (R3-M-08)', async () => {
     const store = new AppStore();
     const initialTree: TreeResponse = {
       roots: [
@@ -592,20 +592,18 @@ describe('AppStore integration with mocked fetch', () => {
       .fn()
       // refreshTree #1
       .mockResolvedValueOnce(new Response(JSON.stringify(initialTree), { status: 200 }))
-      // selectNode -> POST /api/focus
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ unread_count: 0, state: 'idle' }), { status: 200 }),
-      )
       // refreshTree #2 (upgraded node_key)
       .mockResolvedValueOnce(new Response(JSON.stringify(upgradedTree), { status: 200 }));
 
     vi.stubGlobal('fetch', fetchMock);
 
     await store.refreshTree();
-    // Auto-select ran, wait a microtask for focus POST
     await Promise.resolve();
     expect(store.selectedTmuxSessionID).toBe('$117');
-    expect(store.tree.unread_count).toBe(0);
+    // R3-M-08: picking a session on load is not looking at it: no focus POST, still unread.
+    expect(store.tree.unread_count).toBe(1);
+    expect(store.tree.roots[0].state).toBe('done');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
     await store.refreshTree();
     expect(store.selectedTmuxSessionID).toBe('$117');
@@ -2113,7 +2111,8 @@ describe('Batch 4: H-06 matching, M-01 unmatched SSE, M-10 SSE/auth, M-12 focus 
       location: { href: 'http://127.0.0.1:22180/' },
       focus: vi.fn(),
     });
-    vi.stubGlobal('document', { hidden: false });
+    // R3-L-10: system notifications are for a page in the background.
+    vi.stubGlobal('document', { hidden: true });
 
     const store = new AppStore();
     const selected = makeNode({
@@ -3458,7 +3457,8 @@ describe('Round 2 Batch 4: R2-L-21 update polling and R2-L-23 focus targets', ()
     vi.stubGlobal('Notification', FakeNotification);
     vi.stubGlobal('EventSource', FakeEventSource);
     vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:22180/' }, focus: vi.fn() });
-    vi.stubGlobal('document', { hidden: false });
+    // R3-L-10: system notifications are for a page in the background.
+    vi.stubGlobal('document', { hidden: true });
     vi.stubGlobal('fetch', vi.fn(async () => json({})));
 
     const store = new AppStore();

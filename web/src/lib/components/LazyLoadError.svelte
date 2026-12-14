@@ -1,13 +1,36 @@
 <script lang="ts">
+  import { reloadOnceAfterChunkError } from '../lazyComponents';
+
   // R3-L-21: a code-split chunk failed to load: typically the server was updated while this
   // page stayed open, so the chunk names it knows no longer exist. A reload fixes it.
-  let { what, inline = false }: { what: string; inline?: boolean } = $props();
+  // R3-L-27: the page reloads by itself, once; only a failure after that shows the prompt.
+  let {
+    what,
+    inline = false,
+    reload = () => window.location.reload(),
+  }: { what: string; inline?: boolean; reload?: () => void } = $props();
+
+  let phase = $state<'checking' | 'reloading' | 'failed'>('checking');
+  // svelte-ignore state_referenced_locally
+  void reloadOnceAfterChunkError(reload).then((reloading) => {
+    phase = reloading ? 'reloading' : 'failed';
+  });
 </script>
 
-<div class="lazy-load-error" class:inline role="alert">
-  <span>{what}加载失败，服务可能已更新或暂时不可达。</span>
-  <button type="button" onclick={() => window.location.reload()}>刷新页面</button>
-</div>
+{#if phase === 'checking'}
+  <div class="lazy-load-error" class:inline role="status">
+    <span>{what}加载失败，正在检查服务…</span>
+  </div>
+{:else if phase === 'reloading'}
+  <div class="lazy-load-error" class:inline role="status">
+    <span>服务已更新，正在刷新页面…</span>
+  </div>
+{:else}
+  <div class="lazy-load-error" class:inline role="alert">
+    <span>{what}加载失败，服务可能已更新或暂时不可达。</span>
+    <button type="button" onclick={() => reload()}>刷新页面</button>
+  </div>
+{/if}
 
 <style>
   .lazy-load-error {

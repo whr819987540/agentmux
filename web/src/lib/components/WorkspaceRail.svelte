@@ -22,6 +22,15 @@
     return Math.max(0, total - inActive);
   });
 
+  // R3-M-09: the global dot is orange only while a session outside the active workspace waits
+  // for input; finished-but-unread sessions alone make it green, as on the workspace icons.
+  const outsideActiveWsWaiting = $derived.by(() => {
+    const index = appStore.workspaceIndex;
+    const activeWs = appStore.activeWorkspace;
+    const inActive = activeWs ? (index.byId.get(activeWs.id)?.waitingCount ?? 0) : 0;
+    return Math.max(0, index.totalWaiting - inActive);
+  });
+
   function monogram(name: string): string {
     const trimmed = name.trim();
     if (!trimmed) return 'W';
@@ -67,10 +76,12 @@
       </span>
       {#if outsideActiveWsUnread > 0}
         <span
-          class="rail-dot dot-global"
+          class="rail-dot"
+          class:dot-waiting={outsideActiveWsWaiting > 0}
+          class:dot-done={outsideActiveWsWaiting === 0}
           title={appStore.activeWorkspaceId
-            ? `其他会话中有 ${outsideActiveWsUnread} 个待处理`
-            : `${outsideActiveWsUnread} 个待处理会话`}
+            ? `其他会话中有 ${outsideActiveWsUnread} 个等待输入或未读`
+            : `${outsideActiveWsUnread} 个会话等待输入或未读`}
         ></span>
       {/if}
     </button>
@@ -83,6 +94,7 @@
         {@const summary = appStore.workspaceIndex.byId.get(ws.id)}
         {@const unread = summary?.unread ?? 0}
         {@const waiting = summary?.waiting ?? false}
+        {@const waitingCount = summary?.waitingCount ?? 0}
         {@const treeCount = summary?.roots.length ?? 0}
         <button
           type="button"
@@ -100,7 +112,7 @@
               class="rail-dot"
               class:dot-waiting={waiting}
               class:dot-done={!waiting}
-              title="{unread} 个待处理会话"
+              title="{waitingCount} 个等待输入，{unread - waitingCount} 个未读"
             ></span>
           {/if}
         </button>
@@ -298,10 +310,6 @@
 
   .rail-dot.dot-done {
     background: var(--signal-done);
-  }
-
-  .rail-dot.dot-global {
-    background: var(--signal-waiting);
   }
 
   .rail-bottom {

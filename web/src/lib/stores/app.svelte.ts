@@ -105,6 +105,16 @@ import {
   isPendingFocusTargetExpired,
   type PendingFocusTarget,
 } from '../utils/focusTarget';
+import {
+  foldedAncestorKeys,
+  pickInitialSelection,
+  readStoredFoldedKeys,
+  readStoredSelection,
+  writeStoredFoldedKeys,
+  writeStoredSelection,
+} from '../utils/sidebarMemory';
+import { describeLoadError } from '../utils/loadError';
+import type { DesktopChannelStatus } from '../utils/desktopBridge';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 
@@ -778,12 +788,16 @@ export interface WorkspaceSummary {
   unread: number;
   /** Whether a live node in those trees waits for input (workspaceHasWaiting). */
   waiting: boolean;
+  /** R3-M-09: how many of `unread` wait for input (the rest are finished, unread turns). */
+  waitingCount: number;
 }
 
 export interface WorkspaceIndex {
   byId: Map<string, WorkspaceSummary>;
   /** Pending live nodes across every root (countUnreadNodes(roots)). */
   totalUnread: number;
+  /** R3-M-09: live nodes waiting for input across every root (a subset of totalUnread). */
+  totalWaiting: number;
 }
 
 /**
@@ -810,14 +824,20 @@ export function indexWorkspaces(roots: TreeNode[], workspaces: Workspace[]): Wor
     }
   });
 
-  const summaries: WorkspaceSummary[] = workspaces.map(() => ({ roots: [], unread: 0, waiting: false }));
+  const summaries: WorkspaceSummary[] = workspaces.map(() => ({
+    roots: [],
+    unread: 0,
+    waiting: false,
+    waitingCount: 0,
+  }));
   const matched = new Set<number>();
   let totalUnread = 0;
+  let totalWaiting = 0;
   let rootUnread = 0;
-  let rootWaiting = false;
+  let rootWaiting = 0;
   const visit = (node: TreeNode): void => {
     if (isNodePending(node)) rootUnread += 1;
-    if (node.kind === 'live' && node.state === 'waiting_input') rootWaiting = true;
+    if (node.kind === 'live' && node.state === 'waiting_input') rootWaiting += 1;
     if (node.node_key) {
       for (const i of byKey.get(node.node_key) ?? []) matched.add(i);
     }
@@ -836,14 +856,16 @@ export function indexWorkspaces(roots: TreeNode[], workspaces: Workspace[]): Wor
   for (const root of roots) {
     matched.clear();
     rootUnread = 0;
-    rootWaiting = false;
+    rootWaiting = 0;
     visit(root);
     totalUnread += rootUnread;
+    totalWaiting += rootWaiting;
     for (const i of matched) {
       const summary = summaries[i];
       summary.roots.push(root);
       summary.unread += rootUnread;
-      summary.waiting ||= rootWaiting;
+      summary.waitingCount += rootWaiting;
+      summary.waiting ||= rootWaiting > 0;
     }
   }
 
@@ -851,7 +873,7 @@ export function indexWorkspaces(roots: TreeNode[], workspaces: Workspace[]): Wor
   workspaces.forEach((ws, i) => {
     if (!byId.has(ws.id)) byId.set(ws.id, summaries[i]);
   });
-  return { byId, totalUnread };
+  return { byId, totalUnread, totalWaiting };
 }
 
 /**
@@ -1329,6 +1351,28 @@ function writeStoredActiveWorkspace(id: string): void {
   }
 }
 
+const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
+
+function isDesktopWebview(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as Record<string, unknown>;
+  return Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__);
+}
+
+/** R3-L-10: the desktop client raises its own toasts, so browser permission does not apply. */
+function readBrowserNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (isDesktopWebview() || typeof Notification === 'undefined') return 'unsupported';
+  return Notification.permission;
+}
+
+function readNotificationPromptDismissed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(NOTIFICATION_PROMPT_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export class AppStore {
   /**
    * R3-H-06: `tree` and `workspaces` are raw state. Every update replaces them (or the changed
@@ -1381,8 +1425,27 @@ export class AppStore {
    */
   sseLost = $state<boolean>(false);
   loadingTree = $state<boolean>(false);
+  /** R3-L-11: a tree arrived at least once (before that the sidebar shows a skeleton). */
+  treeLoaded = $state<boolean>(false);
+  /** R3-L-11: whether there is a tree to show (loaded, or sessions already known). */
+  get treeReady(): boolean {
+    return this.treeLoaded || this.tree.roots.length > 0 || this.tree.collapsed.length > 0;
+  }
+  /** R3-L-11: why the last tree load failed (mapped for people); '' after a success. */
+  treeLoadError = $state<string>('');
   actionError = $state<string>('');
   toastMessage = $state<string>('');
+  /** R3-H-04 (Web): the desktop client's notification channel (null outside the client). */
+  desktopChannel = $state<DesktopChannelStatus | null>(null);
+  /**
+   * R3-L-10: the browser's notification permission ('unsupported' without the API, e.g. in
+   * the desktop client's webview, which raises its own toasts).
+   */
+  browserNotificationPermission = $state<NotificationPermission | 'unsupported'>(
+    readBrowserNotificationPermission(),
+  );
+  /** R3-L-10: the user closed the "allow notifications" banner for good. */
+  notificationPromptDismissed = $state<boolean>(readNotificationPromptDismissed());
 
   // Modal & layout state
   sidebarCollapsed = $state<boolean>(false);
@@ -1394,8 +1457,9 @@ export class AppStore {
   /**
    * Sidebar rows whose children are folded away (chevron). Kept in the store so list
    * navigation (nav_list_prev / nav_list_next) skips the rows that are hidden.
+   * R3-M-07: remembered across reloads; selecting a session unfolds the rows that hide it.
    */
-  treeFoldedKeys = $state<Set<string>>(new Set());
+  treeFoldedKeys = $state<Set<string>>(readStoredFoldedKeys());
 
   /** Tree node currently being dragged onto another node to change their relation. */
   dragSourceNode = $state<TreeNode | null>(null);
@@ -1560,6 +1624,30 @@ export class AppStore {
   /** R3-H-06: per-workspace roots, pending count and waiting flag from one walk over the tree. */
   workspaceIndex = $derived.by(() => indexWorkspaces(this.tree.roots, this.workspaces));
 
+  /**
+   * R3-M-09: sessions waiting for input vs. finished turns nobody looked at, counted apart (the
+   * top bar used to add them up as one orange "待处理"). The server's unread_count may include
+   * sessions outside the tree, so the total never drops below it.
+   */
+  attentionCounts = $derived.by(() => {
+    const index = this.workspaceIndex;
+    const waiting = index.totalWaiting;
+    const total = Math.max(this.tree.unread_count ?? 0, index.totalUnread);
+    return { waiting, unread: Math.max(0, total - waiting) };
+  });
+
+  /**
+   * R3-L-10: offer browser notifications in-app the first time something waits for input
+   * (a permission request needs a click, and nobody looks for it in the settings).
+   */
+  showNotificationPrompt = $derived.by(
+    () =>
+      this.browserNotificationPermission === 'default' &&
+      !this.notificationPromptDismissed &&
+      this.preferences.notify_on_waiting &&
+      this.attentionCounts.waiting > 0,
+  );
+
   workspaceScopedRoots = $derived.by(() => {
     const ws = this.activeWorkspace;
     if (!ws) return this.tree.roots;
@@ -1626,6 +1714,12 @@ export class AppStore {
     this.selectedTmuxCreatedAt = !tmuxSessionId
       ? 0
       : createdAt || (tmuxSessionId === prevTmux ? prevCreatedAt : 0);
+    // R3-M-08: a reload (every server self-update reloads open pages) reopens this session.
+    writeStoredSelection(
+      tmuxSessionId || nodeKey
+        ? { tmuxSessionId, nodeKey, tmuxCreatedAt: this.selectedTmuxCreatedAt }
+        : null,
+    );
   }
 
   breadcrumbs = $derived.by(() => {
@@ -2387,7 +2481,7 @@ export class AppStore {
       }
       this.applyThemeToDocument();
     } catch (err) {
-      this.actionError = err instanceof Error ? err.message : '加载设置失败';
+      this.actionError = describeLoadError(err, '设置');
     }
   }
 
@@ -2417,7 +2511,11 @@ export class AppStore {
       }
     } catch (err) {
       if (seq === this.treeRefreshSeq) {
-        this.actionError = err instanceof Error ? err.message : '加载会话树失败';
+        // R3-L-11: say what went wrong instead of the raw message. Before the first tree the
+        // sidebar shows it with a retry button; afterwards the error strip does.
+        const msg = describeLoadError(err);
+        this.treeLoadError = msg;
+        if (this.treeReady) this.actionError = msg;
       }
     } finally {
       this.activeTreeRefreshes = Math.max(0, this.activeTreeRefreshes - 1);
@@ -2462,6 +2560,8 @@ export class AppStore {
   private applyTreeSnapshot(nextTree: TreeResponse): void {
     this.clearInitialTreeFallback();
     this.tree = nextTree;
+    this.treeLoaded = true;
+    this.treeLoadError = '';
     this.syncHistoryMetadata(nextTree);
 
     if (this.pendingFocusTarget) {
@@ -2514,29 +2614,44 @@ export class AppStore {
     }
 
     if (!this.hasAutoSelectedInitial) {
+      // R3-M-08: reopen the session selected before the reload, else one waiting for input,
+      // else the first live one. Picking it is not looking at it: a finished turn stays
+      // unread until the user selects the session (passive selection).
       const candidateRoots = this.activeWorkspace
         ? filterRootsByWorkspace(nextTree.roots, this.activeWorkspace)
         : nextTree.roots;
-      const firstLive =
-        findNodeInTree(candidateRoots, (n) => n.kind === 'live') ??
-        findNodeInTree(nextTree.roots, (n) => n.kind === 'live');
-      if (firstLive) {
+      const stored = readStoredSelection();
+      const restored = stored
+        ? resolveSelectedNode(nextTree, stored.tmuxSessionId, stored.nodeKey, stored.tmuxCreatedAt)
+        : null;
+      const initial = pickInitialSelection(candidateRoots, nextTree.roots, restored);
+      if (initial) {
         this.hasAutoSelectedInitial = true;
-        void this.selectNode(firstLive);
+        void this.selectNode(initial, { passive: true });
       }
     }
   }
 
+  /**
+   * Switches the sidebar scope / filters so `node` is listed (jumps, history, notifications).
+   * R3-M-07: every change is announced in a toast; it used to happen silently, so the
+   * workspace or filter the user had chosen was just gone.
+   */
   private ensureNodeVisibleInCurrentScope(node: TreeNode): void {
+    const changes: string[] = [];
     if (this.activeWorkspace && !this.isNodeInWorkspace(this.activeWorkspace, node)) {
+      const from = this.activeWorkspace.name;
       const containingWs = this.workspaces.find((w) => this.isNodeInWorkspace(w, node));
       if (containingWs) {
         this.selectWorkspace(containingWs.id);
+        changes.push(`从工作区「${from}」切换到「${containingWs.name}」`);
       } else {
         this.selectAllScope('');
+        changes.push(`离开工作区「${from}」，切换到「全部」视图`);
       }
     }
     if (!this.activeWorkspace && this.projectFilter && node.project !== this.projectFilter) {
+      changes.push(`清除了项目筛选「${this.projectFilter}」`);
       this.projectFilter = '';
     }
     if (this.typeFilter !== 'all') {
@@ -2549,8 +2664,13 @@ export class AppStore {
         ),
       );
       if (!visible) {
+        changes.push('类型筛选重置为「全部」');
         this.typeFilter = 'all';
       }
+    }
+    if (changes.length > 0) {
+      const label = node.title || node.tmux_session_name || node.tmux_session_id || '该会话';
+      this.showToast(`为显示「${label}」，${changes.join('，')}`, 5000);
     }
   }
 
@@ -2703,7 +2823,17 @@ export class AppStore {
     await this.syncServerFocusForSelected();
   }
 
-  async selectNode(node: TreeNode, options?: { recordHistory?: boolean }): Promise<void> {
+  /**
+   * Selects `node` (click, keyboard, jump, history...).
+   * - R3-M-07: unfolds the sidebar rows that hide it, so the selection is always on screen.
+   * - R3-M-08: `passive` is the page picking a session on its own (initial load): a pending
+   *   session it lands on keeps its unread / waiting mark until the user selects it, exactly
+   *   like a session marked unread by hand.
+   */
+  async selectNode(
+    node: TreeNode,
+    options?: { recordHistory?: boolean; passive?: boolean },
+  ): Promise<void> {
     this.clearManualUnreadSelectionGuard();
     this.setSelectedSession(
       node.kind === 'live' ? (node.tmux_session_id ?? '') : '',
@@ -2712,6 +2842,7 @@ export class AppStore {
     );
     this.hasAutoSelectedInitial = true;
     this.syncDesktopActiveSession(node);
+    this.revealNodeInTree(node);
 
     const recordHistory = options?.recordHistory ?? true;
     if (node.kind === 'live' && recordHistory) {
@@ -2722,6 +2853,13 @@ export class AppStore {
         title: node.title || node.tmux_session_name || node.node_key,
         project: node.project || '',
       });
+    }
+
+    if (options?.passive && node.kind === 'live' && isNodePending(node)) {
+      this.manualUnreadSelectedTmux = node.tmux_session_id ?? '';
+      this.manualUnreadSelectedNodeKey = node.node_key;
+      this.stopFocusHeartbeat();
+      return;
     }
 
     if (node.kind === 'live') {
@@ -2828,10 +2966,10 @@ export class AppStore {
       if (remote?.node_key || remote?.tmux_session_id) {
         await this.focusNodeByKey(remote.node_key || '', remote.tmux_session_id || '');
       } else {
-        this.showToast('当前没有待处理的会话');
+        this.showToast('当前没有等待输入或未读的会话');
       }
     } catch {
-      this.showToast('当前没有待处理的会话');
+      this.showToast('当前没有等待输入或未读的会话');
     }
   }
 
@@ -3131,15 +3269,21 @@ export class AppStore {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     if ((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__) return;
     if (!evt.should_notify || !evt.tmux_session_id) return;
-    if (this.isWindowForegroundFocused() && this.isEventForSelectedNode(evt)) return;
+    const foreground = this.isWindowForegroundFocused();
+    if (foreground && this.isEventForSelectedNode(evt)) return;
 
     if (evt.state === 'waiting_input' && !this.preferences.notify_on_waiting) return;
     if (evt.state === 'done' && !this.preferences.notify_on_done) return;
     if (evt.state !== 'waiting_input' && evt.state !== 'done') return;
 
-    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-
     const label = evt.state === 'waiting_input' ? '等待输入/审批' : '本轮已完成';
+    if (foreground) {
+      // R3-L-10: the user is looking at the page: an in-app toast, not a system notification.
+      this.showToast(`「${evt.title || evt.tmux_session_id}」${label}`, 4000);
+      return;
+    }
+
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     const title = `AgentMux · ${evt.title || evt.tmux_session_id || '会话'} (${label})`;
     const body = evt.detail || `${evt.project ? `[${evt.project}] ` : ''}${evt.profile_id || ''}`;
     const notification = new Notification(title, {
@@ -3151,6 +3295,39 @@ export class AppStore {
       void this.focusNodeByKey(evt.node_key || '', evt.tmux_session_id || '');
       notification.close();
     };
+  }
+
+  /** R3-L-10: asks for browser notifications from the in-app banner (a click is required). */
+  async requestBrowserNotifications(): Promise<NotificationPermission | 'unsupported'> {
+    if (typeof Notification === 'undefined' || isDesktopWebview()) {
+      this.browserNotificationPermission = 'unsupported';
+      return 'unsupported';
+    }
+    try {
+      this.browserNotificationPermission = await Notification.requestPermission();
+    } catch {
+      this.browserNotificationPermission = Notification.permission;
+    }
+    if (this.browserNotificationPermission === 'granted') {
+      this.showToast('已允许浏览器通知：页面在后台时会弹出等待输入 / 完成提醒', 3000);
+    } else if (this.browserNotificationPermission === 'denied') {
+      this.showToast('浏览器已拒绝通知，可在地址栏左侧的站点设置中重新允许', 5000);
+    }
+    return this.browserNotificationPermission;
+  }
+
+  /** Re-reads the permission (it can change in the browser's site settings). */
+  syncBrowserNotificationPermission(): void {
+    this.browserNotificationPermission = readBrowserNotificationPermission();
+  }
+
+  dismissNotificationPrompt(): void {
+    this.notificationPromptDismissed = true;
+    try {
+      localStorage.setItem(NOTIFICATION_PROMPT_DISMISSED_KEY, '1');
+    } catch {
+      // ignore
+    }
   }
 
   async refreshProjects(): Promise<void> {
@@ -3508,10 +3685,10 @@ export class AppStore {
         }
       }
       const label = node.title || node.tmux_session_name || node.tmux_session_id;
-      this.showToast(`已清除「${label}」的待处理状态`, 1800);
+      this.showToast(`已清除「${label}」的提醒`, 1800);
       return true;
     } catch (err) {
-      this.reportActionError('清除待处理状态失败', err);
+      this.reportActionError('清除提醒失败', err);
       return false;
     }
   }
@@ -3613,6 +3790,20 @@ export class AppStore {
       next.add(nodeKey);
     }
     this.treeFoldedKeys = next;
+    writeStoredFoldedKeys(next);
+  }
+
+  /** R3-M-07: unfolds every folded ancestor of `node` so its row is rendered (and revealed). */
+  private revealNodeInTree(node: TreeNode): void {
+    const tmux = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
+    const hidden = foldedAncestorKeys(this.tree.roots, this.treeFoldedKeys, (n) =>
+      tmux ? n.kind === 'live' && n.tmux_session_id === tmux : n.node_key === node.node_key,
+    );
+    if (hidden.length === 0) return;
+    const next = new Set(this.treeFoldedKeys);
+    for (const key of hidden) next.delete(key);
+    this.treeFoldedKeys = next;
+    writeStoredFoldedKeys(next);
   }
 
   beginNodeDrag(node: TreeNode): void {

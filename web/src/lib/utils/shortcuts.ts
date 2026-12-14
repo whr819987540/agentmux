@@ -97,8 +97,8 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
   {
     id: 'jump_urgent',
     category: 'navigation',
-    label: '跳转至待处理会话',
-    description: '优先跳至等待审批 / 输入或刚完成的活跃终端',
+    label: '跳转到下一个提醒',
+    description: '优先跳到等待审批 / 输入的会话，其次是已完成但未读的会话',
     defaultBinding: 'Alt+N',
   },
   {

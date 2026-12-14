@@ -319,8 +319,46 @@
       </div>
     {/if}
 
-    <div class="tree-scroll" role="tree" aria-label="活跃投影树">
-      {#if appStore.filteredRoots.length === 0}
+    {#if appStore.tree.agentsview_ok === false}
+      <!-- R3-M-20: without AgentsView the server cannot link sessions, so the tree looks flat. -->
+      <div
+        class="av-warning"
+        role="status"
+        data-testid="agentsview-warning"
+        title={appStore.tree.agentsview_error
+          ? `AgentsView 不可用：${appStore.tree.agentsview_error}`
+          : 'AgentsView 不可用：会话的父子关系、标题与历史骨架暂时无法获取'}
+      >
+        <Icon name="alert-triangle" size={12} />
+        <span>AgentsView 不可用，父子关系暂不完整</span>
+      </div>
+    {/if}
+
+    <div class="tree-scroll" role="tree" aria-label="活跃投影树" aria-busy={!appStore.treeReady}>
+      {#if !appStore.treeReady}
+        <!-- R3-L-11: loading and failing are not "no sessions". -->
+        {#if appStore.treeLoadError}
+          <div class="empty-tree" data-testid="tree-load-error">
+            <p class="empty-title">会话树加载失败</p>
+            <p class="empty-desc">{appStore.treeLoadError}</p>
+            <button
+              type="button"
+              class="empty-btn"
+              disabled={appStore.loadingTree}
+              onclick={() => void appStore.refreshTree(false)}
+            >
+              <Icon name="refresh" size={13} />
+              <span>{appStore.loadingTree ? '正在重试…' : '重试'}</span>
+            </button>
+          </div>
+        {:else}
+          <div class="tree-skeleton" data-testid="tree-skeleton" aria-label="正在加载会话">
+            {#each [0, 1, 2, 3, 4] as i (i)}
+              <div class="skeleton-row" style="--skeleton-indent: {i % 3 === 0 ? 0 : 16}px"></div>
+            {/each}
+          </div>
+        {/if}
+      {:else if appStore.filteredRoots.length === 0}
         <div class="empty-tree">
           {#if activeWs && appStore.workspaceScopedRoots.length === 0}
             <p class="empty-title">工作区还没有会话树</p>
@@ -778,6 +816,34 @@
 
   .tree-canvas {
     min-width: 100%;
+  }
+
+  .av-warning {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 10px 0;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    color: var(--signal-waiting);
+    background: var(--signal-waiting-bg);
+    border: 1px solid var(--signal-waiting-border);
+  }
+
+  .tree-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 12px 10px;
+  }
+
+  .skeleton-row {
+    height: 14px;
+    margin-left: var(--skeleton-indent);
+    border-radius: 5px;
+    background: var(--surface-hover);
+    opacity: 0.7;
   }
 
   .empty-tree {

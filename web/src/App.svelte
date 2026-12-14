@@ -13,6 +13,8 @@
   import type { TreeNode } from './lib/types';
   import { handleGlobalShortcut } from './lib/utils/shortcuts';
   import { guardStrayDrop } from './lib/utils/strayDrop';
+  import { attentionLevel, buildAttentionFavicon, formatAttentionTitle } from './lib/utils/attention';
+  import { subscribeDesktopChannelStatus } from './lib/utils/desktopBridge';
 
   let sidebarWidth = $state(320);
   let killConfirmNode = $state<TreeNode | null>(null);
@@ -31,6 +33,30 @@
       prefetchAppChunks();
     }
   });
+
+  // R3-L-10: the tab title and icon say how many sessions wait for input / are unread, so a
+  // background tab still shows that something needs attention.
+  $effect(() => {
+    const counts = appStore.authAuthenticated
+      ? appStore.attentionCounts
+      : { waiting: 0, unread: 0 };
+    document.title = formatAttentionTitle(counts);
+    setFavicon(buildAttentionFavicon(attentionLevel(counts)));
+  });
+
+  let faviconHref = '';
+  function setFavicon(href: string): void {
+    if (href === faviconHref) return;
+    faviconHref = href;
+    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      document.head.appendChild(link);
+    }
+    link.type = 'image/svg+xml';
+    link.href = href;
+  }
 
   // R3-M-26: root classes the tree's infinite animations key off (see TreeNodeItem.svelte).
   $effect(() => {
@@ -72,13 +98,34 @@
     guardStrayDrop(ev);
   }
 
+  // R3-H-04 (Web): follow the desktop client's notification channel (no-op in a browser).
+  let stopDesktopChannel: (() => void) | null = null;
+  let destroyed = false;
+
+  function handleNotificationPermissionRecheck(): void {
+    if (!document.hidden) appStore.syncBrowserNotificationPermission();
+  }
+
   onMount(() => {
     window.addEventListener('keydown', handleGlobalKeyDown);
     window.addEventListener('dragover', blockStrayFileDrop);
     window.addEventListener('drop', blockStrayFileDrop);
+    document.addEventListener('visibilitychange', handleNotificationPermissionRecheck);
+    void subscribeDesktopChannelStatus((status) => {
+      appStore.desktopChannel = status;
+    }).then((stop) => {
+      if (destroyed) stop();
+      else stopDesktopChannel = stop;
+    });
   });
 
   onDestroy(() => {
+    destroyed = true;
+    stopDesktopChannel?.();
+    stopDesktopChannel = null;
+    appStore.desktopChannel = null;
+    document.removeEventListener('visibilitychange', handleNotificationPermissionRecheck);
+    document.title = formatAttentionTitle({ waiting: 0, unread: 0 });
     document.documentElement.classList.remove('motion-paused', 'window-inactive');
     window.removeEventListener('keydown', handleGlobalKeyDown);
     window.removeEventListener('dragover', blockStrayFileDrop);
@@ -181,6 +228,36 @@
         </div>
       {/if}
 
+      {#if appStore.showNotificationPrompt}
+        <!-- R3-L-10: browser notifications are on in the settings but were never granted. -->
+        <div class="notify-strip" role="status" data-testid="notification-prompt">
+          <div class="update-strip-text">
+            <Icon name="bell" size={14} />
+            <span>
+              有会话在等待输入。允许浏览器通知后，页面在后台时也会弹出提醒。
+            </span>
+          </div>
+          <div class="update-strip-actions">
+            <button
+              type="button"
+              class="update-strip-btn primary"
+              onclick={() => void appStore.requestBrowserNotifications()}
+            >
+              允许通知
+            </button>
+            <button
+              type="button"
+              class="update-strip-close"
+              aria-label="不再提示"
+              title="不再提示（之后可在「设置 → 会话派生与提醒」中授权）"
+              onclick={() => appStore.dismissNotificationPrompt()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        </div>
+      {/if}
+
       {#if appStore.actionError}
         <div class="error-strip">
           <span>{appStore.actionError}</span>
@@ -208,6 +285,21 @@
         {/key}
       {:else if appStore.selectedNode?.kind === 'ghost'}
         <GhostCard node={appStore.selectedNode} />
+      {:else if !appStore.treeReady}
+        <!-- R3-L-11: nothing is selected yet because the sessions are still loading. -->
+        <div class="empty-focus" data-testid="main-loading">
+          <div class="empty-stage">
+            {#if appStore.treeLoadError}
+              <p class="load-error-text">{appStore.treeLoadError}</p>
+              <button type="button" class="cta-btn" onclick={() => void appStore.refreshTree(false)}>
+                <Icon name="refresh" size={14} />
+                <span>重试</span>
+              </button>
+            {:else}
+              <p>正在加载会话…</p>
+            {/if}
+          </div>
+        </div>
       {:else}
         <div class="empty-focus">
           <div class="empty-stage">
@@ -268,7 +360,7 @@
             <div class="shortcut-row">
               {#if appStore.shortcuts.jump_urgent}
                 <span>
-                  按 <kbd>{appStore.getShortcutLabel('jump_urgent')}</kbd> 跳转至待处理会话
+                  按 <kbd>{appStore.getShortcutLabel('jump_urgent')}</kbd> 跳到下一个提醒（等待输入优先）
                 </span>
               {/if}
               {#if appStore.shortcuts.toggle_sidebar}
@@ -474,6 +566,22 @@
     color: var(--ink-primary);
     background: var(--accent-soft);
     border-bottom: 1px solid var(--accent-border);
+  }
+
+  .notify-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    background: var(--signal-waiting-bg);
+    border-bottom: 1px solid var(--signal-waiting-border);
+  }
+
+  .empty-stage p.load-error-text {
+    color: var(--signal-danger);
   }
 
   .recovery-strip {
