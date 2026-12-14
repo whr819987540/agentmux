@@ -91,6 +91,7 @@ impl ActiveSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationStatusSnapshot {
     pub sse_state: String,
     pub sse_url: String,
@@ -102,6 +103,12 @@ pub struct NotificationStatusSnapshot {
     pub last_toast_error: Option<String>,
     pub windows_setting: String,
     pub aumid: String,
+    /// New `remote_url` suggested after the server redirected the SSE request or the main
+    /// window to another origin (R3-H-02). The settings page offers to switch to it.
+    pub suggested_remote_url: Option<String>,
+    /// Problem loading the workbench in the `"main"` window (e.g. a redirect away from the
+    /// configured origin, R3-H-02).
+    pub main_window_error: Option<String>,
 }
 
 impl Default for NotificationStatusSnapshot {
@@ -117,6 +124,8 @@ impl Default for NotificationStatusSnapshot {
             last_toast_error: None,
             windows_setting: "unknown".to_string(),
             aumid: String::new(),
+            suggested_remote_url: None,
+            main_window_error: None,
         }
     }
 }

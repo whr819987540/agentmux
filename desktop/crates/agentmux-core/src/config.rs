@@ -3,22 +3,32 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub const DEFAULT_REMOTE_URL: &str = "https://av.whrpc/term/";
+/// AgentMux is served from its own origin (R3-H-02). The former AgentsView-hosted path
+/// (see [`LEGACY_DEFAULT_REMOTE_URLS`]) only redirects here now.
+pub const DEFAULT_REMOTE_URL: &str = "https://agentmux.whrpc/";
+
+/// Former built-in defaults (R3-H-02). A saved `remote_url` that normalizes to one of these
+/// is moved to [`DEFAULT_REMOTE_URL`] when the config is loaded: `https://av.whrpc/term/*`
+/// now 302s to `agentmux.whrpc`, which the main window treated as an external link and the
+/// SSE client followed without its `Authorization` header (HTTP 401).
+pub const LEGACY_DEFAULT_REMOTE_URLS: &[&str] = &["https://av.whrpc/term/"];
+
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
 
 /// Origins (ASCII serialization, identical to JS `location.origin`) that are statically
 /// trusted for the `"main"` window. Must stay in sync with the `remote.urls` patterns of
 /// `desktop/src-tauri/capabilities/remote-main.json` (each pattern is `<origin>/*`).
-pub const STATIC_TRUSTED_ORIGINS: &[&str] = &[
-    "https://av.whrpc",
-    "http://127.0.0.1:22180",
-    "http://localhost:22180",
-];
+///
+/// R3-H-02: `https://av.whrpc` (AgentsView, which renders untrusted transcripts) is no longer
+/// listed, so it never receives the bridge or the token hand-over unless the user configures
+/// it as `remote_url`. The configured origin is always granted dynamically.
+pub const STATIC_TRUSTED_ORIGINS: &[&str] = &["http://127.0.0.1:22180", "http://localhost:22180"];
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -122,6 +132,21 @@ impl DesktopConfig {
             || self.ca_cert_path != other.ca_cert_path
     }
 
+    /// Moves a `remote_url` that still equals a former default ([`LEGACY_DEFAULT_REMOTE_URLS`])
+    /// to [`DEFAULT_REMOTE_URL`] (R3-H-02). Returns the replaced URL. Only applied when a
+    /// config is loaded from disk, so a URL the user types in the settings page is kept.
+    pub fn migrate_legacy_remote_url(&mut self) -> Option<String> {
+        let current = normalize_remote_url(&self.remote_url).ok()?;
+        let is_legacy = LEGACY_DEFAULT_REMOTE_URLS
+            .iter()
+            .any(|legacy| normalize_remote_url(legacy).ok().as_deref() == Some(current.as_str()));
+        if !is_legacy || current == DEFAULT_REMOTE_URL {
+            return None;
+        }
+        self.remote_url = DEFAULT_REMOTE_URL.to_string();
+        Some(current)
+    }
+
     /// Merges user-editable settings from `incoming` onto `self` while preserving
     /// backend-managed internal fields (`skipped_update_version`) that the settings
     /// form does not directly edit.
@@ -147,13 +172,190 @@ pub fn save(cfg: &DesktopConfig) -> Result<(), ConfigError> {
     save_to_path(&path, cfg)
 }
 
+/// Strict load: a missing file yields defaults, an unreadable or invalid one is an error.
+/// A former default `remote_url` is migrated (R3-H-02). The desktop client itself uses
+/// [`load_with_recovery`], which never fails.
 pub fn load_from_path(path: &Path) -> Result<DesktopConfig, ConfigError> {
     if !path.exists() {
         return Ok(DesktopConfig::default());
     }
     let raw = fs::read_to_string(path)?;
     let parsed: DesktopConfig = toml::from_str(&raw)?;
-    parsed.normalized()
+    let mut cfg = parsed.normalized()?;
+    cfg.migrate_legacy_remote_url();
+    Ok(cfg)
+}
+
+/// A message about the loaded config for the settings page (R3-M-18 / R3-H-02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigNotice {
+    /// `"error"` (the file could not be used as-is) or `"info"`.
+    pub level: String,
+    pub message: String,
+}
+
+/// Outcome of [`load_from_path_with_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadReport {
+    /// The config to run with (defaults, or what could be salvaged, after an error).
+    pub config: DesktopConfig,
+    /// Former default `remote_url` that was replaced by [`DEFAULT_REMOTE_URL`] (R3-H-02).
+    pub migrated_from: Option<String>,
+    /// Why the file on disk could not be used as-is (R3-M-18).
+    pub error: Option<String>,
+    /// Copy of the unusable file, written before anything can overwrite it (R3-M-18).
+    pub backup_path: Option<PathBuf>,
+}
+
+impl ConfigLoadReport {
+    fn ok(config: DesktopConfig, migrated_from: Option<String>) -> Self {
+        Self {
+            config,
+            migrated_from,
+            error: None,
+            backup_path: None,
+        }
+    }
+
+    /// `true` when the in-memory config differs from the file only by a migration that
+    /// should be written back right away.
+    pub fn should_persist_migration(&self) -> bool {
+        self.error.is_none() && self.migrated_from.is_some()
+    }
+
+    pub fn notices(&self) -> Vec<ConfigNotice> {
+        let mut notices = Vec::new();
+        if let Some(err) = &self.error {
+            let backup = match &self.backup_path {
+                Some(p) => format!("原文件已备份到 {}。", p.display()),
+                None => String::new(),
+            };
+            notices.push(ConfigNotice {
+                level: "error".to_string(),
+                message: format!(
+                    "配置文件无法按原样使用：{err}。当前使用默认值或可恢复的部分启动，{backup}检查下方各项后点击保存，会覆盖原文件。"
+                ),
+            });
+        }
+        if let Some(old) = &self.migrated_from {
+            notices.push(ConfigNotice {
+                level: "info".to_string(),
+                message: format!(
+                    "远端地址已从旧默认值 {old} 自动迁移到 {}（旧地址现在只会重定向到新地址）。",
+                    self.config.remote_url
+                ),
+            });
+        }
+        notices
+    }
+}
+
+/// Short, stable content fingerprint so re-launching with the same broken file reuses one
+/// backup instead of piling up copies.
+fn content_fingerprint(bytes: &[u8]) -> String {
+    crate::update::sha256_hex(bytes)[..12].to_string()
+}
+
+/// Copies an unusable config next to the original (`desktop.toml.corrupt-<hash>`, mode 0600
+/// on Unix: it may hold the token) before defaults can be saved over it (R3-M-18).
+fn backup_unusable_config(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let backup = path.with_file_name(format!("{file_name}.corrupt-{}", content_fingerprint(bytes)));
+    if fs::read(&backup).ok().as_deref() == Some(bytes) {
+        return Some(backup);
+    }
+    atomic_write_file(&backup, bytes, true).ok()?;
+    Some(backup)
+}
+
+/// Loads the config without ever failing (R3-M-18). Previously a parse error made the client
+/// silently start with defaults and the next save overwrote the user's file. Now:
+///
+/// - missing file: defaults;
+/// - unreadable file: defaults plus an error (nothing to back up);
+/// - not UTF-8 / not valid TOML / wrong field types: the file is backed up, defaults are used
+///   and the error is reported;
+/// - valid TOML with an invalid `remote_url`: the file is backed up, every other field
+///   (token, toggles) is kept and only `remote_url` falls back to the default.
+///
+/// A former default `remote_url` is migrated in every case (R3-H-02).
+pub fn load_from_path_with_recovery(path: &Path) -> ConfigLoadReport {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigLoadReport::ok(DesktopConfig::default(), None);
+        }
+        Err(err) => {
+            return ConfigLoadReport {
+                config: DesktopConfig::default(),
+                migrated_from: None,
+                error: Some(format!("读取 {} 失败（{err}）", path.display())),
+                backup_path: None,
+            };
+        }
+    };
+
+    let fail = |config: DesktopConfig, error: String| -> ConfigLoadReport {
+        let mut config = config;
+        let migrated_from = config.migrate_legacy_remote_url();
+        ConfigLoadReport {
+            config,
+            migrated_from,
+            error: Some(error),
+            backup_path: backup_unusable_config(path, &bytes),
+        }
+    };
+
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            return fail(
+                DesktopConfig::default(),
+                format!("{} 不是 UTF-8 文本（{err}）", path.display()),
+            );
+        }
+    };
+    let parsed: DesktopConfig = match toml::from_str(text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let detail = err.to_string().trim().replace('\n', " ");
+            return fail(
+                DesktopConfig::default(),
+                format!("{} 解析失败（{detail}）", path.display()),
+            );
+        }
+    };
+    match parsed.clone().normalized() {
+        Ok(mut config) => {
+            let migrated_from = config.migrate_legacy_remote_url();
+            ConfigLoadReport::ok(config, migrated_from)
+        }
+        Err(err) => {
+            let salvaged = DesktopConfig {
+                remote_url: DEFAULT_REMOTE_URL.to_string(),
+                ..parsed
+            }
+            .normalized()
+            .unwrap_or_default();
+            fail(
+                salvaged,
+                format!("{err}，远端地址已临时改用默认值 {DEFAULT_REMOTE_URL}"),
+            )
+        }
+    }
+}
+
+/// [`load_from_path_with_recovery`] for the default config location.
+pub fn load_with_recovery() -> ConfigLoadReport {
+    match config_file_path() {
+        Ok(path) => load_from_path_with_recovery(&path),
+        Err(err) => ConfigLoadReport {
+            config: DesktopConfig::default(),
+            migrated_from: None,
+            error: Some(err.to_string()),
+            backup_path: None,
+        },
+    }
 }
 
 /// Returns `true` when `err` represents a transient Windows file-sharing or lock
@@ -370,6 +572,33 @@ pub fn sse_events_url(remote_url: &str) -> Result<Url, ConfigError> {
         .map_err(|e| ConfigError::InvalidUrl(e.to_string()))
 }
 
+/// Suggests the `remote_url` the user should switch to after the server answered a request
+/// to `request_url` with a redirect to `location` (R3-H-02): the SSE endpoint suffix
+/// `api/events` is dropped, so `https://agentmux.whrpc/api/events` (the redirect target of
+/// `https://av.whrpc/term/api/events`) suggests `https://agentmux.whrpc/`. Returns `None` for a
+/// target that is not a usable `http(s)` URL.
+pub fn remote_url_from_redirect(request_url: &Url, location: &str) -> Option<String> {
+    let mut target = request_url.join(location.trim()).ok()?;
+    if !matches!(target.scheme(), "http" | "https")
+        || target.host_str().map_or(true, str::is_empty)
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return None;
+    }
+    target.set_query(None);
+    target.set_fragment(None);
+    let path = target.path().to_string();
+    if let Some(prefix) = path
+        .strip_suffix("api/events")
+        .or_else(|| path.strip_suffix("api/events/"))
+    {
+        let prefix = prefix.to_string();
+        target.set_path(&prefix);
+    }
+    normalize_remote_url(target.as_str()).ok()
+}
+
 pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
     let url = webview_url(remote_url)?;
     let host = url
@@ -422,6 +651,10 @@ pub enum MainNavigationDecision {
     OpenExternally(String),
     /// Anything else (`file:`, `data:`, `javascript:`, malformed, ...): cancel silently.
     Deny,
+    /// A trusted navigation was redirected to another origin (R3-H-02, see
+    /// [`MainNavigationTracker`]): cancel it and ask the user whether to migrate `remote_url`
+    /// instead of silently opening the target in the default browser.
+    RedirectedAway(String),
 }
 
 /// Decides whether the `"main"` window may navigate to `url`. Only origins in
@@ -437,6 +670,62 @@ pub fn decide_main_navigation(url: &Url, trusted_origins: &[String]) -> MainNavi
     match normalize_external_http_url(url.as_str()) {
         Ok(validated) => MainNavigationDecision::OpenExternally(validated),
         Err(_) => MainNavigationDecision::Deny,
+    }
+}
+
+/// How long after the `"main"` window started a trusted navigation a hop to an untrusted
+/// origin still counts as that navigation's HTTP redirect (R3-H-02).
+pub const MAIN_REDIRECT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Tells HTTP redirects of the `"main"` window apart from links the user follows (R3-H-02).
+///
+/// Tauri's `on_navigation` only reports the target URL, but WebView2 raises
+/// `NavigationStarting` again for every redirect hop before any content of the first request
+/// loads (`ContentLoading`, Tauri's `PageLoadEvent::Started`). So a hop to an untrusted origin
+/// while a trusted navigation is still pending is a redirect; on a loaded page it is a link.
+#[derive(Debug, Default, Clone)]
+pub struct MainNavigationTracker {
+    pending_since: Option<Instant>,
+}
+
+impl MainNavigationTracker {
+    /// A tracker for a window whose initial navigation started at `now`.
+    pub fn with_initial_navigation(now: Instant) -> Self {
+        Self {
+            pending_since: Some(now),
+        }
+    }
+
+    /// [`decide_main_navigation`] plus redirect detection.
+    pub fn decide(
+        &mut self,
+        url: &Url,
+        trusted_origins: &[String],
+        now: Instant,
+    ) -> MainNavigationDecision {
+        match decide_main_navigation(url, trusted_origins) {
+            MainNavigationDecision::Allow => {
+                self.pending_since = Some(now);
+                MainNavigationDecision::Allow
+            }
+            MainNavigationDecision::OpenExternally(target) => {
+                let redirected = self
+                    .pending_since
+                    .take()
+                    .is_some_and(|since| now.saturating_duration_since(since) <= MAIN_REDIRECT_WINDOW);
+                if redirected {
+                    MainNavigationDecision::RedirectedAway(target)
+                } else {
+                    MainNavigationDecision::OpenExternally(target)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The pending navigation committed (content started loading) or completed/failed.
+    pub fn page_load_event(&mut self) {
+        self.pending_since = None;
     }
 }
 
@@ -567,7 +856,50 @@ mod tests {
         );
         assert_eq!(
             normalize_remote_url("").unwrap(),
-            "https://av.whrpc/term/"
+            "https://agentmux.whrpc/"
+        );
+    }
+
+    #[test]
+    fn default_remote_url_is_the_dedicated_agentmux_origin() {
+        // R3-H-02: `https://av.whrpc/term/` now 302s to `agentmux.whrpc` (the main window
+        // treated that as an external link, the SSE client lost its Authorization header).
+        assert_eq!(DEFAULT_REMOTE_URL, "https://agentmux.whrpc/");
+        assert_eq!(normalize_remote_url("").unwrap(), "https://agentmux.whrpc/");
+        assert_eq!(DesktopConfig::default().remote_url, "https://agentmux.whrpc/");
+    }
+
+    #[test]
+    fn legacy_default_remote_url_is_migrated_on_load_and_custom_urls_are_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("desktop.toml");
+        for legacy in ["https://av.whrpc/term/", "https://av.whrpc/term", "HTTPS://AV.whrpc/term/?token=x"] {
+            fs::write(&path, format!("remote_url = \"{legacy}\"\nauth_token = \"tok\"\n")).unwrap();
+            let loaded = load_from_path(&path).unwrap();
+            assert_eq!(loaded.remote_url, "https://agentmux.whrpc/", "{legacy}");
+            assert_eq!(loaded.auth_token, "tok", "migration must keep the token");
+        }
+        for custom in [
+            "https://lan.example/term/",
+            "https://av.whrpc/term/custom/",
+            "http://127.0.0.1:22180/",
+        ] {
+            fs::write(&path, format!("remote_url = \"{custom}\"\n")).unwrap();
+            assert_eq!(load_from_path(&path).unwrap().remote_url, custom, "{custom}");
+        }
+    }
+
+    #[test]
+    fn agentsview_origin_is_no_longer_statically_trusted() {
+        // R3-H-02 / R2-M-02: av.whrpc renders untrusted transcripts; it must never receive the
+        // desktop bridge or the token hand-over unless the user explicitly configures it.
+        assert!(!STATIC_TRUSTED_ORIGINS.contains(&"https://av.whrpc"));
+        let trusted = trusted_main_origins(DEFAULT_REMOTE_URL).unwrap();
+        assert_eq!(trusted[0], "https://agentmux.whrpc");
+        assert!(!trusted.iter().any(|o| o == "https://av.whrpc"));
+        assert_eq!(
+            decide_main_navigation(&Url::parse("https://av.whrpc/term/").unwrap(), &trusted),
+            MainNavigationDecision::OpenExternally("https://av.whrpc/term/".to_string())
         );
     }
 
@@ -618,7 +950,7 @@ mod tests {
         assert_eq!(initial, DesktopConfig::default());
 
         let cfg = DesktopConfig {
-            remote_url: "https://av.whrpc/term".to_string(),
+            remote_url: "https://lan.example/term".to_string(),
             auth_token: "  secret-token  ".to_string(),
             ca_cert_path: Some("  /etc/ssl/lan.crt  ".to_string()),
             notify_on_waiting: true,
@@ -631,7 +963,7 @@ mod tests {
         save_to_path(&path, &cfg).unwrap();
 
         let loaded = load_from_path(&path).unwrap();
-        assert_eq!(loaded.remote_url, "https://av.whrpc/term/");
+        assert_eq!(loaded.remote_url, "https://lan.example/term/");
         assert_eq!(loaded.auth_token, "secret-token");
         assert_eq!(loaded.ca_cert_path.as_deref(), Some("/etc/ssl/lan.crt"));
         assert!(!loaded.notify_on_done);
@@ -787,9 +1119,8 @@ close_to_tray = true
     #[test]
     fn trusted_main_origins_put_configured_origin_first_without_duplicates() {
         assert_eq!(
-            trusted_main_origins("https://av.whrpc/term/").unwrap(),
+            trusted_main_origins("http://127.0.0.1:22180/").unwrap(),
             vec![
-                "https://av.whrpc".to_string(),
                 "http://127.0.0.1:22180".to_string(),
                 "http://localhost:22180".to_string(),
             ]
@@ -798,7 +1129,6 @@ close_to_tray = true
             trusted_main_origins("https://lan.example:8443/term/").unwrap(),
             vec![
                 "https://lan.example:8443".to_string(),
-                "https://av.whrpc".to_string(),
                 "http://127.0.0.1:22180".to_string(),
                 "http://localhost:22180".to_string(),
             ]
@@ -821,7 +1151,6 @@ close_to_tray = true
             "https://lan.example:8443/term/",
             "https://lan.example:8443/term/?token=abc#focus=x",
             "https://LAN.example:8443/other",
-            "https://av.whrpc/term/",
             "http://127.0.0.1:22180/",
             "http://localhost:22180/term/",
             "blob:https://lan.example:8443/1c0a-uuid",
@@ -836,6 +1165,7 @@ close_to_tray = true
             "https://lan.example/term/",
             "https://av.whrpc.evil.example/",
             "http://127.0.0.1:22181/",
+            "https://av.whrpc/term/",
         ] {
             assert_eq!(
                 decide(external),
@@ -1060,6 +1390,214 @@ close_to_tray = true
         assert_eq!(
             special.as_str(),
             "https://av.whrpc/term/#focus=a%20b%23c%26d%2520%E4%B8%AD"
+        );
+    }
+
+    fn write_cfg(dir: &Path, body: &[u8]) -> PathBuf {
+        let path = dir.join("desktop.toml");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn backups_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("desktop.toml.corrupt-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn recovery_load_of_missing_or_valid_file_reports_nothing() {
+        let dir = tempdir().unwrap();
+        let missing = load_from_path_with_recovery(&dir.path().join("desktop.toml"));
+        assert_eq!(missing.config, DesktopConfig::default());
+        assert!(missing.error.is_none() && missing.migrated_from.is_none());
+        assert!(missing.notices().is_empty());
+
+        let path = write_cfg(dir.path(), b"remote_url = \"https://lan.example/\"\nauth_token = \"tok\"\n");
+        let ok = load_from_path_with_recovery(&path);
+        assert_eq!(ok.config.remote_url, "https://lan.example/");
+        assert_eq!(ok.config.auth_token, "tok");
+        assert!(ok.error.is_none());
+        assert!(!ok.should_persist_migration());
+        assert!(backups_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn recovery_load_backs_up_unparseable_config_instead_of_silently_resetting_it() {
+        // R3-M-18: `config::load().unwrap_or_default()` used to swap a broken file for
+        // defaults without a word, and the next save overwrote the user's file.
+        let dir = tempdir().unwrap();
+        let broken = b"remote_url = \"https://lan.example/\"\nauth_token = \"tok\nclose_to_tray = maybe\n";
+        let path = write_cfg(dir.path(), broken);
+
+        let report = load_from_path_with_recovery(&path);
+        assert_eq!(report.config, DesktopConfig::default());
+        let err = report.error.clone().expect("parse error must be reported");
+        assert!(err.contains("解析失败"), "{err}");
+        let backup = report.backup_path.clone().expect("broken file must be backed up");
+        assert_eq!(fs::read(&backup).unwrap(), broken);
+        assert_eq!(fs::read(&path).unwrap(), broken, "the original stays untouched on load");
+        assert!(!report.should_persist_migration());
+
+        let notices = report.notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, "error");
+        assert!(notices[0].message.contains(&backup.display().to_string()));
+
+        // Same content on the next launch reuses the same backup.
+        let again = load_from_path_with_recovery(&path);
+        assert_eq!(again.backup_path, Some(backup));
+        assert_eq!(backups_in(dir.path()).len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(again.backup_path.unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the backup may hold the token");
+        }
+    }
+
+    #[test]
+    fn recovery_load_reports_wrong_types_and_non_utf8_files() {
+        let dir = tempdir().unwrap();
+        let path = write_cfg(dir.path(), b"notify_on_done = \"yes\"\n");
+        let report = load_from_path_with_recovery(&path);
+        assert!(report.error.is_some());
+        assert!(report.backup_path.is_some());
+
+        let path = write_cfg(dir.path(), &[0xff, 0xfe, 0x00, 0x41]);
+        let report = load_from_path_with_recovery(&path);
+        assert!(report.error.as_deref().unwrap().contains("UTF-8"));
+        assert_eq!(report.config, DesktopConfig::default());
+        assert_eq!(backups_in(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn recovery_load_keeps_token_when_only_remote_url_is_invalid() {
+        let dir = tempdir().unwrap();
+        let path = write_cfg(
+            dir.path(),
+            b"remote_url = \"ftp://lan.example/\"\nauth_token = \"tok\"\nnotify_on_done = false\n",
+        );
+        let report = load_from_path_with_recovery(&path);
+        assert_eq!(report.config.remote_url, DEFAULT_REMOTE_URL);
+        assert_eq!(report.config.auth_token, "tok");
+        assert!(!report.config.notify_on_done);
+        assert!(report.error.as_deref().unwrap().contains(DEFAULT_REMOTE_URL));
+        assert!(report.backup_path.is_some());
+    }
+
+    #[test]
+    fn recovery_load_migrates_legacy_default_and_asks_to_persist_it() {
+        let dir = tempdir().unwrap();
+        let path = write_cfg(dir.path(), b"remote_url = \"https://av.whrpc/term/\"\nauth_token = \"tok\"\n");
+        let report = load_from_path_with_recovery(&path);
+        assert_eq!(report.config.remote_url, DEFAULT_REMOTE_URL);
+        assert_eq!(report.migrated_from.as_deref(), Some("https://av.whrpc/term/"));
+        assert!(report.should_persist_migration());
+        let notices = report.notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, "info");
+        assert!(notices[0].message.contains("https://agentmux.whrpc/"));
+
+        // Explicit input in the settings page is never rewritten.
+        let mut typed = DesktopConfig {
+            remote_url: "https://lan.example/term/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(typed.migrate_legacy_remote_url(), None);
+        let merged = DesktopConfig::default()
+            .merge_user_settings(DesktopConfig {
+                remote_url: "https://av.whrpc/term/".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(merged.remote_url, "https://av.whrpc/term/");
+    }
+
+    #[test]
+    fn remote_url_from_redirect_strips_sse_suffix_and_resolves_relative_targets() {
+        let sse = Url::parse("https://av.whrpc/term/api/events").unwrap();
+        assert_eq!(
+            remote_url_from_redirect(&sse, "https://agentmux.whrpc/api/events").as_deref(),
+            Some("https://agentmux.whrpc/")
+        );
+        assert_eq!(
+            remote_url_from_redirect(&sse, "/agentmux/api/events?x=1").as_deref(),
+            Some("https://av.whrpc/agentmux/")
+        );
+        let page = Url::parse("https://av.whrpc/term/").unwrap();
+        assert_eq!(
+            remote_url_from_redirect(&page, "https://agentmux.whrpc/?token=abc#focus=x").as_deref(),
+            Some("https://agentmux.whrpc/")
+        );
+        assert_eq!(
+            remote_url_from_redirect(&page, "https://lan.example:8443/term").as_deref(),
+            Some("https://lan.example:8443/term/")
+        );
+        for bad in ["javascript:alert(1)", "file:///C:/x", "https://user:pw@evil.example/", "data:text/html,x"] {
+            assert_eq!(remote_url_from_redirect(&page, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn navigation_tracker_flags_cross_origin_hops_of_a_pending_navigation_as_redirects() {
+        let trusted = trusted_main_origins("https://av.whrpc/term/").unwrap();
+        let t0 = Instant::now();
+        let url = |raw: &str| Url::parse(raw).unwrap();
+
+        // Initial load of the configured URL 302s to another origin (R3-H-02).
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        assert_eq!(
+            tracker.decide(&url("https://av.whrpc/term/"), &trusted, t0),
+            MainNavigationDecision::Allow
+        );
+        assert_eq!(
+            tracker.decide(&url("https://agentmux.whrpc/"), &trusted, t0 + Duration::from_millis(80)),
+            MainNavigationDecision::RedirectedAway("https://agentmux.whrpc/".to_string())
+        );
+
+        // Even if the initial NavigationStarting is never reported, the build counts as pending.
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        assert!(matches!(
+            tracker.decide(&url("https://agentmux.whrpc/"), &trusted, t0 + Duration::from_secs(1)),
+            MainNavigationDecision::RedirectedAway(_)
+        ));
+
+        // A link followed on a page that already loaded still opens in the browser.
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        tracker.page_load_event();
+        assert_eq!(
+            tracker.decide(&url("https://evil.example/x"), &trusted, t0 + Duration::from_secs(5)),
+            MainNavigationDecision::OpenExternally("https://evil.example/x".to_string())
+        );
+        // ...also after a same-origin reload finished.
+        assert_eq!(
+            tracker.decide(&url("https://av.whrpc/term/"), &trusted, t0 + Duration::from_secs(6)),
+            MainNavigationDecision::Allow
+        );
+        tracker.page_load_event();
+        assert!(matches!(
+            tracker.decide(&url("https://evil.example/y"), &trusted, t0 + Duration::from_secs(7)),
+            MainNavigationDecision::OpenExternally(_)
+        ));
+
+        // A stale pending marker (navigation that never reported back) expires.
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        assert!(matches!(
+            tracker.decide(&url("https://evil.example/z"), &trusted, t0 + MAIN_REDIRECT_WINDOW + Duration::from_secs(1)),
+            MainNavigationDecision::OpenExternally(_)
+        ));
+
+        // Non-http targets are still denied outright.
+        let mut tracker = MainNavigationTracker::with_initial_navigation(t0);
+        assert_eq!(
+            tracker.decide(&url("file:///C:/x"), &trusted, t0),
+            MainNavigationDecision::Deny
         );
     }
 }
