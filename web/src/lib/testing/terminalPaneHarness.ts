@@ -10,6 +10,8 @@ export interface FakeTerminalRecord {
   writes: Array<string | Uint8Array>;
   options: Record<string, unknown>;
   disposed: boolean;
+  /** The element the terminal was opened in. */
+  element: HTMLElement | null;
 }
 
 export const terminalRecords: FakeTerminalRecord[] = [];
@@ -23,14 +25,23 @@ class FakeTerminal {
 
   constructor(opts: Record<string, unknown> = {}) {
     this.options = { ...opts };
-    this.record = { onDataCb: null, onBinaryCb: null, writes: [], options: this.options, disposed: false };
+    this.record = {
+      onDataCb: null,
+      onBinaryCb: null,
+      writes: [],
+      options: this.options,
+      disposed: false,
+      element: null,
+    };
     terminalRecords.push(this.record);
   }
 
   loadAddon(addon: { activate?: (t: unknown) => void }): void {
     addon?.activate?.(this);
   }
-  open(): void {}
+  open(element?: HTMLElement): void {
+    this.record.element = element ?? null;
+  }
   focus(): void {}
   paste(text: string): void {
     this.record.onDataCb?.(text);

@@ -501,9 +501,13 @@
     padding: 24px;
   }
 
+  /*
+   * R3-M-26: an opaque cover instead of a blur: a locked session can sit for hours, and a
+   * blur over a live page is recomputed on every frame underneath. It also hides the
+   * terminals of a locked session.
+   */
   .auth-overlay {
-    background: var(--backdrop);
-    backdrop-filter: blur(10px);
+    background: var(--surface-canvas);
   }
 
   .auth-shell {

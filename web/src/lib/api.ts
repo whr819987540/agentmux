@@ -108,11 +108,17 @@ export function buildWsUrl(
   cols: number,
   rows: number,
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:22180/',
+  tmuxCreatedAt = 0,
 ): string {
   const url = new URL('./ws/pty/' + encodeURIComponent(tmuxSessionId), baseHref);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('cols', String(Math.max(10, Math.floor(cols))));
   url.searchParams.set('rows', String(Math.max(5, Math.floor(rows))));
+  // R3-M-04: lets the server refuse to attach when `$N` now names another session (a tmux
+  // restart renumbers sessions). Older servers ignore the parameter.
+  if (Number.isFinite(tmuxCreatedAt) && tmuxCreatedAt > 0) {
+    url.searchParams.set('created_at', String(Math.floor(tmuxCreatedAt)));
+  }
   return url.toString();
 }
 
