@@ -29,7 +29,7 @@
 > - 只完成了一部分的项保持 `- [ ]`，并补一行“部分完成（PR #xx）：已做…；未做…，原因…”。
 > - 跨会话交接方式见 `dev-docs/multi-session-orchestration-paradigm.md`。
 >
-> **严重度统计**：High 6 项，Medium 29 项，Low 27 项，共 62 项。分类为：系统 Bug / 安全 14 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目。）
+> **严重度统计**：High 6 项，Medium 30 项，Low 27 项，共 63 项。分类为：系统 Bug / 安全 15 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目，`R3-M-30` 为 Batch B 期间补充的新发现。）
 
 ---
 
@@ -68,7 +68,7 @@
 | 通道 | 批次 | 主题 | 包含条目 | 主要目录 |
 |---|---|---|---|---|
 | Go | **A** | 归档 / 恢复 / 状态机 / 存储的正确性，以及归档写放大 | `R3-H-01`, `R3-H-05`, `R3-M-01`, `R3-M-02`, `R3-M-03`, `R3-M-04`（服务端）, `R3-M-22`, `R3-L-07`, `R3-L-08` | `internal/archive`, `internal/state`, `internal/store`, `internal/server`（archive / pty / tree handlers）, `cmd/agentmux` |
-| Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
+| Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL；审批提示检测窗口 | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-M-30`, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
 | Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
 | Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
 | Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
@@ -286,6 +286,21 @@
   - 可选：Go 端对静态资源按 `Accept-Encoding` 返回预压缩文件。
 - **注意**：`deploy/` 片段改动后，线上 Caddyfile 需要用户自己合并，在 PR 描述中说明。
 - **置信度**：confirmed
+
+### - [ ] `R3-M-30` [Batch B] [Go] 审批提示检测只看最后 4 个非空行，Claude 全屏权限框的问题行落在窗口之外
+- **来源**：Batch B 期间补充的新发现（不在 89f582a 的原始审查范围内）。
+- **位置**：`internal/state/machine.go` 的 `matchApprovalPrompt`（基线后约 2394 行）。
+- **根因**：
+  - 只扫描 capture 末尾 4 个非空行。
+  - Claude Code 的权限框是“问题行 + 3 个选项 + 底部提示行（`Esc to cancel · Tab to amend`）”，单是选项和提示行就占满 4 行。
+  - whrpc 上的 Claude 会话运行在 `"tui": "fullscreen"` 模式，底部还有自定义状态栏（常折成 2 行）和模式行（`⏵⏵ auto mode on`），问题行实际在倒数第 6–8 行。
+- **影响**：
+  - whrpc 上的 Claude 会话全部没有装 Hook，只靠 Layer 2/3 启发式。
+  - Batch A `R3-M-03`（PR #72，Layer 3 判 done 前先跑 `matchApprovalPrompt`）和 Layer 2 的“静默 8 s + 审批正则”在实际布局下都不会命中，停在权限框上的会话仍显示为被动的 done + 未读，不变橙、不弹 Toast。
+  - `R3-M-02` 的“离开 waiting_input”判定同样依赖这个函数：状态栏的时钟一走，画面变化又匹配不到审批提示，会话会被误判回 working。
+- **复现**：用脱敏的全屏权限框夹具（只保留规则线、问题行、选项、提示行、状态栏、模式行）跑 Layer 3，静止 8 s 后为 `state=done unread=true`。
+- **修复方向**：按结构匹配“带选中标记的选项行（`❯ 1. Yes`）+ 紧挨在选项上方的问题行”，扫描范围放宽到底部十几行；普通正则仍只看最后 4 行，避免把正文里偶然出现的 “proceed?” 当成审批提示。
+- **置信度**：confirmed（夹具测试复现）
 
 - [ ] **`R3-L-23` [Batch B] [Go] 每 tick 执行 O(N) 条无效 SQL**
   - 位置：
