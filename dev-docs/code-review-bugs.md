@@ -29,7 +29,7 @@
 > - 只完成了一部分的项保持 `- [ ]`，并补一行“部分完成（PR #xx）：已做…；未做…，原因…”。
 > - 跨会话交接方式见 `dev-docs/multi-session-orchestration-paradigm.md`。
 >
-> **严重度统计**：High 6 项，Medium 30 项，Low 27 项，共 63 项。分类为：系统 Bug / 安全 15 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目，`R3-M-30` 为 Batch B 期间补充的新发现。）
+> **严重度统计**：High 6 项，Medium 30 项，Low 28 项，共 64 项。分类为：系统 Bug / 安全 15 项、UX 29 项、资源 20 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目，`R3-M-30` 为 Batch B 期间补充的新发现，`R3-L-28` 为 Batch B 发现、Batch F 登记的条目，本轮未排期。）
 
 ---
 
@@ -69,7 +69,7 @@
 |---|---|---|---|---|
 | Go | **A** | 归档 / 恢复 / 状态机 / 存储的正确性，以及归档写放大 | `R3-H-01`, `R3-H-05`, `R3-M-01`, `R3-M-02`, `R3-M-03`, `R3-M-04`（服务端）, `R3-M-22`, `R3-L-07`, `R3-L-08` | `internal/archive`, `internal/state`, `internal/store`, `internal/server`（archive / pty / tree handlers）, `cmd/agentmux` |
 | Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL；审批提示检测窗口 | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-M-30`, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
-| Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
+| Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17`；另登记 `R3-L-28`（未排期，需 Web 配合） | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
 | Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
 | Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-03`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
 | Web | **G** | 窄屏与触屏 | `R3-M-12` | `web/src/` |
@@ -447,6 +447,19 @@
     - 开头用 `command -v` 做预检，失败时回退到 PATH，并打印实际使用的路径；
     - 增加实际生效的 KillMode 断言，以及 hooks.json 是否注册了 agentmux 转发器的断言；
     - 增加 `--help`，列出可覆盖的环境变量。
+- [ ] **`R3-L-28` [Batch F 登记，未排期] [Go + Web] [资源] 标题变化被当成拓扑变化：每次改标题都广播 `tree_updated`，所有客户端整树重拉**
+  - 来源：Batch B 期间发现，Batch F 登记；本轮不修。
+  - 位置：
+    - `internal/state/machine.go` 的 `liveTopologyEntry`（约 398-408 行）包含 `avDisplayName` 和 `agyTitle`；
+    - `buildLiveTopology` / `topologiesEqual`（约 1058-1093 行）逐字段比较；
+    - `pollTick`（约 2059-2068 行）在不相等时调用 `BroadcastTreeUpdated("sessions_changed")`。
+  - 根因：拓扑比较本来只为“会话增删、改名、换 agent、换项目、收起”服务，却把两个展示字段也放了进去。AGY 会话的标题随对话推进由本地文件更新，AgentsView 的 `display_name` 会在重命名或自动生成标题时变化；任何一个变化，poller 都会广播 `tree_updated`。
+  - 影响：每次标题变化都会让每个打开的 Web 页面重新 `GET /api/tree`（线上约 33 KB）。服务端虽然有 #86 的共享 Build，但仍要做一次完整 Build；Web 端要整树替换并重算。会话多、AGY 活跃时会周期性出现这种无谓的整树刷新。
+  - 修复方向（需要 Web 配合，按向后兼容的可选契约推进）：
+    - 服务端：拓扑比较只保留结构字段（`tmuxCreatedAt`、`tmuxSessionName`、`agentType`、`profileID`、`avSessionID`、`project`、`hidden`）。标题变化改走轻量事件，例如新增 `titles_changed`（载荷 `[{tmux_session_id, tmux_created_at, title, av_display_name}]`），或在 `state_changed` 中携带可选的 `title` 字段。
+    - Web：收到该事件后按节点原地更新标题，不重拉整树；不认识的事件按现状忽略。
+    - 顺序：Web 先合入对新事件的处理，服务端再停止为标题广播 `tree_updated`。否则旧页面在下次整树刷新前会显示旧标题。
+  - 置信度：代码路径 confirmed；频率未在线上实测。
 
 ---
 
