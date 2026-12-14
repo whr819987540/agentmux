@@ -244,7 +244,12 @@
 - **收益**：`/proc` 系统调用减少 70–85%。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-24` [Batch B] [Go] tmux fork 可以减半：`list-sessions` 多余，安静的 working 会话也每 tick 都 capture
+### - [x] `R3-M-24` [Batch B] [Go] tmux fork 可以减半：`list-sessions` 多余，安静的 working 会话也每 tick 都 capture — PR #83
+- **修复（PR #83）**：
+  - poller 与 Build 改为一次 `list-panes -a` 同时取会话与 pane（`tmux.SnapshotLister`）。
+  - working 会话只在 `#{window_activity}` 变化（或与上次 capture 同一秒）时才 capture，否则复用上次 capture 文本跑 Layer 2/3 的静默判定，阈值处不再额外 capture。
+  - 同一 tick 的多个 capture 合并为一次 tmux 调用（`tmux.BatchCapturer`），失败时逐个补拍。
+  - 单元级计数（45 会话 / 55 pane，30 s）：tmux 进程 105 → 30（3.5/s → 1.0/s）。未做：常驻 control-mode 客户端。
 - **位置**：`internal/tree/projection.go:941-951`、`internal/tmux/client.go:348-395`、`internal/state/machine.go:2039, 2061-2076`
 - **实测**：
   - fork 2.4–2.5 次/s。30 s 内：`list-sessions` 12–22 次、`list-panes` 11–24 次、capture 22–46 次。
@@ -287,7 +292,8 @@
 - **注意**：`deploy/` 片段改动后，线上 Caddyfile 需要用户自己合并，在 PR 描述中说明。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-30` [Batch B] [Go] 审批提示检测只看最后 4 个非空行，Claude 全屏权限框的问题行落在窗口之外
+### - [x] `R3-M-30` [Batch B] [Go] 审批提示检测只看最后 4 个非空行，Claude 全屏权限框的问题行落在窗口之外 — PR #83
+- **修复（PR #83）**：在底部 18 个非空行内按结构匹配“带选中标记的选项行 + 紧挨在上方的问题行”；原正则仍只看最后 4 行。夹具只保留框架、选项与状态栏。
 - **来源**：Batch B 期间补充的新发现（不在 89f582a 的原始审查范围内）。
 - **位置**：`internal/state/machine.go` 的 `matchApprovalPrompt`（基线后约 2394 行）。
 - **根因**：
