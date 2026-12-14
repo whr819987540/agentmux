@@ -1,22 +1,14 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import AuthGate from './lib/components/AuthGate.svelte';
-  import DeriveModal from './lib/components/DeriveModal.svelte';
   import GhostCard from './lib/components/GhostCard.svelte';
   import Icon from './lib/components/Icon.svelte';
-  import RenameModal from './lib/components/RenameModal.svelte';
-  import ProjectModal from './lib/components/ProjectModal.svelte';
-  import RecoveryModal from './lib/components/RecoveryModal.svelte';
-  import RelationDropModal from './lib/components/RelationDropModal.svelte';
-  import ReparentModal from './lib/components/ReparentModal.svelte';
-  import ReviveModal from './lib/components/ReviveModal.svelte';
-  import SettingsModal from './lib/components/SettingsModal.svelte';
-  import TerminalPane from './lib/components/TerminalPane.svelte';
+  import LazyLoadError from './lib/components/LazyLoadError.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
-  import UpdateModal from './lib/components/UpdateModal.svelte';
-  import WorkspaceModal from './lib/components/WorkspaceModal.svelte';
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
+  // R3-L-21: the terminal (xterm) and the dialogs are split out of the main bundle.
+  import { loadModals, loadTerminalPane, prefetchAppChunks } from './lib/lazyComponents';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { handleGlobalShortcut } from './lib/utils/shortcuts';
@@ -28,6 +20,23 @@
 
   $effect(() => {
     appStore.killConfirmOpen = Boolean(killConfirmNode);
+  });
+
+  // R3-L-21: fetch the split chunks once signed in, so opening a terminal or a dialog does not
+  // wait for the network. The login screen never loads them.
+  let chunksPrefetched = false;
+  $effect(() => {
+    if (appStore.authAuthenticated && !chunksPrefetched) {
+      chunksPrefetched = true;
+      prefetchAppChunks();
+    }
+  });
+
+  // R3-M-26: root classes the tree's infinite animations key off (see TreeNodeItem.svelte).
+  $effect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('motion-paused', appStore.treeMotionPaused);
+    root.classList.toggle('window-inactive', !appStore.windowActive);
   });
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
@@ -70,6 +79,7 @@
   });
 
   onDestroy(() => {
+    document.documentElement.classList.remove('motion-paused', 'window-inactive');
     window.removeEventListener('keydown', handleGlobalKeyDown);
     window.removeEventListener('dragover', blockStrayFileDrop);
     window.removeEventListener('drop', blockStrayFileDrop);
@@ -185,8 +195,16 @@
       {/if}
 
       {#if appStore.selectedNode?.kind === 'live' && appStore.selectedTmuxSessionID}
-        {#key appStore.selectedTmuxSessionID}
-          <TerminalPane tmuxSessionId={appStore.selectedTmuxSessionID} />
+        <!-- R3-M-04: keyed on the session identity, not just `$N` (reused after a tmux restart). -->
+        {#key appStore.terminalSessionKey}
+          {#await loadTerminalPane() then TerminalPane}
+            <TerminalPane
+              tmuxSessionId={appStore.selectedTmuxSessionID}
+              tmuxCreatedAt={appStore.selectedTmuxCreatedAt}
+            />
+          {:catch}
+            <LazyLoadError what="终端组件" inline />
+          {/await}
         {/key}
       {:else if appStore.selectedNode?.kind === 'ghost'}
         <GhostCard node={appStore.selectedNode} />
@@ -282,43 +300,83 @@
   </div>
 
   {#if appStore.deriveModalOpen}
-    <DeriveModal parent={appStore.deriveParentNode} />
+    {#await loadModals() then M}
+      <M.DeriveModal parent={appStore.deriveParentNode} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.workspaceModalOpen}
-    <WorkspaceModal />
+    {#await loadModals() then M}
+      <M.WorkspaceModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.settingsModalOpen}
-    <SettingsModal />
+    {#await loadModals() then M}
+      <M.SettingsModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.updateModalOpen}
-    <UpdateModal />
+    {#await loadModals() then M}
+      <M.UpdateModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.reparentTargetNode}
-    <ReparentModal childNode={appStore.reparentTargetNode} />
+    {#await loadModals() then M}
+      <M.ReparentModal childNode={appStore.reparentTargetNode} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.relationDrop}
-    <RelationDropModal source={appStore.relationDrop.source} target={appStore.relationDrop.target} />
+    {#await loadModals() then M}
+      <M.RelationDropModal source={appStore.relationDrop.source} target={appStore.relationDrop.target} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.renameTargetNode}
-    <RenameModal node={appStore.renameTargetNode} />
+    {#await loadModals() then M}
+      <M.RenameModal node={appStore.renameTargetNode} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.projectTargetNode}
-    <ProjectModal node={appStore.projectTargetNode} />
+    {#await loadModals() then M}
+      <M.ProjectModal node={appStore.projectTargetNode} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.reviveTargetNode}
-    <ReviveModal node={appStore.reviveTargetNode} />
+    {#await loadModals() then M}
+      <M.ReviveModal node={appStore.reviveTargetNode} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if appStore.recoveryModalOpen}
-    <RecoveryModal />
+    {#await loadModals() then M}
+      <M.RecoveryModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
   {/if}
 
   {#if killConfirmNode}

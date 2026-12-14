@@ -51,6 +51,11 @@
     type TerminalClosedKind,
   } from '../utils/terminalTransport';
   import { isBrowserOffline, isPageHidden, reconnectDelayMs } from '../utils/reconnectBackoff';
+  import {
+    WEBGL_MAX_REBUILDS,
+    releaseWebglContexts,
+    webglRebuildDelayMs,
+  } from '../utils/terminalWebgl';
 
   /** R3-H-03: the server answers every ping with a pong (internal/pty/manager.go). */
   const WS_PING_INTERVAL_MS = 15_000;
@@ -59,10 +64,23 @@
   /** R3-H-03: after `online` / the page is shown again, an open socket must answer this fast. */
   const WS_PROBE_TIMEOUT_MS = 5_000;
 
-  let { tmuxSessionId }: { tmuxSessionId: string } = $props();
+  let { tmuxSessionId, tmuxCreatedAt = 0 }: { tmuxSessionId: string; tmuxCreatedAt?: number } =
+    $props();
   // Capture an immutable snapshot of this pane's session ID at init so Svelte 5's
   // reactive prop getter cannot change out from under us during {#key} swaps (M-11).
   const paneTmuxSessionId = untrack(() => tmuxSessionId);
+  // R3-M-04: the session's tmux creation time, sent with every (re)connect so the server can
+  // refuse a `$N` that now names another session. Unknown for a session created a moment ago:
+  // adopted once the tree reports it for this pane's `$N` (it never changes afterwards; a
+  // different session gets a new pane through the {#key}).
+  let paneTmuxCreatedAt = untrack(() => tmuxCreatedAt) || 0;
+
+  function currentTmuxCreatedAt(): number {
+    if (!paneTmuxCreatedAt && appStore.selectedTmuxSessionID === paneTmuxSessionId) {
+      paneTmuxCreatedAt = appStore.selectedTmuxCreatedAt || 0;
+    }
+    return paneTmuxCreatedAt;
+  }
 
   let outerEl: HTMLDivElement | undefined = $state();
   let containerEl: HTMLDivElement | undefined = $state();
@@ -75,6 +93,11 @@
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
   let webglAddon: WebglAddon | null = null;
+  // R3-L-19: after a context loss the renderer is rebuilt (a few times) instead of staying on
+  // the slow DOM renderer for the rest of the pane's life.
+  let webglRebuilds = 0;
+  let webglRebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  let webglRebuildWhenVisible = false;
   let syncCoalescer: TerminalSyncCoalescer | null = null;
   let imeGuard: TerminalImeGuard | null = null;
   let ws: WebSocket | null = null;
@@ -388,7 +411,13 @@
       return;
     }
     // R2-M-02: the handshake is authenticated by the HttpOnly session cookie, never a URL token.
-    const url = buildWsUrl(paneTmuxSessionId, term.cols || 120, term.rows || 40);
+    const url = buildWsUrl(
+      paneTmuxSessionId,
+      term.cols || 120,
+      term.rows || 40,
+      undefined,
+      currentTmuxCreatedAt(),
+    );
     appStore.wsStatus = reconnectAttempt > 0 ? 'reconnecting' : 'disconnected';
 
     const socket = new WebSocket(url);
@@ -586,6 +615,49 @@
   function handleResumeEvent(): void {
     if (typeof document !== 'undefined' && document.hidden) return;
     resumeConnection();
+    if (webglRebuildWhenVisible && term && !destroyed) {
+      webglRebuildWhenVisible = false;
+      loadWebglRenderer(term);
+    }
+  }
+
+  function loadWebglRenderer(terminal: Terminal): void {
+    if (destroyed || webglAddon) return;
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        // The addon already waited for the browser to restore the context.
+        try {
+          webgl.dispose();
+        } catch {
+          // ignore
+        }
+        if (webglAddon === webgl) webglAddon = null;
+        scheduleWebglRebuild(terminal);
+      });
+      terminal.loadAddon(webgl);
+      webglAddon = webgl;
+    } catch {
+      // Graceful fallback to default canvas/DOM renderer
+      webglAddon = null;
+    }
+  }
+
+  /** R3-L-19: rebuilds the WebGL renderer after a context loss, with a growing delay. */
+  function scheduleWebglRebuild(terminal: Terminal): void {
+    if (destroyed || webglRebuildTimer || webglRebuilds >= WEBGL_MAX_REBUILDS) return;
+    const delay = webglRebuildDelayMs(webglRebuilds);
+    webglRebuilds += 1;
+    webglRebuildTimer = setTimeout(() => {
+      webglRebuildTimer = null;
+      if (destroyed || term !== terminal) return;
+      if (isPageHidden()) {
+        // A hidden page cannot render anyway; rebuild when it is shown again.
+        webglRebuildWhenVisible = true;
+        return;
+      }
+      loadWebglRenderer(terminal);
+    }, delay);
   }
 
   onMount(() => {
@@ -622,22 +694,7 @@
 
     terminal.open(containerEl);
 
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        try {
-          webgl.dispose();
-        } catch {
-          // ignore
-        }
-        webglAddon = null;
-      });
-      terminal.loadAddon(webgl);
-      webglAddon = webgl;
-    } catch {
-      // Graceful fallback to default canvas/DOM renderer
-      webglAddon = null;
-    }
+    loadWebglRenderer(terminal);
 
     syncCoalescer = createTerminalSyncCoalescer({
       onFlush: (chunk) => {
@@ -845,6 +902,14 @@
     syncCoalescer = null;
     imeGuard?.dispose();
     imeGuard = null;
+    if (webglRebuildTimer) {
+      clearTimeout(webglRebuildTimer);
+      webglRebuildTimer = null;
+    }
+    // R3-L-19: free the GPU context now; disposing the addon alone leaves it to the GC.
+    if (webglAddon) {
+      releaseWebglContexts(containerEl);
+    }
     try {
       webglAddon?.dispose();
     } catch {

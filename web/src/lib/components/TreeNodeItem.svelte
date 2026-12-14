@@ -803,6 +803,23 @@
     animation: pulse-waiting 1.3s infinite;
   }
 
+  /*
+   * R3-M-26: even compositor-only, an infinite animation makes the compositor produce a frame
+   * at the display refresh rate. Stop the rings when they carry no information (states frozen
+   * or hidden behind an overlay: `motion-paused`), and stop the constant `working` ring while
+   * the window is in the background; the `waiting_input` ring keeps asking for attention.
+   */
+  :global(:root.motion-paused) .state-dot::after,
+  :global(:root.window-inactive) .state-dot.state-working::after {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .state-dot::after {
+      animation: none !important;
+    }
+  }
+
   .state-dot.state-done {
     background: var(--signal-done);
     box-shadow: 0 0 6px color-mix(in srgb, var(--signal-done) 65%, transparent);
@@ -886,6 +903,10 @@
     color: var(--signal-working);
     animation: spin 1.6s linear infinite;
     flex-shrink: 0;
+  }
+
+  :global(:root.motion-paused) .pending-badge {
+    animation-play-state: paused;
   }
 
   .pending-badge.failed {

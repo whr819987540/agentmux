@@ -206,6 +206,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
 
 export interface TerminalHistoryEntry {
   tmuxSessionId: string;
+  /** R3-M-04: tmux creation time of that `$N`, when known (0 / absent = unknown). */
+  tmuxCreatedAt?: number;
   nodeKey: string;
   title: string;
   project: string;
@@ -213,9 +215,32 @@ export interface TerminalHistoryEntry {
 
 export const MAX_NAV_HISTORY = 50;
 
+/**
+ * R3-M-04: a new tmux server numbers sessions from `$0` again, so `$N` alone is not an
+ * identity: two known creation times that differ mean two different sessions. An unknown
+ * time (older server, a session created a moment ago) does not rule a match out.
+ */
+export function tmuxCreatedAtCompatible(a?: number, b?: number): boolean {
+  return !a || !b || a === b;
+}
+
+function sameTmuxSession(
+  node: Pick<TreeNode, 'tmux_session_id' | 'tmux_created_at'>,
+  tmuxSessionId: string,
+  createdAt?: number,
+): boolean {
+  return (
+    Boolean(tmuxSessionId) &&
+    node.tmux_session_id === tmuxSessionId &&
+    tmuxCreatedAtCompatible(node.tmux_created_at, createdAt)
+  );
+}
+
 export function historyEntryMatchesNode(entry: TerminalHistoryEntry, node: TreeNode): boolean {
   if (entry.tmuxSessionId && node.tmux_session_id) {
-    return entry.tmuxSessionId === node.tmux_session_id;
+    if (sameTmuxSession(node, entry.tmuxSessionId, entry.tmuxCreatedAt)) return true;
+    // R3-M-04: the session may have moved to another `$N` (restored after a tmux restart).
+    return Boolean(entry.nodeKey && entry.nodeKey === node.node_key);
   }
   return Boolean(entry.nodeKey && entry.nodeKey === node.node_key);
 }
@@ -227,7 +252,7 @@ export function resolveLiveHistoryEntry(
   if (entry.tmuxSessionId) {
     const byTmux = findNodeInTree(
       tree.roots,
-      (n) => n.kind === 'live' && n.tmux_session_id === entry.tmuxSessionId,
+      (n) => n.kind === 'live' && sameTmuxSession(n, entry.tmuxSessionId, entry.tmuxCreatedAt),
     );
     if (byTmux) return byTmux;
   }
@@ -253,12 +278,15 @@ export function pushTerminalHistory(
   const current = index >= 0 && index < history.length ? history[index] : null;
   if (
     current &&
-    ((entry.tmuxSessionId && current.tmuxSessionId === entry.tmuxSessionId) ||
+    ((entry.tmuxSessionId &&
+      current.tmuxSessionId === entry.tmuxSessionId &&
+      tmuxCreatedAtCompatible(current.tmuxCreatedAt, entry.tmuxCreatedAt)) ||
       (!entry.tmuxSessionId && entry.nodeKey === current.nodeKey))
   ) {
     const updated = [...history];
     updated[index] = {
       tmuxSessionId: entry.tmuxSessionId || current.tmuxSessionId,
+      tmuxCreatedAt: entry.tmuxCreatedAt || current.tmuxCreatedAt,
       nodeKey: entry.nodeKey || current.nodeKey,
       title: entry.title || current.title,
       project: entry.project || current.project,
@@ -861,11 +889,14 @@ export function resolveSelectedNode(
   tree: TreeResponse,
   selectedTmuxSessionID: string,
   selectedNodeKey: string,
+  selectedTmuxCreatedAt = 0,
 ): TreeNode | null {
   if (selectedTmuxSessionID) {
+    // R3-M-04: a reused `$N` with another creation time is another session: fall back to the
+    // node key (stable for agent sessions), and clear the selection if that finds nothing.
     const byTmux = findNodeInTree(
       tree.roots,
-      (n) => n.kind === 'live' && n.tmux_session_id === selectedTmuxSessionID,
+      (n) => n.kind === 'live' && sameTmuxSession(n, selectedTmuxSessionID, selectedTmuxCreatedAt),
     );
     if (byTmux) return byTmux;
   }
@@ -1336,6 +1367,10 @@ export class AppStore {
   projectFilter = $state<string>('');
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
+  /** R3-M-04: tmux creation time of the selected `$N` (0 = not known yet). */
+  selectedTmuxCreatedAt = $state<number>(0);
+  /** R3-M-04: bumped when the selected `$N` turns out to be a different session. */
+  private terminalGeneration = $state<number>(0);
   wsStatus = $state<WsConnectionStatus>('disconnected');
   sseConnected = $state<boolean>(false);
   /**
@@ -1441,6 +1476,8 @@ export class AppStore {
   private fontSizeSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private focusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private windowFocusedOverride: boolean | null = null;
+  /** R3-M-26: the window has focus (AuthGate / desktop focus events); drives animations. */
+  windowActive = $state<boolean>(true);
   private focusLifecycleActive = false;
   private manualUnreadSelectedTmux = '';
   private manualUnreadSelectedNodeKey = '';
@@ -1558,8 +1595,36 @@ export class AppStore {
   });
 
   selectedNode = $derived.by(() =>
-    resolveSelectedNode(this.tree, this.selectedTmuxSessionID, this.selectedNodeKey),
+    resolveSelectedNode(
+      this.tree,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+      this.selectedTmuxCreatedAt,
+    ),
   );
+
+  /**
+   * R3-M-04: the terminal pane's identity (`{#key}` in App.svelte): `$N` plus a generation
+   * that changes when the same `$N` now names another session. Learning the creation time of
+   * a session created a moment ago does not change it, so its terminal is not rebuilt.
+   */
+  get terminalSessionKey(): string {
+    return `${this.selectedTmuxSessionID}#${this.terminalGeneration}`;
+  }
+
+  /** Sets the selection; the only writer of the `$N` / node key / creation time trio. */
+  private setSelectedSession(tmuxSessionId: string, nodeKey: string, createdAt = 0): void {
+    const prevTmux = this.selectedTmuxSessionID;
+    const prevCreatedAt = this.selectedTmuxCreatedAt;
+    if (tmuxSessionId && tmuxSessionId === prevTmux && !tmuxCreatedAtCompatible(prevCreatedAt, createdAt)) {
+      this.terminalGeneration += 1;
+    }
+    this.selectedTmuxSessionID = tmuxSessionId;
+    this.selectedNodeKey = nodeKey;
+    this.selectedTmuxCreatedAt = !tmuxSessionId
+      ? 0
+      : createdAt || (tmuxSessionId === prevTmux ? prevCreatedAt : 0);
+  }
 
   breadcrumbs = $derived.by(() => {
     if (!this.selectedTmuxSessionID && !this.selectedNodeKey) return [] as TreeNode[];
@@ -1631,6 +1696,13 @@ export class AppStore {
       this.killConfirmOpen ||
       this.shortcutRecordingActive,
   );
+
+  /**
+   * R3-M-26: the tree's status animations stop while they cannot tell anyone anything: behind
+   * a modal or the login screen (an overlay that blurs an animated page re-blurs it every
+   * frame), and while the event stream is down (the states shown are frozen anyway).
+   */
+  treeMotionPaused = $derived.by(() => this.hasBlockingModalOpen || !this.sseConnected);
 
   setAuthState(next: {
     checking?: boolean;
@@ -1748,17 +1820,23 @@ export class AppStore {
     const synced = this.navHistory.map((entry) => {
       const live = resolveLiveHistoryEntry(nextTree, entry);
       if (!live) return entry;
+      const nextTmux = live.tmux_session_id || entry.tmuxSessionId;
+      const nextCreatedAt = live.tmux_created_at || entry.tmuxCreatedAt;
       const nextNodeKey = live.node_key || entry.nodeKey;
       const nextTitle = live.title || live.tmux_session_name || entry.title;
       const nextProject = live.project || entry.project;
       if (
+        nextTmux !== entry.tmuxSessionId ||
+        nextCreatedAt !== entry.tmuxCreatedAt ||
         nextNodeKey !== entry.nodeKey ||
         nextTitle !== entry.title ||
         nextProject !== entry.project
       ) {
         changed = true;
         return {
-          tmuxSessionId: live.tmux_session_id || entry.tmuxSessionId,
+          // R3-M-04: follow a session restored under another `$N`.
+          tmuxSessionId: nextTmux,
+          tmuxCreatedAt: nextCreatedAt,
           nodeKey: nextNodeKey,
           title: nextTitle,
           project: nextProject,
@@ -2403,14 +2481,18 @@ export class AppStore {
       nextTree,
       this.selectedTmuxSessionID,
       this.selectedNodeKey,
+      this.selectedTmuxCreatedAt,
     );
     if (resolved) {
       const hadLiveSelection = Boolean(this.selectedTmuxSessionID);
-      this.selectedNodeKey = resolved.node_key;
       if (resolved.kind === 'live' && resolved.tmux_session_id) {
-        this.selectedTmuxSessionID = resolved.tmux_session_id;
+        this.setSelectedSession(
+          resolved.tmux_session_id,
+          resolved.node_key,
+          resolved.tmux_created_at ?? 0,
+        );
       } else {
-        this.selectedTmuxSessionID = '';
+        this.setSelectedSession('', resolved.node_key);
       }
       this.syncDesktopActiveSession(resolved);
       if (hadLiveSelection && resolved.kind !== 'live') {
@@ -2422,8 +2504,7 @@ export class AppStore {
     }
 
     if (this.selectedNodeKey || this.selectedTmuxSessionID || this.desktopHasActiveSession) {
-      this.selectedNodeKey = '';
-      this.selectedTmuxSessionID = '';
+      this.setSelectedSession('', '');
       this.clearManualUnreadSelectionGuard();
       this.stopFocusHeartbeat();
       this.syncDesktopActiveSession(null);
@@ -2602,6 +2683,7 @@ export class AppStore {
     opts: { keepalive?: boolean } = {},
   ): Promise<void> {
     this.windowFocusedOverride = focused;
+    this.windowActive = focused;
     if (!this.authAuthenticated) {
       if (!focused) {
         this.stopFocusHeartbeat();
@@ -2621,8 +2703,11 @@ export class AppStore {
 
   async selectNode(node: TreeNode, options?: { recordHistory?: boolean }): Promise<void> {
     this.clearManualUnreadSelectionGuard();
-    this.selectedNodeKey = node.node_key;
-    this.selectedTmuxSessionID = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
+    this.setSelectedSession(
+      node.kind === 'live' ? (node.tmux_session_id ?? '') : '',
+      node.node_key,
+      node.kind === 'live' ? (node.tmux_created_at ?? 0) : 0,
+    );
     this.hasAutoSelectedInitial = true;
     this.syncDesktopActiveSession(node);
 
@@ -2630,6 +2715,7 @@ export class AppStore {
     if (node.kind === 'live' && recordHistory) {
       this.recordLiveHistoryEntry({
         tmuxSessionId: node.tmux_session_id ?? '',
+        tmuxCreatedAt: node.tmux_created_at || undefined,
         nodeKey: node.node_key,
         title: node.title || node.tmux_session_name || node.node_key,
         project: node.project || '',
@@ -3100,8 +3186,7 @@ export class AppStore {
     const res = await deriveSession(payload);
     this.closeDeriveModal();
     this.clearManualUnreadSelectionGuard();
-    this.selectedTmuxSessionID = res.tmux_session_id;
-    this.selectedNodeKey = res.node_key;
+    this.setSelectedSession(res.tmux_session_id, res.node_key);
     this.hasAutoSelectedInitial = true;
     this.recordLiveHistoryEntry({
       tmuxSessionId: res.tmux_session_id,
@@ -3186,8 +3271,7 @@ export class AppStore {
     this.actionError = '';
     this.reviveTargetNode = null;
     this.clearManualUnreadSelectionGuard();
-    this.selectedTmuxSessionID = res.tmux_session_id;
-    this.selectedNodeKey = res.node_key;
+    this.setSelectedSession(res.tmux_session_id, res.node_key);
     this.hasAutoSelectedInitial = true;
     this.recordLiveHistoryEntry({
       tmuxSessionId: res.tmux_session_id,
@@ -3332,8 +3416,7 @@ export class AppStore {
         (!this.selectedTmuxSessionID &&
           Boolean(node.node_key && this.selectedNodeKey === node.node_key));
       if (wasSelected) {
-        this.selectedTmuxSessionID = '';
-        this.selectedNodeKey = '';
+        this.setSelectedSession('', '');
         this.clearManualUnreadSelectionGuard();
         this.stopFocusHeartbeat();
         this.syncDesktopActiveSession(null);
@@ -3377,8 +3460,7 @@ export class AppStore {
         (!this.selectedTmuxSessionID &&
           Boolean(node.node_key && this.selectedNodeKey === node.node_key));
       if (wasSelected) {
-        this.selectedTmuxSessionID = '';
-        this.selectedNodeKey = '';
+        this.setSelectedSession('', '');
         this.clearManualUnreadSelectionGuard();
         this.stopFocusHeartbeat();
         this.syncDesktopActiveSession(null);
