@@ -162,6 +162,8 @@ type mockAV struct {
 	putErr        error
 	putCalls      [][2]string
 	delCalls      []string
+	renameErr     error
+	renameCalls   [][2]string
 }
 
 func newMockAV() *mockAV {
@@ -218,6 +220,26 @@ func (m *mockAV) PutContinuation(_ context.Context, sessionID, previousSessionID
 		return m.putErr
 	}
 	return nil
+}
+
+func (m *mockAV) RenameSession(_ context.Context, sessionID, displayName string) (*agentsview.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.renameCalls = append(m.renameCalls, [2]string{sessionID, displayName})
+	if m.renameErr != nil {
+		return nil, m.renameErr
+	}
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return nil, &agentsview.APIError{StatusCode: 404, Message: "session not found"}
+	}
+	s.DisplayName = displayName
+	if displayName == "" {
+		s.DisplayName = "agent-own-title"
+	}
+	m.sessions[sessionID] = s
+	cp := s
+	return &cp, nil
 }
 
 func (m *mockAV) DeleteContinuation(_ context.Context, sessionID string) error {

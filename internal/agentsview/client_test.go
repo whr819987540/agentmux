@@ -293,3 +293,64 @@ func TestGetSessionsByIDsMultiChunkWithChildrenNoTruncation(t *testing.T) {
 		}
 	}
 }
+
+func TestRenameSessionSendsDisplayNameAndClears(t *testing.T) {
+	type call struct {
+		method, path string
+		body         map[string]any
+	}
+	var calls []call
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls = append(calls, call{method: r.Method, path: r.URL.EscapedPath(), body: body})
+		if strings.Contains(r.URL.Path, "missing") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"title":"Not Found","status":404,"detail":"session not found"}`))
+			return
+		}
+		name, _ := body["display_name"].(string)
+		if name == "" {
+			name = "agent-own-title"
+		}
+		_ = json.NewEncoder(w).Encode(Session{ID: "antigravity-cli:abc", DisplayName: name})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-token")
+	ctx := context.Background()
+
+	sess, err := client.RenameSession(ctx, "antigravity-cli:abc", "修复登录 bug")
+	if err != nil {
+		t.Fatalf("RenameSession error = %v", err)
+	}
+	if sess.DisplayName != "修复登录 bug" {
+		t.Fatalf("DisplayName = %q", sess.DisplayName)
+	}
+	if calls[0].method != http.MethodPatch || calls[0].path != "/api/v1/sessions/antigravity-cli:abc/rename" {
+		t.Fatalf("unexpected request %s %s", calls[0].method, calls[0].path)
+	}
+	if calls[0].body["display_name"] != "修复登录 bug" {
+		t.Fatalf("body = %#v", calls[0].body)
+	}
+
+	sess, err = client.RenameSession(ctx, "antigravity-cli:abc", "")
+	if err != nil {
+		t.Fatalf("clear RenameSession error = %v", err)
+	}
+	if v, ok := calls[1].body["display_name"]; !ok || v != nil {
+		t.Fatalf("clearing must send display_name: null, body = %#v", calls[1].body)
+	}
+	if sess.DisplayName != "agent-own-title" {
+		t.Fatalf("DisplayName after clear = %q", sess.DisplayName)
+	}
+
+	_, err = client.RenameSession(ctx, "missing", "x")
+	if !IsNotFound(err) {
+		t.Fatalf("expected not found error, got %v", err)
+	}
+}

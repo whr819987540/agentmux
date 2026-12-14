@@ -75,7 +75,16 @@ func (m *mockAV) PutContinuation(_ context.Context, sid, prev string) error {
 	return nil
 }
 func (m *mockAV) DeleteContinuation(context.Context, string) error { return nil }
-func (m *mockAV) InvalidateCache()                                 {}
+func (m *mockAV) RenameSession(_ context.Context, id, name string) (*agentsview.Session, error) {
+	s, ok := m.sessions[id]
+	if !ok {
+		return nil, &agentsview.APIError{StatusCode: 404, Message: "not found"}
+	}
+	s.DisplayName = name
+	m.sessions[id] = s
+	return &s, nil
+}
+func (m *mockAV) InvalidateCache() {}
 
 func makeTestAGYRegistry(t *testing.T, pidCID map[int]string) *provider.Registry {
 	t.Helper()

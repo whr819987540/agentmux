@@ -22,6 +22,7 @@ import {
   postFocus,
   removeWorkspaceMembers,
   renameSession,
+  renameAgentSession,
   restoreArchivedSessions,
   restoreSession,
   reviveSession,
@@ -42,6 +43,7 @@ import type {
   ProjectInfo,
   RecoverableSession,
   RemoveWorkspaceMembersRequest,
+  RenamePlan,
   RestoreArchiveRequest,
   RestoreArchiveResponse,
   ReviveRequest,
@@ -3551,12 +3553,34 @@ export class AppStore {
     }
   }
 
-  async renameNode(node: TreeNode, newName: string, full = false): Promise<void> {
-    if (!node.tmux_session_id) return;
-    await renameSession(node.tmux_session_id, newName, full);
+  /**
+   * Renames a live tmux session and/or one agent session running in it. The
+   * agent name goes to AgentsView as the session's display name (an empty name
+   * clears it). The tmux rename runs first; if the agent rename then fails, the
+   * tree is still refreshed and the error says the tmux part is done.
+   */
+  async renameNode(node: TreeNode, plan: RenamePlan): Promise<void> {
+    const tmuxId = node.tmux_session_id;
+    if (!tmuxId) return;
+    if (plan.tmux) {
+      await renameSession(tmuxId, plan.tmux.name, plan.tmux.full);
+    }
+    if (plan.agent) {
+      try {
+        await renameAgentSession(tmuxId, plan.agent.avSessionId, plan.agent.name);
+      } catch (err) {
+        if (plan.tmux) {
+          await this.refreshTree(true);
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`tmux 会话已重命名，但 agent 会话重命名失败：${reason}`);
+        }
+        throw err;
+      }
+    }
     this.renameTargetNode = null;
+    if (!plan.tmux && !plan.agent) return;
     await this.refreshTree(true);
-    this.showToast('会话已重命名');
+    this.showToast(renameToast(plan));
   }
 
   /**
@@ -3757,6 +3781,20 @@ export class AppStore {
     if (!url) return;
     this.openExternalUrl(url);
   }
+}
+
+/** The toast after a rename from the session menu. */
+function renameToast(plan: RenamePlan): string {
+  const agentCleared = plan.agent !== undefined && !plan.agent.name;
+  if (plan.tmux && plan.agent) {
+    return agentCleared
+      ? '已重命名 tmux 会话，并恢复 agent 会话自身标题'
+      : '已重命名 tmux 会话和 agent 会话，并同步到 AgentsView';
+  }
+  if (plan.agent) {
+    return agentCleared ? '已恢复 agent 会话自身标题' : '已重命名 agent 会话，并同步到 AgentsView';
+  }
+  return '已重命名 tmux 会话';
 }
 
 export const appStore = new AppStore();
