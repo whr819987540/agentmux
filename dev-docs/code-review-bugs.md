@@ -381,7 +381,7 @@
 
 ## Batch C：Web 可靠性与性能
 
-### - [ ] `R3-H-03` [Batch C] [Web] 实时通道会“假在线”：SSE 没有看门狗，WS 不检查 pong，断线期间的按键被静默丢弃
+### - [x] `R3-H-03` [Batch C] [Web] 实时通道会“假在线”：SSE 没有看门狗，WS 不检查 pong，断线期间的按键被静默丢弃 — PR #73
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:2540-2543`：heartbeat 只把 `sseConnected` 置为 true
   - `:2557-2568`：只靠 `onerror` 发现断线
@@ -432,7 +432,7 @@
   - 如果服务端已支持（Batch A），重连时带上 `created_at`。
 - **置信度**：解析逻辑 confirmed（在 vite-node 中加载真实 store：`resolveSelectedNode($3, av:agy:X) -> av:agy:Z`）；WS 重连那一段为 plausible。
 
-### - [ ] `R3-M-05`（Web）[Batch C] [Web] SSE 重连后的重同步不完整：R2-L-11 / R2-M-01 的修复在 Web 端没有闭环
+### - [x] `R3-M-05`（Web）[Batch C] [Web] SSE 重连后的重同步不完整：R2-L-11 / R2-M-01 的修复在 Web 端没有闭环 — PR #73
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:2487-2499`：`snapshot` 只处理 `payload.tree`，忽略 `states` 和 `unread_count`，也不回退到 `/api/tree`
   - `:2471-2569`：重连路径不调用 `loadWorkspaces`，也不重新拉取更新状态
@@ -477,22 +477,23 @@
 - **修复方向**：未变化的节点保留原引用。
 - **置信度**：confirmed
 
-- [ ] **`R3-L-01` [Batch C] [Web] 进行中的 `/api/tree` 响应会覆盖更新的 SSE `state_changed`**
+- [x] **`R3-L-01` [Batch C] [Web] 进行中的 `/api/tree` 响应会覆盖更新的 SSE `state_changed`** — PR #73
   - 位置：`web/src/lib/stores/app.svelte.ts:2019-2046`（`treeRefreshSeq` 只给 REST 请求之间排序，`applyTreeSnapshot` 无条件赋值）、`:2504-2506`
   - 现象：节点卡在 working。done 往往是该会话的最后一个事件，被覆盖后不会再有新事件来纠正。
   - 修复方向：刷新期间缓存 SSE 事件，响应落地后重放；或者服务端提供单调递增的状态版本号（需要服务端配合，可作为后续项）。
   - 置信度：客户端行为 confirmed（复现：`after SSE: done → after stale /api/tree: working`）。
-- [ ] **`R3-L-04`（Web）[Batch C] [Web] 桌面端的一次性 token 在启动时就被取走并丢弃**
+- [x] **`R3-L-04`（Web）[Batch C] [Web] 桌面端的一次性 token 在启动时就被取走并丢弃** — PR #73
   - 位置：`web/src/lib/components/AuthGate.svelte:225`：即使 cookie 有效，也先 `takeDesktopToken()`
   - 现象：cookie 过期后无法自动恢复。
   - 修复方向：只在 `checkSession()` 失败后才调用 `takeDesktopToken()`。
-- [ ] **`R3-L-05` [Batch C] [Web] 服务短暂不可达时，AuthGate 直接显示空的令牌表单，且不重试**
+  - 说明：按要求只改了调用顺序。会话中途 401 时用保留下来的桌面 token 自动重新登录未做，它与桌面端登出语义（`R3-L-03`，Batch E）相关。
+- [x] **`R3-L-05` [Batch C] [Web] 服务短暂不可达时，AuthGate 直接显示空的令牌表单，且不重试** — PR #73
   - 场景：自更新重启、502、Tailscale 未就绪。两个视角分别发现了这个问题。
   - 位置：`web/src/lib/components/AuthGate.svelte:229-282`、`:100-106`；`web/src/lib/api.ts:138-162`（fetch 没有超时）
   - 修复方向：
     - 网络错误或 5xx 时显示“正在连接…”，并按退避重试 `checkSession`；只有 401 才显示令牌表单。
     - 校验请求加超时。
-- [ ] **`R3-L-18` [Batch C] [Web] SSE / WS 重连没有指数退避，也不感知 online 和可见性**
+- [x] **`R3-L-18` [Batch C] [Web] SSE / WS 重连没有指数退避，也不感知 online 和可见性** — PR #73
   - 位置：`web/src/lib/stores/app.svelte.ts:2440-2469`（固定 3 s，每次都先 `checkSession`）、`web/src/lib/components/TerminalPane.svelte:349`（上限 8 s，不限次数）
   - 量化：断网 1 小时约有 1,200 次 SSE 重连、1,200 次会话探测、450 次 WS 握手。
   - 修复方向：1 → 30/60 s 指数退避加抖动；离线或页面不可见时暂停；收到 `online` 或 `visibilitychange` 时立即重试。
