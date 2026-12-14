@@ -26,3 +26,23 @@ export function shouldBlockStrayDrop(
       : null;
   return !isEditableElement(el);
 }
+
+export type StrayDropEvent = Pick<
+  DragEvent,
+  'type' | 'dataTransfer' | 'target' | 'defaultPrevented' | 'preventDefault'
+>;
+
+/**
+ * Window-level `dragover` / `drop` listener. Cancels drops that would navigate the page and,
+ * on dragover, shows the no-drop cursor: cancelling dragover alone would show a copy cursor
+ * over areas where letting go does nothing. A drag that a handler inside the page already
+ * accepted (it called preventDefault, e.g. a drop zone) is left alone.
+ */
+export function guardStrayDrop(ev: StrayDropEvent): void {
+  if (ev.defaultPrevented) return;
+  if (!shouldBlockStrayDrop(ev.dataTransfer?.types, ev.target)) return;
+  ev.preventDefault();
+  if (ev.type === 'dragover' && ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = 'none';
+  }
+}

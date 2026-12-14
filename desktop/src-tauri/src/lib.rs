@@ -671,9 +671,9 @@ fn build_main_window_blocking(
         // The Web UI uses HTML5 drag & drop (drag a session onto another to relate them);
         // Tauri's native drop handler replaces WebView2's and swallows those events on Windows.
         // The app consumes no Tauri file-drop events, so nothing else depends on it.
-        // Without it WebView2 falls back to `AllowExternalDrop = true`, which
-        // `configure_webview2` turns off again so dropped links/files cannot navigate the
-        // window (in-page drag & drop is unaffected); `on_navigation` is the backstop.
+        // Without it WebView2 keeps `AllowExternalDrop = true` (`configure_webview2`; FALSE
+        // would block in-page drags too). The page's window-level guard stops unhandled
+        // drops from navigating, and `on_navigation` is the backstop.
         .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?;

@@ -417,12 +417,16 @@ mod imp {
         let _ = window.with_webview(|webview| unsafe {
             let controller = webview.controller();
             // `"main"` is built with `disable_drag_drop_handler()` so in-page HTML5 drag & drop
-            // works; that leaves WebView2 at its default `AllowExternalDrop = true`, where
-            // dropping a link/file from outside performs a top-level navigation (R2-M-09).
-            // Turning it off only affects drops coming from outside the webview — drag & drop
-            // within the page keeps working. (wry does the same when a drop handler is set.)
+            // works. `AllowExternalDrop` must stay TRUE (WebView2's default, set explicitly so
+            // nobody turns it off again): despite its name, FALSE makes WebView2 refuse every
+            // OLE drop, including drags that start inside the page, so dragging a session onto
+            // another showed the no-drop cursor and never fired dragover/drop.
+            // A drop nothing in the page handles would navigate the window (R2-M-09); that is
+            // covered by the page's window-level guard (`web/src/lib/utils/strayDrop.ts`
+            // blocks every file drop and links outside text fields), the `on_navigation`
+            // allow-list, and the init script handing its token only to trusted origins.
             if let Ok(controller4) = controller.cast::<ICoreWebView2Controller4>() {
-                let _ = controller4.SetAllowExternalDrop(false);
+                let _ = controller4.SetAllowExternalDrop(true);
             }
             if let Ok(core) = controller.CoreWebView2() {
                 if let Ok(settings) = core.Settings() {
