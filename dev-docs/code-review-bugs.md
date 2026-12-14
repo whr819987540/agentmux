@@ -414,7 +414,8 @@
   - 可选（较大改动）：`agentmux hooks install agy|claude`，幂等合并配置。
 - **置信度**：confirmed
 
-- [ ] **`R3-L-03`（服务端）[Batch F] [Go] [安全] 登出不会吊销会话**
+- [x] **`R3-L-03`（服务端）[Batch F] [Go] [安全] 登出不会吊销会话** — PR #89
+  - 修复（PR #89）：cookie 改为 `v2.<epoch>.<会话 ID>.<过期时间>.<mac>`。`DELETE /api/auth/session` 在服务端吊销该 cookie 的会话 ID（持久化到 `state.db`，重启后仍有效），并关闭该会话已打开的 SSE、PTY WebSocket 和进行中的请求。新增 `DELETE /api/auth/sessions`（需鉴权）：递增 `session_epoch`，此前签发的 cookie 全部失效，所有 cookie 连接一并关闭；Bearer 客户端和 `auth_token` 本身不受影响。旧的 v1 cookie 升级后仍可用，下次请求时换成 v2，第一次任何登出后作废。吊销状态读不出时 cookie 一律拒绝（fail-closed）。桌面端窗口在 epoch 递增后靠 token 交接重新登录，登录本身不递增 epoch，因此不会循环（有测试覆盖）。存储没有放进 preferences 表，因为 `GET/PUT /api/preferences` 会读写整张表。
   - 位置：
     - `internal/server/session.go:115-161`：HMAC 无状态 cookie，在 `auth_token` 轮换前一直有效
     - `:267-275`：`handleDeleteSession` 只清除当前浏览器的 cookie
@@ -425,7 +426,8 @@
     - 提供“登出所有会话”；
     - 服务端按会话跟踪 WS / SSE 连接，登出时一并关闭。
   - 桌面端部分见 Batch E。
-- [ ] **`R3-L-04`（服务端）[Batch F] [Go] cookie 只在 `/api/auth/check` 时滑动续期**
+- [x] **`R3-L-04`（服务端）[Batch F] [Go] cookie 只在 `/api/auth/check` 时滑动续期** — PR #89
+  - 修复（PR #89）：续期移到鉴权中间件，任何 cookie 鉴权的请求只要 cookie 超过 1 天就重签，会话 ID 不变（之后登出仍能吊销）；WebSocket 握手不续期。
   - 位置：`internal/server/session.go:277-285`，中间件 `server.go:182-197` 不续期
   - 现象：页面或桌面窗口连续开 30 天，期间没有出过 SSE 错误，之后会被锁在外面。
   - 修复方向：对 cookie 鉴权的请求，在中间件中按天节流续期。
