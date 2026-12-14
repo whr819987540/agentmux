@@ -825,27 +825,25 @@ fn apply_verified_package(
     downloaded_path: &Path,
     current_exe: Option<&Path>,
 ) -> Result<(), String> {
-    use agentmux_core::build_portable_replace_ps1;
+    use agentmux_core::{build_portable_replace_ps1, installer_launch};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     match kind {
-        InstallKind::Nsis => {
-            Command::new(downloaded_path)
-                .spawn()
-                .map_err(|e| format!("启动 NSIS 安装程序失败: {e}"))?;
-            crate::release_single_instance(app);
-            app.exit(0);
-            Ok(())
-        }
-        InstallKind::Msi => {
-            Command::new("msiexec.exe")
-                .arg("/i")
-                .arg(downloaded_path)
-                .spawn()
-                .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
+        InstallKind::Nsis | InstallKind::Msi => {
+            // Passive update, same as tauri-plugin-updater: progress bar only, installs over
+            // the existing version (no "uninstall first" page, no clicks) and relaunches the
+            // app when done. See `installer_launch` for the exact arguments.
+            let system_root = std::env::var("SYSTEMROOT").ok();
+            let launch = installer_launch(kind, downloaded_path, system_root.as_deref())
+                .ok_or_else(|| "无法确定安装程序的启动方式".to_string())?;
+            crate::win32::launch_installer(&launch.program, &launch.parameters).map_err(|e| {
+                let label = if kind == InstallKind::Nsis { "NSIS" } else { "MSI" };
+                format!("启动 {label} 安装程序失败: {e}")
+            })?;
+            // The installer waits for/stops the running app before copying files, so exit now.
             crate::release_single_instance(app);
             app.exit(0);
             Ok(())

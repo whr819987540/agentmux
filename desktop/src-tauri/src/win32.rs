@@ -630,6 +630,56 @@ mod imp {
             Err(_) => Ok(()),
         }
     }
+
+    /// Starts an installer with `ShellExecuteW("open")` (like tauri-plugin-updater) so an
+    /// installer whose manifest requires elevation gets its UAC prompt instead of failing
+    /// with ERROR_ELEVATION_REQUIRED. Waits for the real result: a UAC prompt keeps the call
+    /// pending until the user answers, and declining it must surface as an error so the app
+    /// does not quit without updating.
+    pub fn launch_installer(program: &std::path::Path, parameters: &str) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let file: Vec<u16> = program
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let params = wide_null(parameters);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("agentmux-launch-installer".to_string())
+            .spawn(move || {
+                let _com = ComStaGuard::init();
+                let operation = wide_null("open");
+                let result = unsafe {
+                    ShellExecuteW(
+                        None,
+                        PCWSTR(operation.as_ptr()),
+                        PCWSTR(file.as_ptr()),
+                        PCWSTR(params.as_ptr()),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                let code = result.0 as isize;
+                let res = if code <= 32 {
+                    // SE_ERR_ACCESSDENIED (5) is also what a declined UAC prompt returns.
+                    Err(if code == 5 {
+                        "系统拒绝启动安装程序（可能取消了管理员权限确认）".to_string()
+                    } else {
+                        format!("ShellExecuteW 返回 {code}")
+                    })
+                } else {
+                    Ok(())
+                };
+                let _ = reply_tx.send(res);
+            })
+            .map_err(|e| format!("启动安装程序线程失败: {e}"))?;
+
+        reply_rx
+            .recv()
+            .map_err(|_| "安装程序启动线程意外退出".to_string())?
+    }
 }
 
 #[cfg(not(windows))]
@@ -687,6 +737,8 @@ pub use imp::{
     acquire_single_instance, configure_webview2, flash_window, init_process_aumid,
     open_external_url, query_notification_setting, show_toast_with_click, SingleInstanceGuard,
 };
+#[cfg(windows)]
+pub use imp::launch_installer;
 
 #[cfg(all(test, windows))]
 mod tests {
