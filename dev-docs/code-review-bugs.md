@@ -797,7 +797,7 @@
   - 托盘提供“暂停通知 30/60 分钟”。
 - **置信度**：通知堆积 confirmed；超过 32 条后点击失效为 plausible。
 
-### - [ ] `R3-M-16` [Batch E] [Desktop] 主窗口首次加载失败后，没有任何重新加载的入口
+### - [x] `R3-M-16` [Batch E] [Desktop] 主窗口首次加载失败后，没有任何重新加载的入口 — PR #81
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:796-805`：窗口已存在且配置未变时，只做 show 和 focus
   - `:1252-1258`：托盘“打开”
@@ -810,7 +810,7 @@
   - SSE 恢复连接后，自动重新加载停在错误页的主窗口。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-17` [Batch E] [Desktop] 不支持开机自启
+### - [x] `R3-M-17` [Batch E] [Desktop] 不支持开机自启 — PR #81
 - **位置**：`desktop/src-tauri/Cargo.toml` 没有 autostart 插件，`tauri.conf.json` 的打包配置没有启动项，设置页也没有这个选项。
 - **影响**：Windows 重启后，后台通知就中断了，与 `v1-spec` §3.5 中“常驻入口”的定位不符。
 - **修复方向**：
@@ -818,7 +818,7 @@
   - 以 `--minimized` 启动时不弹出主窗口。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-18` [Batch E] [Desktop] 设置页的三个问题：没有“测试连接”；自定义 CA 只对 SSE 生效；配置损坏时被静默重置
+### - [x] `R3-M-18` [Batch E] [Desktop] 设置页的三个问题：没有“测试连接”；自定义 CA 只对 SSE 生效；配置损坏时被静默重置 — PR #81
 - **位置**：
   - `desktop/src-tauri/ui/settings.html:336-360, 399-405`、`lib.rs:1312-1330`：没有测试连接的命令
   - `desktop/src-tauri/src/sse_client.rs:182-201`：`ca_cert_path` 唯一的使用处，WebView2 仍然只认系统根证书
@@ -829,9 +829,9 @@
   - 修正证书提示文案。
   - 配置解析失败时，先备份原文件，再在设置页显示错误。
 - **置信度**：confirmed
-- 部分完成（PR #69）：已做“配置损坏时备份原文件（`desktop.toml.corrupt-<hash>`）并在设置页显示错误，`remote_url` 无效时只重置该字段”；未做“测试连接”和证书文案，原因：按批次拆分放在 Batch E 第 3 个 PR。
+- 已完成：PR #69 做了“配置损坏时备份原文件（`desktop.toml.corrupt-<hash>`）并在设置页显示错误，`remote_url` 无效时只重置该字段”；PR #81 做了“测试连接”（DNS / TLS / 重定向 / 401 分步）和证书提示文案。
 
-### - [ ] `R3-M-27` [Batch E] [Desktop] 主窗口隐藏到托盘或最小化后，没有把 WebView2 设为不可见，整页仍全速运行
+### - [x] `R3-M-27` [Batch E] [Desktop] 主窗口隐藏到托盘或最小化后，没有把 WebView2 设为不可见，整页仍全速运行 — PR #81
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:1435-1441`：HideToTray 只调用 `window.hide()`
   - `:1408-1462`：没有处理最小化和恢复事件
@@ -846,10 +846,11 @@
   - 位置：`desktop/src-tauri/capabilities/remote-main.json:15`、`desktop/src-tauri/src/lib.rs:39-40`（`REMOTE_MAIN_PERMISSIONS`）
   - 问题：在 Tauri 2.13 中，这组权限包含 `core:image:default`（`allow-from-path`，没有路径范围限制，且项目启用了 `image-png`）、`core:tray:default`（`remove-by-id`）和 `core:event:default`（`emit_to`）。可信源一旦能执行脚本，就能读取 Windows 上任意 PNG、移除托盘图标、伪造事件。
   - 修复方向：换成实际用到的最小集合，例如 `core:event:allow-listen` / `allow-unlisten`。测试中加入对 `plugin:image|from_path` 等命令的拒绝断言。
-- [ ] **`R3-L-03`（桌面）[Batch E] [Desktop] 桌面端点击登出后立即自动重新登录**
+- [x] **`R3-L-03`（桌面）[Batch E] [Desktop] 桌面端点击登出后立即自动重新登录** — PR #81
   - 位置：`desktop/crates/agentmux-core/src/config.rs:488-511`：init 脚本在每次文档加载（包括 reload）时都会重新注入一次性 token
   - 修复方向：登出改为经 IPC 处理，并抑制下一次 token 交接。
-- [ ] **`R3-L-06` [Batch E] [Desktop] 更新失败时应用直接消失；更新窗口会抢焦点**
+  - 契约：桌面端（PR #81）的 init 脚本在 `sessionStorage.getItem('agentmux:desktop-token-handover') === 'suppressed'` 时不定义 `window.__agentmuxTakeDesktopToken`。Web 在登出成功（`DELETE /api/auth/session`）后、`location.reload()` 之前执行 `sessionStorage.setItem('agentmux:desktop-token-handover', 'suppressed')`；手动登录成功后执行 `sessionStorage.removeItem('agentmux:desktop-token-handover')`。标记随 `"main"` webview 生命周期存在：重启应用或保存设置导致主窗口重建后恢复自动交接。Web 不配合时行为与现状完全一致。
+- [x] **`R3-L-06` [Batch E] [Desktop] 更新失败时应用直接消失；更新窗口会抢焦点** — PR #81
   - 位置：
     - `desktop/src-tauri/src/win32.rs:639-682`：MSI `/passive` 由普通权限启动，拒绝 UAC 时 `ShellExecuteW` 已经返回成功，#60 的注释与实际行为不符
     - `desktop/crates/agentmux-core/src/update.rs:557-589, 620-650`：便携版替换失败回滚后不重启
@@ -860,10 +861,10 @@
     - 替换脚本无论成功与否都启动目标 exe，并写下结果标记，下次启动时展示；
     - 自动检查发现新版本时用 `.focused(false)` 建窗，或改为 Toast 提示。
   - 置信度：plausible（未在 Windows 实测）
-- [ ] **`R3-L-15` [Batch E] [Desktop] 不记住窗口尺寸、位置和最大化状态；固定尺寸在 150% 缩放下可能超出屏幕**
+- [x] **`R3-L-15` [Batch E] [Desktop] 不记住窗口尺寸、位置和最大化状态；固定尺寸在 150% 缩放下可能超出屏幕** — PR #81
   - 位置：`desktop/src-tauri/src/lib.rs:659-665`（主窗口 1360×860）、`:695-699`、`:334-342`
   - 修复方向：使用 window-state 插件；初始尺寸按显示器工作区等比计算，并限制在工作区内。
-- [ ] **`R3-L-20` [Batch E] [Desktop] 设置窗口关闭后只是隐藏，WebView 常驻，每个事件还会收到一次 IPC**
+- [x] **`R3-L-20` [Batch E] [Desktop] 设置窗口关闭后只是隐藏，WebView 常驻，每个事件还会收到一次 IPC** — PR #81
   - 位置：`desktop/src-tauri/src/lib.rs:194-212, 1113-1144`、`desktop/src-tauri/ui/settings.html:746-752`
   - 修复方向：主窗口存在时，设置窗口正常关闭并销毁，需要时再重建。
 
