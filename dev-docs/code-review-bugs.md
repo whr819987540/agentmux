@@ -270,7 +270,12 @@
 - **注意**：capture 门控必须与 Batch A 修复后的 Layer 2/3 判定保持一致（`R3-M-02`、`R3-M-03`）。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-25` [Batch B] [Go] AgentsView 客户端不对查不到的 ID 做负缓存，这些 ID 每个 tick 都单独请求一次
+### - [x] `R3-M-25` [Batch B] [Go] AgentsView 客户端不对查不到的 ID 做负缓存，这些 ID 每个 tick 都单独请求一次 — PR #86
+- **修复（PR #86）**：
+  - 请求过但 AV 没返回的 ID 进入负缓存，TTL 与正常条目一致；`InvalidateCache`（refresh=1、改名）会同时清空两边。
+  - TTL 从 5 s 提到 15 s。快到期的条目搭同一次请求刷新（只填满最后一批 25 个的空位），同一轮的条目一起到期。
+  - `include_children` 保留：当前 AV（`d7560c384`）的 `ids=` 不受发现期排除规则影响，这个参数不起作用；但旧版 AV 没有它时会把 continuation / subagent 子会话从结果中滤掉。
+  - 单元级计数（40 个已知 ID + 1 个未知，每 2 s 一次，60 s）：AV 请求 40 → 8 次/min，其中带未知 ID 的 30 → 4 次。
 - **位置**：`internal/agentsview/client.go:115`（TTL 5 s）、`:203-283`（只缓存返回的会话）、`internal/tree/projection.go:268-307`
 - **实测**：41 个在线 AV ID 中有 1 个 AV 不认识（某个 claude 会话），导致请求量为 40 次/min，按设计应为 20 次/min。
 - **修复方向**：
@@ -280,6 +285,14 @@
 - **置信度**：confirmed
 
 ### - [ ] `R3-M-28`（服务端）[Batch B] [Go + Ops] Build 每次都完整重扫，不复用 poller 快照，也不合并并发请求；全链路不压缩
+- 部分完成（PR #86）：
+  - 已做：
+    - Build 合并：进行中的一次，或 1 s 内完成的一次，交给后来的调用方共用，前提是开始以来状态机没有广播过任何事件（`Machine.BroadcastSeq`）。所有状态变化和 `tree_updated` 都会让下一次重新 Build；refresh=1 总是重新 Build。结果只读共享，`Roots` 在 Build 内置为 `[]`。
+    - Caddy 片段加 `encode zstd gzip`，用 `not path /api/events /ws/*` 排除 SSE 和 WebSocket，线上需用户手动合并。
+    - 单元级计数：5 个并发 + 1 个 1 s 内的后续请求，Build 6 → 1 次。
+  - 未做：
+    - Build 复用 poller 的 tmux 列表：derive、kill、rename 之后，客户端会按事件立刻刷新，这时旧列表会漏掉刚发生的变化，用广播序号门控又几乎命中不了。`/proc` 检测部分已经通过 #85 的按 pane 缓存与 poller 共用，现在一次 Build 只剩 1 次 `list-panes`。
+    - ETag / 304、Go 端预压缩、WebSocket 压缩：Caddy 已经负责压缩。
 - **位置**：
   - `internal/server/handlers_tree.go:22-39`
   - `internal/tree/projection.go:382-939`
@@ -315,7 +328,12 @@
 - **修复方向**：按结构匹配“带选中标记的选项行（`❯ 1. Yes`）+ 紧挨在选项上方的问题行”，扫描范围放宽到底部十几行；普通正则仍只看最后 4 行，避免把正文里偶然出现的 “proceed?” 当成审批提示。
 - **置信度**：confirmed（夹具测试复现）
 
-- [ ] **`R3-L-23` [Batch B] [Go] 每 tick 执行 O(N) 条无效 SQL**
+- [x] **`R3-L-23` [Batch B] [Go] 每 tick 执行 O(N) 条无效 SQL** — PR #86
+  - 修复（PR #86）：
+    - 先用一条 SELECT 查出还缺 AV ID 的 workspace 成员（通常没有），只对它们执行 backfill。
+    - `hidden_sessions` 每 tick 只读一次，有过期行时才 GC。
+    - 归档只读 active 行的 `id` 和 tmux 标识，只有遇到未缓存的会话时才读整行。
+    - 单元级计数（30 会话 / 24 个 agent）：稳态每 tick 27 条语句（24 条 UPDATE）→ 3 条 SELECT。
   - 位置：
     - `internal/tree/projection.go:248-254`：每个会话一条 `BackfillWorkspaceMemberAVID` 空 UPDATE，Build 中 `:408-415` 也有
     - `:953-972`：`hidden_sessions` 每 tick 查两遍

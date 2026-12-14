@@ -19,6 +19,12 @@ https://agentmux.whrpc {
 	bind 0.0.0.0
 	@blocked not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
 	respond @blocked "Forbidden" 403
+	# Compress the tree / SSE snapshot JSON and the Web UI assets (R3-M-28: a 33 KB
+	# tree is ~5.5 KB gzipped, the JS bundle 740 KB -> ~206 KB). The SSE stream and
+	# the WebSockets stay unencoded: an encoder buffers its output, which would hold
+	# events back, and a WebSocket upgrade must pass through untouched.
+	@compressible not path /api/events /ws/*
+	encode @compressible zstd gzip
 	reverse_proxy 127.0.0.1:22180
 }
 

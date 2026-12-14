@@ -371,22 +371,7 @@ func scanSessionArchive(sc archiveScanner) (SessionArchive, error) {
 // ListSessionArchive lists archive rows, optionally limited to the given statuses,
 // oldest tmux session first.
 func (s *Store) ListSessionArchive(ctx context.Context, statuses ...string) ([]SessionArchive, error) {
-	var sb strings.Builder
-	var args []any
-	sb.WriteString(`SELECT ` + archiveSelectColumns + ` FROM session_archive`)
-	if len(statuses) > 0 {
-		sb.WriteString(` WHERE status IN (`)
-		for i, st := range statuses {
-			if i > 0 {
-				sb.WriteString(",")
-			}
-			sb.WriteString("?")
-			args = append(args, st)
-		}
-		sb.WriteString(")")
-	}
-	sb.WriteString(` ORDER BY tmux_created_at ASC, id ASC`)
-	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	rows, err := s.queryArchiveByStatus(ctx, archiveSelectColumns, statuses)
 	if err != nil {
 		return nil, fmt.Errorf("list session_archive: %w", err)
 	}
@@ -400,6 +385,45 @@ func (s *Store) ListSessionArchive(ctx context.Context, statuses ...string) ([]S
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// ListSessionArchiveIdentities is ListSessionArchive with only each row's ID and tmux
+// identity filled in (R3-L-23: the poller reconciles the active rows against every
+// poll, and needs the other 22 columns only for sessions it has not cached yet).
+func (s *Store) ListSessionArchiveIdentities(ctx context.Context, statuses ...string) ([]SessionArchive, error) {
+	rows, err := s.queryArchiveByStatus(ctx, `id, tmux_session_id, tmux_created_at`, statuses)
+	if err != nil {
+		return nil, fmt.Errorf("list session_archive identities: %w", err)
+	}
+	defer rows.Close()
+	var out []SessionArchive
+	for rows.Next() {
+		var a SessionArchive
+		if err := rows.Scan(&a.ID, &a.TmuxSessionID, &a.TmuxCreatedAt); err != nil {
+			return nil, fmt.Errorf("scan session_archive identity: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) queryArchiveByStatus(ctx context.Context, columns string, statuses []string) (*sql.Rows, error) {
+	var sb strings.Builder
+	var args []any
+	sb.WriteString(`SELECT ` + columns + ` FROM session_archive`)
+	if len(statuses) > 0 {
+		sb.WriteString(` WHERE status IN (`)
+		for i, st := range statuses {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("?")
+			args = append(args, st)
+		}
+		sb.WriteString(")")
+	}
+	sb.WriteString(` ORDER BY tmux_created_at ASC, id ASC`)
+	return s.db.QueryContext(ctx, sb.String(), args...)
 }
 
 // GetSessionArchive returns the row with id, or ErrNotFound.

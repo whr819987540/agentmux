@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/whr-pc/agentmux/internal/tmux"
-	"github.com/whr-pc/agentmux/internal/tree"
 )
 
 func (s *Server) handlePostFocus(w http.ResponseWriter, r *http.Request) {
@@ -263,10 +262,7 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		res, err := s.deps.Builder.Build(buildCtx, false)
 		buildCancel()
 		if err == nil && res != nil && res.Tree != nil {
-			if res.Tree.Roots == nil {
-				res.Tree.Roots = []*tree.TreeNode{}
-			}
-			snapshot["tree"] = res.Tree
+			snapshot["tree"] = res.Tree // shared with other callers: read-only (R3-M-28)
 			snapshot["states"] = s.deps.StateMachine.SnapshotStates()
 			snapshot["unread_count"] = res.Tree.UnreadCount
 		} else if err != nil && r.Context().Err() == nil {

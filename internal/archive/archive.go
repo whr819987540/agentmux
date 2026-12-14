@@ -255,13 +255,34 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 	}
 	a.mu.Lock()
 	now := a.now()
-	active, listErr := a.store.ListSessionArchive(ctx, store.ArchiveActive)
+	// R3-L-23: only the active rows' IDs and identities are read every poll (enough to
+	// reconcile); the full rows only when a live session is not cached yet (the first
+	// poll after a start, a new or changed session).
+	active, listErr := a.store.ListSessionArchiveIdentities(ctx, store.ArchiveActive)
 	if listErr != nil {
 		a.logErr("list active: %v", listErr)
 	}
-	known := make(map[store.TmuxIdentity]store.SessionArchive, len(active))
+	activeIDs := make(map[store.TmuxIdentity]bool, len(active))
 	for _, row := range active {
-		known[row.Identity()] = row
+		activeIDs[row.Identity()] = true
+	}
+	var known map[store.TmuxIdentity]store.SessionArchive
+	lookupKnown := func(id store.TmuxIdentity) (store.SessionArchive, bool) {
+		if !activeIDs[id] {
+			return store.SessionArchive{}, false
+		}
+		if known == nil {
+			known = make(map[store.TmuxIdentity]store.SessionArchive, len(active))
+			rows, err := a.store.ListSessionArchive(ctx, store.ArchiveActive)
+			if err != nil {
+				a.logErr("list active: %v", err)
+			}
+			for _, row := range rows {
+				known[row.Identity()] = row
+			}
+		}
+		row, ok := known[id]
+		return row, ok
 	}
 
 	flush := now.Sub(a.lastFlush) >= lastSeenFlushInterval
@@ -287,7 +308,7 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 		if !cached {
 			// Not seen by this process yet (e.g. AgentMux restarted): a session the
 			// archive already holds with the same fields needs no write.
-			dbRow, ok := known[id]
+			dbRow, ok := lookupKnown(id)
 			if ok {
 				entry, cached = cacheEntry{key: keyOf(dbRow)}, true
 			}
