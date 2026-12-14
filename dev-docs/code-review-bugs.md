@@ -29,7 +29,7 @@
 > - 只完成了一部分的项保持 `- [ ]`，并补一行“部分完成（PR #xx）：已做…；未做…，原因…”。
 > - 跨会话交接方式见 `dev-docs/multi-session-orchestration-paradigm.md`。
 >
-> **严重度统计**：High 6 项，Medium 29 项，Low 26 项，共 61 项。分类为：系统 Bug / 安全 13 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。
+> **严重度统计**：High 6 项，Medium 29 项，Low 27 项，共 62 项。分类为：系统 Bug / 安全 14 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。（`R3-L-27` 为 #78 之后补充的条目。）
 
 ---
 
@@ -71,7 +71,7 @@
 | Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
 | Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
 | Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
-| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22` | `web/src/` |
+| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
 | Web | **G** | 窄屏与触屏 | `R3-M-12` | `web/src/` |
 | Desktop | **E** | 桌面端：默认地址、通知链路、托盘、窗口、更新、ACL | `R3-H-02`, `R3-H-04`（桌面）, `R3-M-05`（桌面）, `R3-M-14`–`R3-M-18`, `R3-M-27`, `R3-L-02`, `R3-L-03`（桌面）, `R3-L-06`, `R3-L-15`, `R3-L-20` | `desktop/` |
 
@@ -687,6 +687,14 @@
   - 位置：`web/src/lib/components/TreeNodeItem.svelte:333-381, 944-954`
   - 量化：200 行时约 5,555 个元素，平均每行 27 个。
   - 修复方向：只为悬停、聚焦或选中的行渲染 `row-actions`，或改为一个浮动操作条。
+- [ ] **`R3-L-27` [Batch D] [Web] 服务端更新后，已打开页面的懒加载 chunk 失效，弹窗和终端只剩“刷新页面”**
+  - 背景：#78（`R3-L-19` / `R3-L-21`）之后，弹窗和 TerminalPane 通过 `import()` 懒加载。服务端二进制被替换后（自更新、重新部署），旧页面引用的带哈希的 chunk 在新服务上已不存在。
+  - 位置：`web/src/lib/lazyComponents.ts`（`lazyModule`）、`web/src/lib/components/LazyLoadError.svelte`
+  - 影响：打开任意弹窗或切换到终端时只显示“加载失败 + 刷新页面”，需要用户自己判断并手动刷新。
+  - 修复方向：
+    - chunk 加载失败时自动 reload 一次；
+    - 用 sessionStorage 标记防止循环 reload；reload 后仍失败，再显示提示；
+    - 服务不可达（断网、服务重启中）时不 reload，以免页面变成浏览器错误页。
 
 ---
 
