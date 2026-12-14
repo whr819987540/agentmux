@@ -608,6 +608,7 @@
 
 ### - [ ] `R3-H-04`（Web）[Batch D] [Web] 桌面端通知通道离线时，Web 顶栏没有任何提示
 - **说明**：主问题见 Batch E 的 `R3-H-04`。远端主窗口已获准 listen 桌面事件。
+- 契约：桌面端（PR #74）通过 `app.emit` 向包括远端 `main` 在内的所有 webview 广播 `agentmux://notification-status`，载荷为 `NotificationStatusSnapshot`，新增可选字段 `channel_state`（`'unconfigured'|'connecting'|'connected'|'reconnecting'|'auth_failed'|'tls_error'|'redirected'|'error'`）、`channel_detail`（string|null，原因说明）、`channel_alert`（boolean）、`unread_count`（number|null）、`muted_for_secs`（number|null）；初始状态用 `window.__TAURI__.core.invoke('get_notification_status')` 获取（远端主窗口已获准，返回同一对象）。Web 仅当 `channel_alert === true` 时在顶栏常显“桌面通知离线”，文案可附 `channel_detail`，可选按钮调用已获准的 `invoke('open_settings_dialog')`；字段缺失、旧版桌面或无 `window.__TAURI__` 时不显示。
 - **修复方向**：在桌面端（存在 Tauri 桥接时），Web 监听桌面端的通知状态事件（`agentmux://notification-status`，事件名以 Batch E 的实现为准），通道异常时在顶栏常显“桌面通知离线”。纯浏览器环境下不显示。
 - **依赖**：必须做成可选，在事件不存在或桌面端为旧版本时静默无效果。
 
@@ -725,7 +726,7 @@
   - 主窗口遇到从配置的源跳到其他源的重定向时，提示用户迁移，而不是静默改用外部浏览器打开。
 - **置信度**：代码层 confirmed；WebView2 对重定向会触发 NavigationStarting，这一点按文档推断，未在实机验证。
 
-### - [ ] `R3-H-04`（桌面）[Batch E] [Desktop] 通知通道（后台 SSE）出故障时，用户完全看不出来
+### - [x] `R3-H-04`（桌面）[Batch E] [Desktop] 通知通道（后台 SSE）出故障时，用户完全看不出来 — PR #74
 - **位置**：
   - `desktop/src-tauri/src/sse_client.rs:313-324, 466-469`：错误只写入 `notif_status`，然后最长 30 s 退避、无限重试
   - `desktop/src-tauri/ui/settings.html:382-395`：唯一展示错误的地方
@@ -743,7 +744,7 @@
   - 可选：遇到 401 时自动打开设置页并定位到令牌栏。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-05`（桌面）[Batch E] [Desktop] 断线、休眠或服务端重启期间进入 `waiting_input` 的会话，重连后不会补报
+### - [x] `R3-M-05`（桌面）[Batch E] [Desktop] 断线、休眠或服务端重启期间进入 `waiting_input` 的会话，重连后不会补报 — PR #74
 - **位置**：
   - `desktop/src-tauri/src/sse_client.rs:360-361`：只处理 `state_changed`
   - `desktop/crates/agentmux-core/src/sse.rs:38-44`：丢弃其他帧
@@ -755,7 +756,7 @@
   - 进程启动后的首个连接只发汇总，或者不发。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-14` [Batch E] [Desktop] 隐藏到托盘后，没有任何持续可见的“待处理”提示
+### - [x] `R3-M-14` [Batch E] [Desktop] 隐藏到托盘后，没有任何持续可见的“待处理”提示 — PR #74
 - **位置**：
   - `desktop/src-tauri/src/lib.rs:1435-1441`：关闭窗口即隐藏，`close_to_tray` 默认 true（`config.rs:60`）
   - `sse_client.rs:389-393`、`win32.rs:437-449`：对已隐藏的窗口调用 FlashWindowEx，不会有任何效果
@@ -768,7 +769,7 @@
   - 托盘菜单显示连接状态。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-15` [Batch E] [Desktop] Toast 没有 tag/group，不合并、不撤回，也不能静音；SSE 读循环会逐个同步 await Toast
+### - [x] `R3-M-15` [Batch E] [Desktop] Toast 没有 tag/group，不合并、不撤回，也不能静音；SSE 读循环会逐个同步 await Toast — PR #74
 - **位置**：
   - `desktop/crates/agentmux-core/src/notify.rs:175-181`：去重键里包含每个事件都不同的时间戳，实际上不起去重作用
   - `notify.rs:47-54`：Toast XML 没有 tag、group，也没有 audio 设置
