@@ -136,6 +136,7 @@ type Archiver struct {
 	lastPrune   time.Time
 	startupDone bool
 	onStartup   func()
+	spawn       func(fn func())
 	lastErrLog  time.Time
 }
 
@@ -199,6 +200,19 @@ func (a *Archiver) SetOnStartupReconciled(fn func()) {
 	}
 	a.mu.Lock()
 	a.onStartup = fn
+	a.mu.Unlock()
+}
+
+// SetSpawner sets how the startup callback is started (default: a plain goroutine).
+// It is called from the goroutine that runs Observe, so a sync.WaitGroup-tracked
+// launcher can Add safely while that goroutine is itself tracked (R3-M-01: shutdown
+// then waits for the auto-restore before it closes the store).
+func (a *Archiver) SetSpawner(fn func(fn func())) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.spawn = fn
 	a.mu.Unlock()
 }
 
@@ -325,14 +339,18 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 			a.logErr("prune: %v", err)
 		}
 	}
-	onChange := a.onChange
+	onChange, spawn := a.onChange, a.spawn
 	a.mu.Unlock()
 
 	if becameLost && onChange != nil {
 		onChange("sessions_lost")
 	}
 	if startupFn != nil {
-		go startupFn()
+		if spawn != nil {
+			spawn(startupFn)
+		} else {
+			go startupFn()
+		}
 	}
 	return becameLost
 }

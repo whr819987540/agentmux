@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -53,6 +54,7 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden: "+err.Error())
 		return
 	}
+	ended := s.ptyGenerationEnded(r, tmuxID)
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// The Origin was verified by checkWebSocketOrigin above, which also
@@ -65,6 +67,16 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(pty.DefaultWebSocketReadLimit)
+	if ended {
+		// Answer exactly like a session that ended while attached (see the PTY bridge):
+		// clients stop reconnecting and refresh their tree instead of attaching to
+		// whichever session now owns the tmux ID.
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"closed","reason":"session_ended"}`))
+		_ = conn.Close(websocket.StatusNormalClosure, "session_ended")
+		return
+	}
 
 	detachOthers := false
 	if s.deps.Store != nil {
@@ -82,6 +94,30 @@ func (s *Server) handlePTYWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.deps.StateMachine,
 		pty.AttachOptions{DetachOthers: detachOthers},
 	)
+}
+
+// ptyGenerationEnded implements the optional created_at parameter of
+// /ws/pty/{tmuxID} (R3-M-04). A new tmux server numbers its sessions from $0 again,
+// so "$N" alone may name another session than the one the client means. created_at
+// is the tree node's tmux_created_at (#{session_created}, Unix seconds). It reports
+// true when tmux lists no session with that ID and creation time. Without the
+// parameter (or with a value that is not a positive integer), or when tmux cannot be
+// listed, it reports false and the connection behaves as before.
+func (s *Server) ptyGenerationEnded(r *http.Request, tmuxID string) bool {
+	want, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("created_at")), 10, 64)
+	if err != nil || want <= 0 || s.deps.Tmux == nil {
+		return false
+	}
+	sessions, err := s.deps.Tmux.ListSessions(r.Context())
+	if err != nil {
+		return false
+	}
+	for _, ts := range sessions {
+		if ts.ID == tmuxID {
+			return ts.CreatedAt != want
+		}
+	}
+	return true
 }
 
 func (s *Server) handleUploadImage(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,19 @@ var archiveRestoreMu sync.Mutex
 // autoRestoreTimeout bounds the restores run at startup.
 const autoRestoreTimeout = 2 * time.Minute
 
+// bookkeepingTimeout bounds the store / tmux bookkeeping that follows a tmux
+// session being created or killed.
+const bookkeepingTimeout = 10 * time.Second
+
+// detachedContext returns a context for the bookkeeping after tmux acted (R3-M-01):
+// it keeps ctx's values but not its cancellation, so a client that goes away (or
+// AgentMux shutting down) cannot leave the archive, continuations or workspaces
+// half-updated for a session that exists. Shutdown waits for in-flight handlers
+// and background tasks before it closes the store.
+func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
+}
+
 type sessionArchiveListResponse struct {
 	Sessions []store.SessionArchive `json:"sessions"`
 }
@@ -46,6 +59,12 @@ type restoreArchiveResult struct {
 	TmuxSessionID   string `json:"tmux_session_id,omitempty"`
 	TmuxSessionName string `json:"tmux_session_name,omitempty"`
 	NodeKey         string `json:"node_key,omitempty"`
+	// AlreadyRunning: the conversation already ran in TmuxSessionID, so nothing was
+	// started and the lost row now points at that session (R3-M-01).
+	AlreadyRunning bool `json:"already_running,omitempty"`
+	// Warnings lists bookkeeping that failed after the tmux session was created
+	// (R3-M-01): the session runs, but e.g. its workspace membership did not move.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 type restoreArchiveResponse struct {
@@ -215,6 +234,11 @@ func (s *Server) AutoRestoreOnStartup(ctx context.Context) {
 
 // restoreArchivedSessions restores the lost sessions with the given archive IDs
 // (or all of them), oldest first.
+//
+// R3-M-01: one conversation is resumed at most once. Rows whose conversation
+// already runs in a live session resolve to that session instead of starting a
+// second agent on the same transcript; when several lost rows (generations) share a
+// conversation, the newest is restored and the older ones resolve to it.
 func (s *Server) restoreArchivedSessions(ctx context.Context, ids []int64, all bool, profiles map[int64]string) ([]restoreArchiveResult, error) {
 	archiveRestoreMu.Lock()
 	defer archiveRestoreMu.Unlock()
@@ -227,14 +251,20 @@ func (s *Server) restoreArchivedSessions(ctx context.Context, ids []int64, all b
 	for _, id := range ids {
 		want[id] = true
 	}
-	results := make([]restoreArchiveResult, 0, len(rows))
+	var selected []store.SessionArchive
 	found := make(map[int64]bool, len(rows))
 	for _, row := range rows {
 		if !all && !want[row.ID] {
 			continue
 		}
 		found[row.ID] = true
-		results = append(results, s.restoreArchivedSession(ctx, row, profiles[row.ID]))
+		selected = append(selected, row)
+	}
+
+	running := s.runningConversations(ctx)
+	results := make([]restoreArchiveResult, 0, len(selected))
+	for _, row := range newestGenerationFirst(selected) {
+		results = append(results, s.restoreArchivedSession(ctx, row, profiles[row.ID], running))
 	}
 	if !all {
 		for _, id := range ids {
@@ -255,13 +285,78 @@ func (s *Server) restoreArchivedSessions(ctx context.Context, ids []int64, all b
 	return results, nil
 }
 
+// runningSession is a live tmux session running an agent conversation.
+type runningSession struct {
+	id   store.TmuxIdentity
+	name string
+}
+
+// runningConversations maps the conversation ID (archive.ResumeCID) of every live
+// agent session the archive knows to its session.
+func (s *Server) runningConversations(ctx context.Context) map[string]runningSession {
+	out := make(map[string]runningSession)
+	active, err := s.deps.Store.ListSessionArchive(ctx, store.ArchiveActive)
+	if err != nil {
+		return out
+	}
+	for _, row := range active {
+		if !archive.IsAgentType(row.AgentType) {
+			continue
+		}
+		if cid := archive.ResumeCID(row); cid != "" {
+			out[cid] = runningSession{id: row.Identity(), name: row.SessionName}
+		}
+	}
+	return out
+}
+
+// newestGenerationFirst keeps rows in order, except that every row of a
+// conversation follows that conversation's newest row (R3-M-01).
+func newestGenerationFirst(rows []store.SessionArchive) []store.SessionArchive {
+	newest := make(map[string]store.SessionArchive)
+	for _, row := range rows {
+		if !archive.IsAgentType(row.AgentType) {
+			continue
+		}
+		cid := archive.ResumeCID(row)
+		if cid == "" {
+			continue
+		}
+		if cur, ok := newest[cid]; !ok || row.TmuxCreatedAt > cur.TmuxCreatedAt ||
+			(row.TmuxCreatedAt == cur.TmuxCreatedAt && row.ID > cur.ID) {
+			newest[cid] = row
+		}
+	}
+	out := make([]store.SessionArchive, 0, len(rows))
+	var older []store.SessionArchive
+	for _, row := range rows {
+		cid := ""
+		if archive.IsAgentType(row.AgentType) {
+			cid = archive.ResumeCID(row)
+		}
+		if cid != "" && newest[cid].ID != row.ID {
+			older = append(older, row)
+			continue
+		}
+		out = append(out, row)
+	}
+	return append(out, older...)
+}
+
 // restoreArchivedSession brings one lost session back in a new tmux session: AGY /
 // Claude resume their conversation under the recorded account (never replaying the
 // original command), shells get a fresh shell in the recorded directory. Name,
 // project, name origin and collapsed state are restored and workspace membership
 // and unsynced continuations are moved to the new tmux identity. Only the agent
 // pane comes back: other windows / panes and scrollback are not saved.
-func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionArchive, profileOverride string) restoreArchiveResult {
+//
+// R3-M-01: the row is claimed (lost -> restoring) before tmux is asked for the
+// session, and everything after the session exists runs on a detached context, so
+// a cancelled request can neither leave a restored session's row lost (offered
+// again, resumed twice) nor skip moving its workspaces and continuation. Failed
+// bookkeeping is reported in Warnings. running is updated with the conversation
+// this restore resumes.
+func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionArchive, profileOverride string, running map[string]runningSession) restoreArchiveResult {
 	res := restoreArchiveResult{ID: row.ID}
 	plan, err := archive.PlanRestore(row, s.deps.Registry, archive.PlanOptions{
 		ProfileOverride:      profileOverride,
@@ -272,11 +367,25 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 		res.Error = err.Error()
 		return res
 	}
+	if plan.Kind == archive.RestoreResume {
+		if cur, ok := running[plan.ResumeCID]; ok {
+			return s.resolveToRunningSession(ctx, row, cur, res)
+		}
+	}
 
 	cwd := s.resolveRestoreCWD(row)
 	name, origin, err := s.resolveRestoreName(ctx, row)
 	if err != nil {
 		res.Error = err.Error()
+		return res
+	}
+	claimed, err := s.deps.Store.ClaimSessionArchiveRestore(ctx, row.ID, time.Now())
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if !claimed {
+		res.Error = "session is not recoverable (already restored or dismissed)"
 		return res
 	}
 	sess, err := s.deps.Tmux.NewSession(ctx, tmux.NewSessionOpts{
@@ -286,7 +395,12 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 		NameOrigin: origin,
 		Command:    plan.ShellCommand,
 	})
+	bctx, cancel := detachedContext(ctx)
+	defer cancel()
 	if err != nil {
+		if _, relErr := s.deps.Store.ReleaseSessionArchiveRestore(bctx, row.ID, time.Now()); relErr != nil {
+			log.Printf("session archive: release archived session %d after a failed restore: %v", row.ID, relErr)
+		}
 		res.Error = fmt.Sprintf("create tmux session: %v", err)
 		return res
 	}
@@ -294,6 +408,11 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 	res.TmuxSessionID = sess.ID
 	res.TmuxSessionName = sess.Name
 	res.NodeKey = fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
+	warn := func(format string, args ...any) {
+		msg := fmt.Sprintf(format, args...)
+		res.Warnings = append(res.Warnings, msg)
+		log.Printf("session archive: restore of archived session %d: %s", row.ID, msg)
+	}
 
 	now := time.Now()
 	newID := store.TmuxIdentity{TmuxSessionID: sess.ID, TmuxCreatedAt: sess.CreatedAt}
@@ -324,38 +443,39 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 			if row.AVSessionID != "" && plan.LaunchMode != "shell" {
 				res.NodeKey = "av:" + row.AVSessionID
 			}
+			running[plan.ResumeCID] = runningSession{id: newID, name: sess.Name}
 		}
 	}
-	if err := s.deps.Store.RecordSessionLaunch(ctx, launched, now); err != nil {
-		log.Printf("session archive: record restored session %s: %v", sess.ID, err)
+	if err := s.deps.Store.RecordSessionLaunch(bctx, launched, now); err != nil {
+		warn("record restored session %s: %v", sess.ID, err)
 	}
-	if ok, err := s.deps.Store.MarkSessionArchiveRestored(ctx, row.ID, sess.ID, sess.CreatedAt, now); err != nil || !ok {
-		log.Printf("session archive: mark archived session %d restored: ok=%v err=%v", row.ID, ok, err)
+	if ok, err := s.deps.Store.MarkSessionArchiveRestored(bctx, row.ID, sess.ID, sess.CreatedAt, now); err != nil || !ok {
+		warn("mark archived session restored: ok=%v err=%v", ok, err)
 	}
 
 	if row.Hidden {
-		if err := s.deps.Store.HideSession(ctx, store.HiddenSession{
+		if err := s.deps.Store.HideSession(bctx, store.HiddenSession{
 			TmuxSessionID:   sess.ID,
 			TmuxCreatedAt:   sess.CreatedAt,
 			TmuxSessionName: sess.Name,
 		}); err != nil {
-			log.Printf("session archive: re-collapse restored session %s: %v", sess.ID, err)
+			warn("re-collapse restored session %s: %v", sess.ID, err)
 		} else if s.deps.StateMachine != nil {
 			s.deps.StateMachine.SetSessionHidden(sess.ID, true)
 		}
 	}
-	if _, err := s.deps.Store.RebindWorkspaceMembers(ctx, row.Identity(), newID); err != nil {
-		log.Printf("session archive: move workspace membership to %s: %v", sess.ID, err)
+	if _, err := s.deps.Store.RebindWorkspaceMembers(bctx, row.Identity(), newID); err != nil {
+		warn("move workspace membership to %s: %v", sess.ID, err)
 	}
 
-	moved, err := s.deps.Store.MovePendingContinuation(ctx, row.Identity(), newID, sess.Name)
+	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name)
 	if err != nil {
-		log.Printf("session archive: move pending continuation to %s: %v", sess.ID, err)
+		warn("move pending continuation to %s: %v", sess.ID, err)
 	}
 	if !moved && plan.Kind == archive.RestoreFreshAgent && row.ParentAVSessionID != "" {
 		// The child never got a conversation ID, so its pending relation was pruned
 		// with the tmux session: re-create it as derive would.
-		if _, err := s.deps.Store.UpsertPendingContinuation(ctx, store.PendingContinuation{
+		if _, err := s.deps.Store.UpsertPendingContinuation(bctx, store.PendingContinuation{
 			TmuxSessionID:     sess.ID,
 			TmuxSessionName:   sess.Name,
 			TmuxCreatedAt:     sess.CreatedAt,
@@ -365,6 +485,8 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 			Status:            "pending",
 		}); err == nil {
 			moved = true
+		} else {
+			warn("re-create pending continuation for %s: %v", sess.ID, err)
 		}
 	}
 	if moved && s.deps.Syncer != nil {
@@ -372,8 +494,36 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 	}
 
 	if plan.PrefillText != "" {
-		paneID := s.findSessionPaneID(ctx, sess.ID)
+		paneID := s.findSessionPaneID(bctx, sess.ID)
 		go s.prefillWhenReady(sess.ID, paneID, plan.AgentType, plan.LaunchMode, plan.PrefillText)
+	}
+	return res
+}
+
+// resolveToRunningSession settles a lost row whose conversation already runs in
+// cur: nothing is started, the row is marked restored into cur and its workspace
+// membership follows (R3-M-01).
+func (s *Server) resolveToRunningSession(ctx context.Context, row store.SessionArchive, cur runningSession, res restoreArchiveResult) restoreArchiveResult {
+	ok, err := s.deps.Store.MarkSessionArchiveRestoredAs(ctx, row.ID, cur.id,
+		fmt.Sprintf("conversation already running as %s", cur.id.TmuxSessionID), time.Now())
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if !ok {
+		res.Error = "session is not recoverable (already restored or dismissed)"
+		return res
+	}
+	res.OK = true
+	res.AlreadyRunning = true
+	res.TmuxSessionID = cur.id.TmuxSessionID
+	res.TmuxSessionName = cur.name
+	res.NodeKey = fmt.Sprintf("tmux:%s:%d", cur.id.TmuxSessionID, cur.id.TmuxCreatedAt)
+	if row.AVSessionID != "" {
+		res.NodeKey = "av:" + row.AVSessionID
+	}
+	if _, err := s.deps.Store.RebindWorkspaceMembers(ctx, row.Identity(), cur.id); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("move workspace membership to %s: %v", cur.id.TmuxSessionID, err))
 	}
 	return res
 }

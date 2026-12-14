@@ -299,3 +299,21 @@ func TestArchiverClockKeepsMonotonicReading(t *testing.T) {
 		t.Fatalf("FormatArchiveTime = %q, want UTC", got)
 	}
 }
+
+// R3-M-01: the startup callback (auto-restore) is started through the spawner, so
+// AgentMux can track it and wait for it before closing the store.
+func TestStartupCallbackUsesSpawner(t *testing.T) {
+	st, _ := openStore(t)
+	a := newBootArchiver(st, &fakeProber{})
+	var spawned, ran int
+	a.SetOnStartupReconciled(func() { ran++ })
+	a.SetSpawner(func(fn func()) {
+		spawned++
+		fn() // synchronously, for the test
+	})
+	a.Observe(context.Background(), []Observation{obs("$1", 5_000, "shell")})
+	a.Observe(context.Background(), []Observation{obs("$1", 5_000, "shell")})
+	if spawned != 1 || ran != 1 {
+		t.Fatalf("spawner calls = %d, startup runs = %d; want 1 and 1", spawned, ran)
+	}
+}

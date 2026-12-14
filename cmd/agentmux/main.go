@@ -152,8 +152,6 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sessionArchive.SetOnStartupReconciled(func() { srv.AutoRestoreOnStartup(ctx) })
-
 	var bgWG sync.WaitGroup
 	startBG := func(fn func()) {
 		bgWG.Add(1)
@@ -162,6 +160,12 @@ func main() {
 			fn()
 		}()
 	}
+
+	sessionArchive.SetOnStartupReconciled(func() { srv.AutoRestoreOnStartup(ctx) })
+	// The startup auto-restore is a tracked background task: shutdown waits for it
+	// (and its bookkeeping) before closing the store (R3-M-01). The archiver starts
+	// it from the poller goroutine, which startBG already tracks.
+	sessionArchive.SetSpawner(startBG)
 
 	sm.Start(ctx)
 	startBG(func() {

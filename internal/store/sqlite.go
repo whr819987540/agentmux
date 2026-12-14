@@ -226,7 +226,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS pending_continuations (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    tmux_session_id       TEXT NOT NULL UNIQUE,
+    tmux_session_id       TEXT NOT NULL,
     tmux_session_name     TEXT NOT NULL,
     tmux_created_at       INTEGER NOT NULL,
     agent_type            TEXT NOT NULL,
@@ -239,7 +239,8 @@ CREATE TABLE IF NOT EXISTS pending_continuations (
     error_message         TEXT NOT NULL DEFAULT '',
     created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    synced_at             TEXT
+    synced_at             TEXT,
+    UNIQUE (tmux_session_id, tmux_created_at)
 );
 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_continuations(status);
 
@@ -300,6 +301,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 	if err := s.migratePendingContinuationsChildDetectedAt(ctx); err != nil {
 		return err
 	}
+	if err := s.migratePendingContinuationsGenerationKey(ctx); err != nil {
+		return err
+	}
 	if err := s.migrateRuntimeStatesColumns(ctx); err != nil {
 		return err
 	}
@@ -353,6 +357,66 @@ func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) 
 	return nil
 }
 
+// pendingContinuationColumns lists every pending_continuations column, in table order.
+const pendingContinuationColumns = `id, tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
+    child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
+    created_at, updated_at, synced_at`
+
+// migratePendingContinuationsGenerationKey rebuilds a pending_continuations table
+// created with UNIQUE(tmux_session_id) to use UNIQUE(tmux_session_id,
+// tmux_created_at) (R3-M-04). A new tmux server numbers sessions from $0 again, so a
+// tmux ID alone does not identify a session: with the old key a new session that
+// reused the ID of a lost one overwrote or deleted the lost one's continuation.
+// SQLite cannot change a UNIQUE constraint in place, hence the copy.
+func (s *Store) migratePendingContinuationsGenerationKey(ctx context.Context) error {
+	var ddl string
+	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pending_continuations'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect pending_continuations: %w", err)
+	}
+	if strings.Contains(ddl, "UNIQUE (tmux_session_id, tmux_created_at)") {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin pending_continuations key migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := []string{
+		`CREATE TABLE pending_continuations_v2 (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmux_session_id       TEXT NOT NULL,
+    tmux_session_name     TEXT NOT NULL,
+    tmux_created_at       INTEGER NOT NULL,
+    agent_type            TEXT NOT NULL,
+    profile_id            TEXT NOT NULL DEFAULT '',
+    child_cid             TEXT NOT NULL DEFAULT '',
+    child_av_session_id   TEXT NOT NULL DEFAULT '',
+    child_detected_at     TEXT NOT NULL DEFAULT '',
+    parent_av_session_id  TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','synced','failed')),
+    error_message         TEXT NOT NULL DEFAULT '',
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    synced_at             TEXT,
+    UNIQUE (tmux_session_id, tmux_created_at)
+)`,
+		`INSERT INTO pending_continuations_v2 (` + pendingContinuationColumns + `)
+SELECT ` + pendingContinuationColumns + ` FROM pending_continuations`,
+		`DROP TABLE pending_continuations`,
+		`ALTER TABLE pending_continuations_v2 RENAME TO pending_continuations`,
+		`CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_continuations(status)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate pending_continuations key: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit pending_continuations key migration: %w", err)
+	}
+	return nil
+}
+
 // migrateRuntimeStatesColumns adds runtime_states.tmux_created_at and has_hooks to
 // databases created before those columns existed. Both default to 0 ("unknown" /
 // "no hooks seen"); legacy rows keyed "tmux:$id:<created>" are resolved by the state
@@ -401,9 +465,8 @@ INSERT INTO pending_continuations (
     ?, ?, ?,
     strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL
 )
-ON CONFLICT(tmux_session_id) DO UPDATE SET
+ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
     tmux_session_name = excluded.tmux_session_name,
-    tmux_created_at = excluded.tmux_created_at,
     agent_type = excluded.agent_type,
     profile_id = excluded.profile_id,
     child_cid = excluded.child_cid,
@@ -565,7 +628,21 @@ func (s *Store) DeletePendingContinuationByID(ctx context.Context, id int64) err
 	return err
 }
 
+// DeletePendingContinuationByTmux deletes the continuations of every generation of
+// tmuxSessionID; prefer DeletePendingContinuationByTmuxIdentity when the session's
+// creation time is known (R3-M-04).
 func (s *Store) DeletePendingContinuationByTmux(ctx context.Context, tmuxSessionID string) error {
+	return s.DeletePendingContinuationByTmuxIdentity(ctx, tmuxSessionID, 0)
+}
+
+// DeletePendingContinuationByTmuxIdentity deletes the continuation of one tmux
+// session generation. tmuxCreatedAt <= 0 (unknown) matches every generation of the
+// ID, like DeletePendingContinuationByTmux.
+func (s *Store) DeletePendingContinuationByTmuxIdentity(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64) error {
+	if tmuxCreatedAt > 0 {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND tmux_created_at = ?`, tmuxSessionID, tmuxCreatedAt)
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ?`, tmuxSessionID)
 	return err
 }

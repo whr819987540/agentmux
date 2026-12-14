@@ -157,6 +157,9 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create tmux session: %v", err))
 		return
 	}
+	// The session exists: finish its bookkeeping even if the client goes away (R3-M-01).
+	ctx, cancel := detachedContext(ctx)
+	defer cancel()
 
 	nodeKey := fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
 	var pendingID int64
@@ -361,6 +364,9 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("revive tmux session: %v", err))
 		return
 	}
+	// The session exists: finish its bookkeeping even if the client goes away (R3-M-01).
+	ctx, cancel := detachedContext(ctx)
+	defer cancel()
 
 	tmuxNodeKey := fmt.Sprintf("tmux:%s:%d", sess.ID, sess.CreatedAt)
 	nodeKey := tmuxNodeKey
@@ -706,13 +712,19 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// The session is gone: record it even if the client goes away (R3-M-01), or the
+	// poller would classify the disappearance itself.
+	ctx, cancel := detachedContext(ctx)
+	defer cancel()
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.RemoveTmuxSession(tmuxID)
 	}
 	if s.deps.Store != nil {
 		_, _ = s.deps.Store.MarkSessionArchiveKilled(ctx, tmuxID, createdAt, time.Now())
 		_ = s.deps.Store.UnhideSession(ctx, tmuxID)
-		_ = s.deps.Store.DeletePendingContinuationByTmux(ctx, tmuxID)
+		// Only this generation's continuation: a lost session of an earlier tmux
+		// server may share the ID and still wait for its restore (R3-M-04).
+		_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, tmuxID, createdAt)
 		_ = s.deps.Store.DeleteRuntimeStateByTmux(ctx, tmuxID)
 	}
 	if s.deps.StateMachine != nil {
@@ -751,7 +763,7 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 			if s.deps.Store != nil {
 				_ = s.deps.Store.DeletePendingContinuationByAVID(ctx, resolved.avID)
 				if resolved.tmuxID != "" {
-					_ = s.deps.Store.DeletePendingContinuationByTmux(ctx, resolved.tmuxID)
+					_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, resolved.tmuxID, resolved.tmuxCreatedAt)
 				}
 			}
 			if s.deps.StateMachine != nil {
@@ -836,7 +848,8 @@ func (s *Server) handleDeleteContinuation(w http.ResponseWriter, r *http.Request
 
 	if s.deps.Store != nil {
 		if resolved.tmuxID != "" {
-			_ = s.deps.Store.DeletePendingContinuationByTmux(ctx, resolved.tmuxID)
+			// Only this generation (R3-M-04).
+			_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, resolved.tmuxID, resolved.tmuxCreatedAt)
 		}
 		if resolved.avID != "" {
 			_ = s.deps.Store.DeletePendingContinuationByAVID(ctx, resolved.avID)
