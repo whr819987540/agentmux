@@ -130,7 +130,18 @@ func TestProbeServerRealTmuxIsolatedSocket(t *testing.T) {
 	if out, err := exec.Command(bin, "-L", sock, "kill-server").CombinedOutput(); err != nil {
 		t.Fatalf("kill-server: %v (%s)", err, out)
 	}
-	probe, err = c.ProbeServer(ctx)
+	// kill-server returns before the server has finished exiting: a probe in that
+	// window can still connect and then get "server exited unexpectedly" / "lost
+	// server". Those are transient errors (never "not running", so they can't mark
+	// sessions lost); wait for the definite "no server running" answer.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		probe, err = c.ProbeServer(ctx)
+		if (err == nil && !probe.Running) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if err != nil || probe.Running {
 		t.Fatalf("killed server: ProbeServer() = %+v, %v; want not running", probe, err)
 	}
