@@ -571,7 +571,8 @@ func TestR2L12_PollTickBoundsCapturePane(t *testing.T) {
 	defer func() { pollCaptureTimeout = old }()
 
 	m := NewMachine(nil)
-	live := []LiveSessionInfo{{NodeKey: "tmux:$1:1", TmuxSessionID: "$1", TmuxCreatedAt: 1, AgentPaneID: "%1", AgentType: "agy", ActivityAt: 1}}
+	// A hook-less claude is Layer 3 eligible, so an activity change forces a capture.
+	live := []LiveSessionInfo{{NodeKey: "tmux:$1:1", TmuxSessionID: "$1", TmuxCreatedAt: 1, AgentPaneID: "%1", AgentType: "claude", ActivityAt: 1}}
 	m.SyncLiveSessions(live)
 	live[0].ActivityAt = 2 // force a capture
 	done := make(chan struct{})

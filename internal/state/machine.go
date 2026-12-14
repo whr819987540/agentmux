@@ -2025,7 +2025,22 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		}
 		// ActivityAt follows the agent window's pane output (R2-M-11), so an idle agent that
 		// starts printing without a keypress is captured too.
-		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || (info.ActivityAt != 0 && info.ActivityAt != rec.tmuxActivityAt))
+		//
+		// An activity-only capture (session not working, no bell) feeds nothing but Layer 3,
+		// so it is taken only for Layer 3 eligible sessions. Idle TUIs such as agy redraw a few
+		// bytes every couple of seconds, which moves #{window_activity} without changing the
+		// screen; capturing every such pane on every tick spawned ~30 tmux processes per tick
+		// on a busy host. For the other sessions just follow the activity time and drop the
+		// capture baseline (like collapsed sessions), so a later capture starts a fresh
+		// baseline instead of comparing against stale content. Working sessions and bell
+		// rising edges are still captured every tick, and entering working resets
+		// lastOutputAt, so Layer 2 silence detection is unaffected.
+		activityChanged := info.ActivityAt != 0 && info.ActivityAt != rec.tmuxActivityAt
+		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || (activityChanged && rec.layer3Eligible()))
+		if !needCapture && !bellRising && activityChanged {
+			rec.tmuxActivityAt = info.ActivityAt
+			rec.lastCaptureSum = ""
+		}
 		if needCapture || bellRising {
 			toCapture = append(toCapture, captureReq{
 				tmuxID:     info.TmuxSessionID,
