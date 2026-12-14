@@ -33,6 +33,18 @@
     return `前进到下一个终端: ${name}${keyHint}`;
   });
 
+  // With the sidebar folded away, the main way back must sit where the eye already is
+  // (top left, next to where the fold button was): the rail's own expand button is a small
+  // icon at the bottom, and its "all sessions" entry also leaves the current workspace.
+  const expandSidebarTitle = $derived.by(() => {
+    const keyHint = appStore.shortcuts.toggle_sidebar
+      ? ` (${appStore.getShortcutLabel('toggle_sidebar')})`
+      : '';
+    return activeWs
+      ? `展开工作区「${activeWs.name}」的会话侧边栏${keyHint}`
+      : `展开会话侧边栏${keyHint}`;
+  });
+
   const jumpKeyHint = $derived(
     appStore.shortcuts.jump_urgent ? appStore.getShortcutLabel('jump_urgent') : '',
   );
@@ -58,6 +70,18 @@
 
 <header class="topbar">
   <div class="topbar-left">
+    {#if appStore.sidebarCollapsed}
+      <button
+        type="button"
+        class="sidebar-expand-btn"
+        onclick={() => appStore.setSidebarCollapsed(false)}
+        aria-label="展开会话侧边栏"
+        title={expandSidebarTitle}
+      >
+        <Icon name="panel-open" size={14} />
+      </button>
+    {/if}
+
     <div class="nav-history-group" role="group" aria-label="终端访问历史导航">
       <button
         type="button"
@@ -82,14 +106,28 @@
     </div>
 
     {#if activeWs}
-      <span
-        class="ws-context-pill"
-        style="--ws-color: {activeWs.color || '#6e8efb'}"
-        title="当前工作区: {activeWs.name}"
-      >
-        <span class="ws-pill-dot"></span>
-        <span>{activeWs.name}</span>
-      </span>
+      {#if appStore.sidebarCollapsed}
+        <!-- Clicking the workspace name reopens its list without leaving the workspace. -->
+        <button
+          type="button"
+          class="ws-context-pill clickable"
+          style="--ws-color: {activeWs.color || '#6e8efb'}"
+          title={expandSidebarTitle}
+          onclick={() => appStore.setSidebarCollapsed(false)}
+        >
+          <span class="ws-pill-dot"></span>
+          <span>{activeWs.name}</span>
+        </button>
+      {:else}
+        <span
+          class="ws-context-pill"
+          style="--ws-color: {activeWs.color || '#6e8efb'}"
+          title="当前工作区: {activeWs.name}"
+        >
+          <span class="ws-pill-dot"></span>
+          <span>{activeWs.name}</span>
+        </span>
+      {/if}
     {/if}
 
     <div class="breadcrumbs" aria-label="会话祖先路径">
@@ -328,6 +366,37 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ws-context-pill.clickable {
+    font-family: inherit;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+
+  .ws-context-pill.clickable:hover {
+    background: color-mix(in srgb, var(--ws-color) 28%, transparent);
+  }
+
+  .sidebar-expand-btn {
+    width: 28px;
+    height: 26px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--accent-border);
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    color: var(--accent);
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .sidebar-expand-btn:hover {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
   }
 
   .ws-pill-dot {
