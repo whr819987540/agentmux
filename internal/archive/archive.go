@@ -391,8 +391,14 @@ func (a *Archiver) reconcileLocked(ctx context.Context, active []store.SessionAr
 			becameLost = true
 		}
 	}
+	ended := make(map[int64]bool, len(ends))
+	for _, e := range ends {
+		ended[e.ID] = true
+	}
 	for _, row := range missing {
-		delete(a.goneSeen, row.Identity())
+		if ended[row.ID] {
+			delete(a.goneSeen, row.Identity())
+		}
 	}
 	return becameLost, a.finishStartupLocked()
 }
