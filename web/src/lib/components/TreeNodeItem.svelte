@@ -6,6 +6,7 @@
   import { canReparentNode } from '../utils/modalsTreeHelpers';
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
+  import { revealTreeRow } from '../utils/listNavigation';
   import {
     collectActivePathKeys,
     elbowLeftPx as computeElbowLeftPx,
@@ -62,6 +63,14 @@
   const isSelected = $derived(
     isTreeNodeSelected(node, appStore.selectedTmuxSessionID, appStore.selectedNodeKey),
   );
+
+  let rowEl = $state<HTMLElement | null>(null);
+
+  // Keep the selected row on screen when the selection moves without a click on it
+  // (Alt+Shift+←/→ list navigation, history navigation, jump to urgent).
+  $effect(() => {
+    if (isSelected && rowEl) revealTreeRow(rowEl);
+  });
 
   const resolvedActivePathKeys = $derived(
     activePathKeys ??
@@ -239,6 +248,7 @@
 
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
+      bind:this={rowEl}
       class="tree-row"
       class:selected={isSelected}
       class:ghost={node.kind === 'ghost'}

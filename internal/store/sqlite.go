@@ -100,6 +100,8 @@ var shortcutActionOrder = []string{
 	"toggle_project_tags",
 	"nav_back",
 	"nav_forward",
+	"nav_list_prev",
+	"nav_list_next",
 	"new_project_terminal",
 	"jump_urgent",
 }
@@ -112,6 +114,8 @@ func DefaultShortcuts() map[string]string {
 		"toggle_project_tags":  "Ctrl+P",
 		"nav_back":             "Alt+ArrowLeft",
 		"nav_forward":          "Alt+ArrowRight",
+		"nav_list_prev":        "Alt+Shift+ArrowLeft",
+		"nav_list_next":        "Alt+Shift+ArrowRight",
 		"new_project_terminal": "Alt+ArrowDown",
 		"jump_urgent":          "Alt+N",
 	}

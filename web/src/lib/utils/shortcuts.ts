@@ -81,6 +81,20 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     defaultBinding: 'Alt+ArrowRight',
   },
   {
+    id: 'nav_list_prev',
+    category: 'navigation',
+    label: '切换到列表上一个终端',
+    description: '在当前工作区（或项目 / 全部视图）侧边栏的终端列表中向上移动一项，到顶后回到末尾；不同于按访问历史后退',
+    defaultBinding: 'Alt+Shift+ArrowLeft',
+  },
+  {
+    id: 'nav_list_next',
+    category: 'navigation',
+    label: '切换到列表下一个终端',
+    description: '在当前工作区（或项目 / 全部视图）侧边栏的终端列表中向下移动一项，到底后回到开头；不同于按访问历史前进',
+    defaultBinding: 'Alt+Shift+ArrowRight',
+  },
+  {
     id: 'jump_urgent',
     category: 'navigation',
     label: '跳转至待处理会话',
@@ -112,6 +126,8 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   toggle_project_tags: 'Ctrl+P',
   nav_back: 'Alt+ArrowLeft',
   nav_forward: 'Alt+ArrowRight',
+  nav_list_prev: 'Alt+Shift+ArrowLeft',
+  nav_list_next: 'Alt+Shift+ArrowRight',
   new_project_terminal: 'Alt+ArrowDown',
   jump_urgent: 'Alt+N',
 };
