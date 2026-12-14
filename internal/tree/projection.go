@@ -1120,7 +1120,8 @@ func rankSessionPanes(reg *provider.Registry, sessPanes []tmux.Pane) []paneCandi
 	for _, p := range sessPanes {
 		var det *provider.DetectedSession
 		if reg != nil {
-			det, _ = reg.InspectPane(p.Command, p.PID, p.Title)
+			// R3-M-23: every poll inspects every pane; reuse each pane's recent detection.
+			det, _ = reg.InspectPaneCached(p.PaneID, p.Command, p.PID, p.Title)
 		}
 		if det == nil {
 			det = &provider.DetectedSession{AgentType: "other"}
