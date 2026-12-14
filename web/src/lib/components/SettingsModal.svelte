@@ -524,7 +524,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.6.4'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.6.5'}</code>
                     {#if serverUpdateBadge}
                       <span
                         class="version-badge"
@@ -572,7 +572,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.6.4'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.6.5'}</code>
                       {#if desktopUpdateBadge}
                         <span
                           class="version-badge"
