@@ -427,7 +427,7 @@
   - `activePathKeys` 内容不变时复用旧引用。
 - **置信度**：confirmed（实测）
 
-### - [ ] `R3-M-04`（Web）[Batch C] [Web] 选中项、导航历史、终端 key 只按 `$N` 解析，server 重启或恢复后可能落到别的会话
+### - [x] `R3-M-04`（Web）[Batch C] [Web] 选中项、导航历史、终端 key 只按 `$N` 解析，server 重启或恢复后可能落到别的会话 — PR #78
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:736-752`：`resolveSelectedNode` 优先按 tmux ID 匹配，不校验 `node_key` 或 `created_at`
   - `:2064-2080`
@@ -456,7 +456,7 @@
 - **置信度**：confirmed（vite-node 复现：发送 `snapshot {states:{X:done}}` 后，状态仍为 working，也没有发出任何 fetch）
 - 桌面端部分见 Batch E。
 
-### - [ ] `R3-M-26` [Batch C] [Web] 常驻的无限脉冲动画让合成器持续出帧；状态冻结时，blur 遮罩会进一步放大开销
+### - [x] `R3-M-26` [Batch C] [Web] 常驻的无限脉冲动画让合成器持续出帧；状态冻结时，blur 遮罩会进一步放大开销 — PR #78
 - **位置**：
   - `web/src/lib/components/TreeNodeItem.svelte:768-794`：working / waiting 的 `::after` 使用 `infinite`
   - `:874-879`：`pending-badge` 无限旋转
@@ -510,13 +510,13 @@
   - 位置：`web/src/lib/stores/app.svelte.ts:2440-2469`（固定 3 s，每次都先 `checkSession`）、`web/src/lib/components/TerminalPane.svelte:349`（上限 8 s，不限次数）
   - 量化：断网 1 小时约有 1,200 次 SSE 重连、1,200 次会话探测、450 次 WS 握手。
   - 修复方向：1 → 30/60 s 指数退避加抖动；离线或页面不可见时暂停；收到 `online` 或 `visibilitychange` 时立即重试。
-- [ ] **`R3-L-19` [Batch C] [Web] 每次切换都重建 Terminal 和 WebGL 上下文，旧上下文要等 GC 才释放；上下文丢失后永久退回 DOM 渲染器**
+- [x] **`R3-L-19` [Batch C] [Web] 每次切换都重建 Terminal 和 WebGL 上下文，旧上下文要等 GC 才释放；上下文丢失后永久退回 DOM 渲染器** — PR #78
   - 位置：`web/src/lib/components/TerminalPane.svelte:368-412`、`:604-609`（dispose 时没有 `loseContext`）、`:399-406`（上下文丢失后不重建）
   - 修复方向：
     - dispose 前调用 `WEBGL_lose_context.loseContext()`；
     - 上下文丢失后，延时重建 WebglAddon；
     - 可选：复用同一个 Terminal 实例。
-- [ ] **`R3-L-21` [Batch C] [Web] 包体积：所有 Modal 和 xterm 都同步加载**
+- [x] **`R3-L-21` [Batch C] [Web] 包体积：所有 Modal 和 xterm 都同步加载** — PR #78
   - 位置：`web/src/App.svelte:3-18`（11 个 Modal 静态导入）、`web/src/lib/components/TerminalPane.svelte:3-7`
   - 量化：主包约 740 KB，其中 xterm 核心 289 KB、webgl addon 101 KB、各 Modal 共 102 KB；登录页也要加载 xterm。
   - 修复方向：Modal 和 TerminalPane 改为 `import()` 懒加载。
