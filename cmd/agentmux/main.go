@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -36,6 +37,7 @@ func main() {
 		listenAddr  = flag.String("listen", "", "Override HTTP listen address (e.g. 127.0.0.1:22180)")
 		initToken   = flag.Bool("init-token", false, "Ensure auth_token exists in config, print it, and exit")
 		showVersion = flag.Bool("version", false, "Print AgentMux server version and exit")
+		rollback    = flag.Bool("rollback", false, "Swap the binary with the copy the last self-update kept (<binary>.prev) and exit; restart the service afterwards")
 	)
 	flag.Parse()
 
@@ -43,6 +45,12 @@ func main() {
 		fmt.Printf("agentmux %s\n", version.Normalized())
 		return
 	}
+	if *rollback {
+		// Before the config and the store: a version that cannot start must still
+		// be able to roll back (R3-M-19).
+		os.Exit(runRollback(os.Stdout, os.Stderr, executablePath()))
+	}
+	startedAt := time.Now()
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -62,6 +70,23 @@ func main() {
 	}
 	if generated {
 		log.Printf("generated new auth_token in %s", cfg.ConfigPath)
+	}
+	if cfg.AVAuthToken == "" {
+		// R3-M-20: used to be silent; an AgentsView that requires a token then
+		// answers 401 and the tree goes flat with no hint why.
+		log.Printf("warning: no AgentsView token found (auth_token in %s, or %s); AgentsView requests are sent without credentials", cfg.AgentsViewConfigPath, config.EnvAVAuthToken)
+	}
+
+	// R3-M-19: a self-update exits so systemd starts the new binary. Check once
+	// at startup, and again (cached) whenever the update status is evaluated, that
+	// the unit restarts agentmux and does not kill tmux on the way.
+	supervisor := updater.NewCachedSupervisorCheck(updater.DefaultSystemdProbe().Check, 30*time.Second)
+	if st := supervisor.Status(context.Background()); st.UnderSystemd {
+		if st.SelfUpdateOK {
+			log.Printf("systemd unit %s: KillMode=%s Restart=%s; self-update restarts with exit status %d", st.Unit, st.KillMode, st.Restart, st.ExitCode)
+		} else {
+			log.Printf("warning: systemd unit %s: %s", st.Unit, st.Reason())
+		}
 	}
 
 	projects := loadProjectsOrFallback(cfg.ProjectsTOMLPath)
@@ -115,6 +140,10 @@ func main() {
 	updMgr := updater.NewManager(updater.Options{
 		CurrentVersion: version.Normalized(),
 		Repo:           cfg.UpdateRepo,
+		SupervisorCheck: func(ctx context.Context) (bool, string) {
+			st := supervisor.Status(ctx)
+			return st.SelfUpdateOK, st.Reason()
+		},
 		OnStatusChange: func(status updater.Status) {
 			if prefs, err := st.GetPreferences(context.Background()); err == nil {
 				status.SkippedVersion = prefs.SkippedUpdateVersion
@@ -149,6 +178,17 @@ func main() {
 		PTYManager:          ptyMgr,
 		Updater:             updMgr,
 		WebUI:               webui.Handler(),
+		Runtime: server.RuntimeInfo{
+			ListenAddr:        cfg.ListenAddr,
+			ConfigPath:        cfg.ConfigPath,
+			AgentsViewURL:     cfg.AgentsViewURL,
+			AVTokenConfigured: cfg.AVAuthToken != "",
+			StartedAt:         startedAt,
+			Executable:        executablePath(),
+			Supervisor:        supervisor.Status,
+			PollerHealth:      sm.PollerHealth(),
+			AgentsViewHealth:  builder.AgentsViewHealth(),
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -225,7 +265,7 @@ func main() {
 		}
 	case exePath := <-restartCh:
 		log.Printf("self-update installed; restarting agentmux (%s)...", exePath)
-		err := performRestart(
+		code, err := performRestart(
 			exePath,
 			shutdownDeps{
 				stop:       stop,
@@ -237,11 +277,15 @@ func main() {
 			},
 			restartHooks{
 				isSystemd: func() bool { return os.Getenv("INVOCATION_ID") != "" },
+				exitCode:  func() int { return supervisor.Status(context.Background()).ExitCode },
 				execFn:    syscall.Exec,
 			},
 		)
 		if err != nil {
 			log.Fatalf("re-exec updated binary %s failed: %v", exePath, err)
+		}
+		if code != 0 {
+			os.Exit(code)
 		}
 	case err := <-errCh:
 		if sErr := gracefulShutdown(shutdownDeps{
@@ -287,7 +331,11 @@ type shutdownDeps struct {
 
 type restartHooks struct {
 	isSystemd func() bool
-	execFn    func(argv0 string, argv []string, envv []string) error
+	// exitCode is the status to exit with under systemd (R3-M-19): 0 when the
+	// unit restarts on a clean exit, updater.RestartExitCode when it restarts
+	// only on failure (or forces a restart for that status).
+	exitCode func() int
+	execFn   func(argv0 string, argv []string, envv []string) error
 }
 
 // gracefulShutdown cancels the root context FIRST so long-lived SSE streams,
@@ -332,19 +380,58 @@ func gracefulShutdown(deps shutdownDeps) error {
 	return firstErr
 }
 
-func performRestart(exePath string, deps shutdownDeps, hooks restartHooks) error {
+// performRestart shuts down and starts the updated binary: under systemd it
+// returns the exit status the caller must exit with so systemd restarts the
+// service; otherwise it re-execs exePath in place.
+func performRestart(exePath string, deps shutdownDeps, hooks restartHooks) (int, error) {
 	if err := gracefulShutdown(deps); err != nil {
 		log.Printf("shutdown warning during restart: %v", err)
 	}
 	if hooks.isSystemd != nil && hooks.isSystemd() {
-		log.Printf("running under systemd; exiting cleanly so systemd restarts the updated binary")
-		return nil
+		code := 0
+		if hooks.exitCode != nil {
+			code = hooks.exitCode()
+		}
+		log.Printf("running under systemd; exiting with status %d so systemd restarts the updated binary", code)
+		return code, nil
 	}
 	execFn := hooks.execFn
 	if execFn == nil {
 		execFn = syscall.Exec
 	}
-	return execFn(exePath, os.Args, os.Environ())
+	return 0, execFn(exePath, os.Args, os.Environ())
+}
+
+// executablePath is the resolved path of the running binary.
+func executablePath() string {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return p
+}
+
+// runRollback implements --rollback (R3-M-19).
+func runRollback(stdout, stderr io.Writer, exePath string) int {
+	if exePath == "" {
+		fmt.Fprintln(stderr, "agentmux --rollback: cannot resolve the path of this binary")
+		return 1
+	}
+	res, err := updater.Rollback(exePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "agentmux --rollback: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Restored %s from %s (built %s).\n", res.Executable, res.Restored, res.RestoredModTime.Format(time.RFC3339))
+	if res.Kept != "" {
+		fmt.Fprintf(stdout, "The replaced version is now %s; run --rollback again to switch back.\n", res.Kept)
+	}
+	fmt.Fprintln(stdout, "Restart the service to run it, e.g.: systemctl --user restart agentmux.service")
+	fmt.Fprintln(stdout, "(A service that keeps crashing picks the restored binary up on its next automatic restart.)")
+	return 0
 }
 
 func waitWithContext(ctx context.Context, fn func()) error {

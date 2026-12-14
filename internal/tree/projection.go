@@ -14,6 +14,7 @@ import (
 	"github.com/whr-pc/agentmux/internal/agentsview"
 	"github.com/whr-pc/agentmux/internal/archive"
 	"github.com/whr-pc/agentmux/internal/config"
+	"github.com/whr-pc/agentmux/internal/health"
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/state"
 	"github.com/whr-pc/agentmux/internal/store"
@@ -60,6 +61,14 @@ type TreeResponse struct {
 	// RecoverableSessions lists archived sessions lost with their tmux server
 	// (R2-F-01); empty when nothing can be restored.
 	RecoverableSessions []archive.RecoverableSession `json:"recoverable_sessions"`
+	// AgentsViewOK reports whether every AgentsView request of this build
+	// succeeded (R3-M-20). Nil (omitted) when no AgentsView client is configured.
+	// Only false means parent / child links, titles and history may be missing:
+	// the web UI warns on false and treats an absent field as fine.
+	AgentsViewOK *bool `json:"agentsview_ok,omitempty"`
+	// AgentsViewError is a short reason when AgentsViewOK is false. It never
+	// contains the AgentsView token or request URLs.
+	AgentsViewError string `json:"agentsview_error,omitempty"`
 }
 
 type BuildResult struct {
@@ -94,7 +103,16 @@ type Builder struct {
 	buildMu   sync.Mutex
 	lastBuild *sharedBuild
 
+	// avHealth records the outcome of every AgentsView call (R3-M-20): failures
+	// used to fall back to cached data without a trace.
+	avHealth *health.Probe
+
 	nowFn func() time.Time
+}
+
+// AgentsViewHealth tracks whether AgentsView requests succeed (R3-M-20).
+func (b *Builder) AgentsViewHealth() *health.Probe {
+	return b.avHealth
 }
 
 // sharedBuildTTL is how long a finished Build result is handed to further callers
@@ -146,6 +164,7 @@ func NewBuilder(
 		stateMachine: sm,
 		avMemo:       make(map[store.TmuxIdentity]avDetectionMemo),
 		lastLiveAV:   make(map[string]agentsview.Session),
+		avHealth:     health.NewProbe("agentsview"),
 		nowFn:        time.Now,
 	}
 }
@@ -313,6 +332,9 @@ func (b *Builder) fetchLiveAVSessions(ctx context.Context, inspected []inspected
 	avCtx, cancel := context.WithTimeout(ctx, pollAVFetchTimeout)
 	defer cancel()
 	fetched, err := b.av.GetSessionsByIDs(avCtx, ids)
+	if ctx.Err() == nil {
+		b.avHealth.Report(agentsview.Describe(err))
+	}
 	if err != nil {
 		return b.cachedLiveAVSnapshot(inspected)
 	}
@@ -567,6 +589,13 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		return logicalParent[avID]
 	}
 
+	// R3-M-20: the first AgentsView failure of this build, reported on the tree.
+	var avErr error
+	noteAV := func(err error) {
+		if err != nil && avErr == nil {
+			avErr = err
+		}
+	}
 	if b.av != nil {
 		if conts, err := b.av.GetContinuations(ctx); err == nil {
 			for _, c := range conts {
@@ -574,6 +603,8 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 					logicalParent[c.SessionID] = c.PreviousSessionID
 				}
 			}
+		} else {
+			noteAV(err)
 		}
 
 		fetchedIDs := make(map[string]struct{})
@@ -622,6 +653,7 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 
 			fetched, err := b.av.GetSessionsByIDs(ctx, toFetch)
 			if err != nil {
+				noteAV(err)
 				avFetchFailed = true
 				break
 			}
@@ -669,12 +701,26 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 						avSessions[s.ID] = s
 					}
 				} else {
+					noteAV(err)
 					avFetchFailed = true
 				}
 			}
 		}
 		if !avFetchFailed {
 			b.replaceLiveAVCache(inspected, avSessions)
+		}
+	}
+	var avOK *bool
+	var avErrText string
+	if b.av != nil {
+		described := agentsview.Describe(avErr)
+		if ctx.Err() == nil {
+			b.avHealth.Report(described)
+		}
+		ok := avErr == nil
+		avOK = &ok
+		if described != nil {
+			avErrText = described.Error()
 		}
 	}
 
@@ -1007,6 +1053,8 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			Projects:            projects,
 			SyncedAt:            time.Now().UTC().Format(time.RFC3339),
 			RecoverableSessions: recoverable,
+			AgentsViewOK:        avOK,
+			AgentsViewError:     avErrText,
 		},
 		LiveSessions: liveStateInfos,
 	}, nil

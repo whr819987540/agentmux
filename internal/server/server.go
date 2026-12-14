@@ -44,6 +44,8 @@ type Deps struct {
 	PTYManager          *pty.Manager
 	Updater             *updater.Manager
 	WebUI               http.Handler
+	// Runtime feeds GET /api/diagnostics (R3-M-20).
+	Runtime RuntimeInfo
 }
 
 type Server struct {
@@ -53,6 +55,8 @@ type Server struct {
 	// sessions holds which session cookies were revoked and which requests each
 	// cookie session has open (R3-L-03).
 	sessions *sessionRegistry
+	// hooks remembers when each provider last delivered a hook (R3-M-20).
+	hooks hookTracker
 }
 
 func New(deps Deps) *Server {
@@ -72,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
 	s.mux.HandleFunc("GET /api/auth/check", s.handleAuthCheck)
 	s.mux.HandleFunc("POST /api/auth/session", s.handleCreateSession)
 	s.mux.HandleFunc("DELETE /api/auth/session", s.handleDeleteSession)
