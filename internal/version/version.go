@@ -4,7 +4,7 @@ import "strings"
 
 const (
 	// DefaultVersion is the fallback release version embedded in binaries when not overridden via -ldflags.
-	DefaultVersion = "v0.6.0"
+	DefaultVersion = "v0.6.1"
 
 	// DefaultGitHubRepo is the upstream GitHub repository used for release update checks.
 	DefaultGitHubRepo = "whr819987540/agentmux"
@@ -15,7 +15,7 @@ const (
 //   -ldflags "-X github.com/whr-pc/agentmux/internal/version.Version=vX.Y.Z"
 var Version = DefaultVersion
 
-// Normalized returns Version with a leading "v" prefix (e.g. "v0.6.0").
+// Normalized returns Version with a leading "v" prefix (e.g. "v0.6.1").
 func Normalized() string {
 	v := strings.TrimSpace(Version)
 	if v == "" {

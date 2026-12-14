@@ -218,9 +218,24 @@ func (r *Registry) InspectPane(paneCmd string, panePID int, paneTitle string) (*
 	providers := append([]AgentProvider(nil), r.providers...)
 	r.mu.RUnlock()
 
+	// One procView per call: the match + inspect steps of all providers share the
+	// pane's /proc reads instead of each walking the process tree again.
+	views := procViewSet{}
 	for _, p := range providers {
-		if p.MatchCommand(paneCmd, panePID) {
-			det, err := p.InspectPane(paneCmd, panePID, paneTitle)
+		var (
+			matched bool
+			inspect func() (*DetectedSession, error)
+		)
+		if pv, ok := p.(procViewInspector); ok {
+			v := views.get(pv.procRootDir())
+			matched = pv.matchCommandIn(v, paneCmd, panePID)
+			inspect = func() (*DetectedSession, error) { return pv.inspectPaneIn(v, paneCmd, panePID, paneTitle) }
+		} else {
+			matched = p.MatchCommand(paneCmd, panePID)
+			inspect = func() (*DetectedSession, error) { return p.InspectPane(paneCmd, panePID, paneTitle) }
+		}
+		if matched {
+			det, err := inspect()
 			if err == nil && det != nil {
 				if det.Profile != nil && strings.TrimSpace(det.Profile.AgentType) == "" {
 					cp := *det.Profile
