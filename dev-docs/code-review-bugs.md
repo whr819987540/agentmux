@@ -396,7 +396,7 @@
   - 与 `R3-L-18` 的退避一起实现。
 - **置信度**：机制 confirmed；半开连接的实际发生频率为 plausible。
 
-### - [ ] `R3-H-06` [Batch C] [Web] 深层 `$state` 代理加上 WorkspaceRail 的 O(N×R) 计算，导致每个 SSE 事件都全量重算
+### - [x] `R3-H-06` [Batch C] [Web] 深层 `$state` 代理加上 WorkspaceRail 的 O(N×R) 计算，导致每个 SSE 事件都全量重算 — PR #70
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:1111`（`tree = $state<TreeResponse>`）、`:1124`（`workspaces = $state<Workspace[]>`）、`:572-596`、`:694-701`
   - `web/src/lib/components/WorkspaceRail.svelte:84-88`：每个工作区用 3 个 `@const`，各调用一次 `filterRootsByWorkspace` 等全树扫描
@@ -454,7 +454,7 @@
   - 遮罩改为纯色。
 - **置信度**：代码 confirmed；功耗影响为 plausible。
 
-### - [ ] `R3-M-28`（Web）[Batch C] [Web] `tree_updated` 没有防抖或 single-flight，启动时会做两次 Build，workspaces 没变也会整体替换
+### - [x] `R3-M-28`（Web）[Batch C] [Web] `tree_updated` 没有防抖或 single-flight，启动时会做两次 Build，workspaces 没变也会整体替换 — PR #70
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:2525-2538`：每个 `tree_updated` 都立即 `refreshTree` 并 `loadWorkspaces`
   - `:1567-1570` + `:2487-2493`：bootstrap 时 refreshTree 和 SSE snapshot 各做一次 Build
@@ -467,7 +467,7 @@
   - 去掉操作后的冗余刷新。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-29` [Batch C] [Web] 清除 / 标记类辅助函数复制整棵树，没有结构共享
+### - [x] `R3-M-29` [Batch C] [Web] 清除 / 标记类辅助函数复制整棵树，没有结构共享 — PR #70
 - **位置**：
   - `web/src/lib/stores/app.svelte.ts:959-995`（`clearPendingOnNodeInTree`）、`:997-1035`（`markUnreadOnNodeInTree`）、`:1037-1068`（`clearDoneOnNodeInTree`）：`children = node.children?.length ? clearList(...) : []` 总是生成新数组
   - 正确的参照写法：`applyStateChangedToTree`（`:904-951`）

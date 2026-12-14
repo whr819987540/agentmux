@@ -1,12 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
-  import {
-    appStore,
-    countUnreadNodes,
-    countWorkspaceUnread,
-    filterRootsByWorkspace,
-    workspaceHasWaiting,
-  } from '../stores/app.svelte';
+  import { appStore } from '../stores/app.svelte';
   import type { Workspace } from '../types';
 
   let {
@@ -17,11 +11,14 @@
     onExpandSidebar: () => void;
   } = $props();
 
+  // R3-H-06: every count below comes from the store's single-pass workspace index; each
+  // workspace used to re-walk the whole tree three times per SSE event.
   const outsideActiveWsUnread = $derived.by(() => {
     const activeWs = appStore.activeWorkspace;
     if (!activeWs) return appStore.tree.unread_count;
-    const total = Math.max(appStore.tree.unread_count, countUnreadNodes(appStore.tree.roots));
-    const inActive = countWorkspaceUnread(appStore.tree.roots, activeWs);
+    const index = appStore.workspaceIndex;
+    const total = Math.max(appStore.tree.unread_count, index.totalUnread);
+    const inActive = index.byId.get(activeWs.id)?.unread ?? 0;
     return Math.max(0, total - inActive);
   });
 
@@ -83,9 +80,10 @@
     <div class="ws-stack" role="list" aria-label="自定义工作区">
       {#each appStore.workspaces as ws (ws.id)}
         {@const isActive = appStore.activeWorkspaceId === ws.id}
-        {@const unread = countWorkspaceUnread(appStore.tree.roots, ws)}
-        {@const waiting = workspaceHasWaiting(appStore.tree.roots, ws)}
-        {@const treeCount = filterRootsByWorkspace(appStore.tree.roots, ws).length}
+        {@const summary = appStore.workspaceIndex.byId.get(ws.id)}
+        {@const unread = summary?.unread ?? 0}
+        {@const waiting = summary?.waiting ?? false}
+        {@const treeCount = summary?.roots.length ?? 0}
         <button
           type="button"
           class="rail-item ws-item"

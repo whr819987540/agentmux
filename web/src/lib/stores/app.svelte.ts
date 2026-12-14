@@ -119,6 +119,13 @@ export const DEFAULT_FONT_SIZE = 14;
 const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
 const FOCUS_HEARTBEAT_INTERVAL_MS = 30_000;
 export const UNMATCHED_STATE_REFRESH_DEBOUNCE_MS = 150;
+/**
+ * R3-M-28: `tree_updated` events within this window share one /api/tree (and /api/workspaces)
+ * request; each one used to trigger its own full server-side Build.
+ */
+export const TREE_UPDATED_REFRESH_DEBOUNCE_MS = 300;
+/** R3-M-28: how long bootstrap waits for the SSE snapshot's tree before fetching /api/tree. */
+export const INITIAL_SNAPSHOT_FALLBACK_MS = 4000;
 const RESTART_HEALTH_POLL_INTERVAL_MS = 1200;
 const RESTART_HEALTH_INITIAL_DELAY_MS = 800;
 const RESTART_HEALTH_FORCE_RELOAD_MS = 12_000;
@@ -438,6 +445,8 @@ export function matchesNodeFilter(
   return true;
 }
 
+const NO_CHILDREN: TreeNode[] = [];
+
 function filterTreeNodesStrict(
   nodes: TreeNode[],
   typeFilter: AgentTypeFilter,
@@ -446,18 +455,30 @@ function filterTreeNodesStrict(
   if (typeFilter === 'all' && !projectFilter) {
     return nodes;
   }
+  // R3-H-06: subtrees the filter does not prune keep their references (and the input array
+  // comes back as-is when nothing is pruned), so a filtered sidebar re-renders only the rows
+  // an update actually touched.
+  let changed = false;
   const out: TreeNode[] = [];
   for (const node of nodes) {
-    const filteredChildren = filterTreeNodesStrict(node.children ?? [], typeFilter, projectFilter);
+    const children = node.children ?? NO_CHILDREN;
+    const filteredChildren = filterTreeNodesStrict(children, typeFilter, projectFilter);
     const selfLiveMatch = node.kind === 'live' && matchesNodeFilter(node, typeFilter, projectFilter);
     if (selfLiveMatch || filteredChildren.length > 0) {
-      out.push({
-        ...node,
-        children: filteredChildren,
-      });
+      if (filteredChildren === children) {
+        out.push(node);
+      } else {
+        changed = true;
+        out.push({
+          ...node,
+          children: filteredChildren,
+        });
+      }
+    } else {
+      changed = true;
     }
   }
-  return out;
+  return changed ? out : nodes;
 }
 
 function treeHasLiveNode(root: TreeNode): boolean {
@@ -700,6 +721,96 @@ export function countWorkspaceUnread(roots: TreeNode[], workspace: Workspace): n
 export function workspaceHasWaiting(roots: TreeNode[], workspace: Workspace): boolean {
   const trees = filterRootsByWorkspace(roots, workspace);
   return flattenTree(trees).some((n) => n.kind === 'live' && n.state === 'waiting_input');
+}
+
+/** R3-M-28: whether two workspace lists hold the same content (server JSON, same key order). */
+export function sameWorkspaceList(a: Workspace[], b: Workspace[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export interface WorkspaceSummary {
+  /** Top-level session trees pulled into the workspace, in tree order (filterRootsByWorkspace). */
+  roots: TreeNode[];
+  /** Pending live nodes across those trees (countWorkspaceUnread). */
+  unread: number;
+  /** Whether a live node in those trees waits for input (workspaceHasWaiting). */
+  waiting: boolean;
+}
+
+export interface WorkspaceIndex {
+  byId: Map<string, WorkspaceSummary>;
+  /** Pending live nodes across every root (countUnreadNodes(roots)). */
+  totalUnread: number;
+}
+
+/**
+ * R3-H-06: summarizes every workspace in one walk over the tree. Calling
+ * filterRootsByWorkspace / countWorkspaceUnread / workspaceHasWaiting per workspace re-walks
+ * the whole tree once per workspace and per member (O(N × M) on every SSE event); here the
+ * members are indexed by key, AgentsView id and tmux id first, so each node is looked up
+ * once: O(N + M). Matching follows memberMatchesNode exactly.
+ */
+export function indexWorkspaces(roots: TreeNode[], workspaces: Workspace[]): WorkspaceIndex {
+  const byKey = new Map<string, number[]>();
+  const byAv = new Map<string, number[]>();
+  const byTmux = new Map<string, Array<{ ws: number; createdAt?: number }>>();
+  const add = <T>(map: Map<string, T[]>, key: string, value: T): void => {
+    const list = map.get(key);
+    if (list) list.push(value);
+    else map.set(key, [value]);
+  };
+  workspaces.forEach((ws, i) => {
+    for (const m of ws.members ?? []) {
+      if (m.member_key) add(byKey, m.member_key, i);
+      if (m.av_session_id) add(byAv, m.av_session_id, i);
+      if (m.tmux_session_id) add(byTmux, m.tmux_session_id, { ws: i, createdAt: m.tmux_created_at });
+    }
+  });
+
+  const summaries: WorkspaceSummary[] = workspaces.map(() => ({ roots: [], unread: 0, waiting: false }));
+  const matched = new Set<number>();
+  let totalUnread = 0;
+  let rootUnread = 0;
+  let rootWaiting = false;
+  const visit = (node: TreeNode): void => {
+    if (isNodePending(node)) rootUnread += 1;
+    if (node.kind === 'live' && node.state === 'waiting_input') rootWaiting = true;
+    if (node.node_key) {
+      for (const i of byKey.get(node.node_key) ?? []) matched.add(i);
+    }
+    if (node.av_session_id) {
+      for (const i of byAv.get(node.av_session_id) ?? []) matched.add(i);
+    }
+    if (node.tmux_session_id) {
+      for (const m of byTmux.get(node.tmux_session_id) ?? []) {
+        if (!m.createdAt || !node.tmux_created_at || m.createdAt === node.tmux_created_at) {
+          matched.add(m.ws);
+        }
+      }
+    }
+    for (const child of node.children ?? []) visit(child);
+  };
+  for (const root of roots) {
+    matched.clear();
+    rootUnread = 0;
+    rootWaiting = false;
+    visit(root);
+    totalUnread += rootUnread;
+    for (const i of matched) {
+      const summary = summaries[i];
+      summary.roots.push(root);
+      summary.unread += rootUnread;
+      summary.waiting ||= rootWaiting;
+    }
+  }
+
+  const byId = new Map<string, WorkspaceSummary>();
+  workspaces.forEach((ws, i) => {
+    if (!byId.has(ws.id)) byId.set(ws.id, summaries[i]);
+  });
+  return { byId, totalUnread };
 }
 
 /**
@@ -958,6 +1069,38 @@ function defaultClearedStateForNode(node: TreeNode): TreeNode['state'] {
   return 'other';
 }
 
+/**
+ * R3-M-29: maps every node of `nodes` (depth first) through `patch`, copying only the nodes on
+ * the path to a changed one. Unchanged nodes, child arrays and the list itself keep their
+ * references (as in applyStateChangedToTree), so clearing one session's badge no longer copies
+ * the whole tree and re-renders every row. `patch` returns `node` itself for "no change".
+ */
+function patchTreeNodes(nodes: TreeNode[], patch: (node: TreeNode) => TreeNode): TreeNode[] {
+  let changed = false;
+  const next = nodes.map((node) => {
+    const children = node.children?.length ? patchTreeNodes(node.children, patch) : node.children;
+    const patched = patch(node);
+    if (patched === node && children === node.children) {
+      return node;
+    }
+    changed = true;
+    return { ...patched, children };
+  });
+  return changed ? next : nodes;
+}
+
+/** Replaces `roots` (and the derived unread count) unless the patch changed nothing. */
+function withPatchedRoots(tree: TreeResponse, roots: TreeNode[]): TreeResponse {
+  if (roots === tree.roots) {
+    return tree;
+  }
+  return {
+    ...tree,
+    roots,
+    unread_count: countUnreadNodes(roots),
+  };
+}
+
 export function clearPendingOnNodeInTree(
   tree: TreeResponse,
   nodeKey: string,
@@ -965,35 +1108,26 @@ export function clearPendingOnNodeInTree(
   resolvedState?: TreeNode['state'],
 ): TreeResponse {
   const targetTmux = (tmuxSessionID ?? '').trim();
-  const clearList = (nodes: TreeNode[]): TreeNode[] =>
-    nodes.map((node) => {
-      const nodeTmux = (node.tmux_session_id ?? '').trim();
-      const isMatch =
-        node.kind === 'live' &&
-        (nodeTmux && targetTmux
-          ? nodeTmux === targetTmux
-          : Boolean(nodeKey && node.node_key === nodeKey));
-      const children = node.children?.length ? clearList(node.children) : [];
-      if (isMatch && isNodePending(node)) {
-        const nextState =
-          resolvedState || (node.state === 'working' ? 'working' : defaultClearedStateForNode(node));
-        return {
-          ...node,
-          state: nextState,
-          state_detail: nextState === 'working' ? node.state_detail : '',
-          unread_done: false,
-          children,
-        };
-      }
-      return children !== node.children ? { ...node, children } : node;
-    });
-
-  const roots = clearList(tree.roots);
-  return {
-    ...tree,
-    roots,
-    unread_count: countUnreadNodes(roots),
-  };
+  const roots = patchTreeNodes(tree.roots, (node) => {
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    const isMatch =
+      node.kind === 'live' &&
+      (nodeTmux && targetTmux
+        ? nodeTmux === targetTmux
+        : Boolean(nodeKey && node.node_key === nodeKey));
+    if (!isMatch || !isNodePending(node)) {
+      return node;
+    }
+    const nextState =
+      resolvedState || (node.state === 'working' ? 'working' : defaultClearedStateForNode(node));
+    return {
+      ...node,
+      state: nextState,
+      state_detail: nextState === 'working' ? node.state_detail : '',
+      unread_done: false,
+    };
+  });
+  return withPatchedRoots(tree, roots);
 }
 
 export function markUnreadOnNodeInTree(
@@ -1004,36 +1138,27 @@ export function markUnreadOnNodeInTree(
   unreadDone = true,
 ): TreeResponse {
   const targetTmux = (tmuxSessionID ?? '').trim();
-  const markList = (nodes: TreeNode[]): TreeNode[] =>
-    nodes.map((node) => {
-      const nodeTmux = (node.tmux_session_id ?? '').trim();
-      const isMatch =
-        node.kind === 'live' &&
-        (nodeTmux && targetTmux
-          ? nodeTmux === targetTmux
-          : Boolean(nodeKey && node.node_key === nodeKey));
-      const children = node.children?.length ? markList(node.children) : [];
-      if (isMatch) {
-        const nextState =
-          resolvedState ||
-          (node.state === 'waiting_input' || node.state === 'working' ? node.state : 'done');
-        const nextUnreadDone = nextState === 'waiting_input' ? false : unreadDone;
-        return {
-          ...node,
-          state: nextState,
-          unread_done: nextUnreadDone,
-          children,
-        };
-      }
-      return children !== node.children ? { ...node, children } : node;
-    });
-
-  const roots = markList(tree.roots);
-  return {
-    ...tree,
-    roots,
-    unread_count: countUnreadNodes(roots),
-  };
+  const roots = patchTreeNodes(tree.roots, (node) => {
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    const isMatch =
+      node.kind === 'live' &&
+      (nodeTmux && targetTmux
+        ? nodeTmux === targetTmux
+        : Boolean(nodeKey && node.node_key === nodeKey));
+    if (!isMatch) {
+      return node;
+    }
+    const nextState =
+      resolvedState ||
+      (node.state === 'waiting_input' || node.state === 'working' ? node.state : 'done');
+    const nextUnreadDone = nextState === 'waiting_input' ? false : unreadDone;
+    return {
+      ...node,
+      state: nextState,
+      unread_done: nextUnreadDone,
+    };
+  });
+  return withPatchedRoots(tree, roots);
 }
 
 export function clearDoneOnNodeInTree(
@@ -1042,31 +1167,22 @@ export function clearDoneOnNodeInTree(
   tmuxSessionID: string,
 ): TreeResponse {
   const targetTmux = (tmuxSessionID ?? '').trim();
-  const clearList = (nodes: TreeNode[]): TreeNode[] =>
-    nodes.map((node) => {
-      const nodeTmux = (node.tmux_session_id ?? '').trim();
-      const isMatch =
-        nodeTmux && targetTmux
-          ? nodeTmux === targetTmux
-          : Boolean(nodeKey && node.node_key === nodeKey);
-      const children = node.children?.length ? clearList(node.children) : [];
-      if (isMatch && node.state !== 'waiting_input' && (node.state === 'done' || node.unread_done)) {
-        return {
-          ...node,
-          state: node.state === 'done' ? defaultClearedStateForNode(node) : node.state,
-          unread_done: false,
-          children,
-        };
-      }
-      return children !== node.children ? { ...node, children } : node;
-    });
-
-  const roots = clearList(tree.roots);
-  return {
-    ...tree,
-    roots,
-    unread_count: countUnreadNodes(roots),
-  };
+  const roots = patchTreeNodes(tree.roots, (node) => {
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    const isMatch =
+      nodeTmux && targetTmux
+        ? nodeTmux === targetTmux
+        : Boolean(nodeKey && node.node_key === nodeKey);
+    if (!isMatch || node.state === 'waiting_input' || !(node.state === 'done' || node.unread_done)) {
+      return node;
+    }
+    return {
+      ...node,
+      state: node.state === 'done' ? defaultClearedStateForNode(node) : node.state,
+      unread_done: false,
+    };
+  });
+  return withPatchedRoots(tree, roots);
 }
 
 function createClientId(): string {
@@ -1110,7 +1226,14 @@ function writeStoredActiveWorkspace(id: string): void {
 }
 
 export class AppStore {
-  tree = $state<TreeResponse>({
+  /**
+   * R3-H-06: `tree` and `workspaces` are raw state. Every update replaces them (or the changed
+   * path of nodes) with new objects and never mutates them in place, so a deep proxy only
+   * added per-property tracking to every node: each SSE event then re-ran O(N) proxied reads
+   * in every derived and every row. With raw state a replacement re-runs the readers, and
+   * rows whose node object kept its reference skip their updates.
+   */
+  tree = $state.raw<TreeResponse>({
     roots: [],
     collapsed: [],
     unread_count: 0,
@@ -1123,7 +1246,7 @@ export class AppStore {
   agentsviewPublicUrl = $state<string>('https://av.whrpc');
 
   // Workspaces state
-  workspaces = $state<Workspace[]>([]);
+  workspaces = $state.raw<Workspace[]>([]);
   activeWorkspaceId = $state<string>(readStoredActiveWorkspace());
   workspaceModalOpen = $state<boolean>(false);
   editingWorkspaceId = $state<string>('');
@@ -1207,6 +1330,17 @@ export class AppStore {
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sseConnectionSeq = 0;
   private unmatchedStateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** R3-M-28: coalescing window for tree_updated events. */
+  private treeResyncTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * R3-M-28: a tree_updated arrived that no /api/tree request issued since covers yet. Cleared
+   * when a request starts (it reflects every change broadcast before it), so the refresh an
+   * action (kill, rename...) makes itself also absorbs the event the action broadcast.
+   */
+  private treeStale = false;
+  private workspacesStale = false;
+  /** R3-M-28: fallback for a bootstrap whose SSE snapshot carries no tree in time. */
+  private initialTreeTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private updatePollTimer: ReturnType<typeof setInterval> | null = null;
   private restartPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1295,9 +1429,14 @@ export class AppStore {
     return filterAgyProfiles(this.profiles);
   }
 
-  workspaceScopedRoots = $derived.by(() =>
-    filterRootsByWorkspace(this.tree.roots, this.activeWorkspace),
-  );
+  /** R3-H-06: per-workspace roots, pending count and waiting flag from one walk over the tree. */
+  workspaceIndex = $derived.by(() => indexWorkspaces(this.tree.roots, this.workspaces));
+
+  workspaceScopedRoots = $derived.by(() => {
+    const ws = this.activeWorkspace;
+    if (!ws) return this.tree.roots;
+    return this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
+  });
 
   filteredRoots = $derived.by(() => {
     const wholeTree = this.preferences.type_filter_whole_tree;
@@ -1604,7 +1743,16 @@ export class AppStore {
 
   async bootstrap(): Promise<void> {
     this.focusLifecycleActive = true;
-    await Promise.all([this.loadPreferences(), this.loadWorkspaces(), this.refreshTree(false)]);
+    // R3-M-28: the SSE snapshot carries a freshly built tree, so fetching /api/tree as well made
+    // the server build the tree twice per page load. Workspaces load before the stream opens so
+    // the snapshot's initial selection sees the active workspace. Without EventSource, or when
+    // no snapshot tree arrives in time, /api/tree remains the fallback.
+    await Promise.all([this.loadPreferences(), this.loadWorkspaces()]);
+    if (typeof EventSource === 'undefined') {
+      await this.refreshTree(false);
+    } else {
+      this.armInitialTreeFallback();
+    }
     this.connectSSE();
     if (this.isWindowForegroundFocused()) {
       this.startFocusHeartbeat();
@@ -1913,10 +2061,30 @@ export class AppStore {
     }
   }
 
+  private armInitialTreeFallback(): void {
+    this.clearInitialTreeFallback();
+    this.initialTreeTimer = setTimeout(() => {
+      this.initialTreeTimer = null;
+      if (!this.authAuthenticated) return;
+      void this.refreshTree(false);
+    }, INITIAL_SNAPSHOT_FALLBACK_MS);
+  }
+
+  private clearInitialTreeFallback(): void {
+    if (this.initialTreeTimer) {
+      clearTimeout(this.initialTreeTimer);
+      this.initialTreeTimer = null;
+    }
+  }
+
   async loadWorkspaces(): Promise<void> {
     try {
       const res = await fetchWorkspaces();
-      this.workspaces = res.workspaces ?? [];
+      const next = res.workspaces ?? [];
+      // R3-M-28: unchanged content keeps the current array, so nothing that reads it re-runs.
+      if (!sameWorkspaceList(this.workspaces, next)) {
+        this.workspaces = next;
+      }
       if (this.activeWorkspaceId && !this.workspaces.some((w) => w.id === this.activeWorkspaceId)) {
         this.activeWorkspaceId = '';
         writeStoredActiveWorkspace('');
@@ -2059,6 +2227,8 @@ export class AppStore {
       clearTimeout(this.unmatchedStateRefreshTimer);
       this.unmatchedStateRefreshTimer = null;
     }
+    // R3-M-28: this request reflects every tree_updated received so far.
+    this.treeStale = false;
     const seq = ++this.treeRefreshSeq;
     this.activeTreeRefreshes += 1;
     this.loadingTree = true;
@@ -2076,11 +2246,43 @@ export class AppStore {
       this.activeTreeRefreshes = Math.max(0, this.activeTreeRefreshes - 1);
       if (this.activeTreeRefreshes === 0) {
         this.loadingTree = false;
+        // R3-M-28 single-flight: catch up once on tree_updated events that arrived while the
+        // request(s) were in flight, unless the coalescing timer is about to do it anyway.
+        if (this.treeStale && !this.treeResyncTimer && this.authAuthenticated) {
+          this.flushTreeResync();
+        }
       }
     }
   }
 
+  /**
+   * R3-M-28: coalesces tree_updated events: the first one opens a short window, the rest join
+   * it, and one /api/tree (+ /api/workspaces) request then covers them all. While a tree
+   * request is in flight the follow-up waits for it to finish (single-flight).
+   */
+  private scheduleTreeResync(treeChanged: boolean): void {
+    if (treeChanged) this.treeStale = true;
+    this.workspacesStale = true;
+    if (this.treeResyncTimer) return;
+    this.treeResyncTimer = setTimeout(() => {
+      this.treeResyncTimer = null;
+      if (!this.authAuthenticated) return;
+      this.flushTreeResync();
+    }, TREE_UPDATED_REFRESH_DEBOUNCE_MS);
+  }
+
+  private flushTreeResync(): void {
+    if (this.workspacesStale) {
+      this.workspacesStale = false;
+      void this.loadWorkspaces();
+    }
+    if (this.treeStale && this.activeTreeRefreshes === 0) {
+      void this.refreshTree(false);
+    }
+  }
+
   private applyTreeSnapshot(nextTree: TreeResponse): void {
+    this.clearInitialTreeFallback();
     this.tree = nextTree;
     this.syncHistoryMetadata(nextTree);
 
@@ -2457,6 +2659,12 @@ export class AppStore {
       clearTimeout(this.unmatchedStateRefreshTimer);
       this.unmatchedStateRefreshTimer = null;
     }
+    if (this.treeResyncTimer) {
+      clearTimeout(this.treeResyncTimer);
+      this.treeResyncTimer = null;
+    }
+    this.treeStale = false;
+    this.workspacesStale = false;
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
@@ -2528,6 +2736,8 @@ export class AppStore {
       try {
         const payload = JSON.parse(ev.data) as SseSnapshotEvent;
         if (payload.tree) {
+          // Built after this stream subscribed: newer than any tree_updated of an older stream.
+          this.treeStale = false;
           this.applyTreeSnapshot(payload.tree);
         }
       } catch {
@@ -2562,17 +2772,15 @@ export class AppStore {
 
     es.addEventListener('tree_updated', (ev: MessageEvent) => {
       if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
+      let workspacesOnly = false;
       try {
         const parsed = JSON.parse(ev.data) as { reason?: string };
-        if (parsed?.reason === 'workspaces_updated') {
-          void this.loadWorkspaces();
-          return;
-        }
+        workspacesOnly = parsed?.reason === 'workspaces_updated';
       } catch {
         // ignore
       }
-      void this.refreshTree(false);
-      void this.loadWorkspaces();
+      // R3-M-28: debounced and single-flight instead of one tree build per event.
+      this.scheduleTreeResync(!workspacesOnly);
     });
 
     es.addEventListener('heartbeat', () => {
@@ -2608,6 +2816,7 @@ export class AppStore {
 
   disconnectSSE(): void {
     this.focusLifecycleActive = false;
+    this.clearInitialTreeFallback();
     this.clearManualUnreadSelectionGuard();
     this.stopFocusHeartbeat();
     this.stopUpdateProgressPolling();
