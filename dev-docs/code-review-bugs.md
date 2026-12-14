@@ -375,7 +375,12 @@
 
 ## Batch F：运维体验与会话鉴权（服务端）
 
-### - [ ] `R3-M-19` [Batch F] [Go] 服务端自更新没有回滚，也不检查 systemd 的 KillMode
+### - [x] `R3-M-19` [Batch F] [Go] 服务端自更新没有回滚，也不检查 systemd 的 KillMode — PR #91
+- **修复（PR #91）**：
+  - 自更新替换前把当前二进制保留为 `<exe>.prev`（硬链接，失败则复制；保留失败则本次更新失败）。`agentmux --rollback` 在读配置、开库之前执行，交换 `<exe>` 与 `<exe>.prev`，再执行一次即回到新版本。
+  - 与修复方向的差异：`.prev` 一直保留到下一次更新覆盖，而不是“健康运行一段时间后删除”，这样任何时候都能回滚，代价是多占一个二进制的磁盘。没有做崩溃循环自动回滚，改为文档给出手动步骤。
+  - systemd 检查：有 `INVOCATION_ID` 时，从 `/proc/self/cgroup` 取 unit（区分 user / system），执行 `systemctl [--user] show -p KillMode -p Restart -p RestartForceExitStatus`。要求 `KillMode=process|none`，且 Restart 能重新拉起；否则 `/api/update/status` 的 `can_self_update=false`，原因里附 drop-in 修复命令，启动日志告警一次；读不到时 fail-closed。结果缓存 30 s，Check / StartApply 时重新评估，修好 unit 并 `daemon-reload` 后无需重启 agentmux。
+  - 退出码按 unit 选择：`Restart=always|on-success` 时 exit 0；`on-failure` 或 `RestartForceExitStatus=75` 时 exit 75。
 - **位置**：`internal/updater/updater.go:673`（直接 rename 覆盖，不留备份）、`cmd/agentmux/main.go:329-341`（在 systemd 下以 exit 0 退出，依赖 `Restart=always` 拉起）
 - **触发**：
   - 新版本启动即崩溃：systemd 每 3 s 重启一次，Web 不可达，旧二进制已经不在，只能 SSH 上去手动恢复。
@@ -387,7 +392,13 @@
   - 可选：systemd 下改用非 0 退出码，配合 `RestartForceExitStatus`。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-20`（服务端）[Batch F] [Go] 可观测性不足：健康检查太浅，后台错误被静默吞掉，用户无从自助诊断
+### - [x] `R3-M-20`（服务端）[Batch F] [Go] 可观测性不足：健康检查太浅，后台错误被静默吞掉，用户无从自助诊断 — PR #91
+- **修复（PR #91）**：
+  - 新增 `internal/health.Probe`：poller 的扫描错误和每次 AgentsView 请求的结果都上报。故障开始时立即记一条日志，持续故障最多每 5 min 一条（带次数），恢复时记一条；抖动也有上限。
+  - `TreeResponse` 增加可选字段 `agentsview_ok` / `agentsview_error`，与 #84 的 Web 契约一致（只有严格为 `false` 时提示；没有 AV 客户端时不输出该字段）。原因文本不含请求 URL 和 token。
+  - 新增需鉴权的 `GET /api/diagnostics`：tmux（二进制、socket、版本、可达性、poller 状态）、AgentsView（URL、是否配置 token、可达性、token 是否被接受）、各 provider 最近一次收到 Hook 的时间与 has_hooks 数、systemd unit 检查结果、自更新 / 回滚是否可用、运行时长、监听地址、数据目录。不含 auth token、cookie 密钥和 AV token（有测试断言）。
+  - 找不到 AgentsView token 时启动日志告警。
+  - `agentmux doctor` 放在 Batch F 的第 3 个 PR（CLI）。
 - **位置**：
   - `internal/server/server.go:121-132`：`/api/health` 只返回 ok 和版本号
   - `internal/state/machine.go:621-626`：poller 的非超时错误直接 continue
