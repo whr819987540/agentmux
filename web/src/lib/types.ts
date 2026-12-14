@@ -48,6 +48,64 @@ export interface TreeResponse {
   unread_count: number;
   projects: string[];
   synced_at: string;
+  /** Sessions lost together with the tmux server that can be restored (R2-F-01). */
+  recoverable_sessions?: RecoverableSession[];
+}
+
+/** How a restore brings a session back: resume the conversation, start the agent bare, or open a shell. */
+export type RestoreKind = 'resume' | 'fresh_agent' | 'shell';
+
+/** A session archived by the server that was lost when the whole tmux server went away. */
+export interface RecoverableSession {
+  id: number;
+  tmux_session_id: string;
+  tmux_created_at: number;
+  session_name: string;
+  project: string;
+  cwd: string;
+  agent_type: string;
+  profile_id: string;
+  profile_detected: boolean;
+  av_session_id?: string;
+  raw_cid?: string;
+  hidden: boolean;
+  parent_av_session_id?: string;
+  /** The original command, for reference only: a restore never runs it again. */
+  launch_command?: string;
+  launch_source?: string;
+  restore_kind: RestoreKind;
+  /** The agent command a restore will run (empty for shells). */
+  restore_command?: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  lost_at: string;
+}
+
+export interface RestoreArchiveRequest {
+  ids?: number[];
+  all?: boolean;
+  /** Account override per archive ID (stringified). */
+  profiles?: Record<string, string>;
+}
+
+export interface RestoreArchiveResult {
+  id: number;
+  ok: boolean;
+  error?: string;
+  restore_kind?: RestoreKind;
+  tmux_session_id?: string;
+  tmux_session_name?: string;
+  node_key?: string;
+}
+
+export interface RestoreArchiveResponse {
+  results: RestoreArchiveResult[];
+  restored: number;
+  failed: number;
+}
+
+export interface DismissArchiveResponse {
+  dismissed: number;
 }
 
 export interface WorkspaceMember {
@@ -162,6 +220,8 @@ export interface Preferences {
   notify_on_done: boolean;
   detach_other_clients: boolean;
   auto_check_updates: boolean;
+  /** Restore sessions lost with the tmux server once at startup (default off). */
+  auto_restore_sessions: boolean;
   skipped_update_version: string;
   shortcuts: ShortcutMap;
 }

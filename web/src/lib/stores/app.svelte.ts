@@ -10,6 +10,7 @@ import {
   deleteContinuation,
   deleteWorkspace,
   deriveSession,
+  dismissArchivedSessions,
   fetchHealth,
   fetchPreferences,
   fetchTree,
@@ -21,6 +22,7 @@ import {
   postFocus,
   removeWorkspaceMembers,
   renameSession,
+  restoreArchivedSessions,
   restoreSession,
   reviveSession,
   setContinuation,
@@ -38,7 +40,10 @@ import type {
   Preferences,
   Profile,
   ProjectInfo,
+  RecoverableSession,
   RemoveWorkspaceMembersRequest,
+  RestoreArchiveRequest,
+  RestoreArchiveResponse,
   ReviveRequest,
   ReviveResponse,
   ShortcutActionId,
@@ -64,6 +69,11 @@ import {
   resolveInitialReviveSelection,
   type ReviveFormValues,
 } from '../utils/reviveHelpers';
+import {
+  recoverableSetKey,
+  shouldShowRecoveryBanner,
+  summarizeRestoreResult,
+} from '../utils/recoveryHelpers';
 import {
   getScopedTypeFilter,
   pruneTypeFilterMap,
@@ -168,6 +178,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   notify_on_done: true,
   detach_other_clients: false,
   auto_check_updates: true,
+  auto_restore_sessions: false,
   skipped_update_version: '',
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };
@@ -1108,6 +1119,12 @@ export class AppStore {
   /** R2-L-25: a ReviveModal submission is in flight; the modal must stay open. */
   reviveSubmitting = $state<boolean>(false);
   killConfirmOpen = $state<boolean>(false);
+  /** R2-F-01: the "sessions lost with the tmux server" dialog. */
+  recoveryModalOpen = $state<boolean>(false);
+  /** Recoverable set (see recoverableSetKey) whose banner the user closed. */
+  recoveryBannerDismissedKey = $state<string>('');
+  /** A restore or dismiss request is in flight. */
+  recoveryBusy = $state<boolean>(false);
   shortcutRecordingActive = $state<boolean>(false);
   creatingQuickTerminal = $state<boolean>(false);
 
@@ -1305,6 +1322,15 @@ export class AppStore {
 
   shortcuts = $derived.by<ShortcutMap>(() => mergeShortcuts(this.preferences.shortcuts));
 
+  /** Sessions lost with the tmux server that can be restored (R2-F-01). */
+  recoverableSessions = $derived.by<RecoverableSession[]>(
+    () => this.tree.recoverable_sessions ?? [],
+  );
+
+  showRecoveryBanner = $derived.by(() =>
+    shouldShowRecoveryBanner(this.recoverableSessions, this.recoveryBannerDismissedKey),
+  );
+
   authLocked = $derived.by(() => this.authChecking || !this.authAuthenticated);
 
   hasBlockingModalOpen = $derived.by(
@@ -1319,6 +1345,7 @@ export class AppStore {
       Boolean(this.renameTargetNode) ||
       Boolean(this.projectTargetNode) ||
       Boolean(this.reviveTargetNode) ||
+      this.recoveryModalOpen ||
       this.killConfirmOpen ||
       this.shortcutRecordingActive,
   );
@@ -2711,6 +2738,66 @@ export class AppStore {
     } catch (err) {
       this.reportActionError('复活终端失败', err);
       return null;
+    }
+  }
+
+  openRecoveryModal(): void {
+    this.recoveryModalOpen = true;
+  }
+
+  closeRecoveryModal(): void {
+    if (this.recoveryBusy) return;
+    this.recoveryModalOpen = false;
+  }
+
+  /** Hides the banner until the set of recoverable sessions changes. */
+  dismissRecoveryBanner(): void {
+    this.recoveryBannerDismissedKey = recoverableSetKey(this.recoverableSessions);
+  }
+
+  /**
+   * Restores sessions lost with the tmux server. Returns the server's per-session results, or
+   * null when the request itself failed.
+   */
+  async restoreRecoverableSessions(
+    req: RestoreArchiveRequest,
+  ): Promise<RestoreArchiveResponse | null> {
+    if (this.recoveryBusy) return null;
+    const known = [...this.recoverableSessions];
+    this.recoveryBusy = true;
+    try {
+      const res = await restoreArchivedSessions(req);
+      const summary = summarizeRestoreResult(res, known);
+      this.actionError = summary.failedIds.length > 0 ? summary.message : '';
+      this.showToast(summary.message, summary.failedIds.length > 0 ? 6000 : 3500);
+      if (summary.focusNodeKey || summary.focusTmuxSessionId) {
+        await this.focusNodeByKey(summary.focusNodeKey, summary.focusTmuxSessionId);
+      } else {
+        await this.refreshTree(true);
+      }
+      return res;
+    } catch (err) {
+      this.reportActionError('恢复会话失败', err);
+      return null;
+    } finally {
+      this.recoveryBusy = false;
+    }
+  }
+
+  /** Stops offering the given lost sessions (or all of them) for restore. */
+  async dismissRecoverableSessions(ids: number[] | 'all'): Promise<boolean> {
+    if (this.recoveryBusy) return false;
+    this.recoveryBusy = true;
+    try {
+      const res = await dismissArchivedSessions(ids === 'all' ? { all: true } : { ids });
+      this.showToast(`已忽略 ${res?.dismissed ?? 0} 个会话`);
+      await this.refreshTree(false);
+      return true;
+    } catch (err) {
+      this.reportActionError('忽略会话失败', err);
+      return false;
+    } finally {
+      this.recoveryBusy = false;
     }
   }
 

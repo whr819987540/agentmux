@@ -1,0 +1,592 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Icon from './Icon.svelte';
+  import { appStore } from '../stores/app.svelte';
+  import type { RecoverableSession } from '../types';
+  import { isModalEscapeKey } from '../utils/modalKeys';
+  import {
+    RECOVERY_SCOPE_NOTE,
+    buildRestoreRequest,
+    describeRestore,
+    formatLostAt,
+    needsProfileChoice,
+    profilesForSession,
+    restoreKindLabel,
+  } from '../utils/recoveryHelpers';
+
+  let modalCardEl: HTMLDivElement | undefined = $state();
+  const sessions = $derived<RecoverableSession[]>(appStore.recoverableSessions);
+  // Everything starts selected; sessions that disappear (restored elsewhere) drop out below.
+  let selectedIds = $state<number[]>(appStore.recoverableSessions.map((s) => s.id));
+  let profileChoices = $state<Record<number, string>>(
+    Object.fromEntries(appStore.recoverableSessions.map((s) => [s.id, s.profile_id])),
+  );
+  let errorText = $state('');
+
+  const busy = $derived(appStore.recoveryBusy);
+  const selectedCount = $derived(sessions.filter((s) => selectedIds.includes(s.id)).length);
+  const allSelected = $derived(sessions.length > 0 && selectedCount === sessions.length);
+
+  $effect(() => {
+    const ids = new Set(sessions.map((s) => s.id));
+    const kept = selectedIds.filter((id) => ids.has(id));
+    if (kept.length !== selectedIds.length) {
+      selectedIds = kept;
+    }
+    for (const s of sessions) {
+      if (!(s.id in profileChoices)) {
+        profileChoices[s.id] = s.profile_id;
+      }
+    }
+  });
+
+  $effect(() => {
+    if (sessions.length === 0 && !busy) {
+      appStore.closeRecoveryModal();
+    }
+  });
+
+  onMount(() => {
+    modalCardEl?.focus({ preventScroll: true });
+  });
+
+  function toggle(id: number, checked: boolean): void {
+    if (checked) {
+      if (!selectedIds.includes(id)) selectedIds = [...selectedIds, id];
+    } else {
+      selectedIds = selectedIds.filter((x) => x !== id);
+    }
+  }
+
+  function toggleAll(checked: boolean): void {
+    selectedIds = checked ? sessions.map((s) => s.id) : [];
+  }
+
+  async function restore(which: 'selected' | 'all'): Promise<void> {
+    if (busy) return;
+    const ids = which === 'all' ? 'all' : selectedIds;
+    if (ids !== 'all' && ids.length === 0) {
+      errorText = '请先勾选要恢复的会话';
+      return;
+    }
+    errorText = '';
+    const res = await appStore.restoreRecoverableSessions(
+      buildRestoreRequest(sessions, ids, profileChoices),
+    );
+    if (!res) {
+      errorText = appStore.actionError || '恢复会话失败';
+      return;
+    }
+    const failed = res.results.filter((r) => !r.ok);
+    if (failed.length === 0) {
+      appStore.closeRecoveryModal();
+      return;
+    }
+    errorText = failed
+      .map((r) => {
+        const name = sessions.find((s) => s.id === r.id)?.session_name || `#${r.id}`;
+        return `${name}: ${r.error || '未知错误'}`;
+      })
+      .join('\n');
+    selectedIds = failed.map((r) => r.id);
+  }
+
+  async function dismissSelected(): Promise<void> {
+    if (busy) return;
+    if (selectedIds.length === 0) {
+      errorText = '请先勾选要忽略的会话';
+      return;
+    }
+    errorText = '';
+    const ok = await appStore.dismissRecoverableSessions([...selectedIds]);
+    if (!ok) {
+      errorText = appStore.actionError || '忽略会话失败';
+    }
+  }
+
+  function close(): void {
+    if (busy) return;
+    appStore.closeRecoveryModal();
+  }
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (appStore.authLocked) return;
+    if (isModalEscapeKey(e)) {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  function agentLabel(s: RecoverableSession): string {
+    if (s.agent_type === 'agy') return 'AGY';
+    if (s.agent_type === 'claude') return 'Claude';
+    if (s.agent_type === 'shell') return 'Shell';
+    return '其他';
+  }
+</script>
+
+<svelte:window onkeydown={handleWindowKeyDown} />
+
+<div class="modal-backdrop" onclick={close} role="presentation">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="modal-card"
+    bind:this={modalCardEl}
+    onclick={(e) => e.stopPropagation()}
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="recovery-modal-title"
+    tabindex="-1"
+  >
+    <div class="modal-header">
+      <div class="header-title-wrap">
+        <span class="header-icon">
+          <Icon name="rotate-ccw" size={16} />
+        </span>
+        <div>
+          <h3 id="recovery-modal-title">恢复丢失的会话</h3>
+          <p class="header-subtitle">
+            tmux 服务器停止时这些会话随之丢失（{sessions.length} 个）。手动销毁或自行退出的会话不会出现在这里。
+          </p>
+        </div>
+      </div>
+      <button type="button" class="close-btn" aria-label="关闭" disabled={busy} onclick={close}>
+        <Icon name="x" size={16} />
+      </button>
+    </div>
+
+    <div class="scope-note" data-testid="recovery-scope-note">
+      <Icon name="alert-triangle" size={13} />
+      <span>{RECOVERY_SCOPE_NOTE}</span>
+    </div>
+
+    <label class="select-all">
+      <input
+        type="checkbox"
+        checked={allSelected}
+        indeterminate={selectedCount > 0 && !allSelected}
+        disabled={busy}
+        onchange={(e) => toggleAll((e.target as HTMLInputElement).checked)}
+      />
+      <span>全选（已选 {selectedCount} / {sessions.length}）</span>
+    </label>
+
+    <ul class="session-list">
+      {#each sessions as s (s.id)}
+        {@const options = profilesForSession(s, appStore.profiles)}
+        {@const showPicker = s.restore_kind !== 'shell' && s.agent_type === 'agy' && options.length > 1}
+        {@const choice = profileChoices[s.id] ?? s.profile_id}
+        <li class="session-row" class:checked={selectedIds.includes(s.id)}>
+          <input
+            type="checkbox"
+            aria-label={`选择 ${s.session_name}`}
+            checked={selectedIds.includes(s.id)}
+            disabled={busy}
+            onchange={(e) => toggle(s.id, (e.target as HTMLInputElement).checked)}
+          />
+          <div class="row-body">
+            <div class="row-head">
+              <span class="row-name">{s.session_name || s.tmux_session_id}</span>
+              <span class="chip agent">{agentLabel(s)}</span>
+              <span class="chip kind" class:resume={s.restore_kind === 'resume'}>
+                {restoreKindLabel(s.restore_kind)}
+              </span>
+              {#if s.hidden}
+                <span class="chip">已收起</span>
+              {/if}
+              {#if s.project}
+                <span class="row-project">{s.project}</span>
+              {/if}
+              {#if s.lost_at}
+                <span class="row-time" title={s.lost_at}>{formatLostAt(s.lost_at)} 丢失</span>
+              {/if}
+            </div>
+            <div class="row-line">
+              <span class="line-k">恢复为</span>
+              <code class="line-v">{describeRestore(s)}</code>
+            </div>
+            {#if showPicker}
+              <div class="row-line">
+                <label class="line-k" for={`recovery-profile-${s.id}`}>账号</label>
+                <select
+                  id={`recovery-profile-${s.id}`}
+                  value={choice}
+                  disabled={busy}
+                  onchange={(e) => (profileChoices[s.id] = (e.target as HTMLSelectElement).value)}
+                >
+                  {#if !options.some((p) => p.id === choice)}
+                    <option value={choice}>{choice || '未知'}</option>
+                  {/if}
+                  {#each options as p (p.id)}
+                    <option value={p.id}>{p.label}</option>
+                  {/each}
+                </select>
+                {#if needsProfileChoice(s, appStore.profiles)}
+                  <span class="line-warn">未识别账号：恢复时会按本地会话文件自动匹配，也可手动指定</span>
+                {:else if choice !== s.profile_id}
+                  <span class="line-hint">改用 {choice} 账号 --resume</span>
+                {/if}
+              </div>
+            {/if}
+            {#if s.cwd && s.restore_kind !== 'shell'}
+              <div class="row-line">
+                <span class="line-k">目录</span>
+                <code class="line-v">{s.cwd}</code>
+              </div>
+            {/if}
+            {#if s.launch_command}
+              <div class="row-line">
+                <span class="line-k">原始命令</span>
+                <code class="line-v muted" title="仅供参考，恢复时不会执行">{s.launch_command}</code>
+              </div>
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+
+    {#if errorText}
+      <div class="error-box" role="alert">{errorText}</div>
+    {/if}
+
+    <div class="modal-footer">
+      <button
+        type="button"
+        class="btn"
+        disabled={busy || selectedCount === 0}
+        onclick={() => void dismissSelected()}
+        title="不再提示所选会话（不会恢复）"
+      >
+        忽略所选
+      </button>
+      <div class="footer-actions">
+        <button
+          type="button"
+          class="btn"
+          disabled={busy || selectedCount === 0}
+          onclick={() => void restore('selected')}
+        >
+          恢复所选（{selectedCount}）
+        </button>
+        <button
+          type="button"
+          class="btn primary"
+          disabled={busy || sessions.length === 0}
+          onclick={() => void restore('all')}
+        >
+          <Icon name="rotate-ccw" size={14} />
+          <span>{busy ? '处理中...' : '全部恢复'}</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<style>
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 210;
+    background: var(--backdrop);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .modal-card {
+    width: 100%;
+    max-width: 680px;
+    max-height: 92vh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    padding: 20px 22px;
+    box-shadow: var(--shadow-modal);
+  }
+
+  .modal-card:focus {
+    outline: none;
+  }
+
+  .modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .header-title-wrap {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 9px;
+  }
+
+  .header-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .modal-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .header-subtitle {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.45;
+  }
+
+  .close-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .scope-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-secondary);
+    background: color-mix(in srgb, #d97706 10%, transparent);
+    border: 1px solid color-mix(in srgb, #d97706 32%, transparent);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+
+  .scope-note :global(svg) {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: #d97706;
+  }
+
+  .select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+
+  .select-all input,
+  .session-row > input {
+    accent-color: var(--accent);
+  }
+
+  .session-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-y: auto;
+    min-height: 0;
+    flex: 1;
+  }
+
+  .session-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-inset);
+  }
+
+  .session-row.checked {
+    border-color: var(--accent-border);
+  }
+
+  .session-row > input {
+    margin-top: 3px;
+  }
+
+  .row-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .row-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .row-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-primary);
+    word-break: break-all;
+  }
+
+  .chip {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-secondary);
+  }
+
+  .chip.kind.resume {
+    background: var(--signal-done-bg);
+    color: var(--signal-done);
+  }
+
+  .row-project {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+
+  .row-time {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row-line {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 7px;
+    font-size: 11.5px;
+    min-width: 0;
+  }
+
+  .line-k {
+    flex-shrink: 0;
+    width: 52px;
+    color: var(--ink-muted);
+  }
+
+  .line-v {
+    font-size: 11px;
+    color: var(--ink-primary);
+    word-break: break-all;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .line-v.muted {
+    color: var(--ink-muted);
+  }
+
+  .row-line select {
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-panel);
+    color: var(--ink-primary);
+    font-size: 12px;
+  }
+
+  .line-warn {
+    font-size: 11px;
+    color: #d97706;
+  }
+
+  .line-hint {
+    font-size: 11px;
+    color: var(--accent);
+  }
+
+  .error-box {
+    font-size: 12px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    white-space: pre-line;
+  }
+
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .btn:disabled {
+    opacity: 0.52;
+    cursor: default;
+  }
+
+  @media (max-width: 560px) {
+    .modal-footer {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .footer-actions {
+      justify-content: flex-end;
+    }
+  }
+</style>

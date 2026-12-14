@@ -316,7 +316,7 @@
 
 ## 四、新需求
 
-### - [ ] `R2-F-01` [Batch 5] [Go + Web] tmux 会话档案与崩溃恢复：持久化每个 tmux 会话的名称、启动命令和 Agent 会话 ID，tmux server 意外退出后可一键恢复
+### - [x] `R2-F-01` [Batch 5] [Go + Web] tmux 会话档案与崩溃恢复：持久化每个 tmux 会话的名称、启动命令和 Agent 会话 ID，tmux server 意外退出后可一键恢复 — PR #50, PR #51
 
 **背景**：`R2-H-01` 解决的是“agentmux 重启时连带杀掉 tmux”。但 tmux server 本身也可能因崩溃、OOM 或主机重启而退出，此时现有实现几乎留不下任何可用于恢复的信息。
 
@@ -370,7 +370,12 @@
 - agentmux 进程重启（包括自更新）不丢失档案，也不产生误判的 `lost` 记录。
 - 补充单元测试：档案写入与更新、三种结束状态的判定、恢复命令的生成（不重放初始提示词）、工作区与收起状态的迁移。
 
-**进度**：后端已在 PR #50 完成：`session_archive` 表、派生/复活/新建与 Poller 写入、`lost` / `exited` / `killed` 判定（只认 tmux 明确的 no server running，超时与其他错误不改状态）、恢复 / 忽略 API、`auto_restore_sessions` 偏好的后端逻辑，以及单元测试和隔离 socket 的端到端验证。剩余 Web 界面：可恢复会话面板（全部恢复、勾选恢复、忽略）、设置页"启动时自动恢复"开关，以及"只恢复 Agent 所在 pane"的说明。
+- **实现说明（PR #50 后端，PR #51 界面）**：
+  - **档案**：新表 `session_archive`，以 `(tmux_session_id, tmux_created_at)` 唯一。派生、复活、新建时立即写入（含启动命令）；Poller 有变化才更新；外部创建的会话从 `/proc/<pid>/cmdline` 补录参考命令。
+  - **结束判定**：会话从列表中消失后，用新的 `tmux list-sessions` 复查。tmux 明确报告 no server running 才标 `lost`；server 还在则标 `exited`；界面销毁标 `killed`（覆盖前两者，永不恢复）。超时和其他错误一律不改状态，所以 agentmux 重启 / 自更新、tmux 卡死都不会误判。结束记录保留 30 天。
+  - **恢复**：AGY / Claude 用选定、磁盘识别或记录的账号执行 `--resume <raw_cid>`，不重放原命令；没有会话 ID 时不带提示词直接启动。shell / other 在原目录（不存在时退回项目目录或家目录）开新 shell。名称、`@cc_project`、命名来源、收起状态一并恢复，同名冲突时手动名追加 `-2`、自动名取下一个编号。工作区成员和未同步的 pending continuation 迁移到新身份，`av:` 键不变。
+  - **界面**：提示条、侧边栏"可恢复"入口、恢复对话框（全部恢复 / 勾选恢复 / 忽略，AGY 账号可改），并说明只恢复 Agent 所在 pane。设置页提供"启动时自动恢复"（默认关闭）。
+  - **未做**：`runtime_states` 没有迁移，恢复后的 Agent 从 idle 开始，由 hook / poller 重新识别状态。
 
 ---
 

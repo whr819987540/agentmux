@@ -339,6 +339,21 @@
       {/if}
     </div>
 
+    {#if appStore.recoverableSessions.length > 0}
+      <div class="collapsed-drawer recoverable-drawer">
+        <button
+          type="button"
+          class="drawer-toggle"
+          title="随 tmux 服务器一起丢失、可以恢复的会话"
+          onclick={() => appStore.openRecoveryModal()}
+        >
+          <Icon name="rotate-ccw" size={13} />
+          <span>可恢复（tmux 重启前的会话）</span>
+          <span class="drawer-count warn">{appStore.recoverableSessions.length}</span>
+        </button>
+      </div>
+    {/if}
+
     <div class="collapsed-drawer">
       <button
         type="button"
@@ -810,6 +825,11 @@
     background: var(--surface-chip);
     padding: 1px 6px;
     border-radius: 999px;
+  }
+
+  .drawer-count.warn {
+    color: #fff;
+    background: #d97706;
   }
 
   .collapsed-list {
