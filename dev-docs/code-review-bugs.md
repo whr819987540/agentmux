@@ -695,7 +695,11 @@
   - 后端 undismiss API 不在本批强制范围内，可以作为后续项。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-13` [Batch D] [Web] 会话多到几十个时，没有按名字查找或快速切换的入口
+### - [x] `R3-M-13` [Batch D] [Web] 会话多到几十个时，没有按名字查找或快速切换的入口 — PR #90
+- **修复（PR #90）**：
+  - 侧栏名称筛选：匹配标题、会话名、项目和 tmux ID（`$N` 精确匹配），保留祖先链；筛选时忽略折叠，清除后恢复。Enter 打开第一个自身匹配的终端，↓ 进入列表，Esc 清除。跳转到被筛掉的会话时自动清除筛选并在 toast 中说明。不跨重载保存。
+  - 快速切换面板：新的可配置动作 `quick_switch`，默认 `Ctrl+Shift+K`（Ctrl+K 是 shell 的删至行尾；加 Shift 后 xterm.js 不发给 PTY）。排序为等待输入 → 未读 → 文本匹配度 → 最近访问。
+  - 服务端：`quick_switch` 加入允许的动作和默认值；旧的已存映射里若别的动作已占用 Ctrl+Shift+K，新动作留空，避免出现重复键导致保存失败。
 - **位置**：`web/src/lib/components/TreeSidebar.svelte:247-307`（只有项目下拉和类型按钮）、`web/src/lib/utils/shortcuts.ts:41-96`。`web/src/lib/utils/reparentSearch.ts` 已有现成的搜索与键盘选择逻辑，#61 的 `listNavigation.ts` 也可以复用。
 - **修复方向**：
   - 侧栏加文本过滤，匹配标题、会话名、项目和 tmux ID，并保留祖先链。
@@ -716,7 +720,8 @@
   - 登出：`DELETE /api/auth/session` 成功后、`location.reload()` 之前写入 `sessionStorage['agentmux:desktop-token-handover'] = 'suppressed'`。
   - 手动登录：令牌表单登录成功后移除该标记。
   - 会话中途 401（`R3-L-04`（Web）遗留）：仅当存在 `window.__TAURI__` 且标记不是 `suppressed` 时自动 reload 一次；时间记在 sessionStorage，10 分钟内再次 401 停在令牌表单，不循环 reload。纯浏览器行为不变。
-- [ ] **`R3-L-09` [Batch D] [Web] 深树或窄侧栏时，行内按钮和 ⋯ 菜单被挤出可视区；底部行的菜单溢出；Esc 关不掉菜单（#56）**
+- [x] **`R3-L-09` [Batch D] [Web] 深树或窄侧栏时，行内按钮和 ⋯ 菜单被挤出可视区；底部行的菜单溢出；Esc 关不掉菜单（#56）** — PR #90
+  - 修复：菜单改为 `position: fixed`，按触发点（⋯ 按钮、右键位置或键盘时的整行）放置，下方放不下时翻到上方并限制在窗口内；树滚动时跟随所在行，行离开树的可视区时关闭；Esc / Tab 关闭并把焦点还给该行。树的祖先没有建立 fixed 包含块，因此不必把节点挪到 body。工作区归属收进一个可展开的条目。行内操作改为 `position: sticky; right: 0`。
   - 位置：
     - `web/src/lib/utils/treeLayout.ts:221`：画布最小宽度 = 状态点偏移 + 180 px
     - `web/src/lib/components/TreeNodeItem.svelte:333,944-954, 994-1008`：菜单绝对定位
@@ -760,7 +765,8 @@
     - 增加 `'connecting'` 状态，显示“连接中…”；
     - 终端上加一层轻量的加载提示；
     - WS 连上之前缓冲少量输入，连上后补发。
-- [ ] **`R3-L-14` [Batch D] [Web] 可访问性**
+- [x] **`R3-L-14` [Batch D] [Web] 可访问性** — PR #90
+  - 修复：树改为扁平 ARIA 模式（行上带 `aria-level` / `aria-posinset` / `aria-setsize` / `aria-expanded`，去掉不在 treeitem 内的 `role=group`），每行 `aria-label` 含标题、状态、项目；整棵树只有一个 Tab 停靠点（roving tabindex），↑↓ / Home / End / ←→ 导航，Shift+F10 或菜单键打开菜单；菜单项为 `menuitem` / `menuitemcheckbox`，支持方向键；空闲点改为空心环，与运行中的实心点不靠颜色也能区分。对比度：深色 `--ink-muted` → `#8a91a1`、浅色 → `#5f6673`（均 ≥ 4.5:1），深色主按钮文字改为 `#0b1020`（6.2:1），浅色 waiting / done 文字改为 `#92400e` / `#03724f`。
   - 树的 ARIA 不完整：没有 `aria-expanded` / `aria-level`，子节点的 `role=group` 不在 treeitem 内部（`web/src/lib/components/TreeNodeItem.svelte:259-261, 564`）。
   - 每一行都是一个 Tab 停靠点。
   - 菜单项没有使用 `menuitem`（`:385`）。
@@ -773,7 +779,8 @@
     - 调深相关颜色，达到 WCAG AA；
     - 树改为单一 Tab 停靠点加方向键导航（可复用 #61 的 `listNavigation.ts`），并补全 ARIA；
     - 状态点附加只给读屏软件的隐藏文字。
-- [ ] **`R3-L-22` [Batch D] [Web] 每一行都渲染隐藏的操作按钮，DOM 偏重**
+- [x] **`R3-L-22` [Batch D] [Web] 每一行都渲染隐藏的操作按钮，DOM 偏重** — PR #90
+  - 修复：`.row-actions` 只为悬停、持有焦点或菜单打开的行渲染。jsdom 实测 200 行：每行 9 个元素（约 1.8 k），原来 24 个（约 4.8 k）。点击或触摸选中的行持有焦点，操作按钮同样会出现，不妨碍 Batch G。
   - 位置：`web/src/lib/components/TreeNodeItem.svelte:333-381, 944-954`
   - 量化：200 行时约 5,555 个元素，平均每行 27 个。
   - 修复方向：只为悬停、聚焦或选中的行渲染 `row-actions`，或改为一个浮动操作条。

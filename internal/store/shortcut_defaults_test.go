@@ -103,3 +103,51 @@ func TestMigrateLegacyShortcutDefaultsWithoutStoredMap(t *testing.T) {
 		t.Fatalf("migration recorded = %d, %v", n, err)
 	}
 }
+
+// R3-M-13: a stored map from before quick_switch existed, with Ctrl+Shift+K already bound to
+// another action: the new action starts unbound, and saving the map again still works.
+func TestNewShortcutActionYieldsToStoredBinding(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	stored := DefaultShortcuts()
+	delete(stored, "quick_switch")
+	stored["toggle_sidebar"] = "Ctrl+Shift+K"
+	raw, _ := json.Marshal(stored)
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO preferences (key, value_json) VALUES ('shortcuts', ?)`, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := st.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs.Shortcuts["quick_switch"] != "" || prefs.Shortcuts["toggle_sidebar"] != "Ctrl+Shift+K" {
+		t.Fatalf("shortcuts = %+v", prefs.Shortcuts)
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"shortcuts": prefs.Shortcuts}); err != nil {
+		t.Fatalf("saving the loaded map again: %v", err)
+	}
+
+	// Without a clash the new action gets its default.
+	fresh, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	delete(stored, "quick_switch")
+	stored["toggle_sidebar"] = "Ctrl+Shift+B"
+	raw, _ = json.Marshal(stored)
+	if _, err := fresh.db.ExecContext(ctx, `INSERT INTO preferences (key, value_json) VALUES ('shortcuts', ?)`, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err = fresh.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs.Shortcuts["quick_switch"] != "Ctrl+Shift+K" {
+		t.Fatalf("quick_switch = %q, want Ctrl+Shift+K", prefs.Shortcuts["quick_switch"])
+	}
+}

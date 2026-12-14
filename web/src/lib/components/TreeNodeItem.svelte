@@ -8,6 +8,7 @@
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
   import { revealTreeRow } from '../utils/listNavigation';
   import { countAttention } from '../utils/attention';
+  import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
   import {
     collectActivePathKeys,
     elbowLeftPx as computeElbowLeftPx,
@@ -34,6 +35,10 @@
     openMenuKey = '',
     onToggleMenu,
     onRequestKill,
+    posInSet = 1,
+    setSize = 1,
+    tabStopKey = '',
+    onRowFocus,
   }: {
     node: TreeNode;
     depth?: number;
@@ -48,6 +53,12 @@
     openMenuKey?: string;
     onToggleMenu: (nodeKey: string) => void;
     onRequestKill: (node: TreeNode) => void;
+    /** R3-L-14: position among its siblings (aria-posinset / aria-setsize). */
+    posInSet?: number;
+    setSize?: number;
+    /** R3-L-14: the one row in the tree that Tab reaches (roving tabindex). */
+    tabStopKey?: string;
+    onRowFocus?: (nodeKey: string) => void;
   } = $props();
 
   let localExpanded = $state(true);
@@ -156,20 +167,89 @@
     void appStore.selectNode(node);
   }
 
+  // R3-L-09: where the menu opens, in window coordinates (the ⋯ button, the pointer, or the
+  // row for the keyboard).
+  let menuAnchor = $state<AnchorRect | null>(null);
+  let wsGroupOpen = $state(false);
+
+  $effect(() => {
+    if (!menuOpen) menuAnchor = null;
+  });
+
+  function openMenu(anchor: AnchorRect): void {
+    menuAnchor = anchor;
+    wsGroupOpen = false;
+    if (!menuOpen) onToggleMenu(node.node_key);
+  }
+
+  function rowAnchor(): AnchorRect {
+    const rect = rowEl?.getBoundingClientRect();
+    if (!rect) return pointAnchor(0, 0);
+    return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+  }
+
   function handleContextMenu(e: MouseEvent): void {
     e.preventDefault();
     e.stopPropagation();
-    onToggleMenu(node.node_key);
+    openMenu(pointAnchor(e.clientX, e.clientY));
   }
 
   function handleMenuButton(e: MouseEvent): void {
     e.stopPropagation();
-    onToggleMenu(node.node_key);
+    if (menuOpen) {
+      onToggleMenu('');
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    openMenu({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom });
   }
 
   function runAction(fn: () => void): void {
     onToggleMenu('');
     fn();
+  }
+
+  // R3-L-22: the inline actions are rendered only for the row under the pointer, the row that
+  // holds focus and the row whose menu is open (they were in the DOM, hidden, on every row).
+  let hovered = $state(false);
+  let focusWithin = $state(false);
+  const showActions = $derived(hovered || focusWithin || menuOpen);
+
+  function handleFocusOut(e: FocusEvent): void {
+    const next = e.relatedTarget as Node | null;
+    if (next && (e.currentTarget as HTMLElement).contains(next)) return;
+    focusWithin = false;
+  }
+
+  // R3-L-14: what a screen reader announces for the row (the dot is colour only).
+  const rowLabel = $derived(
+    [
+      titleText,
+      node.kind === 'live' ? stateLabel(node) : '历史骨架',
+      node.project ? `项目 ${node.project}` : '',
+      foldedAttention && (foldedAttention.waiting > 0 || foldedAttention.unread > 0)
+        ? `折叠的子会话中 ${foldedAttention.waiting} 个等待输入，${foldedAttention.unread} 个未读`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('，'),
+  );
+
+  function handleRowKeyDown(e: KeyboardEvent): void {
+    // Keys on inline buttons / menu items keep their native activation (R2-L-19).
+    if (shouldActivateRowFromKey(e)) {
+      e.preventDefault();
+      handleSelect();
+      return;
+    }
+    // R3-L-14: the context-menu key or Shift+F10 opens the row's menu.
+    if (
+      e.target === e.currentTarget &&
+      (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.altKey))
+    ) {
+      e.preventDefault();
+      openMenu(rowAnchor());
+    }
   }
 
   // Drag a row onto another row to change their parent/child relation.
@@ -272,27 +352,37 @@
       ondrop={handleDrop}
       onclick={handleSelect}
       oncontextmenu={handleContextMenu}
-      role="treeitem"
-      aria-selected={isSelected}
-      tabindex="0"
-      onkeydown={(e) => {
-        // Keys on inline buttons / menu items keep their native activation (R2-L-19).
-        if (shouldActivateRowFromKey(e)) {
-          e.preventDefault();
-          handleSelect();
-        }
+      onpointerenter={() => (hovered = true)}
+      onpointerleave={() => (hovered = false)}
+      onfocusin={() => (focusWithin = true)}
+      onfocusout={handleFocusOut}
+      onfocus={(e) => {
+        if (e.target === e.currentTarget) onRowFocus?.(node.node_key);
       }}
+      role="treeitem"
+      data-node-key={node.node_key}
+      aria-selected={isSelected}
+      aria-level={depth + 1}
+      aria-posinset={posInSet}
+      aria-setsize={setSize}
+      aria-expanded={hasChildren ? expanded : undefined}
+      aria-label={rowLabel}
+      tabindex={node.node_key === tabStopKey ? 0 : -1}
+      onkeydown={handleRowKeyDown}
     >
       {#if hasChildren}
         <button
           type="button"
           class="chevron-btn"
+          tabindex="-1"
           class:active-ancestor={hasActiveDescendant}
+          disabled={appStore.treeQueryActive}
           onclick={(e) => {
             e.stopPropagation();
             toggleExpanded();
           }}
           aria-label={expanded ? '折叠子节点' : '展开子节点'}
+          title={appStore.treeQueryActive ? '名称筛选时显示全部匹配，不折叠' : undefined}
         >
           <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={11} strokeWidth={2.2} />
         </button>
@@ -301,6 +391,7 @@
     {#if node.kind === 'live'}
       <span
         class="state-dot state-{node.state}"
+        aria-hidden="true"
         title={stateLabel(node) + (node.state_detail ? `: ${node.state_detail}` : '')}
       ></span>
     {:else}
@@ -361,11 +452,13 @@
       </span>
     {/if}
 
-    <div class="row-actions">
+    {#if showActions}
+    <div class="row-actions" data-testid="row-actions">
       {#if isPending && node.tmux_session_id}
         <button
           type="button"
           class="quick-btn clear-pending-quick"
+          tabindex="-1"
           title="清除提醒（等待输入 / 未读）"
           aria-label="清除提醒"
           onclick={(e) => {
@@ -379,6 +472,7 @@
         <button
           type="button"
           class="quick-btn mark-unread-quick"
+          tabindex="-1"
           title="设为未读"
           aria-label="设为未读"
           onclick={(e) => {
@@ -392,7 +486,9 @@
       <button
         type="button"
         class="quick-btn"
+        tabindex="-1"
         title="续接 / 分叉子会话"
+        aria-label="续接 / 分叉子会话"
         onclick={(e) => {
           e.stopPropagation();
           appStore.openDeriveModal(node);
@@ -403,41 +499,66 @@
       <button
         type="button"
         class="quick-btn"
-        title="更多操作"
+        tabindex="-1"
+        title="更多操作（Shift+F10）"
+        aria-label="更多操作"
+        aria-haspopup="menu"
         aria-expanded={menuOpen}
         onclick={handleMenuButton}
       >
         <Icon name="more" size={13} />
       </button>
     </div>
+    {/if}
 
     {#if menuOpen}
+      <!-- R3-L-09 / R3-L-14: placed in window coordinates (never cut off by the tree's
+           scroll area or the window edge), keyboard-operable, Esc closes it. -->
       <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <div class="node-menu" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+      <div
+        class="node-menu"
+        role="menu"
+        tabindex="-1"
+        aria-label="{titleText} 的操作"
+        data-testid="node-menu"
+        onclick={(e) => e.stopPropagation()}
+        use:floatingMenu={{
+          anchor: menuAnchor ?? rowAnchor(),
+          anchorElement: () => rowEl,
+          onClose: () => onToggleMenu(''),
+          returnFocus: () => rowEl,
+        }}
+      >
         {#if isPending && node.tmux_session_id}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item clear-pending-item"
             onclick={() => runAction(() => void appStore.clearPendingNode(node))}
           >
             <Icon name="check" size={13} strokeWidth={2.2} />
             <span>清除提醒</span>
           </button>
-          <div class="menu-sep"></div>
+          <div class="menu-sep" role="separator"></div>
         {:else if node.kind === 'live' && node.tmux_session_id}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item mark-unread-item"
             onclick={() => runAction(() => void appStore.markUnreadNode(node))}
           >
             <Icon name="mail-unread" size={13} />
             <span>设为未读</span>
           </button>
-          <div class="menu-sep"></div>
+          <div class="menu-sep" role="separator"></div>
         {/if}
 
         <button
           type="button"
+          role="menuitem"
+          tabindex="-1"
           class="menu-item"
           onclick={() => runAction(() => appStore.openDeriveModal(node))}
         >
@@ -448,6 +569,8 @@
         {#if node.kind === 'ghost' && node.raw_cid}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => appStore.openReviveModal(node))}
           >
@@ -456,11 +579,13 @@
           </button>
         {/if}
 
-        <div class="menu-sep"></div>
+        <div class="menu-sep" role="separator"></div>
 
         {#if activeWs}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => void appStore.removeTreeFromWorkspace(activeWs.id, node))}
           >
@@ -470,32 +595,55 @@
         {/if}
 
         {#if appStore.workspaces.length > 0}
-          <div class="menu-group-label">工作区归属（整棵树）</div>
-          {#each appStore.workspaces as ws (ws.id)}
-            {@const memberInWs = appStore.isNodeInWorkspace(ws, node)}
-            <button
-              type="button"
-              class="menu-item ws-toggle-item"
-              onclick={() =>
-                runAction(() => {
-                  if (memberInWs) {
-                    void appStore.removeTreeFromWorkspace(ws.id, node);
-                  } else {
-                    void appStore.addTreeToWorkspace(ws.id, node);
-                  }
-                })}
-            >
-              <span class="ws-mini-dot" style="background: {ws.color || '#6e8efb'}"></span>
-              <span class="ws-toggle-name">{ws.name}</span>
-              {#if memberInWs}
-                <span class="ws-checked"><Icon name="check" size={12} strokeWidth={2.2} /></span>
-              {/if}
-            </button>
-          {/each}
+          <!-- R3-L-09: one entry that unfolds, instead of one row per workspace in the menu. -->
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item ws-group-toggle"
+            aria-haspopup="true"
+            aria-expanded={wsGroupOpen}
+            data-testid="ws-group-toggle"
+            onclick={() => (wsGroupOpen = !wsGroupOpen)}
+          >
+            <Icon name="folder" size={13} />
+            <span class="ws-toggle-name">工作区归属（整棵树）</span>
+            <Icon name={wsGroupOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+          </button>
+          {#if wsGroupOpen}
+            <div class="ws-group" role="group" aria-label="工作区归属">
+              {#each appStore.workspaces as ws (ws.id)}
+                {@const memberInWs = appStore.isNodeInWorkspace(ws, node)}
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  tabindex="-1"
+                  aria-checked={memberInWs}
+                  class="menu-item ws-toggle-item"
+                  onclick={() =>
+                    runAction(() => {
+                      if (memberInWs) {
+                        void appStore.removeTreeFromWorkspace(ws.id, node);
+                      } else {
+                        void appStore.addTreeToWorkspace(ws.id, node);
+                      }
+                    })}
+                >
+                  <span class="ws-mini-dot" style="background: {ws.color || '#6e8efb'}"></span>
+                  <span class="ws-toggle-name">{ws.name}</span>
+                  {#if memberInWs}
+                    <span class="ws-checked"><Icon name="check" size={12} strokeWidth={2.2} /></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         {/if}
 
         <button
           type="button"
+          role="menuitem"
+          tabindex="-1"
           class="menu-item"
           onclick={() => runAction(() => appStore.openCreateWorkspaceModal(node))}
         >
@@ -504,12 +652,14 @@
         </button>
 
         {#if canReparentNode(node) || node.parent_node_key || node.pending_sync || (node.kind === 'live' && node.tmux_session_id) || node.av_session_id}
-          <div class="menu-sep"></div>
+          <div class="menu-sep" role="separator"></div>
         {/if}
 
         {#if canReparentNode(node)}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => (appStore.reparentTargetNode = node))}
           >
@@ -521,6 +671,8 @@
         {#if node.parent_node_key || node.pending_sync}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => void appStore.unparentNode(node))}
           >
@@ -532,6 +684,8 @@
         {#if node.kind === 'live' && node.tmux_session_id}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => (appStore.renameTargetNode = node))}
           >
@@ -540,6 +694,8 @@
           </button>
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => (appStore.projectTargetNode = node))}
           >
@@ -551,6 +707,8 @@
         {#if node.av_session_id}
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => appStore.openInAgentsView(node))}
           >
@@ -560,9 +718,11 @@
         {/if}
 
         {#if node.kind === 'live' && node.tmux_session_id}
-          <div class="menu-sep"></div>
+          <div class="menu-sep" role="separator"></div>
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item"
             onclick={() => runAction(() => void appStore.collapseNode(node))}
           >
@@ -571,6 +731,8 @@
           </button>
           <button
             type="button"
+            role="menuitem"
+            tabindex="-1"
             class="menu-item danger"
             onclick={() => runAction(() => onRequestKill(node))}
           >
@@ -592,7 +754,9 @@
           aria-hidden="true"
         ></span>
       {/if}
-      <div class="tree-children" role="group">
+      <!-- R3-L-14: the rows carry aria-level / -posinset / -setsize (a flat tree): this
+           wrapper is layout only (a role=group outside its treeitem was invalid). -->
+      <div class="tree-children">
         {#each node.children ?? [] as child, idx (child.node_key)}
           {@const childGuide = getChildGuideHighlight(
             idx,
@@ -614,6 +778,10 @@
             {openMenuKey}
             {onToggleMenu}
             {onRequestKill}
+            posInSet={idx + 1}
+            setSize={node.children?.length ?? 0}
+            {tabStopKey}
+            {onRowFocus}
           />
         {/each}
       </div>
@@ -708,6 +876,12 @@
 
   .tree-row:hover {
     background: var(--surface-hover);
+  }
+
+  /* R3-L-14: the arrow keys move this ring through the tree. */
+  .tree-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .tree-row.selected {
@@ -846,11 +1020,12 @@
     box-shadow: 0 0 6px color-mix(in srgb, var(--signal-done) 65%, transparent);
   }
 
+  /* R3-L-14: idle is a ring, running a filled dot: told apart without colour. */
   .state-dot.state-idle,
   .state-dot.state-shell,
   .state-dot.state-other {
-    background: var(--signal-idle);
-    opacity: 0.65;
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px var(--signal-idle);
   }
 
   .ghost-dot {
@@ -1024,16 +1199,22 @@
     white-space: nowrap;
   }
 
+  /*
+   * R3-L-22: rendered only for the hovered / focused / menu row. R3-L-09: sticky to the right
+   * edge of the tree's scroll area, so the buttons stay reachable in a deep tree or a narrow
+   * sidebar instead of being pushed out of view.
+   */
   .row-actions {
-    display: none;
+    display: flex;
     align-items: center;
     gap: 1px;
     flex-shrink: 0;
-  }
-
-  .tree-row:hover .row-actions,
-  .tree-row:focus-within .row-actions {
-    display: flex;
+    position: sticky;
+    right: 0;
+    margin-left: auto;
+    border-radius: 5px;
+    background: var(--surface-sidebar);
+    box-shadow: -8px 0 6px -4px var(--surface-sidebar);
   }
 
   .tree-row:hover .project-tag,
@@ -1075,10 +1256,12 @@
   }
 
   .node-menu {
-    position: absolute;
-    right: 6px;
-    top: 30px;
-    z-index: 80;
+    /* R3-L-09: placed by floatingMenu in window coordinates. */
+    position: fixed;
+    left: 0;
+    top: 0;
+    overflow-y: auto;
+    z-index: 120;
     min-width: 216px;
     max-width: 260px;
     background: var(--surface-elevated);
@@ -1110,8 +1293,25 @@
     cursor: pointer;
   }
 
-  .menu-item:hover {
+  .menu-item:hover,
+  .menu-item:focus-visible {
     background: var(--surface-hover);
+  }
+
+  .menu-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .ws-group-toggle {
+    justify-content: flex-start;
+  }
+
+  .ws-group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding-left: 12px;
   }
 
   .menu-item.danger {

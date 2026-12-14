@@ -5,7 +5,15 @@
   import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
   import { collapsedItemKey, createSidebarResizeController } from '../utils/modalsTreeHelpers';
-  import { collectActivePathKeys, reuseKeySet, treeCanvasMinWidthPx } from '../utils/treeLayout';
+  import {
+    collectActivePathKeys,
+    isTreeNodeSelected,
+    reuseKeySet,
+    treeCanvasMinWidthPx,
+  } from '../utils/treeLayout';
+  import { listVisibleTerminals } from '../utils/listNavigation';
+  import { isImeComposingKey } from '../utils/modalKeys';
+  import { nodeMatchesQuery } from '../utils/treeSearch';
 
   let {
     width = 304,
@@ -41,7 +49,137 @@
   });
 
   const canvasMinWidthPx = $derived(
-    treeCanvasMinWidthPx(appStore.filteredRoots, appStore.treeFoldedKeys),
+    treeCanvasMinWidthPx(appStore.filteredRoots, appStore.visibleFoldedKeys),
+  );
+
+  // R3-L-14: one Tab stop for the whole tree (roving tabindex): the row last focused, else
+  // the selected one, else the first. The arrow keys move between rows.
+  let focusedRowKey = $state('');
+  let treeEl = $state<HTMLElement | null>(null);
+  let searchEl = $state<HTMLInputElement | null>(null);
+
+  const visibleRowKeys = $derived.by(() => {
+    const keys: string[] = [];
+    const walk = (list: TreeNode[]) => {
+      for (const n of list) {
+        keys.push(n.node_key);
+        if (n.children?.length && !appStore.visibleFoldedKeys.has(n.node_key)) walk(n.children);
+      }
+    };
+    walk(appStore.filteredRoots);
+    return keys;
+  });
+
+  const tabStopKey = $derived.by(() => {
+    const visible = new Set(visibleRowKeys);
+    if (focusedRowKey && visible.has(focusedRowKey)) return focusedRowKey;
+    const selected = flattenTree(appStore.filteredRoots).find(
+      (n) =>
+        visible.has(n.node_key) &&
+        isTreeNodeSelected(n, appStore.selectedTmuxSessionID, appStore.selectedNodeKey),
+    );
+    return selected?.node_key ?? visibleRowKeys[0] ?? '';
+  });
+
+  function handleRowFocus(nodeKey: string): void {
+    focusedRowKey = nodeKey;
+  }
+
+  function treeRows(): HTMLElement[] {
+    return treeEl ? Array.from(treeEl.querySelectorAll<HTMLElement>('[role="treeitem"]')) : [];
+  }
+
+  function focusRow(row: HTMLElement | undefined): void {
+    if (!row) return;
+    row.focus();
+    row.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  /** R3-L-14: tree keyboard navigation (WAI-ARIA tree view pattern). */
+  function handleTreeKeyDown(e: KeyboardEvent): void {
+    const row = e.target as HTMLElement | null;
+    if (!row || row.getAttribute('role') !== 'treeitem') return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || isImeComposingKey(e)) return;
+    const rows = treeRows();
+    const index = rows.indexOf(row);
+    if (index < 0) return;
+    const key = row.dataset.nodeKey ?? '';
+    const level = Number(row.getAttribute('aria-level') || '1');
+    const expanded = row.getAttribute('aria-expanded');
+    // Folds are ignored while the name filter is on (every match is shown).
+    const canFold = !appStore.treeQueryActive;
+    switch (e.key) {
+      case 'ArrowDown':
+        focusRow(rows[index + 1]);
+        break;
+      case 'ArrowUp':
+        focusRow(rows[index - 1]);
+        break;
+      case 'Home':
+        focusRow(rows[0]);
+        break;
+      case 'End':
+        focusRow(rows[rows.length - 1]);
+        break;
+      case 'ArrowRight':
+        if (expanded === 'false' && canFold) {
+          appStore.toggleTreeFold(key);
+        } else if (expanded === 'true') {
+          const next = rows[index + 1];
+          if (next && Number(next.getAttribute('aria-level')) > level) focusRow(next);
+        }
+        break;
+      case 'ArrowLeft':
+        if (expanded === 'true' && canFold) {
+          appStore.toggleTreeFold(key);
+        } else {
+          for (let i = index - 1; i >= 0; i -= 1) {
+            if (Number(rows[i].getAttribute('aria-level')) < level) {
+              focusRow(rows[i]);
+              break;
+            }
+          }
+        }
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
+
+  /** R3-M-13: keys in the name filter. */
+  function handleSearchKeyDown(e: KeyboardEvent): void {
+    if (isImeComposingKey(e)) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (appStore.treeQuery) {
+        appStore.treeQuery = '';
+      } else {
+        searchEl?.blur();
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      // The first listed terminal that matches itself (not an ancestor shown for context);
+      // the terminal takes focus once it opens.
+      const first = listVisibleTerminals(appStore.filteredRoots, appStore.visibleFoldedKeys).find((n) =>
+        nodeMatchesQuery(n, appStore.treeQuery),
+      );
+      if (first) {
+        searchEl?.blur();
+        void appStore.switchToNode(first);
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      focusRow(treeRows()[0]);
+    }
+  }
+
+  const quickSwitchLabel = $derived(
+    appStore.shortcuts.quick_switch ? appStore.getShortcutLabel('quick_switch') : '',
   );
 
   function handleToggleExpand(nodeKey: string): void {
@@ -270,6 +408,37 @@
         </div>
       {/if}
 
+      <!-- R3-M-13: find a session by name, project or $ID; ancestors stay for context. -->
+      <div class="tree-search-row">
+        <span class="search-icon"><Icon name="search" size={13} /></span>
+        <input
+          bind:this={searchEl}
+          type="search"
+          class="tree-search"
+          placeholder="查找会话：名称 / 项目 / $ID"
+          aria-label="按名称、项目或 tmux ID 筛选会话"
+          title={quickSwitchLabel
+            ? `Enter 打开第一个匹配，↓ 进入列表，Esc 清除；任意位置按 ${quickSwitchLabel} 快速切换`
+            : 'Enter 打开第一个匹配，↓ 进入列表，Esc 清除'}
+          autocomplete="off"
+          spellcheck="false"
+          data-testid="tree-search"
+          bind:value={appStore.treeQuery}
+          onkeydown={handleSearchKeyDown}
+        />
+        {#if appStore.treeQuery}
+          <button
+            type="button"
+            class="clear-search-btn"
+            title="清除名称筛选"
+            aria-label="清除名称筛选"
+            onclick={() => (appStore.treeQuery = '')}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        {/if}
+      </div>
+
       <div class="filter-toolbar-row">
         <div
           class="segmented-filter"
@@ -334,7 +503,16 @@
       </div>
     {/if}
 
-    <div class="tree-scroll" role="tree" aria-label="活跃投影树" aria-busy={!appStore.treeReady}>
+    <!-- R3-L-14: the rows are the focus stops (roving tabindex), not the tree itself. -->
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div
+      class="tree-scroll"
+      role="tree"
+      aria-label="活跃投影树"
+      aria-busy={!appStore.treeReady}
+      bind:this={treeEl}
+      onkeydown={handleTreeKeyDown}
+    >
       {#if !appStore.treeReady}
         <!-- R3-L-11: loading and failing are not "no sessions". -->
         {#if appStore.treeLoadError}
@@ -360,7 +538,19 @@
         {/if}
       {:else if appStore.filteredRoots.length === 0}
         <div class="empty-tree">
-          {#if activeWs && appStore.workspaceScopedRoots.length === 0}
+          {#if appStore.treeQueryActive}
+            <p class="empty-title">没有匹配「{appStore.treeQuery.trim()}」的会话</p>
+            <p class="empty-desc">名称筛选只在当前视图和筛选条件内查找。</p>
+            <button
+              type="button"
+              class="empty-btn"
+              data-testid="tree-search-clear"
+              onclick={() => (appStore.treeQuery = '')}
+            >
+              <Icon name="x" size={13} />
+              <span>清除名称筛选</span>
+            </button>
+          {:else if activeWs && appStore.workspaceScopedRoots.length === 0}
             <p class="empty-title">工作区还没有会话树</p>
             <p class="empty-desc">从不同项目勾选任意节点即可将整棵会话树拉入此工作区。</p>
             <div class="empty-actions">
@@ -405,11 +595,15 @@
               depth={0}
               isLastChild={idx === appStore.filteredRoots.length - 1}
               {activePathKeys}
-              collapsedKeys={appStore.treeFoldedKeys}
+              collapsedKeys={appStore.visibleFoldedKeys}
               onToggleExpand={handleToggleExpand}
               {openMenuKey}
               onToggleMenu={handleToggleMenu}
               {onRequestKill}
+              posInSet={idx + 1}
+              setSize={appStore.filteredRoots.length}
+              {tabStopKey}
+              onRowFocus={handleRowFocus}
             />
           {/each}
         </div>
@@ -704,6 +898,67 @@
     color: var(--ink-primary);
   }
 
+  /* R3-M-13: name filter. */
+  .tree-search-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    left: 9px;
+    color: var(--ink-muted);
+    pointer-events: none;
+    display: inline-flex;
+  }
+
+  .tree-search {
+    width: 100%;
+    height: 30px;
+    padding: 0 28px 0 28px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    font-size: 12px;
+    font-family: inherit;
+  }
+
+  .tree-search::placeholder {
+    color: var(--ink-muted);
+  }
+
+  /* The browser's own clear button would duplicate ours. */
+  .tree-search::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  .tree-search:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .clear-search-btn {
+    position: absolute;
+    right: 6px;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .clear-search-btn:hover {
+    color: var(--ink-primary);
+  }
+
   .filter-toolbar-row {
     display: flex;
     align-items: stretch;
@@ -937,8 +1192,9 @@
   }
 
   .drawer-count.warn {
-    color: #fff;
-    background: #d97706;
+    /* R3-L-14: white on amber was 3.2:1. */
+    color: #1f1300;
+    background: #f59e0b;
   }
 
   .collapsed-list {

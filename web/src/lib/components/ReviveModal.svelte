@@ -665,7 +665,8 @@
   .btn.revive-primary {
     background: var(--signal-done);
     border-color: var(--signal-done);
-    color: #fff;
+    /* R3-L-14: dark ink on the dark theme's light green, white on the light theme's dark green. */
+    color: var(--accent-ink);
     font-weight: 600;
   }
 

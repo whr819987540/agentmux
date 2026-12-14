@@ -398,6 +398,10 @@
                   按 <kbd>{appStore.getShortcutLabel('jump_urgent')}</kbd> 跳到下一个提醒（等待输入优先）
                 </span>
               {/if}
+              {#if appStore.shortcuts.quick_switch}
+                <span class="shortcut-sep">·</span>
+                <span><kbd>{appStore.getShortcutLabel('quick_switch')}</kbd> 快速切换终端</span>
+              {/if}
               {#if appStore.shortcuts.toggle_sidebar}
                 <span class="shortcut-sep">·</span>
                 <span><kbd>{appStore.getShortcutLabel('toggle_sidebar')}</kbd> 折叠侧边栏</span>
@@ -505,6 +509,14 @@
   {#if appStore.recoveryModalOpen}
     {#await loadModals() then M}
       <M.RecoveryModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
+  {/if}
+
+  {#if appStore.quickSwitchOpen}
+    {#await loadModals() then M}
+      <M.QuickSwitchModal />
     {:catch}
       <LazyLoadError what="对话框" />
     {/await}
