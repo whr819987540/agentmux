@@ -71,7 +71,7 @@
 | Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL；审批提示检测窗口 | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-M-30`, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
 | Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
 | Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
-| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
+| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-03`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22`, `R3-L-27` | `web/src/` |
 | Web | **G** | 窄屏与触屏 | `R3-M-12` | `web/src/` |
 | Desktop | **E** | 桌面端：默认地址、通知链路、托盘、窗口、更新、ACL | `R3-H-02`, `R3-H-04`（桌面）, `R3-M-05`（桌面）, `R3-M-14`–`R3-M-18`, `R3-M-27`, `R3-L-02`, `R3-L-03`（桌面）, `R3-L-06`, `R3-L-15`, `R3-L-20` | `desktop/` |
 
@@ -526,6 +526,7 @@
   - 动画只用于 `waiting_input`，或者限定为进入该状态时脉冲 3 次。
   - 遮罩改为纯色。
 - **置信度**：代码 confirmed；功耗影响为 plausible。
+- Modal 遮罩部分 — PR #87：各弹窗、销毁确认框的 `backdrop-filter: blur(8px)` 改为半透明纯色 `--backdrop`。
 
 ### - [x] `R3-M-28`（Web）[Batch C] [Web] `tree_updated` 没有防抖或 single-flight，启动时会做两次 Build，workspaces 没变也会整体替换 — PR #70
 - **位置**：
@@ -558,6 +559,7 @@
   - 现象：cookie 过期后无法自动恢复。
   - 修复方向：只在 `checkSession()` 失败后才调用 `takeDesktopToken()`。
   - 说明：按要求只改了调用顺序。会话中途 401 时用保留下来的桌面 token 自动重新登录未做，它与桌面端登出语义（`R3-L-03`，Batch E）相关。
+  - 中途 401 自动恢复 — PR #87（`R3-L-03`（Web），Batch D）：桌面端（有 `window.__TAURI__` 且未登出）会话中途 401 时自动 reload 一次，由 init 脚本重新交接 token 并自动登录；10 分钟内再次 401 则停在令牌表单。纯浏览器行为不变。
 - [x] **`R3-L-05` [Batch C] [Web] 服务短暂不可达时，AuthGate 直接显示空的令牌表单，且不重试** — PR #73
   - 场景：自更新重启、502、Tailscale 未就绪。两个视角分别发现了这个问题。
   - 位置：`web/src/lib/components/AuthGate.svelte:229-282`、`:100-106`；`web/src/lib/api.ts:138-162`（fetch 没有超时）
@@ -583,7 +585,12 @@
 
 ## Batch D：Web 交互
 
-### - [ ] `R3-M-06` [Batch D] [Web] 默认快捷键截走终端按键，快捷键本身也几乎无法被发现
+### - [x] `R3-M-06` [Batch D] [Web] 默认快捷键截走终端按键，快捷键本身也几乎无法被发现 — PR #87
+- **修复（PR #87）**：
+  - 新默认值：折叠侧栏 `Ctrl+B` → `Ctrl+Shift+B`；项目名 `Ctrl+P` → `Ctrl+Shift+L`；返回 / 前进 `Alt+←/→` → `Ctrl+Shift+←/→`；同项目新建 `Alt+↓` → `Ctrl+Shift+↓`；跳转提醒 `Alt+N` → `Ctrl+Shift+G`。`Alt+Shift+←/→`（#61）不变。
+  - 选键依据：xterm.js 不把 Ctrl+Shift+字母发给 PTY；`CSI 1;6 C/D/B` 在 bash、zsh、tmux 默认表和 Claude Code 中都没有绑定。避开页面拦不住的浏览器保留键（Chromium `kReservedCommandIds` 中的 Ctrl+Shift+N/T/W/Tab、退出键 Ctrl+Shift+Q、Firefox 的 Ctrl+Shift+P），以及 DevTools 的 Ctrl+Shift+I/J/C（可拦截，但在输入框里或对话框打开时快捷键不派发，会弹出 DevTools）。
+  - 迁移：服务端存的是整张映射，因此由 `internal/store` 做一次性迁移（`applied_migrations`），只把仍等于旧默认值的绑定改为新默认值；自定义过的、或新键已被别的动作占用的保持不变。Web 端每个浏览器提示一次新键位，可在设置中改回。
+  - 可发现性：顶栏加“快捷键一览”按钮和速查弹窗；设置页标出“会截走终端按键”的绑定，并对浏览器保留键、DevTools 键给出提示。
 - **位置**：
   - `web/src/lib/utils/shortcuts.ts:108-117`：默认 `Ctrl+B`、`Ctrl+P`、`Alt+←/→`、`Alt+↓`、`Alt+N`
   - `:568-575`：代码里已经把 Ctrl+B / Ctrl+P 标成“与终端冲突”
@@ -634,7 +641,8 @@
   - 统一术语，例如“等待输入 / 已完成未读 / 清除提醒”。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-10` [Batch D] [Web] 弹窗关闭规则不一致
+### - [x] `R3-M-10` [Batch D] [Web] 弹窗关闭规则不一致 — PR #87
+- **修复（PR #87）**：所有弹窗和销毁确认框改用统一的 `modalShell`（`web/src/lib/utils/modalShell.ts`）：Esc 一律走 `isModalEscapeKey`，只有最上层弹窗响应；请求进行中不能关闭（取消 / 关闭按钮禁用），失败信息留在弹窗里；有输入或改动时点击背景不关闭并提示；更新下载 / 安装 / 重启期间可“收起”为顶栏进度胶囊，失败时自动重新打开显示原因。
 - **问题**：
   - 创建类弹窗在提交中可以被关掉，失败信息写进已卸载的组件，用户看不到。
   - 点击背景会丢失已输入的内容。
@@ -655,7 +663,9 @@
   - 最好抽出统一的 Modal 外壳，同时解决 `R3-L-12`。
 - **置信度**：confirmed
 
-### - [ ] `R3-M-11` [Batch D] [Web] 恢复列表的“忽略所选”默认全选、立即生效且不可撤销（#51）
+### - [x] `R3-M-11` [Batch D] [Web] 恢复列表的“忽略所选”默认全选、立即生效且不可撤销（#51） — PR #87
+- **修复（PR #87，Web 侧）**：恢复列表默认不勾选；“忽略所选（N）”先弹出带数量的二次确认，焦点在“取消”，Esc 先撤回确认；解除父子关系、收起会话的 toast 带“撤销”。
+- **未做**：后端 undismiss API 不在本批范围，“忽略”本身仍不可撤销（确认文案已注明），可作为后续项。
 - **位置**：
   - `web/src/lib/components/RecoveryModal.svelte:19-20`：`selectedIds` 初始为全部
   - `:94-104, 253-261`：“忽略所选”不需要确认
@@ -686,6 +696,11 @@
 ### - [x] `R3-M-20`（Web）[Batch D] [Web] AgentsView 不可用时，树静默变平 — PR #84
 - **修复方向**：`TreeResponse.agentsview_ok === false` 时（字段由 Batch F 添加；作为可选字段处理，缺失时视为正常），在侧栏顶部提示“AgentsView 不可用，父子关系暂不完整”。
 
+- [x] **`R3-L-03`（Web）[Batch D] [Web] 登出后桌面端不应自动重新登录；会话中途 401 时桌面端应自动恢复** — PR #87
+  - 契约见 Batch E 的 `R3-L-03`（桌面）。
+  - 登出：`DELETE /api/auth/session` 成功后、`location.reload()` 之前写入 `sessionStorage['agentmux:desktop-token-handover'] = 'suppressed'`。
+  - 手动登录：令牌表单登录成功后移除该标记。
+  - 会话中途 401（`R3-L-04`（Web）遗留）：仅当存在 `window.__TAURI__` 且标记不是 `suppressed` 时自动 reload 一次；时间记在 sessionStorage，10 分钟内再次 401 停在令牌表单，不循环 reload。纯浏览器行为不变。
 - [ ] **`R3-L-09` [Batch D] [Web] 深树或窄侧栏时，行内按钮和 ⋯ 菜单被挤出可视区；底部行的菜单溢出；Esc 关不掉菜单（#56）**
   - 位置：
     - `web/src/lib/utils/treeLayout.ts:221`：画布最小宽度 = 状态点偏移 + 180 px
@@ -714,7 +729,8 @@
     - 首屏使用骨架屏；
     - “加载失败 + 重试”与“确实为空”分开显示；
     - 错误文案按网络错误、401、5xx 分类映射。
-- [ ] **`R3-L-12` [Batch D] [Web] 焦点管理问题**
+- [x] **`R3-L-12` [Batch D] [Web] 焦点管理问题** — PR #87
+  - 修复：`modalShell` 打开时把焦点移入弹窗（`[data-autofocus]` 优先，否则第一个输入框），Tab 在弹窗内循环，关闭时还给原焦点，原焦点不在时还给终端；销毁确认框改为 `alertdialog`，默认聚焦“取消”；DeriveModal 初始焦点落在任务 / 目录输入框。
   - 弹窗不困住焦点，关闭后焦点不还给终端。
   - 销毁确认框打开时没有聚焦，也不能用 Enter 确认（`web/src/App.svelte:326-366`）。
   - DeriveModal 的初始焦点落在卡片上，而不是输入框（`web/src/lib/components/DeriveModal.svelte:148-151`）。
@@ -722,7 +738,8 @@
     - 打开弹窗时记下当前焦点，关闭时还原；如果原焦点在终端，调用 `term.focus()`；
     - 焦点在弹窗内循环，或给背景加 `inert`；
     - 确认框默认聚焦“取消”。
-- [ ] **`R3-L-13` [Batch D] [Web] 切换终端时先闪“已断开”，终端空白期间没有提示，过早按下的键会丢**
+- [x] **`R3-L-13` [Batch D] [Web] 切换终端时先闪“已断开”，终端空白期间没有提示，过早按下的键会丢** — PR #87
+  - 修复：新增 `'connecting'` 状态（顶栏显示“连接中”，初始值也是它）；终端首次连接期间显示“连接中…”提示，直到首个输出（空闲 pane 最多 1.5 s）；首次连接打开前的按键最多缓存 4 KB，连上后在 resize 之后补发；首次连接失败或重连时不补发旧按键，仍显示“输入不会发送”。
   - 位置：`web/src/App.svelte:189-192`、`web/src/lib/components/TerminalPane.svelte:255, 261-278`、`web/src/lib/components/TopStatusBar.svelte:46-56`
   - 修复方向：
     - 增加 `'connecting'` 状态，显示“连接中…”；
