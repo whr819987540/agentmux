@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { describeDesktopChannel, openDesktopSettings } from '../utils/desktopBridge';
+  import { floatingMenu, type AnchorRect } from '../utils/floatingMenu';
   import { serverUpdateProgressPercent } from '../utils/modalsTreeHelpers';
+  import { topbarCompactLevel } from '../utils/responsiveLayout';
 
   let {
     onRequestKill,
@@ -71,6 +74,70 @@
     appStore.shortcuts.font_zoom_out ? ` (${appStore.getShortcutLabel('font_zoom_out')})` : '',
   );
 
+  // R3-M-12: the bar folds its secondary tools into a ⋯ menu when it is too narrow for them
+  // (phone, tablet, a wide sidebar), instead of pushing 销毁 / 收起 off the screen. At the
+  // desktop's usual width nothing changes (utils/responsiveLayout.ts).
+  let topbarEl = $state<HTMLElement | null>(null);
+  let topbarWidth = $state(0);
+  const updatePillShown = $derived(
+    (appStore.updateInProgress && !appStore.updateModalOpen) ||
+      Boolean(appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version),
+  );
+  const statusPills = $derived(
+    (desktopChannelAlert ? 1 : 0) + (appStore.sseLost ? 1 : 0) + (updatePillShown ? 1 : 0),
+  );
+  const compact = $derived(topbarCompactLevel(topbarWidth, statusPills));
+  const visibleCrumbs = $derived(compact === 2 ? crumbs.slice(-1) : crumbs);
+
+  let moreOpen = $state(false);
+  let moreAnchor = $state<AnchorRect | null>(null);
+  let moreBtnEl = $state<HTMLElement | null>(null);
+  let moreMenuEl = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    if (compact === 0 && moreOpen) moreOpen = false;
+  });
+
+  function toggleMoreMenu(e: MouseEvent): void {
+    e.stopPropagation();
+    if (moreOpen) {
+      moreOpen = false;
+      return;
+    }
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    moreAnchor = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom };
+    moreOpen = true;
+  }
+
+  function runMore(fn: () => void): void {
+    moreOpen = false;
+    fn();
+  }
+
+  function handleWindowClick(e: MouseEvent): void {
+    if (!moreOpen) return;
+    const target = e.target as Node | null;
+    if (target && (moreMenuEl?.contains(target) || moreBtnEl?.contains(target))) return;
+    moreOpen = false;
+  }
+
+  let resizeObserver: ResizeObserver | null = null;
+  onMount(() => {
+    window.addEventListener('click', handleWindowClick);
+    if (typeof ResizeObserver === 'undefined' || !topbarEl) return;
+    resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const box = entry?.borderBoxSize?.[0];
+      topbarWidth = box ? box.inlineSize : (entry?.contentRect.width ?? 0);
+    });
+    resizeObserver.observe(topbarEl);
+  });
+
+  onDestroy(() => {
+    resizeObserver?.disconnect();
+    window.removeEventListener('click', handleWindowClick);
+  });
+
   function wsLabel(): string {
     if (!active || active.kind !== 'live') return '无终端';
     switch (appStore.wsStatus) {
@@ -86,20 +153,28 @@
   }
 </script>
 
-<header class="topbar">
+<header
+  class="topbar"
+  class:compact={compact > 0}
+  class:phone={compact === 2}
+  data-compact={compact}
+  bind:this={topbarEl}
+>
   <div class="topbar-left">
-    {#if appStore.sidebarCollapsed}
+    {#if !appStore.sidebarShown}
       <button
         type="button"
         class="sidebar-expand-btn"
+        data-testid="sidebar-expand"
         onclick={() => appStore.setSidebarCollapsed(false)}
-        aria-label="展开会话侧边栏"
-        title={expandSidebarTitle}
+        aria-label={appStore.narrowLayout ? '打开会话列表' : '展开会话侧边栏'}
+        title={appStore.narrowLayout ? '打开会话列表' : expandSidebarTitle}
       >
-        <Icon name="panel-open" size={14} />
+        <Icon name={appStore.narrowLayout ? 'menu' : 'panel-open'} size={appStore.narrowLayout ? 16 : 14} />
       </button>
     {/if}
 
+    {#if compact < 2}
     <div class="nav-history-group" role="group" aria-label="终端访问历史导航">
       <button
         type="button"
@@ -122,9 +197,10 @@
         <Icon name="arrow-right" size={13} />
       </button>
     </div>
+    {/if}
 
-    {#if activeWs}
-      {#if appStore.sidebarCollapsed}
+    {#if activeWs && compact < 2}
+      {#if !appStore.sidebarShown}
         <!-- Clicking the workspace name reopens its list without leaving the workspace. -->
         <button
           type="button"
@@ -150,16 +226,19 @@
 
     <div class="breadcrumbs" aria-label="会话祖先路径">
       {#if crumbs.length === 0}
-        <span class="crumb-empty">从左侧选择一个会话开始工作</span>
+        <span class="crumb-empty">
+          {appStore.narrowLayout ? '打开会话列表，选择一个会话' : '从左侧选择一个会话开始工作'}
+        </span>
       {:else}
-        {#each crumbs as crumb, idx (crumb.node_key)}
+        <!-- R3-M-12: on a phone only the current session's name fits. -->
+        {#each visibleCrumbs as crumb, idx (crumb.node_key)}
           {#if idx > 0}
             <span class="crumb-sep"><Icon name="chevron-right" size={12} /></span>
           {/if}
           <button
             type="button"
             class="crumb-btn"
-            class:current={idx === crumbs.length - 1}
+            class:current={idx === visibleCrumbs.length - 1}
             class:ghost={crumb.kind === 'ghost'}
             onclick={() => void appStore.selectNode(crumb)}
             title={crumb.title || crumb.tmux_session_name || crumb.node_key}
@@ -181,7 +260,7 @@
         onclick={() => void openDesktopSettings()}
       >
         <Icon name="bell" size={12} />
-        <span>桌面通知离线</span>
+        <span class="pill-text">桌面通知离线</span>
       </button>
     {/if}
     {#if appStore.sseLost}
@@ -193,30 +272,34 @@
         title="实时事件通道已断开：会话状态、等待输入与未读提醒可能不是最新的。正在自动重连"
       >
         <span class="ws-dot"></span>
-        <span>实时通道断开</span>
+        <span class="pill-text">实时通道断开</span>
       </span>
     {/if}
     {#if active}
-      {#if active.tmux_session_id}
+      {#if active.tmux_session_id && compact === 0}
         <code class="tmux-id-chip" title="tmux 会话 ID ({active.tmux_session_name || ''})">
           {active.tmux_session_id}
         </code>
       {/if}
 
-      <span
-        class="active-badge"
-        style="--badge-color: {active.profile_color || '#748094'}"
-      >
-        {active.profile_id || active.agent_type}
-      </span>
+      {#if compact === 0}
+        <span
+          class="active-badge"
+          style="--badge-color: {active.profile_color || '#748094'}"
+        >
+          {active.profile_id || active.agent_type}
+        </span>
+      {/if}
 
       {#if active.kind === 'live'}
         <span
           class="ws-pill ws-{appStore.wsStatus}"
           title={appStore.sseConnected ? 'SSE 实时通道已连接' : 'SSE 连接重连中'}
+          aria-label="终端{wsLabel()}"
+          data-testid="ws-pill"
         >
           <span class="ws-dot"></span>
-          <span>{wsLabel()}</span>
+          <span class="pill-text">{wsLabel()}</span>
         </span>
       {:else}
         <span class="ws-pill ws-ghost">历史骨架</span>
@@ -236,7 +319,7 @@
         title="服务端正在更新，点击查看进度"
       >
         <Icon name="download" size={12} />
-        <span>
+        <span class="pill-text">
           {restarting ? '正在重启…' : pct > 0 && pct < 100 ? `更新中 ${pct}%` : '更新中…'}
         </span>
       </button>
@@ -248,7 +331,7 @@
         title="发现新版本 {appStore.updateStatus.latest_version}，点击查看更新"
       >
         <Icon name="download" size={12} />
-        <span>{appStore.updateStatus.latest_version}</span>
+        <span class="pill-text">{appStore.updateStatus.latest_version}</span>
       </button>
     {/if}
 
@@ -264,17 +347,194 @@
     >
       <Icon name="bell" size={13} />
       <span class="attn-seg" class:attn-waiting={attention.waiting > 0} data-testid="attention-waiting">
-        等待 <span class="unread-count">{attention.waiting}</span>
+        <span class="attn-word">等待</span> <span class="unread-count">{attention.waiting}</span>
       </span>
       <span class="attn-sep" aria-hidden="true">|</span>
       <span class="attn-seg" class:attn-unread={attention.unread > 0} data-testid="attention-unread">
-        未读 <span class="unread-count">{attention.unread}</span>
+        <span class="attn-word">未读</span> <span class="unread-count">{attention.unread}</span>
       </span>
-      {#if jumpKeyHint}
+      {#if jumpKeyHint && compact === 0}
         <kbd class="kbd-hint">{jumpKeyHint}</kbd>
       {/if}
     </button>
 
+    {#if compact > 0}
+      <button
+        type="button"
+        class="more-btn"
+        data-testid="topbar-more"
+        aria-label="更多操作"
+        aria-haspopup="menu"
+        aria-expanded={moreOpen}
+        title="更多操作"
+        bind:this={moreBtnEl}
+        onclick={toggleMoreMenu}
+      >
+        <Icon name="more" size={16} />
+      </button>
+
+      {#if moreOpen && moreAnchor}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <div
+          class="more-menu"
+          role="menu"
+          tabindex="-1"
+          aria-label="更多操作"
+          data-testid="topbar-more-menu"
+          bind:this={moreMenuEl}
+          onclick={(e) => e.stopPropagation()}
+          use:floatingMenu={{
+            anchor: moreAnchor,
+            anchorElement: () => moreBtnEl,
+            onClose: () => (moreOpen = false),
+            returnFocus: () => moreBtnEl,
+          }}
+        >
+          {#if active && (active.tmux_session_id || active.profile_id || active.agent_type)}
+            <div class="more-head">
+              <span class="active-badge" style="--badge-color: {active.profile_color || '#748094'}">
+                {active.profile_id || active.agent_type}
+              </span>
+              {#if active.tmux_session_id}
+                <code class="more-tmux-id" title="tmux 会话 ID ({active.tmux_session_name || ''})">
+                  {active.tmux_session_id}
+                </code>
+              {/if}
+            </div>
+          {/if}
+
+          {#if compact === 2}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-item"
+              disabled={!appStore.canNavigateBack}
+              title={backTitle}
+              onclick={() => runMore(() => void appStore.navigateBack())}
+            >
+              <Icon name="arrow-left" size={14} />
+              <span>返回上一个终端</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-item"
+              disabled={!appStore.canNavigateForward}
+              title={forwardTitle}
+              onclick={() => runMore(() => void appStore.navigateForward())}
+            >
+              <Icon name="arrow-right" size={14} />
+              <span>前进到下一个终端</span>
+            </button>
+            <div class="more-sep" role="separator"></div>
+          {/if}
+
+          {#if active?.kind === 'live' && active.tmux_session_id}
+            {#if activeIsPending}
+              <button
+                type="button"
+                role="menuitem"
+                tabindex="-1"
+                class="more-item clear-pending-item"
+                onclick={() => runMore(() => void appStore.clearPendingNode(active))}
+              >
+                <Icon name="check" size={14} strokeWidth={2.1} />
+                <span>清除提醒</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                role="menuitem"
+                tabindex="-1"
+                class="more-item"
+                onclick={() => runMore(() => void appStore.markUnreadNode(active))}
+              >
+                <Icon name="mail-unread" size={14} />
+                <span>设为未读</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-item"
+              onclick={() => runMore(() => void appStore.collapseNode(active))}
+            >
+              <Icon name="archive" size={14} />
+              <span>收起 / 归档</span>
+            </button>
+          {/if}
+
+          {#if active?.av_session_id}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-item"
+              onclick={() => runMore(() => appStore.openInAgentsView(active))}
+            >
+              <Icon name="external-link" size={14} />
+              <span>在 AgentsView 中打开</span>
+            </button>
+          {/if}
+
+          <!-- The font size is adjusted in steps: these keep the menu open. -->
+          <div class="more-font" role="group" aria-label="终端字号">
+            <span class="more-font-label">字号</span>
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-font-btn"
+              aria-label="减小字号"
+              title="减小字号{zoomOutHint}"
+              onclick={() => appStore.adjustFontSize(-1)}
+            >
+              A-
+            </button>
+            <span class="font-val">{appStore.preferences.font_size}</span>
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-font-btn"
+              aria-label="增大字号"
+              title="增大字号{zoomInHint}"
+              onclick={() => appStore.adjustFontSize(1)}
+            >
+              A+
+            </button>
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="more-item"
+            onclick={() => runMore(() => appStore.openShortcutsHelp())}
+          >
+            <Icon name="keyboard" size={14} />
+            <span>快捷键一览</span>
+          </button>
+
+          {#if active?.kind === 'live' && active.tmux_session_id}
+            <div class="more-sep" role="separator"></div>
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="more-item danger"
+              onclick={() => runMore(() => onRequestKill(active))}
+            >
+              <Icon name="trash" size={14} />
+              <span>销毁终端</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+    {:else}
     <!-- R3-M-06: the shortcut cheat sheet (bindings were only listed in an empty state). -->
     <button
       type="button"
@@ -366,6 +626,7 @@
         <Icon name="trash" size={13} />
         <span>销毁</span>
       </button>
+    {/if}
     {/if}
   </div>
 </header>
@@ -848,6 +1109,178 @@
     .kbd-hint,
     .tmux-id-chip {
       display: none;
+    }
+  }
+
+  /* R3-M-12: the ⋯ menu of a narrow top bar. */
+  .more-btn {
+    width: 30px;
+    height: 28px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    color: var(--ink-secondary);
+    cursor: pointer;
+  }
+
+  .more-btn:hover,
+  .more-btn[aria-expanded='true'] {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .more-menu {
+    position: fixed;
+    left: 0;
+    top: 0;
+    overflow-y: auto;
+    z-index: 120;
+    min-width: 208px;
+    max-width: calc(100vw - 12px);
+    background: var(--surface-elevated);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .more-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px 7px;
+    border-bottom: 1px solid var(--border-hairline);
+    margin-bottom: 3px;
+  }
+
+  .more-tmux-id {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .more-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: var(--ink-primary);
+    font-size: 12.5px;
+    padding: 7px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .more-item:hover:not(:disabled),
+  .more-item:focus-visible {
+    background: var(--surface-hover);
+  }
+
+  .more-item:focus-visible,
+  .more-font-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .more-item:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .more-item.danger {
+    color: var(--signal-danger);
+  }
+
+  .more-item.clear-pending-item {
+    color: var(--signal-waiting);
+    font-weight: 500;
+  }
+
+  .more-font {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+  }
+
+  .more-font-label {
+    flex: 1;
+  }
+
+  .more-font-btn {
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-inset);
+    color: var(--ink-primary);
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .more-sep {
+    height: 1px;
+    background: var(--border-hairline);
+    margin: 4px 2px;
+  }
+
+  .topbar.compact .kbd-hint {
+    display: none;
+  }
+
+  /* Phone: only the current crumb, counters as numbers, statuses as dots. */
+  .topbar.phone {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .topbar.phone .topbar-right {
+    gap: 5px;
+  }
+
+  .topbar.phone .attn-word,
+  .topbar.phone .pill-text {
+    display: none;
+  }
+
+  .topbar.phone .ws-pill,
+  .topbar.phone .sse-lost-pill {
+    padding: 5px;
+  }
+
+  .topbar.phone .crumb-btn {
+    max-width: none;
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  @media (pointer: coarse) {
+    .sidebar-expand-btn,
+    .more-btn {
+      width: 38px;
+      height: 34px;
+    }
+
+    .jump-btn {
+      padding: 7px 9px;
+    }
+
+    .more-item {
+      padding: 11px 12px;
+      font-size: 14px;
+    }
+
+    .more-font-btn {
+      padding: 8px 14px;
+      font-size: 13px;
     }
   }
 </style>

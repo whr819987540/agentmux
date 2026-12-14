@@ -303,6 +303,7 @@
     width: 100%;
     max-width: 440px;
     max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px); /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
     overflow-y: auto;
     background: var(--surface-panel);
     border-radius: var(--radius-lg);

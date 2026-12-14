@@ -4,6 +4,7 @@
   import GhostCard from './lib/components/GhostCard.svelte';
   import Icon from './lib/components/Icon.svelte';
   import LazyLoadError from './lib/components/LazyLoadError.svelte';
+  import SidebarDrawer from './lib/components/SidebarDrawer.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
@@ -16,8 +17,9 @@
   import { guardStrayDrop } from './lib/utils/strayDrop';
   import { attentionLevel, buildAttentionFavicon, formatAttentionTitle } from './lib/utils/attention';
   import { subscribeDesktopChannelStatus } from './lib/utils/desktopBridge';
+  import { watchLayoutMedia } from './lib/utils/responsiveLayout';
+  import { installViewportFit } from './lib/utils/viewportFit';
 
-  let sidebarWidth = $state(320);
   let killConfirmNode = $state<TreeNode | null>(null);
   let killing = $state(false);
 
@@ -97,6 +99,9 @@
 
   // R3-H-04 (Web): follow the desktop client's notification channel (no-op in a browser).
   let stopDesktopChannel: (() => void) | null = null;
+  // R3-M-12: phone / tablet layout and the iOS soft keyboard.
+  let stopLayoutMedia: (() => void) | null = null;
+  let stopViewportFit: (() => void) | null = null;
   let destroyed = false;
 
   function handleNotificationPermissionRecheck(): void {
@@ -104,6 +109,8 @@
   }
 
   onMount(() => {
+    stopLayoutMedia = watchLayoutMedia((media) => appStore.setLayoutMedia(media));
+    stopViewportFit = installViewportFit();
     window.addEventListener('keydown', handleGlobalKeyDown);
     window.addEventListener('dragover', blockStrayFileDrop);
     window.addEventListener('drop', blockStrayFileDrop);
@@ -118,6 +125,8 @@
 
   onDestroy(() => {
     destroyed = true;
+    stopLayoutMedia?.();
+    stopViewportFit?.();
     stopDesktopChannel?.();
     stopDesktopChannel = null;
     appStore.desktopChannel = null;
@@ -131,20 +140,36 @@
   });
 </script>
 
+{#snippet sessionList(overlay: boolean)}
+  <WorkspaceRail
+    sidebarCollapsed={!appStore.sidebarShown}
+    onExpandSidebar={() => appStore.setSidebarCollapsed(false)}
+  />
+
+  <TreeSidebar
+    width={overlay ? 320 : appStore.sidebarWidth}
+    {overlay}
+    collapsed={!appStore.sidebarShown}
+    onToggleCollapse={() => appStore.toggleSidebar()}
+    onResizeWidth={(w) => appStore.setSidebarWidth(w)}
+    onResizeEnd={() => appStore.setSidebarWidth(appStore.sidebarWidth, true)}
+    onRequestKill={(node) => (killConfirmNode = node)}
+  />
+{/snippet}
+
 <AuthGate>
   <div class="cockpit-shell">
-    <WorkspaceRail
-      sidebarCollapsed={appStore.sidebarCollapsed}
-      onExpandSidebar={() => appStore.setSidebarCollapsed(false)}
-    />
-
-    <TreeSidebar
-      width={sidebarWidth}
-      collapsed={appStore.sidebarCollapsed}
-      onToggleCollapse={() => appStore.toggleSidebar()}
-      onResizeWidth={(w) => (sidebarWidth = w)}
-      onRequestKill={(node) => (killConfirmNode = node)}
-    />
+    {#if appStore.narrowLayout}
+      <!-- R3-M-12: on a phone (or a touch tablet in portrait) the rail and the sidebar are a
+           drawer over the terminal instead of 372 px beside it. -->
+      {#if appStore.sidebarDrawerOpen}
+        <SidebarDrawer onClose={() => appStore.setSidebarCollapsed(true)}>
+          {@render sessionList(true)}
+        </SidebarDrawer>
+      {/if}
+    {:else}
+      {@render sessionList(false)}
+    {/if}
 
     <main class="main-pane">
       <TopStatusBar onRequestKill={(node) => (killConfirmNode = node)} />
@@ -349,6 +374,8 @@
             <p>
               {#if appStore.activeWorkspace && appStore.workspaceScopedRoots.length === 0}
                 当前工作区尚未加入任何会话树。你可以跨项目勾选已有会话树拉入，或直接在此新建会话。
+              {:else if appStore.narrowLayout}
+                点左上角的会话列表按钮选择任意活跃终端或历史骨架节点，也可以创建新的根会话或跨项目工作区。
               {:else}
                 从左侧选择任意活跃终端或历史骨架节点，也可以创建新的根会话或跨项目工作区。
               {/if}
@@ -577,7 +604,11 @@
   {/if}
 
   {#if appStore.toastMessage}
-    <div class="toast-pill" role="status">
+    <div
+      class="toast-pill"
+      class:above-keybar={appStore.touchInput || appStore.narrowLayout}
+      role="status"
+    >
       <span>{appStore.toastMessage}</span>
       {#if appStore.toastAction}
         <button
@@ -669,6 +700,29 @@
     color: var(--ink-primary);
     background: color-mix(in srgb, #d97706 12%, var(--surface-panel));
     border-bottom: 1px solid color-mix(in srgb, #d97706 36%, transparent);
+  }
+
+  /* R3-M-12: on a phone the banner text gets the full width; the buttons go below it. */
+  @media (max-width: 767px) {
+    .update-strip,
+    .recovery-strip,
+    .notify-strip {
+      flex-wrap: wrap;
+      row-gap: 6px;
+      padding: 7px 12px;
+    }
+
+    .update-strip-text {
+      flex: 1 1 100%;
+    }
+
+    .update-strip-text :global(svg) {
+      flex-shrink: 0;
+    }
+
+    .update-strip-actions {
+      margin-left: auto;
+    }
   }
 
   .update-strip-btn:disabled {
@@ -940,6 +994,19 @@
     display: flex;
     align-items: center;
     gap: 12px;
+  }
+
+  /* R3-M-12: clear of the terminal key bar and the home indicator; full width on a phone. */
+  .toast-pill.above-keybar {
+    bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  }
+
+  @media (max-width: 767px) {
+    .toast-pill {
+      left: 12px;
+      right: 12px;
+      justify-content: space-between;
+    }
   }
 
   .toast-action {

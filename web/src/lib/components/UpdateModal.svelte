@@ -335,6 +335,7 @@
     flex-direction: column;
     gap: 14px;
     max-height: 88vh;
+    max-height: 88dvh; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
     overflow-y: auto;
   }
 

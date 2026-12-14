@@ -19,6 +19,11 @@ export interface TerminalAutoFocusContext {
    * session, so selecting a node mounts a fresh pane) or a manual reconnect click.
    */
   explicitIntent: boolean;
+  /**
+   * R3-M-12: the primary pointer is a finger. Focusing the terminal there opens the soft
+   * keyboard over half of it on every session switch; the user taps the terminal to type.
+   */
+  touchInput?: boolean;
 }
 
 /** True for text-entry controls whose keystrokes must never be redirected into xterm. */
@@ -45,7 +50,8 @@ function isDocumentLevel(el: Element | null): boolean {
 
 /**
  * Rules:
- * - Never while a blocking modal / auth lock / kill confirm is open.
+ * - Never while a blocking modal / auth lock / kill confirm is open, nor on a touch screen
+ *   (R3-M-12).
  * - Always when nothing in particular holds focus (body / document) or focus is already
  *   inside the terminal container.
  * - For an explicit selection or manual reconnect, also when focus sits on a
@@ -53,7 +59,7 @@ function isDocumentLevel(el: Element | null): boolean {
  * - Otherwise (background reconnects, upload completion) leave focus where the user put it.
  */
 export function shouldAutoFocusTerminal(ctx: TerminalAutoFocusContext): boolean {
-  if (ctx.blockingModalOpen) return false;
+  if (ctx.blockingModalOpen || ctx.touchInput) return false;
   const active = ctx.activeElement;
   if (isDocumentLevel(active)) return true;
   if (ctx.container && active && ctx.container.contains(active)) return true;

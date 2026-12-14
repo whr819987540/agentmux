@@ -1070,6 +1070,7 @@
     width: 100%;
     max-width: 760px;
     max-height: 90vh;
+    max-height: 90dvh; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
     background: var(--surface-panel);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
@@ -1084,6 +1085,7 @@
     flex-direction: column;
     min-height: 0;
     max-height: 90vh;
+    max-height: 90dvh; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
   }
 
   .modal-header {

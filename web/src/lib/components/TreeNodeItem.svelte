@@ -9,6 +9,7 @@
   import { revealTreeRow } from '../utils/listNavigation';
   import { countAttention } from '../utils/attention';
   import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
+  import { longPress } from '../utils/longPress';
   import {
     collectActivePathKeys,
     elbowLeftPx as computeElbowLeftPx,
@@ -211,9 +212,12 @@
 
   // R3-L-22: the inline actions are rendered only for the row under the pointer, the row that
   // holds focus and the row whose menu is open (they were in the DOM, hidden, on every row).
+  // R3-M-12: a touch screen cannot hover, and a tapped row loses focus to the terminal at once:
+  // there every row shows its ⋯ button (one button; everything else is in its menu).
   let hovered = $state(false);
   let focusWithin = $state(false);
-  const showActions = $derived(hovered || focusWithin || menuOpen);
+  const touchInput = $derived(appStore.touchInput);
+  const showActions = $derived(!touchInput && (hovered || focusWithin || menuOpen));
 
   function handleFocusOut(e: FocusEvent): void {
     const next = e.relatedTarget as Node | null;
@@ -252,8 +256,10 @@
     }
   }
 
-  // Drag a row onto another row to change their parent/child relation.
-  const isDraggable = $derived(isRelationDragSource(node));
+  // Drag a row onto another row to change their parent/child relation. R3-M-12: not on a touch
+  // screen, where a long press opens the menu instead (设为某节点的子会话 / 解除父子关系 do the
+  // same there) and a native touch drag would start on the same gesture.
+  const isDraggable = $derived(isRelationDragSource(node) && !touchInput);
   const isDragging = $derived(appStore.dragSourceNode?.node_key === node.node_key);
   const isDropTarget = $derived(
     Boolean(appStore.dragSourceNode) && appStore.dropTargetNodeKey === node.node_key,
@@ -342,6 +348,7 @@
       class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
       class:dragging={isDragging}
       class:drop-target={isDropTarget}
+      class:touch={touchInput}
       style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
       draggable={isDraggable ? 'true' : 'false'}
       ondragstart={handleDragStart}
@@ -352,6 +359,10 @@
       ondrop={handleDrop}
       onclick={handleSelect}
       oncontextmenu={handleContextMenu}
+      use:longPress={{
+        enabled: touchInput,
+        onLongPress: (x, y) => openMenu(pointAnchor(x, y)),
+      }}
       onpointerenter={() => (hovered = true)}
       onpointerleave={() => (hovered = false)}
       onfocusin={() => (focusWithin = true)}
@@ -452,7 +463,23 @@
       </span>
     {/if}
 
-    {#if showActions}
+    {#if touchInput}
+    <!-- R3-M-12: touch screens: the ⋯ button on every row (long-press opens the same menu). -->
+    <div class="row-actions touch" data-testid="row-actions">
+      <button
+        type="button"
+        class="quick-btn menu-btn"
+        tabindex="-1"
+        title="更多操作"
+        aria-label="更多操作"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onclick={handleMenuButton}
+      >
+        <Icon name="more" size={15} />
+      </button>
+    </div>
+    {:else if showActions}
     <div class="row-actions" data-testid="row-actions">
       {#if isPending && node.tmux_session_id}
         <button
@@ -1222,6 +1249,21 @@
     display: none;
   }
 
+  /*
+   * R3-M-12: touch screens. The ⋯ button stays next to the project tag (a tap leaves a sticky
+   * :hover behind, which must not hide the tag); rows, the chevron, the ⋯ button and the menu
+   * items get finger-sized targets; a long press neither selects text nor shows the iOS callout.
+   */
+  .tree-row.touch:hover .project-tag,
+  .tree-row.touch:focus-within .project-tag {
+    display: inline-flex;
+  }
+
+  .quick-btn.menu-btn {
+    width: 30px;
+    height: 30px;
+  }
+
   .quick-btn {
     width: 21px;
     height: 21px;
@@ -1365,5 +1407,30 @@
     height: 1px;
     background: var(--border-hairline);
     margin: 4px 2px;
+  }
+
+  @media (pointer: coarse) {
+    .tree-row {
+      min-height: 38px;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    .chevron-btn {
+      position: relative;
+    }
+
+    /* A wider hit area without moving the tree guides. */
+    .chevron-btn::before {
+      content: '';
+      position: absolute;
+      inset: -10px -6px;
+    }
+
+    .menu-item {
+      padding: 10px 12px;
+      font-size: 14px;
+    }
   }
 </style>

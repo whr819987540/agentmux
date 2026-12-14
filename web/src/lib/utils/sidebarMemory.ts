@@ -138,3 +138,58 @@ export function pickInitialSelection(
     firstLive(allRoots, any)
   );
 }
+
+/**
+ * R3-M-12: the desktop sidebar's width (dragged with the resize handle) and whether it is
+ * folded away, remembered across reloads like the folds and the selection above. The narrow
+ * layout's drawer has its own, unremembered open state (see AppStore.sidebarDrawerOpen).
+ */
+export const SIDEBAR_WIDTH_STORAGE_KEY = 'agentmux_sidebar_width';
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'agentmux_sidebar_collapsed';
+export const SIDEBAR_DEFAULT_WIDTH = 320;
+/** The resize handle's limits (createSidebarResizeController). */
+export const SIDEBAR_MIN_WIDTH = 230;
+export const SIDEBAR_MAX_WIDTH = 520;
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)));
+}
+
+export function readStoredSidebarWidth(): number {
+  try {
+    const raw = storage()?.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
+    const width = Number(raw);
+    return Number.isFinite(width) && width > 0 ? clampSidebarWidth(width) : SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+export function writeStoredSidebarWidth(width: number): void {
+  try {
+    const clamped = clampSidebarWidth(width);
+    if (clamped === SIDEBAR_DEFAULT_WIDTH) storage()?.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    else storage()?.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+}
+
+export function readStoredSidebarCollapsed(): boolean {
+  try {
+    return storage()?.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeStoredSidebarCollapsed(collapsed: boolean): void {
+  try {
+    if (collapsed) storage()?.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, '1');
+    else storage()?.removeItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}

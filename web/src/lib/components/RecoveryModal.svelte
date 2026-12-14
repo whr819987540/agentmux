@@ -351,6 +351,7 @@
     width: 100%;
     max-width: 680px;
     max-height: 92vh;
+    max-height: 92dvh; /* R3-M-12: what a phone shows (vh includes its hidden toolbars) */
     display: flex;
     flex-direction: column;
     gap: 12px;

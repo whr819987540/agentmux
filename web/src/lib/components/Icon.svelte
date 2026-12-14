@@ -15,6 +15,7 @@
     | 'chevron-right'
     | 'chevron-down'
     | 'more'
+    | 'menu'
     | 'terminal'
     | 'git-branch'
     | 'edit'
@@ -114,6 +115,8 @@
     <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
     <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
     <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+  {:else if name === 'menu'}
+    <path d="M4 7h16M4 12h16M4 17h16" />
   {:else if name === 'terminal'}
     <path d="M4 17l6-6-6-6" />
     <path d="M12 19h8" />
