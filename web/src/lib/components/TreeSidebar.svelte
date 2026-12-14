@@ -300,13 +300,19 @@
       </div>
     </div>
 
-    <div class="tree-scroll" role="tree" aria-label="活跃投影树">
-      {#if appStore.dragSourceNode}
+    {#if appStore.dragSourceNode}
+      <!-- Zero-height anchor on the tree's top edge: the hint floats over the filter row
+           above it, so no row moves under the cursor when a drag starts and no drop
+           target is covered. -->
+      <div class="drag-hint-anchor">
         <div class="drag-hint" role="status">
           <Icon name="git-branch" size={12} />
           <span>拖到另一个终端上，选择父子 / 同级关系</span>
         </div>
-      {/if}
+      </div>
+    {/if}
+
+    <div class="tree-scroll" role="tree" aria-label="活跃投影树">
       {#if appStore.filteredRoots.length === 0}
         <div class="empty-tree">
           {#if activeWs && appStore.workspaceScopedRoots.length === 0}
@@ -940,21 +946,30 @@
     opacity: 0.45;
   }
 
-  .drag-hint {
-    position: sticky;
-    top: 0;
-    left: 0;
+  .drag-hint-anchor {
+    position: relative;
+    height: 0;
+    flex-shrink: 0;
     z-index: 5;
+    pointer-events: none;
+  }
+
+  .drag-hint {
+    position: absolute;
+    bottom: 4px;
+    left: 8px;
+    right: 8px;
     display: flex;
     align-items: center;
     gap: 6px;
-    margin: 0 0 4px;
     padding: 5px 9px;
     border-radius: 6px;
     font-size: 11.5px;
     color: var(--accent);
-    background: var(--accent-soft);
+    /* Opaque so the row underneath does not show through the text. */
+    background: color-mix(in srgb, var(--accent) 12%, var(--surface-sidebar));
     border: 1px dashed var(--accent-border);
+    box-shadow: var(--shadow-popover);
     pointer-events: none;
   }
 </style>
