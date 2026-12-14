@@ -285,6 +285,13 @@ type sessionRecord struct {
 	// done/unread was inferred, so a hook proving the turn is still running clears it.
 	restoredWorking     bool
 	restoreInferredDone bool
+
+	// waitingSince / waitingSum (R3-M-02): when the session entered waiting_input and
+	// the capture of its pane while waiting (the question / prompt on screen). Layer 3
+	// leaves waiting_input once the pane moves away from that screen. An empty
+	// waitingSum is taken from the next capture requested after waitingSince.
+	waitingSince time.Time
+	waitingSum   string
 }
 
 // runtimeRow is the SQLite representation of rec (caller holds m.mu).
@@ -404,11 +411,15 @@ func (m *Machine) SetNowFunc(fn func() time.Time) {
 	}
 }
 
+// now keeps the monotonic clock reading (R3-L-08): silence thresholds, the focus
+// lease and the other timers are measured with it, so a wall-clock step (NTP, resume
+// from suspend) cannot stretch or shrink them. Timestamps are converted to UTC only
+// when they are formatted.
 func (m *Machine) now() time.Time {
 	if fnPtr := m.nowFn.Load(); fnPtr != nil && *fnPtr != nil {
-		return (*fnPtr)().UTC()
+		return (*fnPtr)()
 	}
-	return time.Now().UTC()
+	return time.Now()
 }
 
 func (m *Machine) loadInitialStates(ctx context.Context) {
@@ -595,7 +606,7 @@ func (m *Machine) heartbeatLoop(ctx context.Context) {
 		case <-ticker.C:
 			m.Broadcast(SSEEvent{
 				Event: "heartbeat",
-				Data:  HeartbeatPayload{TS: m.now().Format(time.RFC3339)},
+				Data:  HeartbeatPayload{TS: m.now().UTC().Format(time.RFC3339)},
 			})
 		}
 	}
@@ -960,7 +971,7 @@ func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, track
 					UnreadDone:    rec.unreadDone,
 					UnreadCount:   unreadCount,
 					ShouldNotify:  shouldNotify,
-					Timestamp:     now.Format(time.RFC3339Nano),
+					Timestamp:     now.UTC().Format(time.RFC3339Nano),
 				},
 			})
 		}
@@ -1406,7 +1417,7 @@ func (m *Machine) GetNodeState(nodeKey, tmuxID, avID, agentType string) SessionS
 			AVSessionID:   avID,
 			AgentType:     agentType,
 			State:         defaultStateForAgent(agentType),
-			UpdatedAt:     m.now().Format(time.RFC3339Nano),
+			UpdatedAt:     m.now().UTC().Format(time.RFC3339Nano),
 		}
 	}
 	return rec.toSessionState()
@@ -2036,7 +2047,10 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// rising edges are still captured every tick, and entering working resets
 		// lastOutputAt, so Layer 2 silence detection is unaffected.
 		activityChanged := info.ActivityAt != 0 && info.ActivityAt != rec.tmuxActivityAt
-		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || (activityChanged && rec.layer3Eligible()))
+		// A Layer 3 session that just entered waiting_input is captured once more, even
+		// without activity, to record the screen it waits on (R3-M-02).
+		waitingBaseline := rec.state == StateWaitingInput && rec.waitingSum == "" && rec.layer3Eligible()
+		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || waitingBaseline || (activityChanged && rec.layer3Eligible()))
 		if !needCapture && !bellRising && activityChanged {
 			rec.tmuxActivityAt = info.ActivityAt
 			rec.lastCaptureSum = ""
@@ -2122,6 +2136,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 				if evt := m.applyTransitionLocked(rec, StateWaitingInput, bellDetail, false, true); evt != nil {
 					events = append(events, *evt)
 				}
+				rec.waitingSum = res.captureSum
 				continue
 			}
 		}
@@ -2132,6 +2147,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 				if evt := m.applyTransitionLocked(rec, StateWaitingInput, matchLine, false, true); evt != nil {
 					events = append(events, *evt)
 				}
+				rec.waitingSum = res.captureSum
 				continue
 			}
 		}
@@ -2155,7 +2171,36 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 				}
 				continue
 			}
+			// R3-M-02: without hooks, waiting_input used to end only on an Enter typed
+			// through the web terminal. A single-key answer ("1", Esc) or one given from a
+			// native tmux / SSH client shows up as the pane moving on from the screen it
+			// was waiting on. Redraws of the prompt itself (moving through a menu) keep it.
+			if rec.state == StateWaitingInput && res.captureSum != "" {
+				if rec.waitingSum == "" {
+					// Only a capture requested after the session started waiting shows the
+					// screen it waits on; an older one may predate the question.
+					if !tickStart.Before(rec.waitingSince) {
+						rec.waitingSum = res.captureSum
+					}
+				} else if activityChanged && res.captureSum != rec.waitingSum && !resizeRedraw &&
+					matchApprovalPrompt(res.captureText) == "" {
+					if evt := m.applyTransitionLocked(rec, StateWorking, "", rec.unreadDone, false); evt != nil {
+						events = append(events, *evt)
+					}
+					continue
+				}
+			}
 			if rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= 5*time.Second {
+				// R3-M-03: Layer 2's "silent + approval prompt -> waiting_input" (8 s) is
+				// checked here first; Layer 3's 5 s quiet rule used to turn the prompt into
+				// a passive done before it could fire.
+				if matchLine := matchApprovalPrompt(res.captureText); matchLine != "" {
+					if evt := m.applyTransitionLocked(rec, StateWaitingInput, matchLine, false, true); evt != nil {
+						events = append(events, *evt)
+					}
+					rec.waitingSum = res.captureSum
+					continue
+				}
 				if m.isFocusedLocked(rec) {
 					if evt := m.applyTransitionLocked(rec, StateIdle, "", false, false); evt != nil {
 						events = append(events, *evt)
@@ -2196,6 +2241,11 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail string, newUnread, allowNotify bool) *SSEEvent {
 	now := m.now()
 	changed := rec.state != newState || rec.detail != newDetail || rec.unreadDone != newUnread
+	if newState == StateWaitingInput && rec.state != StateWaitingInput {
+		// R3-M-02: the screen it waits on is the next capture (see waitingSum).
+		rec.waitingSince = now
+		rec.waitingSum = ""
+	}
 	rec.state = newState
 	rec.detail = newDetail
 	rec.unreadDone = newUnread
@@ -2236,7 +2286,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 			UnreadDone:    rec.unreadDone,
 			UnreadCount:   m.unreadCountLocked(),
 			ShouldNotify:  shouldNotify,
-			Timestamp:     now.Format(time.RFC3339Nano),
+			Timestamp:     now.UTC().Format(time.RFC3339Nano),
 		},
 	}
 }
@@ -2297,7 +2347,7 @@ func (m *Machine) BroadcastTreeUpdated(reason string) {
 		Event: "tree_updated",
 		Data: TreeUpdatedPayload{
 			Reason:    reason,
-			Timestamp: m.now().Format(time.RFC3339Nano),
+			Timestamp: m.now().UTC().Format(time.RFC3339Nano),
 		},
 	})
 }
