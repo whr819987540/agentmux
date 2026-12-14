@@ -135,11 +135,46 @@ function errorMessageFromBody(status: number, text: string): string {
   return msg;
 }
 
+/**
+ * R3-L-05: the login checks give up after this long instead of hanging on a dead connection
+ * (half-open TCP, a proxy that accepted but never answers), so callers can retry.
+ */
+export const AUTH_REQUEST_TIMEOUT_MS = 10_000;
+
+/** A request gave up after `timeoutMs` without a response (treated like a network error). */
+export class RequestTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`连接 AgentMux 服务超时（${Math.round(timeoutMs / 1000)} 秒无响应）`);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
 async function request<T>(
   path: string,
   init: RequestInit = {},
-  options: { bearerToken?: string; skipUnauthorizedHook?: boolean } = {},
+  options: { bearerToken?: string; skipUnauthorizedHook?: boolean; timeoutMs?: number } = {},
 ): Promise<T> {
+  if (options.timeoutMs && options.timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    const timeoutMs = options.timeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      return await request<T>(
+        path,
+        { ...init, signal: controller.signal },
+        { ...options, timeoutMs: 0 },
+      );
+    } catch (err) {
+      if (timedOut) throw new RequestTimeoutError(timeoutMs);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const headers = new Headers(init.headers ?? {});
   // Only the login exchange sends the token; everything else relies on the session cookie.
   if (options.bearerToken) {
@@ -189,7 +224,7 @@ export async function createSession(token: string): Promise<boolean> {
     await request<unknown>(
       './api/auth/session',
       { method: 'POST', cache: 'no-store' },
-      { bearerToken: trimmed, skipUnauthorizedHook: true },
+      { bearerToken: trimmed, skipUnauthorizedHook: true, timeoutMs: AUTH_REQUEST_TIMEOUT_MS },
     );
     return true;
   } catch (err) {
@@ -209,7 +244,7 @@ export async function checkSession(): Promise<boolean> {
     const res = await request<{ authenticated: boolean }>(
       './api/auth/check',
       { method: 'GET', cache: 'no-store' },
-      { skipUnauthorizedHook: true },
+      { skipUnauthorizedHook: true, timeoutMs: AUTH_REQUEST_TIMEOUT_MS },
     );
     return Boolean(res?.authenticated);
   } catch (err) {

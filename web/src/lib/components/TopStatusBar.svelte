@@ -154,6 +154,18 @@
   </div>
 
   <div class="topbar-right">
+    {#if appStore.sseLost}
+      <!-- R3-H-03: the live event stream is down: states and badges may be stale. -->
+      <span
+        class="sse-lost-pill"
+        role="status"
+        data-testid="sse-lost"
+        title="实时事件通道已断开：会话状态、待处理提醒可能不是最新的。正在自动重连"
+      >
+        <span class="ws-dot"></span>
+        <span>实时通道断开</span>
+      </span>
+    {/if}
     {#if active}
       {#if active.tmux_session_id}
         <code class="tmux-id-chip" title="tmux 会话 ID ({active.tmux_session_name || ''})">
@@ -517,6 +529,24 @@
 
   .ws-pill.ws-connected .ws-dot {
     background: var(--signal-done);
+  }
+
+  .sse-lost-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    color: var(--signal-waiting);
+    border: 1px solid var(--signal-waiting-border);
+    background: var(--signal-waiting-bg);
+  }
+
+  .sse-lost-pill .ws-dot {
+    background: var(--signal-waiting);
   }
 
   .ws-pill.ws-reconnecting {
