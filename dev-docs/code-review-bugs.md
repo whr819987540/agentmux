@@ -229,7 +229,14 @@
 
 ## Batch B：Go 服务端开销
 
-### - [ ] `R3-M-23` [Batch B] [Go] 每个 tick 都对所有 pane 完整重扫 `/proc`，没有跨 tick 缓存
+### - [x] `R3-M-23` [Batch B] [Go] 每个 tick 都对所有 pane 完整重扫 `/proc`，没有跨 tick 缓存 — PR #85
+- **修复（PR #85）**：
+  - `Registry.InspectPaneCached` 按 `(pane_id, pane_pid, pane_current_command, 去掉 spinner 的 title)` 缓存检测结果，TTL 10 s + 0–5 s 随机抖动。
+  - 命中时只校验指纹：Claude 为进程 starttime 加 `sessions/<pid>.json` 的 stat，AGY 为 presence lock 那一个 fd 的 readlink。`/clear`、`/resume` 或换会话会立即重新检测。
+  - 标题每次命中都从 agent 自己的标题来源重新取。
+  - 只缓存找到会话 ID 的 agent，shell 和其他命令每次照扫。
+  - 实测（合成的同规模 `/proc`，strace 计数，未测线上）：每 tick 文件类系统调用 5,311 → 1,277（−76%），CPU 7.3–8.2 ms → 1.55 ms（−80%）。
+  - 未做：按 `(pid, starttime)` 缓存 environ / exe，以及全局 ppid 表；达到目标降幅后已无必要。
 - **位置**：
   - `internal/provider/provider.go:216-240`：procView 只在单次调用内有效
   - `internal/provider/agy.go:581-601`：逐个 readlink fd 找 presence lock
@@ -324,7 +331,8 @@
     - AV 返回 404 期间，每 3 s PUT 一次，最长 10 min；
     - PUT 成功后 `InvalidateCache` 会清空整个 AV 缓存。
   - 修复方向：在 poll tick 末尾用 poller 的快照执行 SyncOnce；PUT 失败用指数退避；只让相关 ID 的缓存失效。
-- [ ] **`R3-L-25` [Batch B] [Go] working 的 Claude 会话每 tick 都重读 JSONL 末尾 64 KB**
+- [x] **`R3-L-25` [Batch B] [Go] working 的 Claude 会话每 tick 都重读 JSONL 末尾 64 KB** — PR #85
+  - 修复（PR #85）：缓存记住上次扫到的最后一个完整行之后的 offset。文件增长时只扫新增字节，并保留已找到的标题；文件缩短或被改写时，重新扫描末尾 64 KB。
   - 位置：`internal/provider/claude.go:24, 989-1020`
   - 修复方向：记住上次读到的 offset，只扫描新增字节，并保留已找到的标题。
   - 置信度：plausible
