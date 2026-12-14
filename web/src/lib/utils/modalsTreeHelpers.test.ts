@@ -314,6 +314,13 @@ describe('L-14: diffPreferences minimal patch', () => {
     expect('theme' in patch).toBe(false);
     expect('skipped_update_version' in patch).toBe(false);
     expect('shortcuts' in patch).toBe(false);
+    expect('type_filter_whole_tree' in patch).toBe(false);
+
+    const toggledPatch = diffPreferences(
+      baseline,
+      makePrefs({ ...baseline, type_filter_whole_tree: false }),
+    );
+    expect(toggledPatch).toEqual({ type_filter_whole_tree: false });
   });
 
   it('includes shortcuts only when shortcut values actually differ', () => {

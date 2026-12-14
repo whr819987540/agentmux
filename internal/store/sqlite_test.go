@@ -242,21 +242,35 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" {
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" || !prefs.TypeFilterWholeTree {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
 	updated, err := st.UpdatePreferences(ctx, map[string]any{
-		"launch_mode":    "shell",
-		"font_size":      99,
-		"theme":          "light",
-		"terminal_theme": "follow",
+		"launch_mode":            "shell",
+		"font_size":              99,
+		"theme":                  "light",
+		"terminal_theme":         "follow",
+		"type_filter_whole_tree": false,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" {
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" || updated.TypeFilterWholeTree {
 		t.Fatalf("unexpected updated prefs: %+v", updated)
+	}
+	reloaded, err := st.GetPreferences(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.TypeFilterWholeTree {
+		t.Fatalf("expected persisted type_filter_whole_tree=false, got true")
+	}
+	if updatedTrue, err := st.UpdatePreferences(ctx, map[string]any{"type_filter_whole_tree": true}); err != nil || !updatedTrue.TypeFilterWholeTree {
+		t.Fatalf("expected type_filter_whole_tree=true, got %+v (err=%v)", updatedTrue, err)
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"type_filter_whole_tree": "yes"}); err == nil {
+		t.Errorf("expected error for invalid type_filter_whole_tree")
 	}
 
 	if _, err := st.UpdatePreferences(ctx, map[string]any{"launch_mode": "invalid"}); err == nil {

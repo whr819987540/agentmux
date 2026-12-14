@@ -222,6 +222,8 @@ export interface Preferences {
   auto_check_updates: boolean;
   /** Restore sessions lost with the tmux server once at startup (default off). */
   auto_restore_sessions: boolean;
+  /** Keep an entire session tree under a type filter when any node in it matches (default on). */
+  type_filter_whole_tree: boolean;
   skipped_update_version: string;
   shortcuts: ShortcutMap;
 }
