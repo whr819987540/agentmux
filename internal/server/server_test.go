@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -164,6 +165,13 @@ type mockAV struct {
 	delCalls      []string
 	renameErr     error
 	renameCalls   [][2]string
+	// messages holds each session's transcript rows, any order.
+	messages    map[string][]agentsview.Message
+	messagesErr error
+	msgCalls    []agentsview.MessageQuery
+	// tooLargeAbove, when > 0, fails pages with more rows than this with
+	// agentsview.ErrResponseTooLarge.
+	tooLargeAbove int
 }
 
 func newMockAV() *mockAV {
@@ -240,6 +248,41 @@ func (m *mockAV) RenameSession(_ context.Context, sessionID, displayName string)
 	m.sessions[sessionID] = s
 	cp := s
 	return &cp, nil
+}
+
+// GetMessages mimics AgentsView's descending page: ordinal < Before, newest
+// first, at most Limit (default 100) rows.
+func (m *mockAV) GetMessages(_ context.Context, sessionID string, q agentsview.MessageQuery) ([]agentsview.Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.msgCalls = append(m.msgCalls, q)
+	if m.messagesErr != nil {
+		return nil, m.messagesErr
+	}
+	if m.tooLargeAbove > 0 && (q.Limit <= 0 || q.Limit > m.tooLargeAbove) {
+		return nil, fmt.Errorf("%w: test", agentsview.ErrResponseTooLarge)
+	}
+	rows, ok := m.messages[sessionID]
+	if !ok {
+		return nil, &agentsview.APIError{StatusCode: 404, Message: "session not found"}
+	}
+	sorted := append([]agentsview.Message(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Ordinal > sorted[j].Ordinal })
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	out := []agentsview.Message{}
+	for _, msg := range sorted {
+		if q.Before != nil && msg.Ordinal >= *q.Before {
+			continue
+		}
+		if len(out) == limit {
+			break
+		}
+		out = append(out, msg)
+	}
+	return out, nil
 }
 
 func (m *mockAV) DeleteContinuation(_ context.Context, sessionID string) error {

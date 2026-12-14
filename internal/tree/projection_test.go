@@ -84,6 +84,9 @@ func (m *mockAV) RenameSession(_ context.Context, id, name string) (*agentsview.
 	m.sessions[id] = s
 	return &s, nil
 }
+func (m *mockAV) GetMessages(context.Context, string, agentsview.MessageQuery) ([]agentsview.Message, error) {
+	return []agentsview.Message{}, nil
+}
 func (m *mockAV) InvalidateCache() {}
 
 func makeTestAGYRegistry(t *testing.T, pidCID map[int]string) *provider.Registry {
