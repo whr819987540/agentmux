@@ -20,8 +20,9 @@
   /* Hairline precision borders */
   --border-hairline: rgba(255, 255, 255, 0.075);
   --border-strong: rgba(255, 255, 255, 0.14);
-  --tree-guide: rgba(255, 255, 255, 0.09);
-  --tree-guide-hover: rgba(255, 255, 255, 0.22);
+  --tree-guide: rgba(255, 255, 255, 0.14);
+  --tree-guide-hover: rgba(255, 255, 255, 0.28);
+  --tree-guide-active: rgba(110, 142, 251, 0.72);
 
   /* Typography inks */
   --ink-primary: #eceef2;
@@ -96,8 +97,9 @@
 
   --border-hairline: rgba(20, 22, 28, 0.085);
   --border-strong: rgba(20, 22, 28, 0.16);
-  --tree-guide: rgba(20, 22, 28, 0.11);
-  --tree-guide-hover: rgba(20, 22, 28, 0.25);
+  --tree-guide: rgba(20, 22, 28, 0.17);
+  --tree-guide-hover: rgba(20, 22, 28, 0.34);
+  --tree-guide-active: rgba(67, 97, 238, 0.68);
 
   --ink-primary: #18191d;
   --ink-secondary: #505663;
