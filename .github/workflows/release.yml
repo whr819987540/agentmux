@@ -233,12 +233,21 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
 
+      # rust-cache restores the crate archives but not the crates.io index, so cargo re-fetched
+      # it on every build ("Updating crates.io index", 12-18 s). Saved before rust-cache's post step.
+      - name: Cache crates.io index
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-index-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: cargo-index-${{ runner.os }}-
+
       - name: Install Tauri CLI
         uses: taiki-e/install-action@v2
         with:
           tool: tauri-cli@2
 
-      # Skips the 12-18 s "Updating crates.io index" when the restored cache covers Cargo.lock.
+      # Skips "Updating crates.io index" when the restored caches cover Cargo.lock.
       - name: Let cargo build offline from the restored cache
         if: steps.rust-cache.outputs.cache-hit == 'true'
         shell: bash

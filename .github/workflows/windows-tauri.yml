@@ -40,7 +40,16 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
 
-      # Skips the crates.io index update when the restored cache covers Cargo.lock.
+      # rust-cache restores the crate archives but not the crates.io index, so cargo re-fetched
+      # it on every build ("Updating crates.io index", 12-18 s). Saved before rust-cache's post step.
+      - name: Cache crates.io index
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry/index
+          key: cargo-index-${{ runner.os }}-${{ hashFiles('desktop/Cargo.lock') }}
+          restore-keys: cargo-index-${{ runner.os }}-
+
+      # Skips "Updating crates.io index" when the restored caches cover Cargo.lock.
       - name: Let cargo build offline from the restored cache
         if: steps.rust-cache.outputs.cache-hit == 'true'
         shell: bash
@@ -52,8 +61,10 @@ jobs:
         shell: bash
         run: bash ../scripts/ci/cargo-offline.sh run cargo test --workspace --all-targets --no-run
 
+      # Same shell as the build step: a different environment makes cargo rebuild the crate.
       - name: Run desktop workspace unit tests (Windows)
         working-directory: desktop
+        shell: bash
         run: cargo test --workspace --all-targets
 
       # Before rust-cache's post step runs cargo to clean and save the cache.

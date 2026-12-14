@@ -32,6 +32,15 @@ class WorkflowWiringTest(unittest.TestCase):
         )
         self.assertEqual(steps[cache].get("id"), "rust-cache")
 
+        # rust-cache does not keep the crates.io index; without this the probe can never pass.
+        index = step_index(
+            steps, lambda s: str(s.get("uses", "")).startswith("actions/cache@"), "index cache"
+        )
+        index_with = steps[index].get("with", {})
+        self.assertEqual(index_with.get("path"), "~/.cargo/registry/index")
+        self.assertIn("hashFiles('desktop/Cargo.lock')", index_with.get("key", ""))
+        self.assertTrue(index_with.get("restore-keys"), "index cache needs a prefix fallback")
+
         probe = step_index(steps, lambda s: "cargo-offline.sh probe" in s.get("run", ""), "probe")
         self.assertIn("steps.rust-cache.outputs.cache-hit == 'true", steps[probe].get("if", ""))
         self.assertIn("x86_64-pc-windows-msvc", steps[probe]["run"])
@@ -44,7 +53,8 @@ class WorkflowWiringTest(unittest.TestCase):
         online = step_index(steps, lambda s: "cargo-offline.sh online" in s.get("run", ""), "online")
         self.assertEqual(steps[online].get("if"), "always()")
 
-        self.assertLess(cache, probe)
+        self.assertLess(cache, index)
+        self.assertLess(index, probe)
         self.assertLess(probe, build)
         self.assertLess(build, online)
         # Every cargo step runs before cargo is put back online; after it, only rust-cache's post
@@ -69,6 +79,8 @@ class WorkflowWiringTest(unittest.TestCase):
         )
         # A failing (or flaky) test must fail the job, never be retried.
         self.assertNotIn("cargo-offline.sh", steps[tests]["run"])
+        # Same shell as the compile step, or cargo sees a new environment and rebuilds.
+        self.assertEqual(steps[tests].get("shell"), steps[build].get("shell"))
         self.assertLess(build, tests)
         self.assertLess(tests, online)
 
