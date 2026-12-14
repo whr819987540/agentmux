@@ -3,6 +3,7 @@ package tree
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,9 +41,15 @@ type mockAV struct {
 	sessions      map[string]agentsview.Session
 	continuations []agentsview.Continuation
 	putFn         func(sessionID, prevID string) error
+	getByIDsErr   error
+	getByIDsCalls int
 }
 
 func (m *mockAV) GetSessionsByIDs(_ context.Context, ids []string) ([]agentsview.Session, error) {
+	m.getByIDsCalls++
+	if m.getByIDsErr != nil {
+		return nil, m.getByIDsErr
+	}
 	var out []agentsview.Session
 	for _, id := range ids {
 		if s, ok := m.sessions[id]; ok {
@@ -556,16 +563,18 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 			110: "cid-legacy-sprint",
 			111: "cid-collapsed-manual",
 			112: "cid-collapsed-child",
+			113: "cid-auto-pbtxt-vs-firstmsg",
 		},
 		map[string]string{
-			"cid-manual-explicit":  "AGY Title Should Lose To Manual",
-			"cid-auto-cli-renamed": "AGY Title Should Lose To CLI Rename",
-			"cid-auto-pbtxt":       "AGY Live Title",
-			"cid-legacy-auto":      "Legacy Auto Uses AGY Title",
-			"cid-legacy-manual":    "AGY Title Should Lose To Legacy Manual",
-			"cid-legacy-numeric":   "Numeric Tmux Uses AGY Title",
-			"cid-legacy-sprint":    "AGY Title Should Lose To Non-Project Numbered Name",
-			"cid-collapsed-manual": "AGY Title Should Lose On Collapsed Manual",
+			"cid-manual-explicit":        "AGY Title Should Lose To Manual",
+			"cid-auto-cli-renamed":       "AGY Title Should Lose To CLI Rename",
+			"cid-auto-pbtxt":             "AGY Live Title",
+			"cid-legacy-auto":            "Legacy Auto Uses AGY Title",
+			"cid-legacy-manual":          "AGY Title Should Lose To Legacy Manual",
+			"cid-legacy-numeric":         "Numeric Tmux Uses AGY Title",
+			"cid-legacy-sprint":          "AGY Title Should Lose To Non-Project Numbered Name",
+			"cid-collapsed-manual":       "AGY Title Should Lose On Collapsed Manual",
+			"cid-auto-pbtxt-vs-firstmsg": "AGY Title Beats AV FirstMessage",
 		},
 	)
 
@@ -580,12 +589,13 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 
 	av := &mockAV{
 		sessions: map[string]agentsview.Session{
-			"antigravity-cli:cid-manual-explicit":  {ID: "antigravity-cli:cid-manual-explicit", Agent: "antigravity-cli", DisplayName: "AV Display"},
-			"antigravity-cli:cid-auto-pbtxt":       {ID: "antigravity-cli:cid-auto-pbtxt", Agent: "antigravity-cli", DisplayName: "AV Display Lower Than AGY"},
-			"antigravity-cli:cid-auto-av-display":  {ID: "antigravity-cli:cid-auto-av-display", Agent: "antigravity-cli", DisplayName: "AV Display Title", FirstMessage: "AV First Msg"},
-			"antigravity-cli:cid-auto-av-firstmsg": {ID: "antigravity-cli:cid-auto-av-firstmsg", Agent: "antigravity-cli", FirstMessage: "AV First Message Title"},
-			"antigravity-cli:cid-collapsed-manual": {ID: "antigravity-cli:cid-collapsed-manual", Agent: "antigravity-cli", DisplayName: "AV Collapsed Ancestor"},
-			"antigravity-cli:cid-collapsed-child":  {ID: "antigravity-cli:cid-collapsed-child", Agent: "antigravity-cli", DisplayName: "Active Child Under Manual Ancestor"},
+			"antigravity-cli:cid-manual-explicit":        {ID: "antigravity-cli:cid-manual-explicit", Agent: "antigravity-cli", DisplayName: "AV Display"},
+			"antigravity-cli:cid-auto-pbtxt":             {ID: "antigravity-cli:cid-auto-pbtxt", Agent: "antigravity-cli", DisplayName: "AV Display Wins Over AGY"},
+			"antigravity-cli:cid-auto-av-display":        {ID: "antigravity-cli:cid-auto-av-display", Agent: "antigravity-cli", DisplayName: "AV Display Title", FirstMessage: "AV First Msg"},
+			"antigravity-cli:cid-auto-av-firstmsg":       {ID: "antigravity-cli:cid-auto-av-firstmsg", Agent: "antigravity-cli", FirstMessage: "AV First Message Title"},
+			"antigravity-cli:cid-collapsed-manual":       {ID: "antigravity-cli:cid-collapsed-manual", Agent: "antigravity-cli", DisplayName: "AV Collapsed Ancestor"},
+			"antigravity-cli:cid-collapsed-child":        {ID: "antigravity-cli:cid-collapsed-child", Agent: "antigravity-cli", DisplayName: "Active Child Under Manual Ancestor"},
+			"antigravity-cli:cid-auto-pbtxt-vs-firstmsg": {ID: "antigravity-cli:cid-auto-pbtxt-vs-firstmsg", Agent: "antigravity-cli", FirstMessage: "AV FirstMsg Should Lose To AGY"},
 		},
 		continuations: []agentsview.Continuation{
 			{SessionID: "antigravity-cli:cid-collapsed-child", PreviousSessionID: "antigravity-cli:cid-collapsed-manual"},
@@ -598,7 +608,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 			{ID: "$1", Name: "agentmux-99", CreatedAt: 1001, CCProject: "agentmux", NameOrigin: tmux.ManualNameOrigin("agentmux-99")},
 			// 2. Auto-named initially, then renamed via tmux CLI -> manual wins
 			{ID: "$2", Name: "cli-renamed", CreatedAt: 1002, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-2")},
-			// 3. Auto-named with AGY pbtxt + AV DisplayName -> AGY live title wins
+			// 3. Auto-named with AGY pbtxt + AV DisplayName -> AV DisplayName wins over AGY live title
 			{ID: "$3", Name: "agentmux-3", CreatedAt: 1003, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-3")},
 			// 4. Auto-named without AGY pbtxt, with AV DisplayName -> AV DisplayName wins
 			{ID: "$4", Name: "agentmux-4", CreatedAt: 1004, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-4")},
@@ -617,6 +627,8 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 			// 11 & 12. Collapsed ancestor with manual name -> keeps manual name in Collapsed & Ghost skeleton
 			{ID: "$11", Name: "epic-root", CreatedAt: 1011, CCProject: "agentmux", NameOrigin: tmux.ManualNameOrigin("epic-root")},
 			{ID: "$12", Name: "agentmux-12", CreatedAt: 1012, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-12")},
+			// 13. Auto-named with AGY pbtxt + AV FirstMessage (no DisplayName) -> AGY live title beats AV FirstMessage
+			{ID: "$13", Name: "agentmux-13", CreatedAt: 1013, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-13")},
 		},
 		panes: []tmux.Pane{
 			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101, CWD: "/work/agentmux"},
@@ -631,6 +643,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 			{SessionID: "$10", WindowID: "@10", WindowActive: true, PaneID: "%10", PaneActive: true, Command: "agy", PID: 110, CWD: "/work/agentmux"},
 			{SessionID: "$11", WindowID: "@11", WindowActive: true, PaneID: "%11", PaneActive: true, Command: "agy", PID: 111, CWD: "/work/agentmux"},
 			{SessionID: "$12", WindowID: "@12", WindowActive: true, PaneID: "%12", PaneActive: true, Command: "agy", PID: 112, CWD: "/work/agentmux"},
+			{SessionID: "$13", WindowID: "@13", WindowActive: true, PaneID: "%13", PaneActive: true, Command: "agy", PID: 113, CWD: "/work/agentmux"},
 		},
 	}
 
@@ -663,7 +676,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 	wantByTmux := map[string]string{
 		"$1":  "agentmux-99",
 		"$2":  "cli-renamed",
-		"$3":  "AGY Live Title",
+		"$3":  "AV Display Wins Over AGY",
 		"$4":  "AV Display Title",
 		"$5":  "AV First Message Title",
 		"$6":  "agentmux-6",
@@ -672,6 +685,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 		"$9":  "Numeric Tmux Uses AGY Title",
 		"$10": "sprint-2",
 		"$12": "Active Child Under Manual Ancestor",
+		"$13": "AGY Title Beats AV FirstMessage",
 	}
 	for sid, want := range wantByTmux {
 		n, ok := nodesByTmux[sid]
@@ -691,7 +705,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 		t.Fatalf("collapsed ghost ancestor = %+v, want Title=epic-root", ghostAnc)
 	}
 
-	// Verify LiveSessions (used by state machine & notifications) also respect manual title priority.
+	// Verify LiveSessions (used by state machine & notifications) match manual > AV DisplayName > AGY priority.
 	liveByTmux := make(map[string]state.LiveSessionInfo, len(res.LiveSessions))
 	for _, ls := range res.LiveSessions {
 		liveByTmux[ls.TmuxSessionID] = ls
@@ -699,11 +713,138 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 	if got := liveByTmux["$1"].Title; got != "agentmux-99" {
 		t.Errorf("LiveSession $1 Title = %q, want agentmux-99", got)
 	}
-	if got := liveByTmux["$3"].Title; got != "AGY Live Title" {
-		t.Errorf("LiveSession $3 Title = %q, want AGY Live Title", got)
+	if got := liveByTmux["$1"].AVDisplayName; got != "" {
+		t.Errorf("LiveSession $1 AVDisplayName = %q, want empty for manual tmux name", got)
+	}
+	if got := liveByTmux["$3"].Title; got != "AV Display Wins Over AGY" {
+		t.Errorf("LiveSession $3 Title = %q, want AV Display Wins Over AGY", got)
+	}
+	if got := liveByTmux["$3"].AVDisplayName; got != "AV Display Wins Over AGY" {
+		t.Errorf("LiveSession $3 AVDisplayName = %q, want AV Display Wins Over AGY", got)
 	}
 	if got := liveByTmux["$8"].Title; got != "fix-auth-flow" {
 		t.Errorf("LiveSession $8 Title = %q, want fix-auth-flow", got)
+	}
+	if got := liveByTmux["$13"].Title; got != "AGY Title Beats AV FirstMessage" {
+		t.Errorf("LiveSession $13 Title = %q, want AGY Title Beats AV FirstMessage", got)
+	}
+}
+
+func TestPollLiveSessionsRefreshesAVDisplayNameAndBroadcastsTreeUpdated(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const cid = "cid-poll-av-rename"
+	const avID = "antigravity-cli:" + cid
+	reg := makeTestAGYRegistryWithTitles(t,
+		map[int]string{101: cid},
+		map[string]string{cid: "AGY Local Auto Title"},
+	)
+	tm := &mockTmux{
+		sessions: []tmux.Session{
+			{ID: "$1", Name: "agentmux-1", CreatedAt: 1001, CCProject: "agentmux", NameOrigin: tmux.AutoNameOrigin("agentmux-1")},
+		},
+		panes: []tmux.Pane{
+			{SessionID: "$1", WindowID: "@1", WindowActive: true, PaneID: "%1", PaneActive: true, Command: "agy", PID: 101, CWD: "/work/agentmux"},
+		},
+	}
+	av := &mockAV{
+		sessions: map[string]agentsview.Session{
+			avID: {ID: avID, Agent: "antigravity-cli", DisplayName: ""},
+		},
+	}
+	sm := state.NewMachine(st)
+	b := NewBuilder(tm, av, st, reg, &config.ProjectRegistry{}, sm)
+
+	_, subCh, cancel := sm.Subscribe()
+	defer cancel()
+	drainTreeUpdated := func() []state.TreeUpdatedPayload {
+		var out []state.TreeUpdatedPayload
+		for {
+			select {
+			case evt := <-subCh:
+				if evt.Event == "tree_updated" {
+					if p, ok := evt.Data.(state.TreeUpdatedPayload); ok {
+						out = append(out, p)
+					}
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	// 1. Initial poll: AV DisplayName empty -> falls back to AGY local title; establishes baseline without tree_updated.
+	live, err := b.PollLiveSessions(ctx)
+	if err != nil || len(live) != 1 {
+		t.Fatalf("PollLiveSessions(1) = %+v, %v", live, err)
+	}
+	if live[0].Title != "AGY Local Auto Title" || live[0].AVDisplayName != "" {
+		t.Fatalf("initial live = %+v, want Title='AGY Local Auto Title' AVDisplayName=''", live[0])
+	}
+	sm.PollTick(ctx, tm, live)
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("initial PollTick emitted unexpected tree_updated: %+v", evts)
+	}
+
+	// 2. Rename in AgentsView -> PollLiveSessions picks up DisplayName and PollTick emits tree_updated.
+	av.sessions[avID] = agentsview.Session{ID: avID, Agent: "antigravity-cli", DisplayName: "执行审阅文档建议"}
+	live, err = b.PollLiveSessions(ctx)
+	if err != nil || len(live) != 1 {
+		t.Fatalf("PollLiveSessions(2) = %+v, %v", live, err)
+	}
+	if live[0].Title != "执行审阅文档建议" || live[0].AVDisplayName != "执行审阅文档建议" {
+		t.Fatalf("renamed live = %+v, want Title & AVDisplayName='执行审阅文档建议'", live[0])
+	}
+	sm.PollTick(ctx, tm, live)
+	if evts := drainTreeUpdated(); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
+		t.Fatalf("expected 1 sessions_changed after AV rename, got %+v", evts)
+	}
+
+	// 3. ScanLiveSessions must NOT hit AgentsView over network, yet keeps cached AV DisplayName.
+	callsBeforeScan := av.getByIDsCalls
+	scanned, err := b.ScanLiveSessions(ctx)
+	if err != nil || len(scanned) != 1 {
+		t.Fatalf("ScanLiveSessions = %+v, %v", scanned, err)
+	}
+	if av.getByIDsCalls != callsBeforeScan {
+		t.Fatalf("ScanLiveSessions unexpectedly called GetSessionsByIDs (%d -> %d)", callsBeforeScan, av.getByIDsCalls)
+	}
+	if scanned[0].Title != "执行审阅文档建议" || scanned[0].AVDisplayName != "执行审阅文档建议" {
+		t.Fatalf("ScanLiveSessions did not reuse cached AV DisplayName: %+v", scanned[0])
+	}
+
+	// 4. Transient AgentsView outage -> falls back to cached AV DisplayName without flapping tree_updated.
+	av.getByIDsErr = errors.New("agentsview unavailable")
+	live, err = b.PollLiveSessions(ctx)
+	if err != nil || len(live) != 1 {
+		t.Fatalf("PollLiveSessions(4) = %+v, %v", live, err)
+	}
+	if live[0].Title != "执行审阅文档建议" || live[0].AVDisplayName != "执行审阅文档建议" {
+		t.Fatalf("transient AV failure flapped title: %+v", live[0])
+	}
+	sm.PollTick(ctx, tm, live)
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("transient AV outage unexpectedly emitted tree_updated: %+v", evts)
+	}
+
+	// 5. AgentsView recovers and clears DisplayName -> reverts to AGY local title and emits tree_updated.
+	av.getByIDsErr = nil
+	av.sessions[avID] = agentsview.Session{ID: avID, Agent: "antigravity-cli", DisplayName: ""}
+	live, err = b.PollLiveSessions(ctx)
+	if err != nil || len(live) != 1 {
+		t.Fatalf("PollLiveSessions(5) = %+v, %v", live, err)
+	}
+	if live[0].Title != "AGY Local Auto Title" || live[0].AVDisplayName != "" {
+		t.Fatalf("cleared AV DisplayName did not revert to AGY title: %+v", live[0])
+	}
+	sm.PollTick(ctx, tm, live)
+	if evts := drainTreeUpdated(); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
+		t.Fatalf("expected 1 sessions_changed after clearing AV DisplayName, got %+v", evts)
 	}
 }
 

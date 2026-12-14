@@ -528,6 +528,22 @@ func TestPollTickBroadcastsTreeUpdatedOnTopologyChange(t *testing.T) {
 	if evts := drainTreeUpdated(); len(evts) != 0 {
 		t.Fatalf("NodeKey-only difference unexpectedly emitted tree_updated: %+v", evts)
 	}
+
+	// 8. AgentsView DisplayName change on Claude emits tree_updated, while subsequent
+	// spinner Title updates with the same AVDisplayName still do not.
+	s2AVRenamed := s2Spin
+	s2AVRenamed.AVDisplayName = "Custom AV Title"
+	s2AVRenamed.Title = "Custom AV Title"
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2AVRenamed, s3Upgraded})
+	if evts := drainTreeUpdated(); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
+		t.Fatalf("expected 1 sessions_changed on Claude AVDisplayName change, got %+v", evts)
+	}
+	s2AVStable := s2AVRenamed
+	s2AVStable.Title = "⠹ Working..."
+	m.PollTick(ctx, ft, []LiveSessionInfo{s2AVStable, s3Upgraded})
+	if evts := drainTreeUpdated(); len(evts) != 0 {
+		t.Fatalf("Claude Title-only change with unchanged AVDisplayName unexpectedly emitted tree_updated: %+v", evts)
+	}
 }
 
 func TestClearFocusAndLeaseExpiryAllowDoneNotification(t *testing.T) {
