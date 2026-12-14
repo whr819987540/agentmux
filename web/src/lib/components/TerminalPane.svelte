@@ -63,6 +63,10 @@
   const WS_MAX_UNANSWERED_PINGS = 2;
   /** R3-H-03: after `online` / the page is shown again, an open socket must answer this fast. */
   const WS_PROBE_TIMEOUT_MS = 5_000;
+  /** R3-L-13: keys kept while the first connection opens (a fast typist's few seconds). */
+  const PENDING_INPUT_MAX_BYTES = 4096;
+  /** R3-L-13: an idle pane may paint nothing after attaching: drop "连接中…" after this. */
+  const FIRST_OUTPUT_GRACE_MS = 1_500;
 
   let { tmuxSessionId, tmuxCreatedAt = 0 }: { tmuxSessionId: string; tmuxCreatedAt?: number } =
     $props();
@@ -113,6 +117,12 @@
   let inputDropped = $state(false);
   // R3-L-18: a reconnect is parked until the network is back or the page is visible again.
   let waitingForResume = $state<'offline' | 'hidden' | null>(null);
+  // R3-L-13: the first connection of a newly selected terminal is still being set up (the pane
+  // is blank): show "连接中…" and keep what the user types until the socket opens.
+  let firstConnecting = $state(true);
+  let firstOutputTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingInput: Array<string | Uint8Array> = [];
+  let pendingInputBytes = 0;
   let destroyed = false;
   let mounted = false;
   let pendingResizeAfterComposition = false;
@@ -138,10 +148,65 @@
     }
   }
 
+  /**
+   * R3-L-13: keys typed before the first connection of this pane opens are kept (up to
+   * PENDING_INPUT_MAX_BYTES) and sent once it opens. A reconnect does not buffer: after an
+   * outage, replaying stale keys into a shell is worse than the "输入不会发送" banner.
+   */
+  function bufferEarlyInput(item: string | Uint8Array): boolean {
+    if (!firstConnecting || !ws || ws.readyState !== WebSocket.CONNECTING) return false;
+    const size = typeof item === 'string' ? textEncoder.encode(item).length : item.length;
+    if (pendingInputBytes + size > PENDING_INPUT_MAX_BYTES) {
+      noteDroppedInput();
+      return true;
+    }
+    pendingInput.push(item);
+    pendingInputBytes += size;
+    return true;
+  }
+
+  function flushEarlyInput(): void {
+    const items = pendingInput;
+    pendingInput = [];
+    pendingInputBytes = 0;
+    for (const item of items) {
+      if (typeof item === 'string') {
+        sendBinaryText(item);
+      } else {
+        sendBinaryBytes(item);
+      }
+    }
+  }
+
+  function discardEarlyInput(): void {
+    if (pendingInput.length > 0) noteDroppedInput();
+    pendingInput = [];
+    pendingInputBytes = 0;
+  }
+
+  function endFirstConnecting(): void {
+    firstConnecting = false;
+    if (firstOutputTimer) {
+      clearTimeout(firstOutputTimer);
+      firstOutputTimer = null;
+    }
+  }
+
+  function sendBinaryBytes(bytes: Uint8Array): void {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (!bufferEarlyInput(bytes)) noteDroppedInput();
+      return;
+    }
+    for (const chunk of chunkBinaryBytes(bytes, MAX_WS_INPUT_CHUNK_BYTES)) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) break;
+      ws.send(chunk);
+    }
+  }
+
   function sendBinaryText(text: string): void {
     if (!text) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      noteDroppedInput();
+      if (!bufferEarlyInput(text)) noteDroppedInput();
       return;
     }
     const chunks = chunkUtf8Text(text, MAX_WS_INPUT_CHUNK_BYTES, textEncoder);
@@ -418,7 +483,7 @@
       undefined,
       currentTmuxCreatedAt(),
     );
-    appStore.wsStatus = reconnectAttempt > 0 ? 'reconnecting' : 'disconnected';
+    appStore.wsStatus = reconnectAttempt > 0 ? 'reconnecting' : 'connecting';
 
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
@@ -442,6 +507,11 @@
       syncCoalescer?.reset();
       appStore.wsStatus = 'connected';
       fitAndResize();
+      flushEarlyInput();
+      // "连接中…" stays until tmux paints something (or briefly, for an idle pane).
+      if (firstConnecting && !firstOutputTimer) {
+        firstOutputTimer = setTimeout(endFirstConnecting, FIRST_OUTPUT_GRACE_MS);
+      }
       const explicitIntent = explicitFocusIntent;
       explicitFocusIntent = false;
       maybeAutoFocusTerminal(explicitIntent);
@@ -469,6 +539,7 @@
         probeTimer = null;
       }
       if (ev.data instanceof ArrayBuffer) {
+        if (firstConnecting) endFirstConnecting();
         const chunk = new Uint8Array(ev.data);
         if (syncCoalescer) {
           syncCoalescer.push(chunk);
@@ -521,6 +592,8 @@
     syncCoalescer?.flush();
     stopLivenessTimers();
     ws = null;
+    discardEarlyInput();
+    endFirstConnecting();
     // A failed first attempt ends the selection intent: the retry is a background reconnect.
     explicitFocusIntent = false;
     if (!appStore.authAuthenticated) {
@@ -779,18 +852,11 @@
 
     terminal.onBinary((data) => {
       if (!data) return;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        noteDroppedInput();
-        return;
-      }
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i++) {
         bytes[i] = data.charCodeAt(i) & 0xff;
       }
-      for (const chunk of chunkBinaryBytes(bytes, MAX_WS_INPUT_CHUNK_BYTES)) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) break;
-        ws.send(chunk);
-      }
+      sendBinaryBytes(bytes);
     });
 
     containerEl.addEventListener('paste', handlePasteEvent, true);
@@ -880,6 +946,8 @@
     mounted = false;
     if (resizeTimer) clearTimeout(resizeTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (firstOutputTimer) clearTimeout(firstOutputTimer);
+    pendingInput = [];
     stopLivenessTimers();
     window.removeEventListener('online', handleResumeEvent);
     document.removeEventListener('visibilitychange', handleResumeEvent);
@@ -934,6 +1002,13 @@
     onclick={() => term?.focus()}
     role="presentation"
   ></div>
+
+  {#if firstConnecting && closedKind === 'none' && !linkDown}
+    <div class="terminal-connecting" role="status" aria-live="polite" data-testid="terminal-connecting">
+      <span class="connecting-dot"></span>
+      <span>连接中…</span>
+    </div>
+  {/if}
 
   {#if closedKind === 'none' && (linkDown || inputDropped)}
     <div class="terminal-status-banner link-down" role="status" aria-live="polite" data-testid="terminal-link-down">
@@ -1019,6 +1094,33 @@
   .terminal-container:global(.ime-anchor-locked) :global(.composition-view) {
     left: var(--ime-lock-left) !important;
     top: var(--ime-lock-top) !important;
+  }
+
+  .terminal-connecting {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-popover);
+    pointer-events: none;
+    z-index: 24;
+  }
+
+  .connecting-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0.8;
   }
 
   .terminal-status-banner {

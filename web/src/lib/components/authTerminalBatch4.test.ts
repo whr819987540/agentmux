@@ -584,20 +584,20 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     expect(appStore.hasBlockingModalOpen).toBe(true);
     expect(appStore.sidebarCollapsed).toBe(false);
 
-    // Ctrl+B must NOT toggle sidebar while auth is locked
+    // Ctrl+Shift+B must NOT toggle sidebar while auth is locked
     window.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true }),
+      new KeyboardEvent('keydown', { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true, bubbles: true }),
     );
     flushSync();
     expect(appStore.sidebarCollapsed).toBe(false);
 
-    // Once unlocked, Ctrl+B toggles sidebar normally
+    // Once unlocked, Ctrl+Shift+B toggles sidebar normally
     appStore.setAuthState({ checking: false, authenticated: true });
     flushSync();
     expect(appStore.authLocked).toBe(false);
 
     window.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true }),
+      new KeyboardEvent('keydown', { key: 'B', code: 'KeyB', ctrlKey: true, shiftKey: true, bubbles: true }),
     );
     flushSync();
     expect(appStore.sidebarCollapsed).toBe(true);

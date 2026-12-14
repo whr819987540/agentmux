@@ -4,6 +4,7 @@
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { canReparentNode } from '../utils/modalsTreeHelpers';
+  import { modalShell } from '../utils/modalShell';
   import {
     computeRelationDropOptions,
     relationNodeName,
@@ -48,14 +49,11 @@
   });
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (e.key === 'Escape') close();
-  }}
-/>
-
-<div class="modal-backdrop" onclick={close} role="presentation">
+<div
+  class="modal-backdrop"
+  role="presentation"
+  use:modalShell={{ onClose: close, canClose: () => !submittingId }}
+>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -68,7 +66,13 @@
   >
     <div class="modal-header">
       <h3 id="relation-drop-title">调整会话关系</h3>
-      <button type="button" class="close-btn" aria-label="关闭" onclick={close}>
+      <button
+        type="button"
+        class="close-btn"
+        aria-label="关闭"
+        disabled={Boolean(submittingId)}
+        onclick={close}
+      >
         <Icon name="x" size={16} />
       </button>
     </div>
@@ -127,7 +131,7 @@
         </button>
       {/if}
       <span class="spacer"></span>
-      <button type="button" class="btn" onclick={close}>取消</button>
+      <button type="button" class="btn" disabled={Boolean(submittingId)} onclick={close}>取消</button>
     </div>
   </div>
 </div>
@@ -138,7 +142,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

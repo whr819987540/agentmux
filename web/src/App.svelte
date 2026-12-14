@@ -11,7 +11,8 @@
   import { loadModals, loadTerminalPane, prefetchAppChunks } from './lib/lazyComponents';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
-  import { handleGlobalShortcut } from './lib/utils/shortcuts';
+  import { SHORTCUT_ACTION_MAP, formatShortcutLabel, handleGlobalShortcut } from './lib/utils/shortcuts';
+  import { modalShell } from './lib/utils/modalShell';
   import { guardStrayDrop } from './lib/utils/strayDrop';
   import { attentionLevel, buildAttentionFavicon, formatAttentionTitle } from './lib/utils/attention';
   import { subscribeDesktopChannelStatus } from './lib/utils/desktopBridge';
@@ -67,10 +68,6 @@
 
   function handleGlobalKeyDown(ev: KeyboardEvent): void {
     if (appStore.authLocked) {
-      return;
-    }
-    if (ev.key === 'Escape' && killConfirmNode) {
-      killConfirmNode = null;
       return;
     }
     handleGlobalShortcut(ev, appStore.shortcuts, appStore.buildShortcutHandlers(), {
@@ -258,6 +255,44 @@
         </div>
       {/if}
 
+      {#if appStore.shortcutDefaultsNotice.length > 0}
+        <!-- R3-M-06: once per browser, the defaults that moved off the terminal's keys. -->
+        <div class="notify-strip" role="status" data-testid="shortcut-defaults-notice">
+          <div class="update-strip-text">
+            <Icon name="keyboard" size={14} />
+            <span>
+              快捷键默认值已改为不占用终端按键的组合：
+              {#each appStore.shortcutDefaultsNotice as id, i (id)}
+                {#if i > 0}、{/if}{SHORTCUT_ACTION_MAP[id].label}
+                <kbd>{formatShortcutLabel(appStore.shortcuts[id])}</kbd>
+              {/each}
+              。原来的 Ctrl+B（tmux 前缀）、Ctrl+P、Alt+方向键、Alt+N 已交还给终端；想用回旧键位可在设置中修改。
+            </span>
+          </div>
+          <div class="update-strip-actions">
+            <button
+              type="button"
+              class="update-strip-btn primary"
+              onclick={() => {
+                appStore.dismissShortcutDefaultsNotice();
+                appStore.openShortcutsHelp();
+              }}
+            >
+              查看快捷键
+            </button>
+            <button
+              type="button"
+              class="update-strip-close"
+              aria-label="知道了"
+              title="知道了"
+              onclick={() => appStore.dismissShortcutDefaultsNotice()}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        </div>
+      {/if}
+
       {#if appStore.actionError}
         <div class="error-strip">
           <span>{appStore.actionError}</span>
@@ -384,6 +419,10 @@
                   <kbd>{appStore.getShortcutLabel('new_project_terminal')}</kbd> 同项目新建终端
                 </span>
               {/if}
+              <span class="shortcut-sep">·</span>
+              <button type="button" class="shortcut-link" onclick={() => appStore.openShortcutsHelp()}>
+                全部快捷键
+              </button>
             </div>
           </div>
         </div>
@@ -471,21 +510,32 @@
     {/await}
   {/if}
 
+  {#if appStore.shortcutsHelpOpen}
+    {#await loadModals() then M}
+      <M.ShortcutsModal />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
+  {/if}
+
   {#if killConfirmNode}
+    <!-- R3-L-12: focus starts on 取消 (Enter cancels; Tab reaches 确认销毁) and returns to
+         the terminal afterwards; no closing while the kill is in flight. -->
     <div
       class="modal-backdrop"
-      onclick={() => (killConfirmNode = null)}
       role="presentation"
+      use:modalShell={{ onClose: () => (killConfirmNode = null), canClose: () => !killing }}
     >
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         class="confirm-card"
         onclick={(e) => e.stopPropagation()}
-        role="dialog"
+        role="alertdialog"
         aria-modal="true"
+        aria-labelledby="kill-confirm-title"
         tabindex="-1"
       >
-        <h3>销毁这个 tmux 终端？</h3>
+        <h3 id="kill-confirm-title">销毁这个 tmux 终端？</h3>
         <p>
           将执行 <code>tmux kill-session</code> 结束
           <strong>{killConfirmNode.title || killConfirmNode.tmux_session_name}</strong>
@@ -495,6 +545,7 @@
           <button
             type="button"
             class="btn"
+            data-autofocus
             onclick={() => (killConfirmNode = null)}
             disabled={killing}
           >
@@ -514,7 +565,19 @@
   {/if}
 
   {#if appStore.toastMessage}
-    <div class="toast-pill" role="status">{appStore.toastMessage}</div>
+    <div class="toast-pill" role="status">
+      <span>{appStore.toastMessage}</span>
+      {#if appStore.toastAction}
+        <button
+          type="button"
+          class="toast-action"
+          data-testid="toast-action"
+          onclick={() => appStore.runToastAction()}
+        >
+          {appStore.toastAction.label}
+        </button>
+      {/if}
+    </div>
   {/if}
 </AuthGate>
 
@@ -747,6 +810,26 @@
     gap: 6px;
   }
 
+  .shortcut-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .notify-strip kbd {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    padding: 0 4px;
+    border-radius: 3px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+  }
+
   .shortcut-sep {
     opacity: 0.55;
   }
@@ -765,7 +848,6 @@
     inset: 0;
     z-index: 250;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -843,5 +925,24 @@
     padding: 9px 14px;
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-popover);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .toast-action {
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .toast-action:hover {
+    background: var(--accent);
+    color: var(--accent-ink);
   }
 </style>

@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appStore } from '../stores/app.svelte';
+import { SHORTCUT_DEFAULTS_NOTICE_KEY, appStore } from '../stores/app.svelte';
 import { FakeResizeObserver, FakeWebSocket } from '../testing/terminalPaneHarness';
 import { installMemoryStorage } from '../testing/memoryStorage';
 import type { TreeNode, TreeResponse } from '../types';
@@ -127,5 +127,41 @@ describe('Round 3 Batch D: App shell attention (R3-L-10)', () => {
     unmount(comp);
     comp = null;
     expect(document.title).toBe('AgentMux — 会话驾驶舱');
+  });
+
+  it('R3-M-06: announces the new shortcut defaults once, and the strip opens the cheat sheet', async () => {
+    comp = mount(App, { target: host });
+    await vi.waitFor(async () => {
+      await flushAsync(2);
+      expect(host.querySelector('[data-testid="shortcut-defaults-notice"]')).not.toBeNull();
+    });
+    const notice = host.querySelector('[data-testid="shortcut-defaults-notice"]')!;
+    expect(notice.textContent).toContain('Ctrl+Shift+B');
+    notice.querySelector<HTMLButtonElement>('.update-strip-btn.primary')!.click();
+    await vi.waitFor(async () => {
+      await flushAsync(2);
+      expect(host.querySelector('[data-testid="shortcuts-modal"]')).not.toBeNull();
+    });
+    expect(host.querySelector('[data-testid="shortcut-defaults-notice"]')).toBeNull();
+    expect(localStorage.getItem(SHORTCUT_DEFAULTS_NOTICE_KEY)).toBe('1');
+    expect(appStore.hasBlockingModalOpen).toBe(true);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushAsync(2);
+    expect(host.querySelector('[data-testid="shortcuts-modal"]')).toBeNull();
+    expect(appStore.shortcutsHelpOpen).toBe(false);
+  });
+
+  it('R3-M-11: a toast with an undo action renders a button that runs it once', async () => {
+    comp = mount(App, { target: host });
+    await flushAsync(12);
+    const run = vi.fn();
+    appStore.showToast('已收起 X', 6000, { label: '撤销', run });
+    flushSync();
+    const button = host.querySelector<HTMLButtonElement>('[data-testid="toast-action"]');
+    expect(button?.textContent?.trim()).toBe('撤销');
+    button!.click();
+    flushSync();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="toast-action"]')).toBeNull();
   });
 });

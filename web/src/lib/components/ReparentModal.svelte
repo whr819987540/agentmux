@@ -12,7 +12,8 @@
     resolveReparentQuery,
     type ReparentSearchItem,
   } from '../utils/reparentSearch';
-  import { decideReparentEnterAction, isModalEscapeKey } from '../utils/modalKeys';
+  import { decideReparentEnterAction } from '../utils/modalKeys';
+  import { modalShell } from '../utils/modalShell';
 
   let { childNode }: { childNode: TreeNode } = $props();
 
@@ -147,22 +148,25 @@
     void submit();
   }
 
+  // R3-M-10: no closing while saving (the error would vanish with the dialog).
+  function close(): void {
+    if (submitting) return;
+    appStore.reparentTargetNode = null;
+  }
+
   onMount(() => {
     inputEl?.focus();
   });
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (isModalEscapeKey(e)) appStore.reparentTargetNode = null;
-  }}
-/>
-
 <div
   class="modal-backdrop"
-  onclick={() => (appStore.reparentTargetNode = null)}
   role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !submitting,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -179,7 +183,8 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
-          onclick={() => (appStore.reparentTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -288,7 +293,8 @@
         <button
           type="button"
           class="btn"
-          onclick={() => (appStore.reparentTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           取消
         </button>
@@ -306,7 +312,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

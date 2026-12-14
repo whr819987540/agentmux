@@ -10,6 +10,7 @@
   import type { FsDirEntry, FsDirsResponse, ProjectInfo, TreeNode } from '../types';
   import { decideDeriveModalKeyAction } from '../utils/deriveModalKeys';
   import { resolveDeriveProfileSelection } from '../utils/modalsTreeHelpers';
+  import { modalShell } from '../utils/modalShell';
 
   let { parent }: { parent: TreeNode | null } = $props();
 
@@ -147,8 +148,18 @@
 
   onMount(() => {
     initForm();
-    modalCardEl?.focus({ preventScroll: true });
+    // R3-L-12: start in a field, not on the card: the task for a child session, the
+    // directory for a new root one.
+    const first = modalCardEl?.querySelector<HTMLElement>(parent ? '#derive-task' : '#derive-cwd');
+    (first ?? modalCardEl)?.focus({ preventScroll: true });
   });
+
+  // R3-M-10: no closing while the request is in flight: its error would land in an
+  // unmounted dialog and vanish.
+  function close(): void {
+    if (submitting) return;
+    appStore.closeDeriveModal();
+  }
 
   $effect(() => {
     const agyList = appStore.agyProfiles;
@@ -304,7 +315,7 @@
     const action = decideDeriveModalKeyAction(e, { submitting });
     if (action === 'close') {
       e.preventDefault();
-      appStore.closeDeriveModal();
+      close();
       return;
     }
     if (action === 'prevent') {
@@ -320,7 +331,16 @@
 
 <svelte:window onkeydown={handleWindowKeyDown} />
 
-<div class="modal-backdrop" onclick={() => appStore.closeDeriveModal()} role="presentation">
+<div
+  class="modal-backdrop"
+  role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !submitting,
+    escape: false,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
+>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -341,7 +361,8 @@
           class="close-btn"
           aria-label="关闭"
           data-enter-native="true"
-          onclick={() => appStore.closeDeriveModal()}
+          disabled={submitting}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -671,7 +692,8 @@
           type="button"
           class="btn"
           data-enter-native="true"
-          onclick={() => appStore.closeDeriveModal()}
+          disabled={submitting}
+          onclick={close}
         >
           取消
         </button>
@@ -689,7 +711,6 @@
     inset: 0;
     z-index: 200;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

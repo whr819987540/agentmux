@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_SHORTCUTS,
+  LEGACY_DEFAULT_SHORTCUTS,
   areShortcutsDefault,
   captureShortcutFromEvent,
+  describeTerminalKeyCapture,
   findAppConflicts,
   findMatchingShortcutAction,
   formatHeldModifiers,
@@ -56,7 +58,7 @@ describe('shortcuts engine', () => {
     expect(merged.toggle_sidebar).toBe('Ctrl+Shift+B');
     expect(merged.new_project_terminal).toBe('');
     expect(merged.font_zoom_in).toBe('Ctrl++');
-    expect(merged.nav_back).toBe('Alt+ArrowLeft');
+    expect(merged.nav_back).toBe('Ctrl+Shift+ArrowLeft');
     expect(areShortcutsDefault(DEFAULT_SHORTCUTS)).toBe(true);
     expect(areShortcutsDefault(merged)).toBe(false);
   });
@@ -144,76 +146,59 @@ describe('shortcuts engine', () => {
     ).toBe(true);
   });
 
-  it('matches navigation, sidebar toggle, and quick-create defaults', () => {
-    expect(
-      findMatchingShortcutAction(
-        { key: 'b', code: 'KeyB', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('toggle_sidebar');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'p', code: 'KeyP', ctrlKey: true, shiftKey: false, altKey: false, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('toggle_project_tags');
-    expect(
-      findMatchingShortcutAction(
-        {
-          key: 'Process',
-          code: 'KeyP',
-          ctrlKey: true,
-          shiftKey: false,
-          altKey: false,
-          metaKey: false,
-          isComposing: false,
-        },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('toggle_project_tags');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'P', code: 'KeyP', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBeNull();
-    expect(
-      findMatchingShortcutAction(
-        { key: 'ArrowLeft', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('nav_back');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'ArrowRight', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('nav_forward');
-    // Shift tells list navigation apart from history navigation on the same arrows.
-    expect(
-      findMatchingShortcutAction(
-        { key: 'ArrowLeft', ctrlKey: false, shiftKey: true, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('nav_list_prev');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'ArrowRight', ctrlKey: false, shiftKey: true, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('nav_list_next');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'ArrowDown', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('new_project_terminal');
-    expect(
-      findMatchingShortcutAction(
-        { key: 'n', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
-        DEFAULT_SHORTCUTS,
-      ),
-    ).toBe('jump_urgent');
+  it('matches navigation, sidebar toggle, and quick-create defaults (R3-M-06: none of them a terminal key)', () => {
+    const ev = (key: string, mods: { ctrl?: boolean; shift?: boolean; alt?: boolean }, code?: string) => ({
+      key,
+      code,
+      ctrlKey: Boolean(mods.ctrl),
+      shiftKey: Boolean(mods.shift),
+      altKey: Boolean(mods.alt),
+      metaKey: false,
+      isComposing: false,
+    });
+    const match = (e: ReturnType<typeof ev>) => findMatchingShortcutAction(e, DEFAULT_SHORTCUTS);
+
+    expect(match(ev('B', { ctrl: true, shift: true }, 'KeyB'))).toBe('toggle_sidebar');
+    expect(match(ev('L', { ctrl: true, shift: true }, 'KeyL'))).toBe('toggle_project_tags');
+    // IME "Process" key falls back to the physical code.
+    expect(match(ev('Process', { ctrl: true, shift: true }, 'KeyL'))).toBe('toggle_project_tags');
+    expect(match(ev('ArrowLeft', { ctrl: true, shift: true }))).toBe('nav_back');
+    expect(match(ev('ArrowRight', { ctrl: true, shift: true }))).toBe('nav_forward');
+    // #61: Alt+Shift tells list navigation apart from history navigation.
+    expect(match(ev('ArrowLeft', { alt: true, shift: true }))).toBe('nav_list_prev');
+    expect(match(ev('ArrowRight', { alt: true, shift: true }))).toBe('nav_list_next');
+    expect(match(ev('ArrowDown', { ctrl: true, shift: true }))).toBe('new_project_terminal');
+    expect(match(ev('G', { ctrl: true, shift: true }, 'KeyG'))).toBe('jump_urgent');
+    // Not a DevTools key: Ctrl+Shift+J / I / C stay with the browser.
+    expect(match(ev('J', { ctrl: true, shift: true }, 'KeyJ'))).toBeNull();
+    expect(match(ev('I', { ctrl: true, shift: true }, 'KeyI'))).toBeNull();
+
+    // The old defaults reach the terminal again: tmux prefix, readline history, word moves, Meta-n.
+    expect(match(ev('b', { ctrl: true }, 'KeyB'))).toBeNull();
+    expect(match(ev('p', { ctrl: true }, 'KeyP'))).toBeNull();
+    expect(match(ev('ArrowLeft', { alt: true }))).toBeNull();
+    expect(match(ev('ArrowRight', { alt: true }))).toBeNull();
+    expect(match(ev('ArrowDown', { alt: true }))).toBeNull();
+    expect(match(ev('n', { alt: true }, 'KeyN'))).toBeNull();
+    for (const binding of Object.values(DEFAULT_SHORTCUTS)) {
+      expect(describeTerminalKeyCapture(binding)).toBeNull();
+    }
+  });
+
+  it('R3-M-06: marks bindings that take a key from the terminal', () => {
+    expect(describeTerminalKeyCapture('Ctrl+B')).toContain('tmux 前缀');
+    expect(describeTerminalKeyCapture('Ctrl+P')).toContain('上一条历史');
+    expect(describeTerminalKeyCapture('Ctrl+G')).toBe('终端里的 Ctrl+G将无法使用');
+    expect(describeTerminalKeyCapture('Alt+N')).toContain('Meta 键');
+    expect(describeTerminalKeyCapture('Alt+ArrowLeft')).toContain('按词移动');
+    expect(describeTerminalKeyCapture('Ctrl+ArrowRight')).toContain('按词移动');
+    expect(describeTerminalKeyCapture('Alt+ArrowDown')).not.toBeNull();
+    expect(describeTerminalKeyCapture('F5')).toContain('htop');
+    expect(describeTerminalKeyCapture('Ctrl+Shift+B')).toBeNull();
+    expect(describeTerminalKeyCapture('Ctrl+Shift+ArrowLeft')).toBeNull();
+    expect(describeTerminalKeyCapture('Meta+K')).toBeNull();
+    expect(describeTerminalKeyCapture('Ctrl++')).toBeNull();
+    expect(describeTerminalKeyCapture('')).toBeNull();
   });
 
   it('captures new shortcuts cleanly during recording and rejects invalid bare keys', () => {
@@ -286,7 +271,7 @@ describe('shortcuts engine', () => {
 
     const conflicting = {
       ...DEFAULT_SHORTCUTS,
-      toggle_sidebar: 'Alt+ArrowLeft',
+      toggle_sidebar: 'Ctrl+Shift+ArrowLeft',
       font_zoom_in: 'ctrl+=',
       font_zoom_out: 'Ctrl+Shift+=',
     };
@@ -311,9 +296,18 @@ describe('shortcuts engine', () => {
     expect(getReservedShortcutWarning('Ctrl+W')?.severity).toBe('warning');
     expect(getReservedShortcutWarning('Alt+ArrowLeft')).toBeNull();
     expect(getReservedShortcutWarning('')).toBeNull();
+    // R3-M-06: Ctrl+Shift keys the browser keeps, and the DevTools keys.
+    expect(getReservedShortcutWarning('Ctrl+Shift+N')?.severity).toBe('warning');
+    expect(getReservedShortcutWarning('ctrl+shift+p')?.message).toContain('Firefox');
+    expect(getReservedShortcutWarning('Ctrl+Shift+J')?.message).toContain('开发者工具');
+    for (const binding of Object.values(DEFAULT_SHORTCUTS)) {
+      expect(getReservedShortcutWarning(binding)).toBeNull();
+    }
   });
 
   it('deduplicates shortcut dispatch between TerminalPane and window listener and ignores editable inputs', () => {
+    // Exercises dispatch on the pre-R3-M-06 bindings (Ctrl+B / Ctrl+P / Alt+←).
+    const LEGACY_MAP = { ...DEFAULT_SHORTCUTS, ...LEGACY_DEFAULT_SHORTCUTS };
     const onToggleSidebar = vi.fn();
     const onBack = vi.fn();
     const handlers = {
@@ -330,8 +324,8 @@ describe('shortcuts engine', () => {
       cancelable: true,
     });
     evTerm.stopPropagation = () => {};
-    expect(handleTerminalShortcut(evTerm, DEFAULT_SHORTCUTS, handlers)).toBe(true);
-    expect(handleGlobalShortcut(evTerm, DEFAULT_SHORTCUTS, handlers)).toBeNull();
+    expect(handleTerminalShortcut(evTerm, LEGACY_MAP, handlers)).toBe(true);
+    expect(handleGlobalShortcut(evTerm, LEGACY_MAP, handlers)).toBeNull();
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
     expect(evTerm.defaultPrevented).toBe(true);
 
@@ -343,7 +337,7 @@ describe('shortcuts engine', () => {
       bubbles: true,
       cancelable: true,
     });
-    expect(handleTerminalShortcut(evKeyUp, DEFAULT_SHORTCUTS, handlers)).toBe(true);
+    expect(handleTerminalShortcut(evKeyUp, LEGACY_MAP, handlers)).toBe(true);
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
 
     // Regular form input ignores global navigation shortcut, xterm helper textarea does NOT count as form input
@@ -363,7 +357,7 @@ describe('shortcuts engine', () => {
       target: inputEl,
       preventDefault: vi.fn(),
     };
-    expect(handleGlobalShortcut(evInInput, DEFAULT_SHORTCUTS, handlers)).toBeNull();
+    expect(handleGlobalShortcut(evInInput, LEGACY_MAP, handlers)).toBeNull();
     expect(onBack).not.toHaveBeenCalled();
 
     const evOutside = {
@@ -376,7 +370,7 @@ describe('shortcuts engine', () => {
       target: document.createElement('div'),
       preventDefault: vi.fn(),
     };
-    expect(handleGlobalShortcut(evOutside, DEFAULT_SHORTCUTS, handlers)).toBe('nav_back');
+    expect(handleGlobalShortcut(evOutside, LEGACY_MAP, handlers)).toBe('nav_back');
     expect(onBack).toHaveBeenCalledTimes(1);
     expect(evOutside.preventDefault).toHaveBeenCalledTimes(1);
 
@@ -391,7 +385,7 @@ describe('shortcuts engine', () => {
       bubbles: true,
       cancelable: true,
     });
-    expect(handleTerminalShortcut(evRepeatTerm, DEFAULT_SHORTCUTS, projectHandlers)).toBe(true);
+    expect(handleTerminalShortcut(evRepeatTerm, LEGACY_MAP, projectHandlers)).toBe(true);
     expect(evRepeatTerm.defaultPrevented).toBe(true);
     expect(onToggleProjectTags).not.toHaveBeenCalled();
 
@@ -406,7 +400,7 @@ describe('shortcuts engine', () => {
       target: document.createElement('div'),
       preventDefault: vi.fn(),
     };
-    expect(handleGlobalShortcut(evRepeatGlobal, DEFAULT_SHORTCUTS, projectHandlers)).toBeNull();
+    expect(handleGlobalShortcut(evRepeatGlobal, LEGACY_MAP, projectHandlers)).toBeNull();
     expect(evRepeatGlobal.preventDefault).toHaveBeenCalledTimes(1);
     expect(onToggleProjectTags).not.toHaveBeenCalled();
 
@@ -421,7 +415,7 @@ describe('shortcuts engine', () => {
       target: document.createElement('div'),
       preventDefault: vi.fn(),
     };
-    expect(handleGlobalShortcut(evFreshCtrlP, DEFAULT_SHORTCUTS, projectHandlers)).toBe(
+    expect(handleGlobalShortcut(evFreshCtrlP, LEGACY_MAP, projectHandlers)).toBe(
       'toggle_project_tags',
     );
     expect(evFreshCtrlP.preventDefault).toHaveBeenCalledTimes(1);

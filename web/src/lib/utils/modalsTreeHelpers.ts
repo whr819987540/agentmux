@@ -132,6 +132,22 @@ export function classifyServerUpdateModalView(
 }
 
 /**
+ * R3-M-10: the server update's progress (0–100). Installing and restarting count as done
+ * downloading; 0 also means "unknown size".
+ */
+export function serverUpdateProgressPercent(
+  status: Pick<UpdateStatus, 'state' | 'total_bytes' | 'asset_size' | 'download_bytes'> | null | undefined,
+  restarting: boolean,
+): number {
+  if (!status) return 0;
+  if (restarting || status.state === 'installing' || status.state === 'restarting') return 100;
+  const total = status.total_bytes || status.asset_size || 0;
+  const downloaded = status.download_bytes || 0;
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round((downloaded / total) * 100));
+}
+
+/**
  * L-09: Classifies the Linux server update badge in SettingsModal.
  */
 export function classifyServerUpdateBadge(

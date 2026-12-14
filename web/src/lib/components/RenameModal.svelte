@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import { listSessionAgents } from '../api';
-  import { isModalEscapeKey } from '../utils/modalKeys';
+  import { modalShell } from '../utils/modalShell';
   import type { RenamePlan, SessionAgent, TreeNode } from '../types';
 
   let { node }: { node: TreeNode } = $props();
@@ -108,6 +108,12 @@
     return parts.length > 0 ? parts[parts.length - 1] : cwd;
   }
 
+  // R3-M-10: no closing while saving (the error would vanish with the dialog).
+  function close(): void {
+    if (submitting) return;
+    appStore.renameTargetNode = null;
+  }
+
   async function handleSubmit(e: Event): Promise<void> {
     e.preventDefault();
     if (submitting || agentsLoading) return;
@@ -142,17 +148,14 @@
   }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (isModalEscapeKey(e)) appStore.renameTargetNode = null;
-  }}
-/>
-
 <div
   class="modal-backdrop"
-  onclick={() => (appStore.renameTargetNode = null)}
   role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !submitting,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -169,7 +172,8 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
-          onclick={() => (appStore.renameTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -270,7 +274,8 @@
         <button
           type="button"
           class="btn"
-          onclick={() => (appStore.renameTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           取消
         </button>
@@ -288,7 +293,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

@@ -1379,8 +1379,8 @@ describe('per-workspace sidebar project tag toggle and Ctrl+P shortcut', () => {
     const store = new AppStore();
     store.workspaces = [ws('ws-1', 'Alpha'), ws('ws-2', 'Beta')];
     expect(store.showProjectTags).toBe(true);
-    expect(store.shortcuts.toggle_project_tags).toBe('Ctrl+P');
-    expect(store.getShortcutLabel('toggle_project_tags')).toBe('Ctrl+P');
+    expect(store.shortcuts.toggle_project_tags).toBe('Ctrl+Shift+L');
+    expect(store.getShortcutLabel('toggle_project_tags')).toBe('Ctrl+Shift+L');
 
     store.selectWorkspace('ws-1');
     expect(store.toggleProjectTags(true)).toBe(false);
@@ -1637,9 +1637,12 @@ describe('server self-update restart polling and modal close lifecycle', () => {
 
     expect(store.updateModalOpen).toBe(true);
     expect(store.restartingAfterUpdate).toBe(true);
-    // While actively restarting, closeUpdateModal guards against accidental dismissal
+    // R3-M-10: closing while restarting only collapses the dialog to the top-bar pill; the
+    // restart wait (and the reload at the end) carries on.
     store.closeUpdateModal();
-    expect(store.updateModalOpen).toBe(true);
+    expect(store.updateModalOpen).toBe(false);
+    expect(store.updateModalCollapsed).toBe(true);
+    expect(store.updateInProgress).toBe(true);
 
     // 350ms later, server shuts down -> SSE drops and schedules reconnect in 3000ms
     await vi.advanceTimersByTimeAsync(350);

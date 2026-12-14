@@ -1,33 +1,20 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { appStore, formatByteSize } from '../stores/app.svelte';
-  import { classifyServerUpdateModalView } from '../utils/modalsTreeHelpers';
+  import {
+    classifyServerUpdateModalView,
+    serverUpdateProgressPercent,
+  } from '../utils/modalsTreeHelpers';
+  import { modalShell } from '../utils/modalShell';
 
   const status = $derived(appStore.updateStatus);
   const modalView = $derived(classifyServerUpdateModalView(status, appStore.checkingUpdates));
   const isChecking = $derived(appStore.checkingUpdates || status?.state === 'checking');
-  const busy = $derived(
-    appStore.applyingUpdate ||
-      appStore.restartingAfterUpdate ||
-      status?.state === 'downloading' ||
-      status?.state === 'installing' ||
-      status?.state === 'restarting',
-  );
+  const busy = $derived(appStore.updateInProgress);
 
-  const progressPercent = $derived.by(() => {
-    if (!status) return 0;
-    if (
-      appStore.restartingAfterUpdate ||
-      status.state === 'installing' ||
-      status.state === 'restarting'
-    ) {
-      return 100;
-    }
-    const total = status.total_bytes || status.asset_size || 0;
-    const downloaded = status.download_bytes || 0;
-    if (total <= 0) return 0;
-    return Math.min(100, Math.round((downloaded / total) * 100));
-  });
+  const progressPercent = $derived(
+    serverUpdateProgressPercent(status, appStore.restartingAfterUpdate),
+  );
 
   const safeReleaseUrl = $derived.by(() => {
     const raw = status?.release_url?.trim() || '';
@@ -77,21 +64,12 @@
   }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (e.key === 'Escape' && !busy) {
-      appStore.closeUpdateModal();
-    }
-  }}
-/>
-
+<!-- R3-M-10: closable at any time; while the update runs, closing only collapses it to the
+     progress pill in the top bar. -->
 <div
   class="modal-backdrop"
-  onclick={() => {
-    if (!busy) appStore.closeUpdateModal();
-  }}
   role="presentation"
+  use:modalShell={{ onClose: () => appStore.closeUpdateModal() }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -111,7 +89,18 @@
           {status?.update_available ? '发现新版本' : '服务端版本与更新'}
         </h3>
       </div>
-      {#if !busy}
+      {#if busy}
+        <button
+          type="button"
+          class="collapse-btn"
+          data-testid="update-collapse"
+          title="收起到顶栏，更新会继续进行"
+          onclick={() => appStore.closeUpdateModal()}
+        >
+          <Icon name="chevron-down" size={14} />
+          <span>收起</span>
+        </button>
+      {:else}
         <button
           type="button"
           class="close-btn"
@@ -328,7 +317,6 @@
     inset: 0;
     z-index: 260;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -395,6 +383,25 @@
   }
 
   .close-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .collapse-btn {
+    border: 1px solid var(--border-hairline);
+    background: transparent;
+    color: var(--ink-secondary);
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .collapse-btn:hover {
     background: var(--surface-hover);
     color: var(--ink-primary);
   }

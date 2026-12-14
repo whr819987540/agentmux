@@ -155,7 +155,7 @@
       class="rail-util"
       title="驾驶舱设置"
       aria-label="设置"
-      onclick={() => (appStore.settingsModalOpen = true)}
+      onclick={() => appStore.openSettings()}
     >
       <Icon name="settings" size={16} />
     </button>

@@ -11,7 +11,7 @@
     treeContainsMember,
   } from '../stores/app.svelte';
   import type { TreeNode, WorkspaceMember } from '../types';
-  import { isModalEscapeKey } from '../utils/modalKeys';
+  import { modalShell } from '../utils/modalShell';
 
   const editingWorkspace = $derived(
     appStore.editingWorkspaceId
@@ -201,16 +201,23 @@
     }
     return list;
   }
+
+  // R3-M-10: no closing while saving (the error would vanish with the dialog).
+  function close(): void {
+    if (saving) return;
+    appStore.closeWorkspaceModal();
+  }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (isModalEscapeKey(e)) appStore.closeWorkspaceModal();
+<div
+  class="modal-backdrop"
+  role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !saving,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
   }}
-/>
-
-<div class="modal-backdrop" onclick={() => appStore.closeWorkspaceModal()} role="presentation">
+>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -234,7 +241,8 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
-          onclick={() => appStore.closeWorkspaceModal()}
+          disabled={saving}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -427,7 +435,7 @@
               已选 {selectedSummary.treeCount} 棵树 / {selectedSummary.projectCount} 项目
             </span>
           {/if}
-          <button type="button" class="btn" onclick={() => appStore.closeWorkspaceModal()}>
+          <button type="button" class="btn" disabled={saving} onclick={close}>
             取消
           </button>
           <button type="submit" class="btn primary" disabled={saving}>
@@ -445,7 +453,6 @@
     inset: 0;
     z-index: 220;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

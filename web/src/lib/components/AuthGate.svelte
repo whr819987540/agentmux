@@ -11,6 +11,7 @@
     takeDesktopToken,
   } from '../api';
   import { reconnectDelayMs } from '../utils/reconnectBackoff';
+  import { allowDesktopTokenHandover, reloadForDesktopReauth } from '../utils/desktopAuth';
   import { appStore } from '../stores/app.svelte';
   import {
     extractAuthUrlParams,
@@ -125,6 +126,9 @@
       if (ok) {
         tokenInput = '';
         clearLegacyStoredToken();
+        // R3-L-03 (Web): signed in by hand after signing out: later loads may hand the desktop
+        // token over again.
+        allowDesktopTokenHandover();
         await enterApp();
       } else {
         errorText = '访问令牌无效或已过期 (401)';
@@ -310,6 +314,15 @@
 
   onMount(async () => {
     setUnauthorizedHandler(() => {
+      // R3-L-03 (Web): in the desktop client, a session that expires mid-way reloads once so
+      // the desktop token is handed over again and the gate signs in by itself.
+      if (authenticated && reloadForDesktopReauth()) {
+        authenticated = false;
+        checking = true;
+        appStore.setAuthState({ checking: true, authenticated: false });
+        appStore.disconnectSSE();
+        return;
+      }
       authenticated = false;
       checking = false;
       appStore.setAuthState({ checking: false, authenticated: false });

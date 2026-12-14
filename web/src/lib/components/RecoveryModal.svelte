@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { RecoverableSession } from '../types';
-  import { isModalEscapeKey } from '../utils/modalKeys';
+  import { modalShell } from '../utils/modalShell';
   import {
     RECOVERY_SCOPE_NOTE,
     buildRestoreRequest,
@@ -16,8 +16,12 @@
 
   let modalCardEl: HTMLDivElement | undefined = $state();
   const sessions = $derived<RecoverableSession[]>(appStore.recoverableSessions);
-  // Everything starts selected; sessions that disappear (restored elsewhere) drop out below.
-  let selectedIds = $state<number[]>(appStore.recoverableSessions.map((s) => s.id));
+  // R3-M-11: nothing starts selected ("忽略所选" used to apply to every session at once).
+  // Sessions that disappear (restored elsewhere) drop out below.
+  let selectedIds = $state<number[]>([]);
+  /** R3-M-11: "忽略所选" asks once more, with the count (there is no undo). */
+  let confirmingDismiss = $state(false);
+  let dismissCancelEl: HTMLButtonElement | undefined = $state();
   let profileChoices = $state<Record<number, string>>(
     Object.fromEntries(appStore.recoverableSessions.map((s) => [s.id, s.profile_id])),
   );
@@ -26,6 +30,12 @@
   const busy = $derived(appStore.recoveryBusy);
   const selectedCount = $derived(sessions.filter((s) => selectedIds.includes(s.id)).length);
   const allSelected = $derived(sessions.length > 0 && selectedCount === sessions.length);
+
+  // A changed selection needs a new confirmation.
+  $effect(() => {
+    void selectedCount;
+    confirmingDismiss = false;
+  });
 
   $effect(() => {
     const ids = new Set(sessions.map((s) => s.id));
@@ -91,13 +101,26 @@
     selectedIds = failed.map((r) => r.id);
   }
 
-  async function dismissSelected(): Promise<void> {
+  function askDismissSelected(): void {
     if (busy) return;
     if (selectedIds.length === 0) {
       errorText = '请先勾选要忽略的会话';
       return;
     }
     errorText = '';
+    confirmingDismiss = true;
+    // Focus starts on 取消, as in every destructive confirmation.
+    void tick().then(() => dismissCancelEl?.focus());
+  }
+
+  async function dismissSelected(): Promise<void> {
+    if (busy || !confirmingDismiss) return;
+    if (selectedIds.length === 0) {
+      errorText = '请先勾选要忽略的会话';
+      return;
+    }
+    errorText = '';
+    confirmingDismiss = false;
     const ok = await appStore.dismissRecoverableSessions([...selectedIds]);
     if (!ok) {
       errorText = appStore.actionError || '忽略会话失败';
@@ -109,12 +132,13 @@
     appStore.closeRecoveryModal();
   }
 
-  function handleWindowKeyDown(e: KeyboardEvent): void {
-    if (appStore.authLocked) return;
-    if (isModalEscapeKey(e)) {
-      e.preventDefault();
-      close();
+  // Esc / a backdrop click first takes back an open "忽略所选" confirmation.
+  function closeOrCancelDismiss(): void {
+    if (confirmingDismiss) {
+      confirmingDismiss = false;
+      return;
     }
+    close();
   }
 
   function agentLabel(s: RecoverableSession): string {
@@ -125,9 +149,11 @@
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeyDown} />
-
-<div class="modal-backdrop" onclick={close} role="presentation">
+<div
+  class="modal-backdrop"
+  role="presentation"
+  use:modalShell={{ onClose: closeOrCancelDismiss, canClose: () => !busy }}
+>
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
@@ -249,15 +275,42 @@
       <div class="error-box" role="alert">{errorText}</div>
     {/if}
 
+    {#if confirmingDismiss}
+      <div class="dismiss-confirm" role="alert" data-testid="recovery-dismiss-confirm">
+        <span>
+          确定忽略所选的 <strong>{selectedCount}</strong> 个会话？它们不会被恢复，也不会再出现在这里（忽略后无法撤销）。
+        </span>
+        <div class="dismiss-confirm-actions">
+          <button
+            type="button"
+            class="btn"
+            bind:this={dismissCancelEl}
+            disabled={busy}
+            onclick={() => (confirmingDismiss = false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn danger"
+            disabled={busy}
+            onclick={() => void dismissSelected()}
+          >
+            确认忽略 {selectedCount} 个
+          </button>
+        </div>
+      </div>
+    {/if}
+
     <div class="modal-footer">
       <button
         type="button"
         class="btn"
-        disabled={busy || selectedCount === 0}
-        onclick={() => void dismissSelected()}
+        disabled={busy || selectedCount === 0 || confirmingDismiss}
+        onclick={askDismissSelected}
         title="不再提示所选会话（不会恢复）"
       >
-        忽略所选
+        忽略所选{selectedCount > 0 ? `（${selectedCount}）` : ''}
       </button>
       <div class="footer-actions">
         <button
@@ -288,7 +341,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -526,6 +578,33 @@
   .line-hint {
     font-size: 11px;
     color: var(--accent);
+  }
+
+  .dismiss-confirm {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+  }
+
+  .dismiss-confirm-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .btn.danger {
+    background: var(--signal-danger);
+    border-color: var(--signal-danger);
+    color: #fff;
+    font-weight: 600;
   }
 
   .error-box {

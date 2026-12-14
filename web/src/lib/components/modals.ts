@@ -7,5 +7,6 @@ export { default as RenameModal } from './RenameModal.svelte';
 export { default as ReparentModal } from './ReparentModal.svelte';
 export { default as ReviveModal } from './ReviveModal.svelte';
 export { default as SettingsModal } from './SettingsModal.svelte';
+export { default as ShortcutsModal } from './ShortcutsModal.svelte';
 export { default as UpdateModal } from './UpdateModal.svelte';
 export { default as WorkspaceModal } from './WorkspaceModal.svelte';

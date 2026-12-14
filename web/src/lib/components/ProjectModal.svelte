@@ -3,6 +3,7 @@
   import { appStore } from '../stores/app.svelte';
   import type { ProjectInfo, TreeNode } from '../types';
   import { projectForCwd } from '../utils/projectMatch';
+  import { modalShell } from '../utils/modalShell';
 
   let { node }: { node: TreeNode } = $props();
 
@@ -37,8 +38,15 @@
 
   const terminalLabel = $derived(node.tmux_session_name || node.title || node.tmux_session_id || '');
 
+  // R3-M-10: no closing while saving (the error would vanish with the dialog).
+  function close(): void {
+    if (submitting) return;
+    appStore.projectTargetNode = null;
+  }
+
   async function handleSubmit(e: Event): Promise<void> {
     e.preventDefault();
+    if (submitting) return;
     submitting = true;
     errorText = '';
     try {
@@ -51,17 +59,16 @@
   }
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (appStore.authLocked) return;
-    if (e.key === 'Escape') appStore.projectTargetNode = null;
-  }}
-/>
-
+<!-- R3-M-10: Esc goes through isModalEscapeKey (the bare check closed the dialog on the Esc
+     that cancels an IME candidate list). -->
 <div
   class="modal-backdrop"
-  onclick={() => (appStore.projectTargetNode = null)}
   role="presentation"
+  use:modalShell={{
+    onClose: close,
+    canClose: () => !submitting,
+    onBackdropRefused: () => appStore.hintUnsavedModalInput(),
+  }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -78,7 +85,8 @@
           type="button"
           class="close-btn"
           aria-label="关闭"
-          onclick={() => (appStore.projectTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           <Icon name="x" size={16} />
         </button>
@@ -165,7 +173,8 @@
         <button
           type="button"
           class="btn"
-          onclick={() => (appStore.projectTargetNode = null)}
+          disabled={submitting}
+          onclick={close}
         >
           取消
         </button>
@@ -183,7 +192,6 @@
     inset: 0;
     z-index: 210;
     background: var(--backdrop);
-    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;

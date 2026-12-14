@@ -376,8 +376,8 @@ func TestPreferencesShortcutsPersistenceAndValidation(t *testing.T) {
 		t.Errorf("new_project_terminal = %q, want empty", updated.Shortcuts["new_project_terminal"])
 	}
 	// Unmodified actions retain defaults
-	if updated.Shortcuts["nav_back"] != "Alt+ArrowLeft" {
-		t.Errorf("nav_back = %q, want Alt+ArrowLeft", updated.Shortcuts["nav_back"])
+	if updated.Shortcuts["nav_back"] != "Ctrl+Shift+ArrowLeft" {
+		t.Errorf("nav_back = %q, want Ctrl+Shift+ArrowLeft", updated.Shortcuts["nav_back"])
 	}
 
 	// Re-read from DB to confirm persistence

@@ -55,7 +55,7 @@ describe('TopStatusBar: reopening a folded sidebar', () => {
     const btn = target.querySelector<HTMLButtonElement>('.sidebar-expand-btn');
     expect(btn).not.toBeNull();
     expect(btn?.title).toContain('Research');
-    expect(btn?.title).toContain('Ctrl+B');
+    expect(btn?.title).toContain('Ctrl+Shift+B');
     btn?.click();
     flushSync();
     expect(appStore.sidebarCollapsed).toBe(false);

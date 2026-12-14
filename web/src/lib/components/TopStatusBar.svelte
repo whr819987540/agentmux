@@ -3,6 +3,7 @@
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { describeDesktopChannel, openDesktopSettings } from '../utils/desktopBridge';
+  import { serverUpdateProgressPercent } from '../utils/modalsTreeHelpers';
 
   let {
     onRequestKill,
@@ -75,6 +76,8 @@
     switch (appStore.wsStatus) {
       case 'connected':
         return '已连接';
+      case 'connecting':
+        return '连接中';
       case 'reconnecting':
         return '重连中';
       default:
@@ -220,7 +223,24 @@
       {/if}
     {/if}
 
-    {#if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
+    {#if appStore.updateInProgress && !appStore.updateModalOpen}
+      <!-- R3-M-10: the collapsed update dialog. -->
+      {@const pct = serverUpdateProgressPercent(appStore.updateStatus, appStore.restartingAfterUpdate)}
+      {@const restarting =
+        appStore.restartingAfterUpdate || appStore.updateStatus?.state === 'restarting'}
+      <button
+        type="button"
+        class="update-pill-btn update-progress-pill"
+        data-testid="update-progress-pill"
+        onclick={() => appStore.openUpdateModal()}
+        title="服务端正在更新，点击查看进度"
+      >
+        <Icon name="download" size={12} />
+        <span>
+          {restarting ? '正在重启…' : pct > 0 && pct < 100 ? `更新中 ${pct}%` : '更新中…'}
+        </span>
+      </button>
+    {:else if appStore.hasAvailableUpdate && appStore.updateStatus?.latest_version}
       <button
         type="button"
         class="update-pill-btn"
@@ -253,6 +273,18 @@
       {#if jumpKeyHint}
         <kbd class="kbd-hint">{jumpKeyHint}</kbd>
       {/if}
+    </button>
+
+    <!-- R3-M-06: the shortcut cheat sheet (bindings were only listed in an empty state). -->
+    <button
+      type="button"
+      class="seg-tool shortcuts-help-btn"
+      data-testid="shortcuts-help"
+      aria-label="查看快捷键"
+      title="快捷键一览"
+      onclick={() => appStore.openShortcutsHelp()}
+    >
+      <Icon name="keyboard" size={14} />
     </button>
 
     <div class="divider"></div>
@@ -594,6 +626,17 @@
     background: var(--signal-waiting);
   }
 
+  /* R3-L-13: a terminal being opened is not "已断开" (red). */
+  .ws-pill.ws-connecting {
+    color: var(--ink-secondary);
+    border-color: var(--border-strong);
+    background: var(--surface-inset);
+  }
+
+  .ws-pill.ws-connecting .ws-dot {
+    background: var(--ink-muted);
+  }
+
   .jump-btn {
     display: inline-flex;
     align-items: center;
@@ -739,6 +782,12 @@
   .seg-tool:hover {
     background: var(--surface-hover);
     color: var(--ink-primary);
+  }
+
+  .shortcuts-help-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 6px;
   }
 
   .font-val {

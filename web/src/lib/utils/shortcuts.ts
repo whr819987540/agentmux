@@ -57,28 +57,28 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     category: 'layout',
     label: '折叠 / 展开侧边栏',
     description: '快速折叠或展开左侧会话树面板以扩大终端视野',
-    defaultBinding: 'Ctrl+B',
+    defaultBinding: 'Ctrl+Shift+B',
   },
   {
     id: 'toggle_project_tags',
     category: 'layout',
     label: '显隐侧边栏项目名',
     description: '切换当前工作区（或「全部」视图）终端条目末尾是否显示项目名，每个工作区单独记忆；隐藏后可扩大标题显示空间',
-    defaultBinding: 'Ctrl+P',
+    defaultBinding: 'Ctrl+Shift+L',
   },
   {
     id: 'nav_back',
     category: 'navigation',
     label: '返回上一个终端',
     description: '按访问历史后退到上一次打开的活跃终端',
-    defaultBinding: 'Alt+ArrowLeft',
+    defaultBinding: 'Ctrl+Shift+ArrowLeft',
   },
   {
     id: 'nav_forward',
     category: 'navigation',
     label: '前进到下一个终端',
     description: '按访问历史前进到下一次打开的活跃终端',
-    defaultBinding: 'Alt+ArrowRight',
+    defaultBinding: 'Ctrl+Shift+ArrowRight',
   },
   {
     id: 'nav_list_prev',
@@ -99,14 +99,14 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     category: 'navigation',
     label: '跳转到下一个提醒',
     description: '优先跳到等待审批 / 输入的会话，其次是已完成但未读的会话',
-    defaultBinding: 'Alt+N',
+    defaultBinding: 'Ctrl+Shift+G',
   },
   {
     id: 'new_project_terminal',
     category: 'session',
     label: '同项目新建终端',
     description: '在本终端对应的项目与目录下直接再开一个独立终端并进入',
-    defaultBinding: 'Alt+ArrowDown',
+    defaultBinding: 'Ctrl+Shift+ArrowDown',
   },
 ];
 
@@ -119,18 +119,98 @@ export const SHORTCUT_ACTION_MAP: Record<ShortcutActionId, ShortcutActionMeta> =
     {} as Record<ShortcutActionId, ShortcutActionMeta>,
   );
 
+/**
+ * R3-M-06: the defaults no longer take keys the terminal needs. xterm.js never sends
+ * Ctrl+Shift+<letter> to the PTY, and Ctrl+Shift+arrows (CSI 1;6 X) are unbound in bash,
+ * zsh, tmux and Claude Code. Avoided on purpose:
+ * - keys a page cannot take from the browser: Ctrl+Shift+N/T/W/Tab (Chromium's
+ *   kReservedCommandIds), the quit key Ctrl+Shift+Q and Firefox's private window
+ *   Ctrl+Shift+P;
+ * - the DevTools keys Ctrl+Shift+I/J/C: a page can intercept them, but wherever a shortcut
+ *   is not dispatched (in a text field, under a dialog) they would open DevTools;
+ * - the input-method keys Ctrl+Shift+U/E/F (IBus Unicode / emoji, fcitx), the terminal
+ *   copy / paste Ctrl+Shift+C/V and the hard reload Ctrl+Shift+R;
+ * - #61's Alt+Shift+arrows.
+ * Where a shortcut is not dispatched, the browser's own action runs: Ctrl+Shift+B shows the
+ * bookmarks bar, Ctrl+Shift+G is "find previous", Ctrl+Shift+L folds Chrome's vertical tabs
+ * (Edge: paste and go).
+ */
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
   font_zoom_in: 'Ctrl++',
   font_zoom_out: 'Ctrl+-',
+  toggle_sidebar: 'Ctrl+Shift+B',
+  toggle_project_tags: 'Ctrl+Shift+L',
+  nav_back: 'Ctrl+Shift+ArrowLeft',
+  nav_forward: 'Ctrl+Shift+ArrowRight',
+  nav_list_prev: 'Alt+Shift+ArrowLeft',
+  nav_list_next: 'Alt+Shift+ArrowRight',
+  new_project_terminal: 'Ctrl+Shift+ArrowDown',
+  jump_urgent: 'Ctrl+Shift+G',
+};
+
+/**
+ * R3-M-06: the previous defaults, which took tmux's prefix (Ctrl+B), readline's
+ * previous-history (Ctrl+P), word movement (Alt+arrows) and Meta keys (Alt+N) from the
+ * terminal. The server moves a stored binding still equal to one of these to the new default
+ * once (internal/store migrateLegacyShortcutDefaults); the Web UI announces the change.
+ */
+export const LEGACY_DEFAULT_SHORTCUTS: Partial<ShortcutMap> = {
   toggle_sidebar: 'Ctrl+B',
   toggle_project_tags: 'Ctrl+P',
   nav_back: 'Alt+ArrowLeft',
   nav_forward: 'Alt+ArrowRight',
-  nav_list_prev: 'Alt+Shift+ArrowLeft',
-  nav_list_next: 'Alt+Shift+ArrowRight',
   new_project_terminal: 'Alt+ArrowDown',
   jump_urgent: 'Alt+N',
 };
+
+/** The actions whose default changed in R3-M-06. */
+export const MIGRATED_SHORTCUT_ACTIONS = Object.keys(LEGACY_DEFAULT_SHORTCUTS) as ShortcutActionId[];
+
+const TERMINAL_CTRL_KEY_USES: Record<string, string> = {
+  A: '行首',
+  B: 'tmux 前缀、光标左移、Claude Code 转入后台',
+  D: 'EOF / 退出 Shell',
+  E: '行尾',
+  F: '光标右移',
+  K: '删除至行尾',
+  L: '清屏',
+  N: '下一条历史',
+  P: '上一条历史',
+  R: '历史搜索',
+  U: '删除至行首',
+  W: '删除前一个词',
+  Z: '挂起进程',
+};
+
+/**
+ * R3-M-06: whether a binding takes a key the terminal would otherwise receive (shortcuts are
+ * handled before the PTY). Returns what is lost, or null when the terminal never sees the key.
+ */
+export function describeTerminalKeyCapture(binding: string): string | null {
+  const parsed = parseShortcut(binding);
+  if (!parsed || parsed.meta) return null;
+  const { ctrl, alt, shift, key } = parsed;
+  const label = formatShortcutLabel(binding);
+  const isLetter = /^[A-Z]$/.test(key);
+  const isArrow = key.startsWith('Arrow');
+  if (ctrl && !alt && !shift && isLetter) {
+    const use = TERMINAL_CTRL_KEY_USES[key];
+    return `终端里的 ${label}${use ? `（${use}）` : ''}将无法使用`;
+  }
+  if (alt && !ctrl && (isLetter || /^[0-9]$/.test(key))) {
+    return `终端里的 ${label}（Shell / Emacs 的 Meta 键）将无法使用`;
+  }
+  if (!shift && (alt || ctrl) && !(alt && ctrl) && (key === 'ArrowLeft' || key === 'ArrowRight')) {
+    return `终端里的 ${label}（按词移动光标）将无法使用`;
+  }
+  if (alt && !ctrl && !shift && isArrow) {
+    return `终端里的 ${label} 将无法使用`;
+  }
+  if (!ctrl && !alt && !shift && FUNCTION_KEYS.has(key)) {
+    return `终端里的 ${label}（htop、mc 等全屏程序会用到）将无法使用`;
+  }
+  return null;
+}
 
 const MODIFIER_KEYS = new Set([
   'Control',
@@ -640,6 +720,39 @@ const RESERVED_SHORTCUT_WARNINGS: Record<string, ShortcutWarning> = {
   'Ctrl+Shift+Tab': {
     severity: 'warning',
     message: '在普通浏览器中通常被切换标签页强制拦截（桌面客户端可用）',
+  },
+  // R3-M-06: the Ctrl+Shift keys a page cannot take from the browser, and the DevTools keys.
+  'Ctrl+Shift+N': {
+    severity: 'warning',
+    message: '在普通浏览器中被新建无痕窗口强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Shift+T': {
+    severity: 'warning',
+    message: '在普通浏览器中被恢复已关闭标签页强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Shift+W': {
+    severity: 'warning',
+    message: '在普通浏览器中被关闭窗口强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Shift+Q': {
+    severity: 'warning',
+    message: '在普通浏览器中可能被退出浏览器强制拦截（桌面客户端可用）',
+  },
+  'Ctrl+Shift+P': {
+    severity: 'warning',
+    message: 'Firefox 中被新建隐私窗口强制拦截；Chrome 中是打印',
+  },
+  'Ctrl+Shift+I': {
+    severity: 'info',
+    message: '浏览器开发者工具快捷键：在输入框里或对话框打开时按下会打开开发者工具',
+  },
+  'Ctrl+Shift+J': {
+    severity: 'info',
+    message: '浏览器开发者工具（控制台）快捷键：在输入框里或对话框打开时按下会打开开发者工具',
+  },
+  'Ctrl+Shift+C': {
+    severity: 'info',
+    message: '浏览器开发者工具（检查元素）快捷键，也是很多终端的复制键',
   },
   'Alt+F4': {
     severity: 'warning',
