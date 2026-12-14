@@ -72,7 +72,7 @@
 - **修复说明（PR #42）**：服务端已修复：先写响应头和 `: connected` 注释行并 flush，`Build` 最多 10s，超时或失败时退化为只含 states 的 snapshot。桌面端放宽超时仍是 Batch 3 的可选项。
 - **桌面端补充（PR #41）**：`SSE_RESPONSE_HEADER_TIMEOUT` 与 `SSE_FIRST_CHUNK_TIMEOUT` 已从 20s 放宽到 60s（兼容未升级的旧服务端），死连接仍由连接超时、TCP/HTTP2 keepalive 与 45s 心跳 watchdog 兜底。
 
-### - [x] `R2-M-02` [Batch 1] [Ops + Go + Web] AgentMux 与 AgentsView 同源部署，且 token 存在 `localStorage`、WS 不校验 Origin：AgentsView 的任何 XSS 都可升级为交互式 shell — PR #42, PR #__PR__
+### - [x] `R2-M-02` [Batch 1] [Ops + Go + Web] AgentMux 与 AgentsView 同源部署，且 token 存在 `localStorage`、WS 不校验 Origin：AgentsView 的任何 XSS 都可升级为交互式 shell — PR #42, PR #49
 - **位置**：
   - `deploy/caddy-av-whrpc.snippet`：`handle_path /term/*` 与 AgentsView 共用 `https://av.whrpc`
   - `web/src/lib/api.ts`：token 读写 `localStorage`
@@ -80,9 +80,9 @@
 - **根因**：AgentsView 会渲染不可信的 Agent 对话内容。一旦出现 XSS，同源脚本就能读到 `agentmux_token`，再通过 `/ws/pty/{id}?token=` 拿到交互式 shell。
 - **触发与影响**：前提是 AgentsView 存在 XSS；一旦成立，即为主机级 RCE。
 - **修复方向**：AgentMux 改用独立子域名；WS 改用一次性短期 ticket 或 HttpOnly + SameSite cookie；`websocket.Accept` 开启 Origin 白名单校验。
-- **进展（PR #42 + PR #__PR__，代码侧已全部完成；剩余仅为用户自己的部署步骤）**：
+- **进展（PR #42 + PR #49，代码侧已全部完成；剩余仅为用户自己的部署步骤）**：
   - PR #42：服务端校验 WS Origin（同源 Host / X-Forwarded-Host、`ws_allowed_origins` 白名单、loopback 开发代理）。`deploy/caddy-av-whrpc.snippet`、README 和 `verify-e2e.sh` 已改为独立子域名 `https://agentmux.whrpc`，旧的 `/term/*` 会跳转过去。
-  - PR #__PR__：Web 端不再保存长期 token，URL 里也不再带 token。
+  - PR #49：Web 端不再保存长期 token，URL 里也不再带 token。
     - 登录改为用 token 换 Cookie：`POST /api/auth/session`（只认 `Authorization: Bearer`）签发 `HttpOnly`、`SameSite=Strict`、`Path=/` 的会话 Cookie（经 HTTPS 访问时带 `Secure`），有效期 30 天，`GET /api/auth/check` 时滑动续期。Cookie 内容是无状态的 `v1.<过期时间>.<HMAC>`，密钥由 `auth_token` 派生，不含 token 本身；服务重启（自更新）后仍有效，轮换 `auth_token` 会让所有会话立即失效。设置页「退出登录」调用 `DELETE /api/auth/session`。
     - fetch、SSE（`/api/events`）、PTY WS（`/ws/pty/{id}`）都靠浏览器自动携带的 Cookie 鉴权，URL 中不再出现 token。没有另做一次性 ticket：页面脚本本来就拿不到 Cookie，能换 ticket 的脚本照样能直接带 Cookie 连 WS，ticket 只会多出服务端状态和 SSE 重连的复杂度。
     - CSRF / 同站跨源防护：Cookie 鉴权的请求要求 `Sec-Fetch-Site: same-origin`（GET 额外允许 `none`）；浏览器不发 Fetch Metadata 时，非 GET 请求必须带通过 Origin 校验的 `Origin`。`same-site` / `cross-site` 一律 403。这样即使 AgentsView 与 AgentMux 同站（不同子域名），它的 XSS 也用不了这个 Cookie。WS 仍保留 PR #42 的 Origin 校验。
@@ -90,7 +90,7 @@
     - 桌面端：init 脚本不再写 `localStorage`，只在配置的 origin 上定义一次性的 `window.__agentmuxTakeDesktopToken()`，Web UI 启动时取走 token 换成 Cookie，函数随即清空 token 并删除自身。v0.5.3 及更早的桌面端仍会在每次加载时写入 `localStorage['agentmux_token']`：新 Web UI 读到后会用它换 Cookie（已有有效 Cookie 时直接丢弃），并在结果确定后删除（服务端不可达时暂时保留，下次再试）。
     - 已知限制：新桌面端如果连的是尚未升级的旧服务端（旧 Web UI），首次需要手动输入一次 token。请先升级服务端，再升级桌面端。
   - 剩余的用户部署步骤（均不涉及代码改动）：
-    1. 升级服务端到包含 PR #__PR__ 的版本（自更新或替换二进制），并重启 `agentmux.service`。
+    1. 升级服务端到包含 PR #49 的版本（自更新或替换二进制），并重启 `agentmux.service`。
     2. 若尚未完成 PR #42 的迁移：为 `agentmux.whrpc` 创建 DNS 记录，把 `deploy/caddy-av-whrpc.snippet` 合并进 `~/.agentsview/caddy/Caddyfile`，`caddy validate` 后重载 `agentsview-caddy.service`。
     3. 把桌面端的服务地址改为 `https://agentmux.whrpc/`。
     4. 轮换 `auth_token`（旧 token 曾存放在 AgentsView 源的 `localStorage` 中）：删除 `~/.config/agentmux/config.toml` 里的 `auth_token`，执行 `agentmux --init-token`，重启服务，再在桌面端设置和浏览器登录页填入新 token。
