@@ -3,6 +3,8 @@ package tmux
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -142,6 +144,22 @@ type Client interface {
 	SetOption(ctx context.Context, tmuxID, key, value string) error
 	Bin() string
 	Socket() string
+}
+
+// SnapshotLister is implemented by clients that list sessions and panes with a single
+// tmux invocation (R3-M-24). The poller and Build used to run list-sessions and
+// list-panes back to back: two processes per scan, and a window in which a session
+// could appear in one list and not the other.
+type SnapshotLister interface {
+	ListSessionsAndPanes(ctx context.Context) ([]Session, []Pane, error)
+}
+
+// BatchCapturer is implemented by clients that capture several panes with a single
+// tmux invocation (R3-M-24). The returned map holds the panes captured successfully
+// (each text exactly as CapturePane returns it); on error it may still hold the panes
+// captured before tmux stopped.
+type BatchCapturer interface {
+	CapturePanes(ctx context.Context, paneIDs []string, lines int) (map[string]string, error)
 }
 
 // DefaultCommandTimeout bounds every tmux command run by ExecRunner. tmux commands
@@ -430,6 +448,127 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 		})
 	}
 	return panes, nil
+}
+
+// snapshotFormat is list-panes' format for ListSessionsAndPanes: the pane columns of
+// ListPanes followed by the session columns of ListSessions. tmux resolves session
+// formats and session user options (@cc_project, @agentmux_name_origin) in pane
+// context. #{pane_title} stays LAST so a '\t' inside a title cannot shift any other
+// column.
+const snapshotFormat = "#{session_id}\t#{window_id}\t#{window_active}\t#{window_bell_flag}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_pid}\t#{pane_current_path}\t#{pane_width}\t#{pane_height}\t#{window_activity}" +
+	"\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{@cc_project}\t#{@agentmux_name_origin}\t#{pane_title}"
+
+const snapshotFields = 19
+
+// ListSessionsAndPanes returns what ListSessions and ListPanes return, from a single
+// `list-panes -a` (R3-M-24). Every tmux session has at least one pane, so the
+// sessions are those of the panes, in tmux's listing order (the order list-sessions
+// uses too).
+func (c *ExecClient) ListSessionsAndPanes(ctx context.Context) ([]Session, []Pane, error) {
+	out, err := c.runner.Run(ctx, "list-panes", "-a", "-F", snapshotFormat)
+	if err != nil {
+		if isNoServerError(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	var (
+		sessions []Session
+		panes    []Pane
+	)
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", snapshotFields)
+		if len(parts) < snapshotFields {
+			continue
+		}
+		pid, _ := strconv.Atoi(parts[7])
+		width, _ := strconv.Atoi(parts[9])
+		height, _ := strconv.Atoi(parts[10])
+		windowActivity, _ := strconv.ParseInt(parts[11], 10, 64)
+		panes = append(panes, Pane{
+			SessionID:      parts[0],
+			WindowID:       parts[1],
+			WindowActive:   parts[2] == "1",
+			WindowBellFlag: parts[3] == "1",
+			WindowActivity: windowActivity,
+			PaneID:         parts[4],
+			PaneActive:     parts[5] == "1",
+			Width:          width,
+			Height:         height,
+			Command:        parts[6],
+			PID:            pid,
+			CWD:            parts[8],
+			Title:          parts[18],
+		})
+		if seen[parts[0]] {
+			continue
+		}
+		seen[parts[0]] = true
+		created, _ := strconv.ParseInt(parts[13], 10, 64)
+		activity, _ := strconv.ParseInt(parts[14], 10, 64)
+		sessions = append(sessions, Session{
+			ID:         parts[0],
+			Name:       parts[12],
+			CreatedAt:  created,
+			ActivityAt: activity,
+			Attached:   parts[15] != "" && parts[15] != "0",
+			CCProject:  strings.TrimSpace(parts[16]),
+			NameOrigin: strings.TrimSpace(parts[17]),
+		})
+	}
+	return sessions, panes, nil
+}
+
+// CapturePanes captures several panes with one tmux invocation (R3-M-24): a command
+// list "capture-pane ... ; display-message -p <marker> ; capture-pane ..." where each
+// marker is a per-call random token on a line of its own, so pane content cannot fake
+// it. tmux stops a command list at the first failing command (e.g. a pane that has
+// just closed): the panes before it are returned with the error.
+func (c *ExecClient) CapturePanes(ctx context.Context, paneIDs []string, lines int) (map[string]string, error) {
+	if lines <= 0 {
+		lines = 10
+	}
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	tag := "agentmux-capture-" + hex.EncodeToString(nonce[:])
+	ids := make([]string, 0, len(paneIDs))
+	args := make([]string, 0, len(paneIDs)*11)
+	for _, id := range paneIDs {
+		if err := ValidatePaneID(id); err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			args = append(args, ";")
+		}
+		args = append(args, "capture-pane", "-p", "-t", id, "-S", fmt.Sprintf("-%d", lines), ";",
+			"display-message", "-p", fmt.Sprintf("%s-%d", tag, len(ids)))
+		ids = append(ids, id)
+	}
+	out := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	stdout, err := c.runner.Run(ctx, args...)
+	rest := stdout
+	for i, id := range ids {
+		marker := fmt.Sprintf("%s-%d\n", tag, i)
+		idx := strings.Index(rest, marker)
+		if idx < 0 || (idx > 0 && rest[idx-1] != '\n') {
+			break
+		}
+		out[id] = rest[:idx]
+		rest = rest[idx+len(marker):]
+	}
+	if err == nil && len(out) != len(ids) {
+		err = fmt.Errorf("tmux capture-pane: unexpected batch output for %d panes", len(ids))
+	}
+	return out, err
 }
 
 func (c *ExecClient) NewSession(ctx context.Context, opts NewSessionOpts) (Session, error) {

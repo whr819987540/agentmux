@@ -939,11 +939,20 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 }
 
 func (b *Builder) fetchTmuxState(ctx context.Context) ([]tmux.Session, []tmux.Pane, error) {
-	sessions, err := b.tmux.ListSessions(ctx)
+	return listTmuxSnapshot(ctx, b.tmux)
+}
+
+// listTmuxSnapshot lists sessions and panes, with one tmux process when the client
+// supports it (R3-M-24) and with list-sessions + list-panes otherwise.
+func listTmuxSnapshot(ctx context.Context, c tmux.Client) ([]tmux.Session, []tmux.Pane, error) {
+	if sl, ok := c.(tmux.SnapshotLister); ok {
+		return sl.ListSessionsAndPanes(ctx)
+	}
+	sessions, err := c.ListSessions(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	panes, err := b.tmux.ListPanes(ctx)
+	panes, err := c.ListPanes(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

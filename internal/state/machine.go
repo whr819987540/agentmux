@@ -281,11 +281,17 @@ type sessionRecord struct {
 	lastStopAt     time.Time
 	tmuxActivityAt int64
 	lastCaptureSum string
-	paneWidth      int
-	paneHeight     int
-	paneResizedAt  time.Time
-	bellFlagActive bool
-	paste          bracketedPasteTracker
+	// lastCaptureText / lastCaptureWall (R3-M-24): the text behind lastCaptureSum and
+	// the wall-clock second (of the poll tick) it was taken in. A working pane whose
+	// #{window_activity} has not moved since is evaluated on this text instead of
+	// being captured again.
+	lastCaptureText string
+	lastCaptureWall int64
+	paneWidth       int
+	paneHeight      int
+	paneResizedAt   time.Time
+	bellFlagActive  bool
+	paste           bracketedPasteTracker
 
 	// avMissCount / avMissSince track consecutive syncs that reported this session's
 	// agent without its AV session ID (see avMissResetPolls).
@@ -332,6 +338,26 @@ func (r *sessionRecord) runtimeRow(key string) store.RuntimeState {
 		UnreadDone:    r.unreadDone,
 		HasHooks:      r.hasHooks,
 	}
+}
+
+// dropCaptureBaseline forgets the last capture: the next one is a new baseline.
+func (r *sessionRecord) dropCaptureBaseline() {
+	r.lastCaptureSum = ""
+	r.lastCaptureText = ""
+	r.lastCaptureWall = 0
+}
+
+// captureMayBeStale reports whether the agent pane of a working session may have
+// changed since its last capture (R3-M-24). tmux bumps #{window_activity} on every
+// output of the window's panes, so with the activity time unchanged the pane still
+// shows what was captured, unless the output came later in the very second the
+// capture was taken (tmux activity times are whole seconds). Without an activity
+// time or a baseline the pane is always captured.
+func (r *sessionRecord) captureMayBeStale(activityAt int64) bool {
+	return activityAt == 0 ||
+		r.lastCaptureSum == "" ||
+		activityAt != r.tmuxActivityAt ||
+		activityAt >= r.lastCaptureWall
 }
 
 // layer3Eligible reports whether rec is driven by the hookless Layer 3 heuristics.
@@ -1176,7 +1202,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.lastStopAt = time.Time{}
 		rec.lastBellAt = time.Time{}
 		rec.bellFlagActive = false
-		rec.lastCaptureSum = ""
+		rec.dropCaptureBaseline()
 		rec.restoredWorking = false
 		rec.restoreInferredDone = false
 		rec.avMissCount = 0
@@ -1334,7 +1360,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		if rec.agentPaneID != "" && rec.agentPaneID != info.AgentPaneID {
 			// Another pane (often in another window, with its own activity time) is now the
 			// agent pane: its content and size are new baselines, not a change of the old pane.
-			rec.lastCaptureSum = ""
+			rec.dropCaptureBaseline()
 			rec.paneWidth, rec.paneHeight = 0, 0
 		}
 		rec.agentPaneID = info.AgentPaneID
@@ -2030,8 +2056,18 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		activityAt int64
 		inputAt    int64
 		bellRising bool
+		// reuse: evaluate rec's last capture instead of capturing (R3-M-24).
+		reuse bool
 	}
-	var toCapture []captureReq
+	type captureRes struct {
+		req         captureReq
+		captureText string
+		captureSum  string
+	}
+	var (
+		toCapture []captureReq
+		results   []captureRes
+	)
 
 	tickStart := m.now()
 	m.mu.Lock()
@@ -2052,7 +2088,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			// Collapsed sessions are not captured; drop the stale baseline so the first capture
 			// after a restore is a new baseline instead of reading everything printed while
 			// collapsed as fresh activity.
-			rec.lastCaptureSum = ""
+			rec.dropCaptureBaseline()
 			continue
 		}
 		// ActivityAt follows the agent window's pane output (R2-M-11), so an idle agent that
@@ -2064,49 +2100,53 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// screen; capturing every such pane on every tick spawned ~30 tmux processes per tick
 		// on a busy host. For the other sessions just follow the activity time and drop the
 		// capture baseline (like collapsed sessions), so a later capture starts a fresh
-		// baseline instead of comparing against stale content. Working sessions and bell
-		// rising edges are still captured every tick, and entering working resets
-		// lastOutputAt, so Layer 2 silence detection is unaffected.
+		// baseline instead of comparing against stale content. Bell rising edges are always
+		// captured, and entering working resets lastOutputAt.
+		//
+		// R3-M-24: a working session used to be captured on every tick as well. It is now
+		// captured only when its pane may have changed (captureMayBeStale); otherwise its
+		// last capture is evaluated again, which is exactly what a new capture would have
+		// returned, so the Layer 2 / Layer 3 silence rules (8 s / 5 s / restored 15 s) still
+		// run on every tick without a tmux process.
 		activityChanged := info.ActivityAt != 0 && info.ActivityAt != rec.tmuxActivityAt
 		// A Layer 3 session that just entered waiting_input is captured once more, even
 		// without activity, to record the screen it waits on (R3-M-02).
 		waitingBaseline := rec.state == StateWaitingInput && rec.waitingSum == "" && rec.layer3Eligible()
-		needCapture := info.AgentPaneID != "" && (rec.state == StateWorking || waitingBaseline || (activityChanged && rec.layer3Eligible()))
+		working := info.AgentPaneID != "" && rec.state == StateWorking
+		needCapture := info.AgentPaneID != "" &&
+			((working && rec.captureMayBeStale(info.ActivityAt)) || waitingBaseline || (activityChanged && rec.layer3Eligible()))
 		if !needCapture && !bellRising && activityChanged {
 			rec.tmuxActivityAt = info.ActivityAt
-			rec.lastCaptureSum = ""
+			rec.dropCaptureBaseline()
 		}
-		if needCapture || bellRising {
-			toCapture = append(toCapture, captureReq{
-				tmuxID:     info.TmuxSessionID,
-				paneID:     info.AgentPaneID,
-				activityAt: info.ActivityAt,
-				inputAt:    info.InputAt,
-				bellRising: bellRising,
-			})
+		req := captureReq{
+			tmuxID:     info.TmuxSessionID,
+			paneID:     info.AgentPaneID,
+			activityAt: info.ActivityAt,
+			inputAt:    info.InputAt,
+			bellRising: bellRising,
+		}
+		switch {
+		case needCapture || bellRising:
+			toCapture = append(toCapture, req)
+		case working:
+			req.reuse = true
+			results = append(results, captureRes{req: req, captureText: rec.lastCaptureText, captureSum: rec.lastCaptureSum})
 		}
 	}
 	m.mu.Unlock()
 
-	type captureRes struct {
-		req         captureReq
-		captureText string
-		captureSum  string
+	paneIDs := make([]string, 0, len(toCapture))
+	for _, req := range toCapture {
+		paneIDs = append(paneIDs, req.paneID)
 	}
-	results := make([]captureRes, 0, len(toCapture))
+	captured := capturePanes(ctx, tmuxClient, paneIDs)
 	for _, req := range toCapture {
 		res := captureRes{req: req}
-		if tmuxClient != nil && req.paneID != "" && tmux.ValidatePaneID(req.paneID) == nil {
-			captureCtx, cancel := context.WithTimeout(ctx, pollCaptureTimeout)
-			txt, err := tmuxClient.CapturePane(captureCtx, req.paneID, 10)
-			cancel()
-			if err == nil {
-				res.captureText = txt
-				sum := sha256.Sum256([]byte(txt))
-				res.captureSum = hex.EncodeToString(sum[:])
-			} else {
-				tmux.LogIfTimeout("state poller", err)
-			}
+		if txt, ok := captured[req.paneID]; ok {
+			res.captureText = txt
+			sum := sha256.Sum256([]byte(txt))
+			res.captureSum = hex.EncodeToString(sum[:])
 		}
 		results = append(results, res)
 	}
@@ -2125,6 +2165,10 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			// content must not become the new pane's baseline.
 			continue
 		}
+		if res.req.reuse && (rec.lastCaptureSum == "" || rec.lastCaptureSum != res.captureSum) {
+			// The baseline was dropped or replaced meanwhile; the next tick captures again.
+			continue
+		}
 
 		activityChanged := res.req.activityAt != 0 && res.req.activityAt != rec.tmuxActivityAt
 		prevCaptureSum := rec.lastCaptureSum
@@ -2132,8 +2176,10 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		if res.req.activityAt != 0 {
 			rec.tmuxActivityAt = res.req.activityAt
 		}
-		if res.captureSum != "" {
+		if res.captureSum != "" && !res.req.reuse {
 			rec.lastCaptureSum = res.captureSum
+			rec.lastCaptureText = res.captureText
+			rec.lastCaptureWall = tickStart.Unix()
 		}
 		if captureChanged {
 			rec.lastOutputAt = now
@@ -2281,6 +2327,55 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 	}
 }
 
+// pollCaptureLines is the scrollback captured above the visible screen of an agent pane.
+const pollCaptureLines = 10
+
+// capturePanes captures the given panes for one poll tick and returns the text of each
+// pane captured successfully. R3-M-24: when the client can batch, all panes go to tmux
+// in one invocation instead of one process per pane; panes the batch did not return
+// (tmux stops a command list at a pane that has just gone away) are captured one by
+// one. A timed-out batch is not retried pane by pane: tmux is not answering.
+func capturePanes(ctx context.Context, tmuxClient tmux.Client, paneIDs []string) map[string]string {
+	out := make(map[string]string, len(paneIDs))
+	if tmuxClient == nil {
+		return out
+	}
+	valid := make([]string, 0, len(paneIDs))
+	seen := make(map[string]bool, len(paneIDs))
+	for _, id := range paneIDs {
+		if id == "" || seen[id] || tmux.ValidatePaneID(id) != nil {
+			continue
+		}
+		seen[id] = true
+		valid = append(valid, id)
+	}
+	if bc, ok := tmuxClient.(tmux.BatchCapturer); ok && len(valid) > 1 {
+		captureCtx, cancel := context.WithTimeout(ctx, pollCaptureTimeout)
+		texts, err := bc.CapturePanes(captureCtx, valid, pollCaptureLines)
+		cancel()
+		for id, txt := range texts {
+			out[id] = txt
+		}
+		if err != nil && tmux.LogIfTimeout("state poller", err) {
+			return out
+		}
+	}
+	for _, id := range valid {
+		if _, ok := out[id]; ok {
+			continue
+		}
+		captureCtx, cancel := context.WithTimeout(ctx, pollCaptureTimeout)
+		txt, err := tmuxClient.CapturePane(captureCtx, id, pollCaptureLines)
+		cancel()
+		if err != nil {
+			tmux.LogIfTimeout("state poller", err)
+			continue
+		}
+		out[id] = txt
+	}
+	return out
+}
+
 func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail string, newUnread, allowNotify bool) *SSEEvent {
 	now := m.now()
 	changed := rec.state != newState || rec.detail != newDetail || rec.unreadDone != newUnread
@@ -2416,8 +2511,22 @@ func lastNonEmptyLine(text string) string {
 	return ""
 }
 
+// matchApprovalPrompt returns the line of an approval prompt or question menu at the
+// bottom of a captured pane, or "".
+//
+// R3-M-30: it used to scan only the last 4 non-empty lines. Claude Code's permission
+// dialog puts "Do you want to proceed?" above three options and a footer hint, and a
+// fullscreen TUI keeps its status line (often two lines) and mode line below that,
+// so the question sat 6-8 lines up and Layer 2 / the R3-M-03 check never fired for
+// hook-less Claude sessions. The menu is now recognised by its structure (a selected
+// option "❯ 1. Yes" with the question right above the options) anywhere in the
+// bottom approvalMenuScanLines lines; the plain regex still only reads the last 4
+// lines, so ordinary output that merely mentions "proceed?" does not count.
 func matchApprovalPrompt(text string) string {
 	lines := strings.Split(text, "\n")
+	if q := matchApprovalMenu(lines); q != "" {
+		return q
+	}
 	checked := 0
 	for i := len(lines) - 1; i >= 0 && checked < 4; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -2430,6 +2539,122 @@ func matchApprovalPrompt(text string) string {
 		}
 	}
 	return ""
+}
+
+// approvalMenuScanLines bounds how far up from the bottom of a capture (non-empty
+// lines) matchApprovalMenu looks for the selected option of a menu. A question menu
+// with option descriptions, its footer, a two-line status line and the mode line
+// stays well inside it (R3-M-30).
+const approvalMenuScanLines = 18
+
+var (
+	// approvalSelectedOptionRe is the highlighted option of an agent TUI menu:
+	// "❯ 1. Yes", "› 2) No", "> 3. ...".
+	approvalSelectedOptionRe = regexp.MustCompile(`^(?:❯|›|▸|▶|>)\s*\d{1,2}[.)]\s+\S`)
+	// approvalOptionRe is any option line of such a menu, selected or not.
+	approvalOptionRe = regexp.MustCompile(`^(?:(?:❯|›|▸|▶|>)\s*)?\d{1,2}[.)]\s+\S`)
+)
+
+// matchApprovalMenu finds a selectable menu near the bottom of a capture and returns
+// the question above it: the first non-empty line above the options (skipping option
+// lines, their indented descriptions and separators between options) that ends with
+// "?" or matches approvalPromptRe. A numbered list without the selection marker (agent
+// prose) or a marked line without a question right above it (an answer typed into the
+// input box under a rule) is not a menu.
+func matchApprovalMenu(lines []string) string {
+	nonEmpty := 0
+	for i := len(lines) - 1; i >= 0 && nonEmpty < approvalMenuScanLines; i-- {
+		line, _ := menuLine(lines[i])
+		if line == "" {
+			continue
+		}
+		nonEmpty++
+		if approvalSelectedOptionRe.MatchString(line) {
+			if q := menuQuestionAbove(lines, i); q != "" {
+				return q
+			}
+		}
+	}
+	return ""
+}
+
+// menuQuestionAbove walks up from the selected option at index sel to the question.
+func menuQuestionAbove(lines []string, sel int) string {
+	_, optIndent := menuLine(lines[sel])
+	steps := 0
+	for j := sel - 1; j >= 0 && steps < approvalMenuScanLines; j-- {
+		line, indent := menuLine(lines[j])
+		if line == "" {
+			continue
+		}
+		steps++
+		switch {
+		case approvalOptionRe.MatchString(line):
+			continue
+		case strings.HasSuffix(line, "?") || strings.HasSuffix(line, "？") || approvalPromptRe.MatchString(line):
+			return line
+		case indent > optIndent+1:
+			// An option's description or wrapped label, indented under the option text.
+			continue
+		case isRuleLine(line):
+			// A separator inside the menu (e.g. before "Chat about this") only when
+			// another option sits above it; otherwise it is the menu's (or the input
+			// box's) top border.
+			if k := prevNonEmptyLine(lines, j); k >= 0 {
+				if above, _ := menuLine(lines[k]); approvalOptionRe.MatchString(above) {
+					continue
+				}
+			}
+			return ""
+		}
+		return ""
+	}
+	return ""
+}
+
+// menuLine strips a dialog's side borders ("│ ... │") and surrounding spaces from a
+// captured line and returns it with its indentation inside the border.
+func menuLine(raw string) (string, int) {
+	s := strings.TrimRight(raw, " \t\r")
+	s = strings.TrimLeft(s, " \t")
+	lead := len(raw) - len(strings.TrimLeft(raw, " \t"))
+	for _, border := range []string{"│", "┃", "|"} {
+		if rest, ok := strings.CutPrefix(s, border); ok {
+			lead = len(rest) - len(strings.TrimLeft(rest, " \t"))
+			s = strings.TrimLeft(rest, " \t")
+			break
+		}
+	}
+	for _, border := range []string{"│", "┃"} {
+		if rest, ok := strings.CutSuffix(s, border); ok {
+			s = strings.TrimRight(rest, " \t")
+			break
+		}
+	}
+	return s, lead
+}
+
+// isRuleLine reports whether line consists only of box-drawing characters (a border
+// or separator rule).
+func isRuleLine(line string) bool {
+	if line == "" {
+		return false
+	}
+	for _, r := range line {
+		if (r < 0x2500 || r > 0x257F) && r != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func prevNonEmptyLine(lines []string, from int) int {
+	for k := from - 1; k >= 0; k-- {
+		if l, _ := menuLine(lines[k]); l != "" {
+			return k
+		}
+	}
+	return -1
 }
 
 // Ensure deterministic order helper for external callers if needed.
