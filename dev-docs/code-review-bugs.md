@@ -699,7 +699,7 @@
 
 ## Batch E：桌面端
 
-### - [ ] `R3-H-02` [Batch E] [Desktop] [安全] 默认地址和静态可信源仍是 `https://av.whrpc/term/`：新装或未迁移的客户端直接不可用，报错还指向错误的原因；未迁移时 token 会交给 AgentsView 的源
+### - [x] `R3-H-02` [Batch E] [Desktop] [安全] 默认地址和静态可信源仍是 `https://av.whrpc/term/`：新装或未迁移的客户端直接不可用，报错还指向错误的原因；未迁移时 token 会交给 AgentsView 的源 — PR #69
 - **位置**：
   - `desktop/crates/agentmux-core/src/config.rs:11`（`DEFAULT_REMOTE_URL`）
   - `config.rs:17-21`（`STATIC_TRUSTED_ORIGINS` 含 `https://av.whrpc`，不含 `agentmux.whrpc`）
@@ -812,6 +812,7 @@
   - 修正证书提示文案。
   - 配置解析失败时，先备份原文件，再在设置页显示错误。
 - **置信度**：confirmed
+- 部分完成（PR #69）：已做“配置损坏时备份原文件（`desktop.toml.corrupt-<hash>`）并在设置页显示错误，`remote_url` 无效时只重置该字段”；未做“测试连接”和证书文案，原因：按批次拆分放在 Batch E 第 3 个 PR。
 
 ### - [ ] `R3-M-27` [Batch E] [Desktop] 主窗口隐藏到托盘或最小化后，没有把 WebView2 设为不可见，整页仍全速运行
 - **位置**：
@@ -824,7 +825,7 @@
   - 隐藏超过 N 分钟后调用 `TrySuspend`。原生通知由 Rust 侧的 SSE 负责，不受影响。
 - **置信度**：代码路径 confirmed；运行时效果需在 Windows 上验证。
 
-- [ ] **`R3-L-02` [Batch E] [Desktop] [安全加固] 远程主窗口被授予 `core:default`**
+- [x] **`R3-L-02` [Batch E] [Desktop] [安全加固] 远程主窗口被授予 `core:default`** — PR #69
   - 位置：`desktop/src-tauri/capabilities/remote-main.json:15`、`desktop/src-tauri/src/lib.rs:39-40`（`REMOTE_MAIN_PERMISSIONS`）
   - 问题：在 Tauri 2.13 中，这组权限包含 `core:image:default`（`allow-from-path`，没有路径范围限制，且项目启用了 `image-png`）、`core:tray:default`（`remove-by-id`）和 `core:event:default`（`emit_to`）。可信源一旦能执行脚本，就能读取 Windows 上任意 PNG、移除托盘图标、伪造事件。
   - 修复方向：换成实际用到的最小集合，例如 `core:event:allow-listen` / `allow-unlisten`。测试中加入对 `plugin:image|from_path` 等命令的拒绝断言。
