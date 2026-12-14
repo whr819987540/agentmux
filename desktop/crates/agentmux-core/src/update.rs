@@ -534,10 +534,39 @@ fn ps_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "''"))
 }
 
+/// PowerShell function writing the update result marker (see [`UpdateResultMarker`]) as
+/// UTF-8 without BOM. Never throws.
+fn ps_write_marker_fn(marker_q: &str, kind: &str) -> String {
+    format!(
+        r#"$markerPath = {marker_q}
+function Write-UpdateMarker([string]$status, $code, [string]$message) {{
+    try {{
+        $dir = Split-Path -Parent $markerPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {{
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }}
+        $clean = ($message -replace "[`r`n]+", ' ')
+        $text = "status=$status`ncode=$code`nkind={kind}`nmessage=$clean`n"
+        [System.IO.File]::WriteAllText($markerPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+    }} catch {{}}
+}}
+"#
+    )
+}
+
 /// Builds a Unicode-safe Windows PowerShell script (intended to be written with UTF-8 BOM)
 /// that waits for the current process to exit, atomically swaps the staged portable exe
-/// with rollback protection, relaunches the updated binary, and cleans up temporary files.
-pub fn build_portable_replace_ps1(pid: u32, current_exe: &Path, staged_exe: &Path) -> String {
+/// with rollback protection, relaunches the binary, and cleans up temporary files.
+///
+/// R3-L-06: the app is relaunched whether or not the swap worked (before, a failed swap
+/// rolled back and left the user with no running app), and the outcome is written to
+/// `marker_path` so the next start can report it.
+pub fn build_portable_replace_ps1(
+    pid: u32,
+    current_exe: &Path,
+    staged_exe: &Path,
+    marker_path: &Path,
+) -> String {
     let target_str = current_exe.to_string_lossy();
     let staged_str = staged_exe.to_string_lossy();
     let backup_str = format!("{target_str}.old");
@@ -545,6 +574,7 @@ pub fn build_portable_replace_ps1(pid: u32, current_exe: &Path, staged_exe: &Pat
     let target_q = ps_single_quote(&target_str);
     let staged_q = ps_single_quote(&staged_str);
     let backup_q = ps_single_quote(&backup_str);
+    let marker_fn = ps_write_marker_fn(&ps_single_quote(&marker_path.to_string_lossy()), "portable");
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -553,7 +583,7 @@ $targetExe = {target_q}
 $stagedExe = {staged_q}
 $backupExe = {backup_q}
 $selfScript = $MyInvocation.MyCommand.Path
-
+{marker_fn}
 for ($i = 0; $i -lt 60; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
         break
@@ -562,6 +592,7 @@ for ($i = 0; $i -lt 60; $i++) {{
 }}
 
 $replaced = $false
+$lastError = ''
 for ($attempt = 0; $attempt -lt 10; $attempt++) {{
     try {{
         if (Test-Path -LiteralPath $backupExe) {{
@@ -574,6 +605,7 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {{
         $replaced = $true
         break
     }} catch {{
+        $lastError = $_.Exception.Message
         if ((-not (Test-Path -LiteralPath $targetExe)) -and (Test-Path -LiteralPath $backupExe)) {{
             Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
         }}
@@ -585,6 +617,11 @@ if ($replaced) {{
     if (Test-Path -LiteralPath $backupExe) {{
         Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
     }}
+    Write-UpdateMarker 'ok' 0 ''
+}} else {{
+    Write-UpdateMarker 'failed' '' ("替换程序文件失败: " + $lastError)
+}}
+if (Test-Path -LiteralPath $targetExe) {{
     Start-Process -FilePath $targetExe
 }}
 
@@ -645,6 +682,177 @@ pub fn installer_launch(
                 ),
             })
         }
+    }
+}
+
+/// Exit codes meaning "installed" / "the user cancelled" for each installer kind.
+fn installer_exit_codes(kind: InstallKind) -> (&'static [i64], &'static [i64]) {
+    match kind {
+        // NSIS: 1 = cancelled by the user, 2 = aborted by the script.
+        InstallKind::Nsis => (&[0], &[1]),
+        // MSI: 3010 / 1641 = success, reboot required / initiated; 1602 = user cancelled.
+        InstallKind::Msi => (&[0, 3010, 1641], &[1602]),
+        InstallKind::Portable => (&[0], &[]),
+    }
+}
+
+fn ps_int_array(codes: &[i64]) -> String {
+    let items: Vec<String> = codes.iter().map(i64::to_string).collect();
+    format!("@({})", items.join(", "))
+}
+
+/// Builds the PowerShell helper that runs an installer update (R3-L-06). Before, the app
+/// started the installer and quit at once: a declined UAC prompt (MSI `/passive` asks only
+/// after `ShellExecuteW` already returned) or a failed install left no AgentMux running.
+///
+/// The helper waits for the app (`pid`) to exit, starts the installer and waits for it,
+/// writes the outcome to `marker_path` and starts `app_exe` again unless the installer
+/// succeeded (the installers relaunch the updated app themselves; as a fallback the helper
+/// starts it if nothing runs a few seconds later).
+pub fn build_installer_update_ps1(
+    pid: u32,
+    kind: InstallKind,
+    launch: &InstallerLaunch,
+    app_exe: &Path,
+    marker_path: &Path,
+) -> String {
+    let program_q = ps_single_quote(&launch.program.to_string_lossy());
+    let args_q = ps_single_quote(&launch.parameters);
+    let app_q = ps_single_quote(&app_exe.to_string_lossy());
+    let kind_label = match kind {
+        InstallKind::Nsis => "nsis",
+        InstallKind::Msi => "msi",
+        InstallKind::Portable => "portable",
+    };
+    let marker_fn = ps_write_marker_fn(&ps_single_quote(&marker_path.to_string_lossy()), kind_label);
+    let (ok_codes, cancel_codes) = installer_exit_codes(kind);
+    let ok_codes = ps_int_array(ok_codes);
+    let cancel_codes = ps_int_array(cancel_codes);
+
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$targetPid = {pid}
+$installer = {program_q}
+$installerArgs = {args_q}
+$appExe = {app_q}
+$selfScript = $MyInvocation.MyCommand.Path
+{marker_fn}
+for ($i = 0; $i -lt 60; $i++) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{
+        break
+    }}
+    Start-Sleep -Milliseconds 500
+}}
+
+$code = $null
+$message = ''
+try {{
+    $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -PassThru -Wait
+    $code = [int]$proc.ExitCode
+}} catch {{
+    # A declined UAC prompt lands here ("The operation was canceled by the user").
+    $message = $_.Exception.Message
+}}
+
+if (($null -ne $code) -and ({ok_codes} -contains $code)) {{
+    # No marker on success: the installer relaunches the app right away, which could read
+    # the marker before it is written and report it one start late.
+    Start-Sleep -Seconds 5
+    $running = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq $appExe }}
+    if ((-not $running) -and (Test-Path -LiteralPath $appExe)) {{
+        Start-Process -FilePath $appExe
+    }}
+}} else {{
+    if (($null -eq $code) -or ({cancel_codes} -contains $code)) {{
+        Write-UpdateMarker 'cancelled' $code $message
+    }} else {{
+        Write-UpdateMarker 'failed' $code $message
+    }}
+    if (Test-Path -LiteralPath $appExe) {{
+        Start-Process -FilePath $appExe
+    }}
+}}
+
+if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {{
+    Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+}}
+"#
+    )
+}
+
+/// Outcome of the last update as written by the update helper scripts (R3-L-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateResultMarker {
+    /// `ok`, `cancelled` or `failed`.
+    pub status: String,
+    pub code: Option<i64>,
+    pub kind: String,
+    pub message: String,
+}
+
+pub const UPDATE_RESULT_MARKER_FILE: &str = "update-result.txt";
+
+/// Parses the `key=value` marker (a UTF-8 BOM is tolerated). `None` without a status.
+pub fn parse_update_result_marker(raw: &str) -> Option<UpdateResultMarker> {
+    let mut status = None;
+    let mut code = None;
+    let mut kind = String::new();
+    let mut message = String::new();
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "status" if !value.is_empty() => status = Some(value.to_ascii_lowercase()),
+            "code" => code = value.parse::<i64>().ok(),
+            "kind" => kind = value.to_string(),
+            "message" => message = value.to_string(),
+            _ => {}
+        }
+    }
+    Some(UpdateResultMarker {
+        status: status?,
+        code,
+        kind,
+        message,
+    })
+}
+
+impl UpdateResultMarker {
+    pub fn is_success(&self) -> bool {
+        self.status == "ok"
+    }
+
+    /// Title and body of the notice shown at the next start.
+    pub fn notice(&self, current_version: &str) -> (String, String) {
+        if self.is_success() {
+            return (
+                "AgentMux 已更新".to_string(),
+                format!("当前版本 {}", normalize_tag(current_version)),
+            );
+        }
+        let code = self
+            .code
+            .map(|c| format!("（退出码 {c}）"))
+            .unwrap_or_default();
+        let what = if self.status == "cancelled" {
+            "更新已取消"
+        } else {
+            "更新未完成"
+        };
+        let detail = if self.message.trim().is_empty() {
+            String::new()
+        } else {
+            format!("：{}", self.message.trim())
+        };
+        (
+            format!("AgentMux {what}"),
+            format!(
+                "仍在运行 {}{code}{detail}。可在托盘菜单“检查更新...”中重试。",
+                normalize_tag(current_version)
+            ),
+        )
     }
 }
 
@@ -853,12 +1061,86 @@ mod tests {
     fn portable_replace_script_quotes_spaces_unicode_and_apostrophes() {
         let current = PathBuf::from(r"C:\Users\O'Brien\测试 目录\AgentMux.exe");
         let staged = PathBuf::from(r"C:\Users\O'Brien\测试 目录\AgentMux.exe.new");
-        let script = build_portable_replace_ps1(4242, &current, &staged);
+        let marker = PathBuf::from(r"C:\Users\O'Brien\AppData\Roaming\agentmux\update-result.txt");
+        let script = build_portable_replace_ps1(4242, &current, &staged, &marker);
         assert!(script.contains("$targetPid = 4242"));
         assert!(script.contains(r"'C:\Users\O''Brien\测试 目录\AgentMux.exe'"));
         assert!(script.contains(r"'C:\Users\O''Brien\测试 目录\AgentMux.exe.new'"));
+        assert!(script.contains(r"$markerPath = 'C:\Users\O''Brien\AppData\Roaming\agentmux\update-result.txt'"));
         assert!(script.contains("Move-Item -LiteralPath"));
         assert!(script.contains("Start-Process -FilePath $targetExe"));
+    }
+
+    #[test]
+    fn portable_replace_relaunches_even_when_the_swap_fails() {
+        // R3-L-06: the relaunch used to sit inside `if ($replaced)`, so a failed swap (exe
+        // still locked, AV interference) rolled back and left nothing running.
+        let script = build_portable_replace_ps1(
+            1,
+            Path::new(r"C:\a\AgentMux.exe"),
+            Path::new(r"C:\a\AgentMux.exe.new"),
+            Path::new(r"C:\m\update-result.txt"),
+        );
+        let fail_branch = script.find("Write-UpdateMarker 'failed'").expect("failure marker");
+        let relaunch = script.rfind("Start-Process -FilePath $targetExe").unwrap();
+        assert!(relaunch > fail_branch, "relaunch comes after both branches:\n{script}");
+        assert!(script.contains("Write-UpdateMarker 'ok' 0 ''"));
+        assert_eq!(script.matches("Start-Process").count(), 1);
+    }
+
+    #[test]
+    fn installer_helper_waits_for_the_installer_and_relaunches_on_failure() {
+        let pkg = Path::new(r"C:\Temp\agentmux-update\AgentMux_0.7.0_x64_en-US.msi");
+        let launch = installer_launch(InstallKind::Msi, pkg, Some(r"C:\Windows")).unwrap();
+        let app = Path::new(r"C:\Program Files\AgentMux\AgentMux.exe");
+        let marker = Path::new(r"C:\m\update-result.txt");
+        let script = build_installer_update_ps1(77, InstallKind::Msi, &launch, app, marker);
+        assert!(script.contains("$targetPid = 77"));
+        assert!(script.contains(r"$installer = 'C:\Windows\System32\msiexec.exe'"));
+        assert!(script.contains("-PassThru -Wait"));
+        assert!(script.contains("@(0, 3010, 1641) -contains $code"));
+        assert!(script.contains("@(1602) -contains $code"));
+        assert!(script.contains("kind=msi"));
+        assert!(script.contains(r"$appExe = 'C:\Program Files\AgentMux\AgentMux.exe'"));
+        // The old version is started again when the install did not succeed.
+        let else_branch = script.find("Write-UpdateMarker 'failed'").unwrap();
+        assert!(script[else_branch..].contains("Start-Process -FilePath $appExe"));
+
+        let nsis_pkg = Path::new(r"C:\Temp\AgentMux_0.7.0_x64-setup.exe");
+        let nsis = installer_launch(InstallKind::Nsis, nsis_pkg, None).unwrap();
+        let script = build_installer_update_ps1(1, InstallKind::Nsis, &nsis, app, marker);
+        assert!(script.contains("@(0) -contains $code"));
+        assert!(script.contains("@(1) -contains $code"));
+        assert!(script.contains("$installerArgs = '/P /UPDATE /R'"));
+    }
+
+    #[test]
+    fn update_result_marker_parses_and_describes_the_outcome() {
+        let failed = parse_update_result_marker(
+            "\u{feff}status=failed\ncode=1603\nkind=msi\nmessage=\n",
+        )
+        .unwrap();
+        assert_eq!(failed.code, Some(1603));
+        assert!(!failed.is_success());
+        let (title, body) = failed.notice("0.6.5");
+        assert_eq!(title, "AgentMux 更新未完成");
+        assert!(body.contains("v0.6.5") && body.contains("1603"), "{body}");
+
+        let cancelled = parse_update_result_marker(
+            "status=cancelled\ncode=\nkind=nsis\nmessage=The operation was canceled by the user.\n",
+        )
+        .unwrap();
+        assert_eq!(cancelled.code, None);
+        let (title, body) = cancelled.notice("v0.6.5");
+        assert_eq!(title, "AgentMux 更新已取消");
+        assert!(body.contains("canceled by the user"));
+
+        let ok = parse_update_result_marker("status=ok\ncode=0\nkind=portable\n").unwrap();
+        assert!(ok.is_success());
+        assert_eq!(ok.notice("0.7.0").1, "当前版本 v0.7.0");
+
+        assert_eq!(parse_update_result_marker(""), None);
+        assert_eq!(parse_update_result_marker("garbage"), None);
     }
 
     #[test]

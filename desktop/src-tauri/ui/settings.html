@@ -239,6 +239,15 @@
       word-break: break-word;
     }
     .notif-diag-err.hidden { display: none; }
+    /* R3-M-18: step-by-step connection test result. */
+    .probe-result { font-size: 11.5px; line-height: 1.5; margin-top: 8px; }
+    .probe-result.hidden { display: none; }
+    .probe-result .probe-summary { font-weight: 600; margin-bottom: 4px; }
+    .probe-result .probe-summary.ok { color: var(--ok); }
+    .probe-result .probe-summary.err { color: var(--danger); }
+    .probe-result ul { margin: 0; padding-left: 18px; color: var(--ink-secondary); }
+    .probe-result li.fail { color: var(--danger); }
+    .probe-actions { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
     .notice {
       font-size: 11.5px;
       border-radius: 7px;
@@ -386,8 +395,14 @@
           <div class="field">
             <label class="field-label" for="ca_cert_path">自定义根证书 PEM 路径（可选）</label>
             <input id="ca_cert_path" type="text" placeholder="如 C:\Users\you\openwrt-lan-root-ca.crt" />
-            <div class="hint">若尚未导入 Windows 受信任根证书，可在此指定 OpenWrt LAN Root CA PEM</div>
+            <div class="hint">仅用于后台通知 (SSE) 和“测试连接”。工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」，否则工作台会显示证书错误。</div>
           </div>
+
+          <div class="probe-actions">
+            <button type="button" class="small" id="testConnBtn">测试连接</button>
+            <span class="hint">用当前填写的地址、令牌和证书检查 DNS、TLS、跳转与令牌（无需先保存）</span>
+          </div>
+          <div class="probe-result hidden" id="probeResult" role="status"></div>
         </div>
       </div>
 
@@ -409,6 +424,10 @@
           <label class="check">
             <input id="close_to_tray" type="checkbox" />
             <span>点击窗口关闭按钮时最小化到系统托盘</span>
+          </label>
+          <label class="check">
+            <input id="launch_at_login" type="checkbox" />
+            <span>开机时自动启动（最小化到托盘，保持后台通知）</span>
           </label>
           <div class="divider"></div>
           <div class="notif-diag">
@@ -458,6 +477,9 @@
       notify_on_done: document.getElementById('notify_on_done'),
       flash_taskbar: document.getElementById('flash_taskbar'),
       close_to_tray: document.getElementById('close_to_tray'),
+      launch_at_login: document.getElementById('launch_at_login'),
+      testConnBtn: document.getElementById('testConnBtn'),
+      probeResult: document.getElementById('probeResult'),
       auto_check_updates: document.getElementById('auto_check_updates'),
       appVersionText: document.getElementById('appVersionText'),
       updateAvailPill: document.getElementById('updateAvailPill'),
@@ -530,6 +552,7 @@
         notify_on_done: els.notify_on_done.checked,
         flash_taskbar: els.flash_taskbar.checked,
         close_to_tray: els.close_to_tray.checked,
+        launch_at_login: els.launch_at_login.checked,
         auto_check_updates: els.auto_check_updates.checked,
         skipped_update_version: preservedSkippedVersion,
       };
@@ -703,6 +726,7 @@
         els.notify_on_done.checked = Boolean(cfg.notify_on_done);
         els.flash_taskbar.checked = Boolean(cfg.flash_taskbar);
         els.close_to_tray.checked = Boolean(cfg.close_to_tray);
+        els.launch_at_login.checked = Boolean(cfg.launch_at_login);
         els.auto_check_updates.checked = cfg.auto_check_updates !== false;
         preservedSkippedVersion = cfg.skipped_update_version || null;
       } catch (err) {
@@ -735,6 +759,8 @@
         if (saved.main_window_warning) {
           // Config is persisted; only the main window rebuild failed (retrying in background).
           setStatus(saved.main_window_warning, true);
+        } else if (saved.autostart_warning) {
+          setStatus(saved.autostart_warning, true);
         } else {
           setStatus('配置已保存', false);
         }
@@ -761,6 +787,51 @@
       const hidden = els.auth_token.type === 'password';
       els.auth_token.type = hidden ? 'text' : 'password';
       els.toggleTokenBtn.textContent = hidden ? '隐藏' : '显示';
+    });
+
+    // R3-M-18: "测试连接" with the values in the form.
+    function renderProbe(report) {
+      const box = els.probeResult;
+      box.textContent = '';
+      const summary = document.createElement('div');
+      summary.className = 'probe-summary ' + (report.ok ? 'ok' : 'err');
+      summary.textContent = report.summary || (report.ok ? '连接正常' : '连接失败');
+      box.appendChild(summary);
+      const list = document.createElement('ul');
+      for (const step of report.steps || []) {
+        const li = document.createElement('li');
+        li.className = step.ok ? 'pass' : 'fail';
+        li.textContent = (step.ok ? '✓ ' : '✗ ') + step.name + '：' + step.detail;
+        list.appendChild(li);
+      }
+      box.appendChild(list);
+      box.className = 'probe-result';
+      if (report.suggested_remote_url) {
+        suggestedRemoteUrl = report.suggested_remote_url;
+        renderMigration();
+      }
+      if (report.verdict === 'unauthorized' || report.verdict === 'no_token') {
+        els.auth_token.focus();
+      }
+    }
+
+    els.testConnBtn.addEventListener('click', async () => {
+      const form = readForm();
+      els.testConnBtn.disabled = true;
+      els.probeResult.className = 'probe-result';
+      els.probeResult.textContent = '正在测试连接...';
+      try {
+        const report = await tauriInvoke('test_remote_connection', {
+          remoteUrl: form.remote_url,
+          authToken: form.auth_token,
+          caCertPath: form.ca_cert_path,
+        });
+        renderProbe(report);
+      } catch (err) {
+        els.probeResult.textContent = '测试连接失败: ' + err;
+      } finally {
+        els.testConnBtn.disabled = false;
+      }
     });
 
     els.migrateBtn.addEventListener('click', () => {

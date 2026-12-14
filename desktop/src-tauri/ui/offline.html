@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentMux 工作台暂时无法打开</title>
+  <!-- R3-M-16: shown in the "main" window when the workbench failed to load, instead of
+       WebView2's error page that had no way back. -->
+  <style>
+    :root {
+      color-scheme: dark;
+      --surface-canvas: #121316;
+      --surface-panel: #1c1e25;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --ink-primary: #eceef2;
+      --ink-secondary: #a4aab8;
+      --ink-muted: #6c7384;
+      --accent: #6e8efb;
+      --accent-hover: #83a0ff;
+      --danger: #f06565;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .card {
+      width: min(520px, calc(100% - 32px));
+      background: var(--surface-panel);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 24px 24px 20px;
+    }
+    h1 { font-size: 17px; margin: 0 0 8px; }
+    .reason { color: var(--danger); margin: 0 0 12px; word-break: break-word; }
+    .hint { color: var(--ink-secondary); margin: 0 0 16px; }
+    .countdown { color: var(--ink-muted); font-size: 12px; margin-top: 12px; min-height: 18px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      font: inherit;
+      border-radius: 8px;
+      padding: 7px 16px;
+      cursor: pointer;
+      border: 1px solid var(--border-hairline);
+      background: transparent;
+      color: var(--ink-primary);
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.6; cursor: default; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>工作台暂时无法打开</h1>
+    <p class="reason" id="reason">页面加载失败</p>
+    <p class="hint">
+      常见原因：开机时网络（如 Tailscale）尚未就绪，或服务端正在重启。后台通知恢复连接后会自动重新加载，也可以立即重试或检查设置。
+    </p>
+    <div class="actions">
+      <button class="primary" id="retry">立即重试</button>
+      <button id="settings">打开设置</button>
+    </div>
+    <div class="countdown" id="countdown"></div>
+  </div>
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const reason = params.get('reason');
+      if (reason) document.getElementById('reason').textContent = reason;
+      const retryAfter = Math.max(5, parseInt(params.get('retry') || '15', 10) || 15);
+
+      function invoke(cmd) {
+        const tauri = window.__TAURI__;
+        if (!tauri || !tauri.core || !tauri.core.invoke) {
+          return Promise.reject(new Error('桌面桥接不可用'));
+        }
+        return tauri.core.invoke(cmd);
+      }
+
+      const retryBtn = document.getElementById('retry');
+      const countdown = document.getElementById('countdown');
+      let remaining = retryAfter;
+      let timer = null;
+
+      function retry() {
+        retryBtn.disabled = true;
+        countdown.textContent = '正在重新加载...';
+        if (timer) clearInterval(timer);
+        invoke('reload_main_window').catch((err) => {
+          retryBtn.disabled = false;
+          countdown.textContent = '重试失败：' + err;
+        });
+      }
+
+      function tick() {
+        // Only count down while the window is on screen; a hidden window retries once shown
+        // (or when the desktop's notification channel reconnects).
+        if (document.visibilityState !== 'visible') return;
+        remaining -= 1;
+        if (remaining <= 0) {
+          retry();
+          return;
+        }
+        countdown.textContent = remaining + ' 秒后自动重试';
+      }
+
+      retryBtn.addEventListener('click', retry);
+      document.getElementById('settings').addEventListener('click', () => {
+        invoke('open_settings_dialog').catch(() => {});
+      });
+      countdown.textContent = remaining + ' 秒后自动重试';
+      timer = setInterval(tick, 1000);
+    })();
+  </script>
+</body>
+</html>

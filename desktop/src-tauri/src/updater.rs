@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::{open_update_window_async, AppState};
+use crate::{open_update_window_async, open_update_window_with_focus_async, AppState};
 
 const UPDATE_EVENT_NAME: &str = "agentmux://update-status";
 const INITIAL_AUTO_CHECK_DELAY_SECS: u64 = 4;
@@ -367,7 +367,9 @@ pub fn spawn_auto_update_checker(app: AppHandle) {
                         .updater
                         .session_dismissed_version();
                     if should_prompt_user(&snapshot, skipped.as_deref(), dismissed.as_deref()) {
-                        let _ = open_update_window_async(app.clone()).await;
+                        // R3-L-06: an automatic prompt must not steal the keyboard focus
+                        // from whatever the user is typing into.
+                        let _ = open_update_window_with_focus_async(app.clone(), false).await;
                     }
                 }
             }
@@ -825,64 +827,91 @@ fn apply_verified_package(
     downloaded_path: &Path,
     current_exe: Option<&Path>,
 ) -> Result<(), String> {
-    use agentmux_core::{build_portable_replace_ps1, installer_launch};
+    use agentmux_core::{build_installer_update_ps1, build_portable_replace_ps1, installer_launch};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    match kind {
+    let marker_path =
+        update_result_marker_path().ok_or_else(|| "无法确定配置目录".to_string())?;
+    let pid = std::process::id();
+    let app_exe = match current_exe {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| format!("缺少当前程序路径: {e}"))?,
+    };
+    // A stale marker from an earlier attempt must not be reported for this one.
+    let _ = fs::remove_file(&marker_path);
+
+    let (ps_script, script_name, label) = match kind {
         InstallKind::Nsis | InstallKind::Msi => {
             // Passive update, same as tauri-plugin-updater: progress bar only, installs over
             // the existing version (no "uninstall first" page, no clicks) and relaunches the
-            // app when done. See `installer_launch` for the exact arguments.
+            // app when done. See `installer_launch` for the exact arguments. R3-L-06: a
+            // helper runs it after this process exits, waits for its exit code and starts
+            // this version again when the install failed or UAC was declined.
             let system_root = std::env::var("SYSTEMROOT").ok();
             let launch = installer_launch(kind, downloaded_path, system_root.as_deref())
                 .ok_or_else(|| "无法确定安装程序的启动方式".to_string())?;
-            crate::win32::launch_installer(&launch.program, &launch.parameters).map_err(|e| {
-                let label = if kind == InstallKind::Nsis { "NSIS" } else { "MSI" };
-                format!("启动 {label} 安装程序失败: {e}")
-            })?;
-            // The installer waits for/stops the running app before copying files, so exit now.
-            crate::release_single_instance(app);
-            app.exit(0);
-            Ok(())
+            (
+                build_installer_update_ps1(pid, kind, &launch, &app_exe, &marker_path),
+                format!("agentmux-run-installer-{pid}.ps1"),
+                if kind == InstallKind::Nsis { "NSIS 安装" } else { "MSI 安装" },
+            )
         }
-        InstallKind::Portable => {
-            let target_exe = current_exe.ok_or_else(|| "缺少当前程序路径".to_string())?;
-            let pid = std::process::id();
-            let ps_script = build_portable_replace_ps1(pid, target_exe, downloaded_path);
+        InstallKind::Portable => (
+            build_portable_replace_ps1(pid, &app_exe, downloaded_path, &marker_path),
+            format!("agentmux-apply-update-{pid}.ps1"),
+            "便携版替换",
+        ),
+    };
 
-            let script_path =
-                std::env::temp_dir().join(format!("agentmux-apply-update-{pid}.ps1"));
-            let mut file = File::create(&script_path)
-                .map_err(|e| format!("创建更新替换脚本失败: {e}"))?;
-            // Write UTF-8 BOM so Windows PowerShell 5.1 reads Unicode/Chinese paths safely.
-            file.write_all(&[0xEF, 0xBB, 0xBF])
-                .and_then(|_| file.write_all(ps_script.as_bytes()))
-                .map_err(|e| format!("写入更新替换脚本失败: {e}"))?;
-            drop(file);
+    let script_path = std::env::temp_dir().join(script_name);
+    let mut file =
+        File::create(&script_path).map_err(|e| format!("创建{label}脚本失败: {e}"))?;
+    // Write UTF-8 BOM so Windows PowerShell 5.1 reads Unicode/Chinese paths safely.
+    file.write_all(&[0xEF, 0xBB, 0xBF])
+        .and_then(|_| file.write_all(ps_script.as_bytes()))
+        .map_err(|e| format!("写入{label}脚本失败: {e}"))?;
+    drop(file);
 
-            Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-File",
-                ])
-                .arg(&script_path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("启动便携版替换脚本失败: {e}"))?;
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动{label}脚本失败: {e}"))?;
 
-            crate::release_single_instance(app);
-            app.exit(0);
-            Ok(())
-        }
-    }
+    // The helper waits for this process to exit before touching any file.
+    crate::release_single_instance(app);
+    app.exit(0);
+    Ok(())
+}
+
+/// Where the update helper scripts record the outcome (R3-L-06).
+pub(crate) fn update_result_marker_path() -> Option<PathBuf> {
+    let config = agentmux_core::config::config_file_path().ok()?;
+    Some(
+        config
+            .parent()?
+            .join(agentmux_core::UPDATE_RESULT_MARKER_FILE),
+    )
+}
+
+/// Reads and removes the outcome of the previous update, if any (R3-L-06).
+pub(crate) fn take_update_result_marker() -> Option<agentmux_core::UpdateResultMarker> {
+    let path = update_result_marker_path()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    agentmux_core::parse_update_result_marker(&raw)
 }
 
 #[cfg(not(windows))]

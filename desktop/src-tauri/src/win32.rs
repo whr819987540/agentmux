@@ -33,10 +33,13 @@ mod imp {
     use std::sync::{mpsc, Once, OnceLock};
     use std::time::Duration;
     use tauri::AppHandle;
+    use agentmux_core::shell::{MainLoadOutcome, AUTOSTART_VALUE_NAME};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Controller4, ICoreWebView2Settings3,
+        ICoreWebView2Controller4, ICoreWebView2NavigationCompletedEventArgs2,
+        ICoreWebView2Settings3, ICoreWebView2_3, COREWEBVIEW2_WEB_ERROR_STATUS,
     };
-    use windows::core::{Interface, HRESULT, HSTRING, PCWSTR};
+    use webview2_com::{take_pwstr, NavigationCompletedEventHandler, TrySuspendCompletedHandler};
+    use windows::core::{Interface, BOOL, HRESULT, HSTRING, PCWSTR, PWSTR};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
@@ -51,8 +54,8 @@ mod imp {
         COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects,
@@ -486,9 +489,54 @@ mod imp {
         }
     }
 
-    pub fn configure_webview2(window: &tauri::WebviewWindow) {
-        let _ = window.with_webview(|webview| unsafe {
+    /// Configures the `"main"` WebView2 and reports the result of every top-level
+    /// navigation to `on_load` (R3-M-16: Tauri only exposes "page load finished", not
+    /// whether the page is WebView2's error page).
+    pub fn configure_webview2(
+        window: &tauri::WebviewWindow,
+        on_load: impl FnMut(String, MainLoadOutcome) + Send + 'static,
+    ) {
+        let _ = window.with_webview(move |webview| unsafe {
             let controller = webview.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                let mut on_load = on_load;
+                let handler = NavigationCompletedEventHandler::create(Box::new(
+                    move |sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut ok = BOOL::default();
+                        args.IsSuccess(&mut ok)?;
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        args.WebErrorStatus(&mut status)?;
+                        let http_status = args
+                            .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                            .ok()
+                            .and_then(|args2| {
+                                let mut code = 0i32;
+                                args2.HttpStatusCode(&mut code).ok().map(|_| code)
+                            });
+                        let url = sender
+                            .and_then(|wv| {
+                                let mut raw = PWSTR::null();
+                                wv.Source(&mut raw).ok()?;
+                                Some(take_pwstr(raw))
+                            })
+                            .unwrap_or_default();
+                        on_load(
+                            url,
+                            MainLoadOutcome {
+                                is_success: ok.as_bool(),
+                                web_error_status: status.0,
+                                http_status,
+                            },
+                        );
+                        Ok(())
+                    },
+                ));
+                let mut token = 0i64;
+                let _ = core.add_NavigationCompleted(&handler, &mut token);
+            }
             // `"main"` is built with `disable_drag_drop_handler()` so in-page HTML5 drag & drop
             // works. `AllowExternalDrop` must stay TRUE (WebView2's default, set explicitly so
             // nobody turns it off again): despite its name, FALSE makes WebView2 refuse every
@@ -510,6 +558,115 @@ mod imp {
                 }
             }
         });
+    }
+
+    /// Tells WebView2 whether the page is on screen (R3-M-27): a hidden window otherwise
+    /// keeps rendering, animating and running timers at full speed, and the page never sees
+    /// `document.visibilityState === "hidden"`. Becoming visible also resumes a suspended
+    /// webview.
+    pub fn set_webview_visible(window: &tauri::WebviewWindow, visible: bool) {
+        let _ = window.with_webview(move |webview| unsafe {
+            let _ = webview.controller().SetIsVisible(visible);
+        });
+    }
+
+    /// Suspends the (already invisible) webview to save CPU and memory (R3-M-27).
+    pub fn try_suspend_webview(window: &tauri::WebviewWindow) {
+        let _ = window.with_webview(|webview| unsafe {
+            let controller = webview.controller();
+            let _ = controller.SetIsVisible(false);
+            if let Ok(core3) = controller
+                .CoreWebView2()
+                .and_then(|core| core.cast::<ICoreWebView2_3>())
+            {
+                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                let _ = core3.TrySuspend(&handler);
+            }
+        });
+    }
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// Current login command of AgentMux under the HKCU Run key (R3-M-17).
+    pub fn read_autostart() -> Option<String> {
+        let subkey = wide_null(RUN_KEY);
+        let name = wide_null(AUTOSTART_VALUE_NAME);
+        let mut buf = vec![0u16; 2048];
+        let mut size = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let len = (size as usize / 2).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..len]);
+        Some(text.trim_end_matches('\0').to_string())
+    }
+
+    /// Registers (`Some(command)`) or removes (`None`) the login entry (R3-M-17).
+    pub fn write_autostart(command: Option<&str>) -> Result<(), String> {
+        let subkey = wide_null(RUN_KEY);
+        let name = wide_null(AUTOSTART_VALUE_NAME);
+        unsafe {
+            match command {
+                Some(command) => {
+                    let mut hkey = HKEY::default();
+                    let rc = RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(subkey.as_ptr()),
+                        None,
+                        None,
+                        REG_OPTION_NON_VOLATILE,
+                        KEY_WRITE,
+                        None,
+                        &mut hkey,
+                        None,
+                    );
+                    if rc != ERROR_SUCCESS {
+                        return Err(format!("打开注册表启动项失败 ({})", rc.0));
+                    }
+                    let value_w = wide_null(command);
+                    let bytes = std::slice::from_raw_parts(
+                        value_w.as_ptr() as *const u8,
+                        value_w.len() * 2,
+                    );
+                    let rc = RegSetValueExW(
+                        hkey,
+                        PCWSTR(name.as_ptr()),
+                        None,
+                        REG_SZ,
+                        Some(bytes),
+                    );
+                    let _ = RegCloseKey(hkey);
+                    if rc != ERROR_SUCCESS {
+                        return Err(format!("写入注册表启动项失败 ({})", rc.0));
+                    }
+                    Ok(())
+                }
+                None => {
+                    let rc = RegDeleteKeyValueW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(subkey.as_ptr()),
+                        PCWSTR(name.as_ptr()),
+                    );
+                    // ERROR_FILE_NOT_FOUND: nothing registered, which is the goal.
+                    if rc == ERROR_SUCCESS || rc.0 == 2 {
+                        Ok(())
+                    } else {
+                        Err(format!("删除注册表启动项失败 ({})", rc.0))
+                    }
+                }
+            }
+        }
     }
 
     pub fn flash_window(window: &tauri::WebviewWindow) {
@@ -703,55 +860,6 @@ mod imp {
         }
     }
 
-    /// Starts an installer with `ShellExecuteW("open")` (like tauri-plugin-updater) so an
-    /// installer whose manifest requires elevation gets its UAC prompt instead of failing
-    /// with ERROR_ELEVATION_REQUIRED. Waits for the real result: a UAC prompt keeps the call
-    /// pending until the user answers, and declining it must surface as an error so the app
-    /// does not quit without updating.
-    pub fn launch_installer(program: &std::path::Path, parameters: &str) -> Result<(), String> {
-        use std::os::windows::ffi::OsStrExt;
-
-        let file: Vec<u16> = program
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let params = wide_null(parameters);
-        let (reply_tx, reply_rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("agentmux-launch-installer".to_string())
-            .spawn(move || {
-                let _com = ComStaGuard::init();
-                let operation = wide_null("open");
-                let result = unsafe {
-                    ShellExecuteW(
-                        None,
-                        PCWSTR(operation.as_ptr()),
-                        PCWSTR(file.as_ptr()),
-                        PCWSTR(params.as_ptr()),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-                let code = result.0 as isize;
-                let res = if code <= 32 {
-                    // SE_ERR_ACCESSDENIED (5) is also what a declined UAC prompt returns.
-                    Err(if code == 5 {
-                        "系统拒绝启动安装程序（可能取消了管理员权限确认）".to_string()
-                    } else {
-                        format!("ShellExecuteW 返回 {code}")
-                    })
-                } else {
-                    Ok(())
-                };
-                let _ = reply_tx.send(res);
-            })
-            .map_err(|e| format!("启动安装程序线程失败: {e}"))?;
-
-        reply_rx
-            .recv()
-            .map_err(|_| "安装程序启动线程意外退出".to_string())?
-    }
 }
 
 #[cfg(not(windows))]
@@ -777,7 +885,15 @@ mod imp {
         "non_windows".to_string()
     }
 
-    pub fn configure_webview2(_window: &tauri::WebviewWindow) {}
+    pub fn configure_webview2(
+        _window: &tauri::WebviewWindow,
+        _on_load: impl FnMut(String, agentmux_core::shell::MainLoadOutcome) + Send + 'static,
+    ) {
+    }
+
+    pub fn set_webview_visible(_window: &tauri::WebviewWindow, _visible: bool) {}
+
+    pub fn try_suspend_webview(_window: &tauri::WebviewWindow) {}
 
     pub fn flash_window(_window: &tauri::WebviewWindow) {}
 
@@ -804,10 +920,11 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance, configure_webview2, flash_window, init_process_aumid,
-    open_external_url, query_notification_setting, remove_toast, show_toast, SingleInstanceGuard,
+    open_external_url, query_notification_setting, remove_toast, set_webview_visible, show_toast,
+    try_suspend_webview, SingleInstanceGuard,
 };
 #[cfg(windows)]
-pub use imp::launch_installer;
+pub use imp::{read_autostart, write_autostart};
 
 #[cfg(all(test, windows))]
 mod tests {

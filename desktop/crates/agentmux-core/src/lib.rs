@@ -1,6 +1,8 @@
 pub mod channel;
 pub mod config;
 pub mod notify;
+pub mod probe;
+pub mod shell;
 pub mod sse;
 pub mod update;
 
@@ -28,7 +30,9 @@ pub use sse::{
     StateChangedEvent, SummaryEntry,
 };
 pub use update::{
-    build_portable_replace_ps1, detect_install_kind, evaluate_release, installer_launch,
+    build_installer_update_ps1, build_portable_replace_ps1, detect_install_kind,
+    evaluate_release, installer_launch, parse_update_result_marker, UpdateResultMarker,
+    UPDATE_RESULT_MARKER_FILE,
     is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
     parse_semver, parse_sha256_sums, select_windows_assets, sha256_file_hex, sha256_hex,
     should_prompt_user, EvaluatedRelease, GitHubAsset, GitHubRelease, InstallKind,

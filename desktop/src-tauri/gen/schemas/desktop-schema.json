@@ -195,6 +195,12 @@
           "markdownDescription": "Enables the open_update_dialog command without any pre-configured scope."
         },
         {
+          "description": "Enables the reload_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reload-main-window",
+          "markdownDescription": "Enables the reload_main_window command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_desktop_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-desktop-config",
@@ -223,6 +229,12 @@
           "type": "string",
           "const": "allow-start-desktop-update",
           "markdownDescription": "Enables the start_desktop_update command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the test_remote_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-test-remote-connection",
+          "markdownDescription": "Enables the test_remote_connection command without any pre-configured scope."
         },
         {
           "description": "Denies the check_for_updates command without any pre-configured scope.",
@@ -297,6 +309,12 @@
           "markdownDescription": "Denies the open_update_dialog command without any pre-configured scope."
         },
         {
+          "description": "Denies the reload_main_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reload-main-window",
+          "markdownDescription": "Denies the reload_main_window command without any pre-configured scope."
+        },
+        {
           "description": "Denies the save_desktop_config command without any pre-configured scope.",
           "type": "string",
           "const": "deny-save-desktop-config",
@@ -325,6 +343,12 @@
           "type": "string",
           "const": "deny-start-desktop-update",
           "markdownDescription": "Denies the start_desktop_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the test_remote_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-test-remote-connection",
+          "markdownDescription": "Denies the test_remote_connection command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

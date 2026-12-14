@@ -19,6 +19,8 @@ fn main() {
                 "open_update_dialog",
                 "open_external_url",
                 "open_release_page",
+                "reload_main_window",
+                "test_remote_connection",
             ]),
         ),
     )

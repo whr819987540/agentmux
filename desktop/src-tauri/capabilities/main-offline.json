@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-offline",
+  "description": "Local offline page shown in the main window when the workbench fails to load (R3-M-16): retry and open settings only",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-reload-main-window",
+    "allow-open-settings-dialog"
+  ]
+}

@@ -58,6 +58,8 @@ pub struct DesktopConfig {
     pub skipped_update_version: Option<String>,
     /// The one-time "still running in the tray" toast was shown (R3-M-14). Backend-managed.
     pub tray_hint_shown: bool,
+    /// Start at Windows login, hidden in the tray (R3-M-17).
+    pub launch_at_login: bool,
 }
 
 impl Default for DesktopConfig {
@@ -73,6 +75,7 @@ impl Default for DesktopConfig {
             auto_check_updates: true,
             skipped_update_version: None,
             tray_hint_shown: false,
+            launch_at_login: false,
         }
     }
 }
@@ -593,11 +596,16 @@ pub fn remote_url_from_redirect(request_url: &Url, location: &str) -> Option<Str
     target.set_query(None);
     target.set_fragment(None);
     let path = target.path().to_string();
-    if let Some(prefix) = path
-        .strip_suffix("api/events")
-        .or_else(|| path.strip_suffix("api/events/"))
-    {
-        let prefix = prefix.to_string();
+    // The SSE stream and the connection test (R3-M-18) probe these endpoints; the redirect
+    // target of the endpoint tells where the whole server moved.
+    let prefix = ["api/events", "api/health", "api/auth/check"]
+        .iter()
+        .find_map(|endpoint| {
+            path.strip_suffix(endpoint)
+                .or_else(|| path.strip_suffix(&format!("{endpoint}/")))
+        })
+        .map(str::to_string);
+    if let Some(prefix) = prefix {
         target.set_path(&prefix);
     }
     normalize_remote_url(target.as_str()).ok()
@@ -765,6 +773,14 @@ pub fn normalize_external_http_url(raw: &str) -> Result<String, String> {
     Ok(parsed.into())
 }
 
+/// `sessionStorage` key the Web UI sets to [`DESKTOP_TOKEN_HANDOVER_SUPPRESSED`] after an
+/// explicit logout (and removes after a manual login): the init script then does not offer
+/// the desktop token, so logging out does not immediately log back in (R3-L-03).
+/// `sessionStorage` lives as long as the `"main"` webview: a restarted app or a rebuilt
+/// window hands the token over again.
+pub const DESKTOP_TOKEN_HANDOVER_KEY: &str = "agentmux:desktop-token-handover";
+pub const DESKTOP_TOKEN_HANDOVER_SUPPRESSED: &str = "suppressed";
+
 /// Builds the Tauri WebView initialization script injected into the remote cockpit page.
 ///
 /// - Hands the auth token over to the web UI (R2-M-02) when `token` is non-empty **and** the
@@ -775,18 +791,28 @@ pub fn normalize_external_http_url(raw: &str) -> Result<String, String> {
 ///   calls once at startup to exchange it for an HttpOnly session cookie: the function forgets
 ///   the token and removes itself on the first call. The token is never written to
 ///   `localStorage` (builds up to v0.5.3 did, and the web UI still migrates such leftovers).
+/// - Skips the handover while `sessionStorage[DESKTOP_TOKEN_HANDOVER_KEY]` is
+///   `"suppressed"` (set by the Web UI on logout, R3-L-03).
 /// - Defines `window.__agentmuxFocusNode` dispatching `#focus=...` and `agentmux://focus-node`.
 /// - Prevents browser default actions on `Ctrl+W`, `Ctrl+T`, `Ctrl+N`, `Ctrl+Tab`, and `Ctrl+P`
 ///   without interfering with `Alt+N`, `Ctrl+Shift+U`, or web app shortcut listeners.
 pub fn build_init_script(token: &str, token_origin: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     let origin_json = serde_json::to_string(token_origin).unwrap_or_else(|_| "\"\"".to_string());
+    let marker_key = serde_json::to_string(DESKTOP_TOKEN_HANDOVER_KEY).unwrap_or_default();
+    let marker_value = serde_json::to_string(DESKTOP_TOKEN_HANDOVER_SUPPRESSED).unwrap_or_default();
     format!(
         r#"(function() {{
   try {{
     var tok = {token_json};
     var tokOrigin = {origin_json};
-    if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {{
+    // R3-L-03: the Web UI sets this marker right after an explicit logout, so the reload that
+    // follows shows the login page instead of logging in again with the desktop token.
+    var handoverSuppressed = false;
+    try {{
+      handoverSuppressed = window.sessionStorage.getItem({marker_key}) === {marker_value};
+    }} catch (_) {{}}
+    if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin && !handoverSuppressed) {{
       Object.defineProperty(window, '__agentmuxTakeDesktopToken', {{
         configurable: true,
         enumerable: false,
@@ -964,6 +990,7 @@ mod tests {
             auto_check_updates: false,
             skipped_update_version: Some("  0.1.3 ".to_string()),
             tray_hint_shown: true,
+            launch_at_login: true,
         };
         save_to_path(&path, &cfg).unwrap();
 
@@ -976,6 +1003,7 @@ mod tests {
         assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.skipped_update_version.as_deref(), Some("v0.1.3"));
         assert!(loaded.tray_hint_shown);
+        assert!(loaded.launch_at_login);
     }
 
     #[test]
@@ -1064,7 +1092,7 @@ close_to_tray = true
     #[test]
     fn init_script_hands_token_over_once_and_only_for_configured_origin() {
         let script = build_init_script("tok-1", "https://lan.example:8443");
-        let guard = "if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin) {\n      Object.defineProperty(window, '__agentmuxTakeDesktopToken', {";
+        let guard = "if (tok && tok.length > 0 && tokOrigin && window.location.origin === tokOrigin && !handoverSuppressed) {\n      Object.defineProperty(window, '__agentmuxTakeDesktopToken', {";
         assert!(
             script.contains(guard),
             "token hand-over must be guarded by an exact location.origin check:\n{script}"
@@ -1079,7 +1107,8 @@ close_to_tray = true
         // R2-M-02: the token never goes to storage page script could read later, and the
         // one-shot getter forgets it and removes itself on first use.
         assert!(!script.contains("localStorage"));
-        assert!(!script.contains("sessionStorage"));
+        // Only the R3-L-03 logout marker is read from sessionStorage; nothing is written.
+        assert!(!script.contains("setItem"));
         assert!(!script.contains("document.cookie"));
         assert!(script.contains("var t = tok;\n          tok = '';"));
         assert!(script.contains("delete window.__agentmuxTakeDesktopToken;"));
@@ -1095,6 +1124,21 @@ close_to_tray = true
         // Empty origin disables the hand-over entirely (`tokOrigin` is falsy).
         let none = build_init_script("tok", "");
         assert!(none.contains("var tokOrigin = \"\";"));
+    }
+
+    #[test]
+    fn init_script_skips_the_handover_after_a_web_logout() {
+        // R3-L-03: logging out in the desktop client reloaded the page and the init script
+        // handed the desktop token over again, logging straight back in.
+        let script = build_init_script("tok-1", "https://agentmux.whrpc");
+        assert!(script.contains(
+            "handoverSuppressed = window.sessionStorage.getItem(\"agentmux:desktop-token-handover\") === \"suppressed\";"
+        ));
+        assert!(script.contains("&& !handoverSuppressed) {"));
+        // Unreadable storage (opaque origins) falls back to today's behaviour.
+        assert!(script.contains("var handoverSuppressed = false;\n    try {"));
+        assert_eq!(DESKTOP_TOKEN_HANDOVER_KEY, "agentmux:desktop-token-handover");
+        assert_eq!(DESKTOP_TOKEN_HANDOVER_SUPPRESSED, "suppressed");
     }
 
     #[test]
@@ -1540,6 +1584,16 @@ close_to_tray = true
         assert_eq!(
             remote_url_from_redirect(&sse, "/agentmux/api/events?x=1").as_deref(),
             Some("https://av.whrpc/agentmux/")
+        );
+        // R3-M-18: the connection test probes /api/health and /api/auth/check.
+        let health = Url::parse("https://av.whrpc/term/api/health").unwrap();
+        assert_eq!(
+            remote_url_from_redirect(&health, "https://agentmux.whrpc/api/health").as_deref(),
+            Some("https://agentmux.whrpc/")
+        );
+        assert_eq!(
+            remote_url_from_redirect(&health, "https://agentmux.whrpc/x/api/auth/check").as_deref(),
+            Some("https://agentmux.whrpc/x/")
         );
         let page = Url::parse("https://av.whrpc/term/").unwrap();
         assert_eq!(

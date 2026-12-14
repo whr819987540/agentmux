@@ -1,8 +1,15 @@
+mod connection_test;
 mod notifications;
 mod sse_client;
 mod updater;
 mod win32;
 
+use agentmux_core::shell::{
+    autostart_command, autostart_needs_write, fit_logical_size, is_offline_page_url,
+    launched_minimized, load_window_geometry, main_load_failure, offline_page_url,
+    restore_main_geometry, save_window_geometry, HiddenSuspendTimer, MainLoadOutcome,
+    MainLoadState, WindowGeometry, WorkArea, MAIN_MIN_SIZE, SUSPEND_HIDDEN_AFTER,
+};
 use agentmux_core::{
     build_init_script, normalize_external_http_url, normalize_tag,
     remote_url_from_redirect, toast_tag_for_node, ActiveSession, ConfigNotice, DesktopConfig,
@@ -211,7 +218,12 @@ fn decide_window_close(label: &str, close_to_tray: bool, main_exists: bool) -> W
             }
         }
         "settings" => {
-            if main_exists || close_to_tray {
+            if main_exists {
+                // R3-L-20: destroy it instead of keeping a hidden webview alive that receives
+                // every broadcast event; `open_settings_window_async` rebuilds it on demand.
+                WindowCloseDecision::AllowClose
+            } else if close_to_tray {
+                // The tray is the only entry left: keep the app (and this window) alive.
                 WindowCloseDecision::HideToTray
             } else {
                 WindowCloseDecision::ExitApp
@@ -289,6 +301,12 @@ pub(crate) struct AppState {
     pub(crate) config_notices: RwLock<Vec<ConfigNotice>>,
     /// Toast dispatcher, mute state and tray indicator (R3-M-14, R3-M-15).
     pub(crate) notifications: notifications::NotificationHub,
+    /// Workbench load failures and the offline page (R3-M-16).
+    pub(crate) main_load: Mutex<MainLoadState>,
+    /// Hidden/minimized tracking for WebView2 visibility and suspension (R3-M-27).
+    pub(crate) main_hidden: Mutex<HiddenSuspendTimer>,
+    /// Last normal (not maximized or minimized) placement of `"main"` (R3-L-15).
+    pub(crate) main_geometry: Mutex<Option<WindowGeometry>>,
 }
 
 impl AppState {
@@ -342,6 +360,13 @@ impl MainWindowPresentation {
     const FOREGROUND: Self = Self {
         visible: true,
         focus: true,
+        minimized: false,
+    };
+
+    /// Built hidden in the tray (`--minimized` start at login, R3-M-17).
+    const HIDDEN: Self = Self {
+        visible: false,
+        focus: false,
         minimized: false,
     };
 
@@ -479,6 +504,7 @@ pub fn focus_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        on_main_shown(app, &win);
     } else if let Some(settings) = app.get_webview_window("settings") {
         let _ = settings.show();
         let _ = settings.unminimize();
@@ -514,6 +540,8 @@ pub fn focus_main_and_select_node(app: &AppHandle, node_key: &str) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        // Resume a suspended webview before the script that selects the node (R3-M-27).
+        on_main_shown(app, &win);
         dispatch_focus_node_to_window(app, &win, node_key);
         return;
     }
@@ -700,6 +728,288 @@ pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
     }
 }
 
+/// Work areas of all monitors plus the primary one (R3-L-15).
+fn monitor_work_areas(app: &AppHandle) -> (Vec<WorkArea>, Option<WorkArea>) {
+    let to_area = |m: &tauri::Monitor| {
+        let area = m.work_area();
+        WorkArea {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+            scale: m.scale_factor(),
+        }
+    };
+    let areas: Vec<WorkArea> = app
+        .available_monitors()
+        .map(|list| list.iter().map(to_area).collect())
+        .unwrap_or_default();
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| to_area(&m))
+        .or_else(|| areas.first().copied());
+    (areas, primary)
+}
+
+/// Logical size for a fixed-size dialog, shrunk to fit the primary work area (R3-L-15: at
+/// 150 % scaling 780 logical px are taller than a 1080p screen).
+fn fitted_dialog_size(app: &AppHandle, desired: (f64, f64), min: (f64, f64)) -> (f64, f64) {
+    match monitor_work_areas(app).1 {
+        Some(area) => fit_logical_size(desired, min, &area),
+        None => desired,
+    }
+}
+
+fn window_state_path() -> Option<std::path::PathBuf> {
+    let config = agentmux_core::config::config_file_path().ok()?;
+    Some(config.parent()?.join("window-state.json"))
+}
+
+/// Placement for a new `"main"`: the saved one if it still fits a monitor, otherwise the
+/// default size fitted to the primary work area (R3-L-15). Returns the scale of the monitor
+/// it lands on, for the builder's logical units.
+fn main_window_placement(app: &AppHandle) -> Option<(WindowGeometry, f64)> {
+    let (areas, primary) = monitor_work_areas(app);
+    let primary = primary?;
+    let saved = app
+        .try_state::<AppState>()
+        .and_then(|st| *st.main_geometry.lock().unwrap_or_else(|p| p.into_inner()))
+        .or_else(|| window_state_path().and_then(|p| load_window_geometry(&p)));
+    let geometry = restore_main_geometry(saved.as_ref(), &areas, &primary);
+    let center = (
+        i64::from(geometry.x) + i64::from(geometry.width / 2),
+        i64::from(geometry.y) + i64::from(geometry.height / 2),
+    );
+    let scale = areas
+        .iter()
+        .find(|a| {
+            center.0 >= i64::from(a.x)
+                && center.0 < i64::from(a.x) + i64::from(a.width)
+                && center.1 >= i64::from(a.y)
+                && center.1 < i64::from(a.y) + i64::from(a.height)
+        })
+        .map(|a| a.scale)
+        .unwrap_or(primary.scale);
+    Some((geometry, if scale > 0.0 { scale } else { 1.0 }))
+}
+
+/// Remembers the current normal placement of `"main"` (R3-L-15).
+fn remember_main_geometry(app: &AppHandle, win: &tauri::Window) {
+    if win.is_minimized().unwrap_or(true)
+        || win.is_maximized().unwrap_or(true)
+        || !win.is_visible().unwrap_or(false)
+    {
+        return;
+    }
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) else {
+        return;
+    };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        *state.main_geometry.lock().unwrap_or_else(|p| p.into_inner()) = Some(WindowGeometry {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        });
+    }
+}
+
+/// Writes the last normal placement and the maximized state to `window-state.json`.
+fn persist_main_geometry(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let maximized = app
+        .get_webview_window("main")
+        .and_then(|win| win.is_maximized().ok());
+    let geometry = {
+        let mut guard = state.main_geometry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(geometry) = guard.as_mut() else {
+            return;
+        };
+        if let Some(maximized) = maximized {
+            geometry.maximized = maximized;
+        }
+        *geometry
+    };
+    if let Some(path) = window_state_path() {
+        let _ = save_window_geometry(&path, &geometry);
+    }
+}
+
+/// `"main"` went off screen (hidden to the tray or minimized): make WebView2 invisible and
+/// suspend it after a while (R3-M-27).
+fn on_main_hidden(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let token = state
+        .main_hidden
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .on_hidden();
+    let Some(token) = token else {
+        return;
+    };
+    win32::set_webview_visible(win, false);
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SUSPEND_HIDDEN_AFTER).await;
+        let still_hidden = handle.try_state::<AppState>().is_some_and(|st| {
+            st.main_hidden
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .should_suspend(token)
+        });
+        if still_hidden {
+            if let Some(win) = handle.get_webview_window("main") {
+                win32::try_suspend_webview(&win);
+            }
+        }
+    });
+}
+
+/// `"main"` is on screen again: visible (and resumed) WebView2 (R3-M-27).
+fn on_main_shown(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let was_hidden = app.try_state::<AppState>().is_some_and(|st| {
+        st.main_hidden
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_shown()
+    });
+    if was_hidden {
+        win32::set_webview_visible(win, true);
+    }
+}
+
+/// Result of a top-level navigation in `"main"` (R3-M-16): on failure show the local offline
+/// page (retry / settings) instead of WebView2's error page; on success forget the failure.
+fn handle_main_load_result(app: &AppHandle, url: String, outcome: MainLoadOutcome) {
+    if url::Url::parse(&url).is_ok_and(|u| is_offline_page_url(&u)) {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    match main_load_failure(&outcome) {
+        None => {
+            if outcome.is_success {
+                let recovered = state
+                    .main_load
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .on_loaded();
+                if recovered {
+                    let _ = update_notification_status(app, |st| st.main_window_error = None);
+                }
+            }
+        }
+        Some(reason) => {
+            let attempt = state
+                .main_load
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_failure(reason.clone());
+            let _ = update_notification_status(app, |st| {
+                st.main_window_error = Some(format!("工作台加载失败：{reason}"));
+            });
+            let offline = offline_page_url(cfg!(windows), &reason, attempt);
+            let handle = app.clone();
+            // Not from inside the WebView2 event handler.
+            tauri::async_runtime::spawn(async move {
+                let Some(win) = handle.get_webview_window("main") else {
+                    return;
+                };
+                if let Some(state) = handle.try_state::<AppState>() {
+                    state
+                        .main_load
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .arm_offline_navigation();
+                }
+                let _ = win.navigate(offline);
+            });
+        }
+    }
+}
+
+/// `true` while `"main"` shows the offline page instead of the workbench (R3-M-16).
+pub(crate) fn main_load_failed(app: &AppHandle) -> bool {
+    app.try_state::<AppState>().is_some_and(|st| {
+        st.main_load
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failure()
+            .is_some()
+    })
+}
+
+/// Loads the configured workbench URL in `"main"` again (tray "重新加载工作台", the offline
+/// page, and automatically when the notification channel reconnects; R3-M-16). `present`
+/// also brings the window up.
+pub(crate) async fn reload_main_window_async(app: AppHandle, present: bool) -> Result<(), String> {
+    let state = app_state(&app)?;
+    let _op_lock = state.main_window_lock.lock().await;
+    let cfg = state.current_config()?;
+    match app.get_webview_window("main") {
+        Some(existing) if !state.main_window_is_stale(&cfg) => {
+            let url = cfg.webview_url().map_err(|e| e.to_string())?;
+            existing.navigate(url).map_err(|e| e.to_string())?;
+            if present {
+                let _ = existing.show();
+                let _ = existing.unminimize();
+                let _ = existing.set_focus();
+                on_main_shown(&app, &existing);
+            }
+            Ok(())
+        }
+        Some(existing) => {
+            let presentation = if present {
+                MainWindowPresentation::FOREGROUND
+            } else {
+                MainWindowPresentation::preserve(&existing)
+            };
+            replace_main_window_locked(&app, &state, existing, cfg, presentation, None).await
+        }
+        None if present && !cfg.auth_token.trim().is_empty() => {
+            build_main_window_locked(&app, cfg, MainWindowPresentation::FOREGROUND, None).await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Keeps the HKCU Run entry in line with `launch_at_login` (R3-M-17). `force` also removes
+/// the entry when disabled (an explicit change in the settings page).
+#[cfg(windows)]
+fn sync_autostart(enabled: bool, force: bool) -> Result<(), String> {
+    let current = win32::read_autostart();
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("无法确定程序路径: {e}"))?;
+        let desired = autostart_command(&exe);
+        if autostart_needs_write(current.as_deref(), &desired) {
+            win32::write_autostart(Some(&desired))?;
+        }
+        Ok(())
+    } else if force && current.is_some() {
+        win32::write_autostart(None)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_autostart(_enabled: bool, _force: bool) -> Result<(), String> {
+    // Keep the shared helpers referenced on every platform.
+    let _ = (autostart_command, autostart_needs_write);
+    Ok(())
+}
+
 fn build_main_window_blocking(
     app: &AppHandle,
     cfg: &DesktopConfig,
@@ -733,17 +1043,47 @@ fn build_main_window_blocking(
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.main_window_error = None;
+        drop(guard);
+        // A new window starts without a load failure and on screen (R3-M-16, R3-M-27).
+        state
+            .main_load
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset();
+        *state
+            .main_hidden
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = HiddenSuspendTimer::default();
     }
 
-    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+    // R3-L-15: restore the last placement (or fit the default to the screen) instead of a
+    // fixed 1360x860 that overflows small screens at 150 % scaling.
+    let placement = main_window_placement(app);
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("AgentMux")
-        .inner_size(1360.0, 860.0)
-        .min_inner_size(900.0, 600.0)
-        .center()
+        .min_inner_size(MAIN_MIN_SIZE.0, MAIN_MIN_SIZE.1);
+    builder = match placement {
+        Some((g, scale)) => builder
+            .inner_size(f64::from(g.width) / scale, f64::from(g.height) / scale)
+            .position(f64::from(g.x) / scale, f64::from(g.y) / scale),
+        None => builder.inner_size(1360.0, 860.0).center(),
+    };
+
+    let win = builder
         .visible(visible)
         .focused(visible && focus && !minimized)
         .initialization_script(&init_script)
         .on_navigation(move |url| {
+            // R3-M-16: the local offline page is allowed only right after Rust itself sent
+            // the window there; a page cannot navigate the workbench to it.
+            if is_offline_page_url(url) {
+                return nav_app.try_state::<AppState>().is_some_and(|st| {
+                    st.main_load
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take_offline_navigation()
+                });
+            }
             let decision = nav_tracker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -775,21 +1115,45 @@ fn build_main_window_blocking(
     if let Some(state) = app.try_state::<AppState>() {
         state.record_main_window_config(cfg);
     }
-    win32::configure_webview2(&win);
+    let load_app = app.clone();
+    win32::configure_webview2(&win, move |url, outcome| {
+        handle_main_load_result(&load_app, url, outcome)
+    });
+    if let Some((g, _)) = placement {
+        // The builder took logical units; pin the exact physical placement (mixed DPI).
+        let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
+        let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
+        if let Some(state) = app.try_state::<AppState>() {
+            *state
+                .main_geometry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(WindowGeometry {
+                maximized: false,
+                ..g
+            });
+        }
+        if g.maximized && visible && !minimized {
+            let _ = win.maximize();
+        }
+    }
     if visible && minimized {
         let _ = win.minimize();
     } else if visible && focus {
         let _ = win.show();
         let _ = win.set_focus();
     }
+    if !visible || minimized {
+        on_main_hidden(app, &win);
+    }
     Ok(())
 }
 
 fn build_settings_window_blocking(app: &AppHandle) -> Result<(), String> {
+    let (width, height) = fitted_dialog_size(app, (580.0, 780.0), (460.0, 560.0));
     let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
         .title("AgentMux 设置")
-        .inner_size(580.0, 780.0)
-        .min_inner_size(460.0, 560.0)
+        .inner_size(width, height)
+        .min_inner_size(460.0_f64.min(width), 560.0_f64.min(height))
         .center()
         .build()
         .map_err(|e| e.to_string())?;
@@ -799,17 +1163,22 @@ fn build_settings_window_blocking(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn build_update_window_blocking(app: &AppHandle) -> Result<(), String> {
+fn build_update_window_blocking(app: &AppHandle, focus: bool) -> Result<(), String> {
+    let (width, height) = fitted_dialog_size(app, (560.0, 560.0), (460.0, 440.0));
     let win = WebviewWindowBuilder::new(app, "update", WebviewUrl::App("update.html".into()))
         .title("AgentMux 版本更新")
-        .inner_size(560.0, 560.0)
-        .min_inner_size(460.0, 440.0)
+        .inner_size(width, height)
+        .min_inner_size(460.0_f64.min(width), 440.0_f64.min(height))
         .center()
+        // R3-L-06: an automatic update prompt opens without taking the keyboard focus.
+        .focused(focus)
         .build()
         .map_err(|e| e.to_string())?;
 
-    let _ = win.show();
-    let _ = win.set_focus();
+    if focus {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
     Ok(())
 }
 
@@ -892,6 +1261,7 @@ pub(crate) async fn ensure_main_window_with_focus_async(
             let _ = existing.show();
             let _ = existing.unminimize();
             let _ = existing.set_focus();
+            on_main_shown(&app, &existing);
             if let Some(key) = focus_node.as_deref() {
                 dispatch_focus_node_to_window(&app, &existing, key);
             }
@@ -1012,10 +1382,20 @@ pub(crate) async fn open_settings_window_async(app: AppHandle) -> Result<(), Str
 }
 
 pub(crate) async fn open_update_window_async(app: AppHandle) -> Result<(), String> {
+    open_update_window_with_focus_async(app, true).await
+}
+
+/// Opens the update dialog; `focus = false` for automatic prompts (R3-L-06).
+pub(crate) async fn open_update_window_with_focus_async(
+    app: AppHandle,
+    focus: bool,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("update") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
+        if focus {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+        }
         return Ok(());
     }
 
@@ -1025,14 +1405,16 @@ pub(crate) async fn open_update_window_async(app: AppHandle) -> Result<(), Strin
     };
 
     if let Some(existing) = app.get_webview_window("update") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
+        if focus {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+        }
         return Ok(());
     }
 
     let app_for_build = app.clone();
-    tauri::async_runtime::spawn_blocking(move || build_update_window_blocking(&app_for_build))
+    tauri::async_runtime::spawn_blocking(move || build_update_window_blocking(&app_for_build, focus))
         .await
         .map_err(|e| format!("创建更新窗口任务异常: {e}"))?
 }
@@ -1074,6 +1456,9 @@ struct SaveDesktopConfigResponse {
     config: DesktopConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     main_window_warning: Option<String>,
+    /// Registering / removing the login entry failed (R3-M-17); the config is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autostart_warning: Option<String>,
 }
 
 fn main_window_recreate_warning(err: &str) -> String {
@@ -1086,8 +1471,8 @@ async fn save_desktop_config(
     config: DesktopConfig,
 ) -> Result<SaveDesktopConfigResponse, String> {
     let app_for_save = app.clone();
-    let (normalized, url_or_token_changed) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(DesktopConfig, bool), String> {
+    let (normalized, url_or_token_changed, autostart_changed) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(DesktopConfig, bool, bool), String> {
             let state = app_state(&app_for_save)?;
             let _write_lock = state
                 .config_write_lock
@@ -1128,10 +1513,23 @@ async fn save_desktop_config(
                 .set_skipped_version(merged.skipped_update_version.clone());
             let _ = state.config_tx.send(merged.clone());
 
-            Ok((merged, changed))
+            let autostart_changed = current.launch_at_login != merged.launch_at_login;
+            Ok((merged, changed, autostart_changed))
         })
         .await
         .map_err(|e| format!("保存配置任务异常: {e}"))??;
+
+    let mut autostart_warning = None;
+    if autostart_changed {
+        let enabled = normalized.launch_at_login;
+        let res = tauri::async_runtime::spawn_blocking(move || sync_autostart(enabled, true))
+            .await
+            .map_err(|e| format!("开机启动设置任务异常: {e}"))
+            .and_then(|r| r);
+        if let Err(err) = res {
+            autostart_warning = Some(format!("配置已保存，但开机启动设置失败：{err}"));
+        }
+    }
 
     // The config is already persisted, applied and broadcast at this point, so a failed
     // window rebuild must not be reported as a failed save (R2-L-15): surface it as a
@@ -1155,6 +1553,7 @@ async fn save_desktop_config(
     Ok(SaveDesktopConfigResponse {
         config: normalized,
         main_window_warning,
+        autostart_warning,
     })
 }
 
@@ -1248,9 +1647,34 @@ async fn open_settings_dialog(app: AppHandle) -> Result<(), String> {
 async fn open_main_window(app: AppHandle) -> Result<(), String> {
     ensure_main_window_async(app.clone()).await?;
     if let Some(settings) = app.get_webview_window("settings") {
-        let _ = settings.hide();
+        // R3-L-20: main exists now, so the settings window is closed, not kept hidden.
+        let _ = settings.close();
     }
     Ok(())
+}
+
+/// The offline page's "立即重试" (R3-M-16).
+#[tauri::command]
+async fn reload_main_window(app: AppHandle) -> Result<(), String> {
+    reload_main_window_async(app, false).await
+}
+
+/// "测试连接" in the settings page, with the values currently in the form (R3-M-18).
+#[tauri::command]
+async fn test_remote_connection(
+    remote_url: String,
+    auth_token: Option<String>,
+    ca_cert_path: Option<String>,
+) -> agentmux_core::probe::ConnectionTestReport {
+    let cfg = DesktopConfig {
+        remote_url,
+        auth_token: auth_token.unwrap_or_default(),
+        ca_cert_path: ca_cert_path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty()),
+        ..Default::default()
+    };
+    connection_test::run(cfg).await
 }
 
 #[tauri::command]
@@ -1268,7 +1692,13 @@ fn close_settings_window(app: AppHandle, state: State<'_, AppState>) -> Result<(
         WindowCloseDecision::ExitApp => {
             app.exit(0);
         }
-        WindowCloseDecision::HideToTray | WindowCloseDecision::AllowClose => {
+        WindowCloseDecision::AllowClose => {
+            // R3-L-20: destroyed, rebuilt on demand.
+            if let Some(settings) = app.get_webview_window("settings") {
+                let _ = settings.close();
+            }
+        }
+        WindowCloseDecision::HideToTray => {
             if let Some(settings) = app.get_webview_window("settings") {
                 let _ = settings.hide();
             }
@@ -1375,6 +1805,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     // R3-M-14: the first line shows the notification channel state and pending count.
     let status_item = MenuItem::with_id(app, "status", "通知：连接中…", false, None::<&str>)?;
     let open_item = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
+    // R3-M-16: a workbench stuck on an error page had no way to reload (F5 is disabled).
+    let reload_item = MenuItem::with_id(app, "reload", "重新加载工作台", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "设置...", true, None::<&str>)?;
     // R3-M-15: pause toasts (and taskbar flashing) without turning them off in settings.
     let mute_30_item = MenuItem::with_id(app, "mute_30", "暂停通知 30 分钟", true, None::<&str>)?;
@@ -1392,6 +1824,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             &status_item,
             &separator_top,
             &open_item,
+            &reload_item,
             &settings_item,
             &separator_mute,
             &mute_30_item,
@@ -1420,6 +1853,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "mute_30" => notifications::mute_for_minutes(app, 30),
             "mute_60" => notifications::mute_for_minutes(app, 60),
             "unmute" => notifications::unmute(app),
+            "reload" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = reload_main_window_async(handle, true).await;
+                });
+            }
             "open" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -1468,6 +1907,46 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Reports how the previous update ended, as recorded by the update helper (R3-L-06).
+fn report_previous_update_result(app: &AppHandle, current_version: &str) {
+    let Some(marker) = updater::take_update_result_marker() else {
+        return;
+    };
+    let (title, body) = marker.notice(current_version);
+    let success = marker.is_success();
+    if !success {
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut notices) = state.config_notices.write() {
+                notices.push(ConfigNotice {
+                    level: "error".to_string(),
+                    message: format!("{title}：{body}"),
+                });
+            }
+        }
+    }
+    notifications::queue_toast(
+        app,
+        agentmux_core::NotificationAction {
+            node_key: String::new(),
+            title,
+            body,
+            state: "hint".to_string(),
+            flash_taskbar: false,
+            show_toast: true,
+            tag: "update-result".to_string(),
+            click: if success {
+                ToastClick::Main
+            } else {
+                ToastClick::Settings
+            },
+            options: agentmux_core::ToastXmlOptions {
+                long_duration: !success,
+                silent: success,
+            },
+        },
+    );
+}
+
 pub fn run() {
     win32::init_process_aumid();
 
@@ -1483,6 +1962,8 @@ pub fn run() {
         let _ = agentmux_core::config::save(&load_report.config);
     }
     let config_load_failed = load_report.error.is_some();
+    // R3-M-17: started from the login entry: stay in the tray.
+    let start_minimized = launched_minimized(std::env::args());
     let initial_config_notices = load_report.notices();
     let initial_config = load_report.config;
     let (config_tx, config_rx) = watch::channel(initial_config.clone());
@@ -1505,7 +1986,9 @@ pub fn run() {
             dismiss_update_window,
             open_update_dialog,
             open_external_url,
-            open_release_page
+            open_release_page,
+            reload_main_window,
+            test_remote_connection
         ])
         .setup(move |app| {
             let current_ver = updater::current_app_version(app.handle());
@@ -1552,6 +2035,9 @@ pub fn run() {
                 single_instance: Mutex::new(Some(single_instance)),
                 config_notices: RwLock::new(initial_config_notices),
                 notifications: notification_hub,
+                main_load: Mutex::new(MainLoadState::default()),
+                main_hidden: Mutex::new(HiddenSuspendTimer::default()),
+                main_geometry: Mutex::new(None),
             });
 
             grant_remote_origin_capability(&handle, &initial_config)
@@ -1561,12 +2047,12 @@ pub fn run() {
                 build_settings_window_blocking(&handle)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             } else {
-                build_main_window_blocking(
-                    &handle,
-                    &initial_config,
-                    MainWindowPresentation::FOREGROUND,
-                    None,
-                )
+                let presentation = if start_minimized && !config_load_failed {
+                    MainWindowPresentation::HIDDEN
+                } else {
+                    MainWindowPresentation::FOREGROUND
+                };
+                build_main_window_blocking(&handle, &initial_config, presentation, None)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 if config_load_failed {
                     // R3-M-18: the file could not be used as-is; show what happened.
@@ -1589,6 +2075,13 @@ pub fn run() {
             }
 
             notifications::spawn_toast_dispatcher(handle.clone(), toast_rx);
+            report_previous_update_result(&handle, &current_ver);
+            if initial_config.launch_at_login {
+                // R3-M-17: a moved portable exe re-registers its new path.
+                tauri::async_runtime::spawn_blocking(|| {
+                    let _ = sync_autostart(true, false);
+                });
+            }
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
             updater::spawn_auto_update_checker(handle.clone());
             {
@@ -1614,6 +2107,26 @@ pub fn run() {
             match event {
                 WindowEvent::Focused(focused) if label == "main" => {
                     notify_main_webview_focus(window.app_handle(), *focused);
+                    if *focused {
+                        if let Some(win) = window.app_handle().get_webview_window("main") {
+                            on_main_shown(window.app_handle(), &win);
+                        }
+                    }
+                }
+                WindowEvent::Resized(_) if label == "main" => {
+                    let app_handle = window.app_handle();
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        // R3-M-27: minimize / restore toggle WebView2 visibility.
+                        if win.is_minimized().unwrap_or(false) {
+                            on_main_hidden(app_handle, &win);
+                        } else if win.is_visible().unwrap_or(false) {
+                            on_main_shown(app_handle, &win);
+                        }
+                    }
+                    remember_main_geometry(app_handle, window);
+                }
+                WindowEvent::Moved(_) if label == "main" => {
+                    remember_main_geometry(window.app_handle(), window);
                 }
                 WindowEvent::Destroyed if label == "main" => {
                     clear_active_session(window.app_handle());
@@ -1639,10 +2152,15 @@ pub fn run() {
                         WindowCloseDecision::HideToTray => {
                             if label == "main" {
                                 notify_main_webview_focus(app_handle, false);
+                                remember_main_geometry(app_handle, window);
+                                persist_main_geometry(app_handle);
                             }
                             api.prevent_close();
                             let _ = window.hide();
                             if label == "main" {
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    on_main_hidden(app_handle, &win);
+                                }
                                 // R3-M-14: say once that closing did not quit the app.
                                 notifications::show_tray_hint_once(app_handle);
                             }
@@ -1651,6 +2169,8 @@ pub fn run() {
                             if label == "main" {
                                 clear_active_session(app_handle);
                                 notify_main_webview_focus(app_handle, false);
+                                remember_main_geometry(app_handle, window);
+                                persist_main_geometry(app_handle);
                             }
                             api.prevent_close();
                             app_handle.exit(0);
@@ -1675,6 +2195,9 @@ pub fn run() {
         RunEvent::ExitRequested { code, api, .. } => {
             if code.is_none() && is_recreating_main(app_handle) {
                 api.prevent_exit();
+            } else {
+                // Tray "退出" / update: keep the window placement (R3-L-15).
+                persist_main_geometry(app_handle);
             }
         }
         RunEvent::Exit => {
@@ -1714,6 +2237,8 @@ mod tests {
         "dismiss_update_window",
         "open_main_window",
         "close_settings_window",
+        "reload_main_window",
+        "test_remote_connection",
         // R3-L-02: core plugin commands the old `core:default` grant exposed.
         "plugin:image|from_path",
         "plugin:image|from_bytes",
@@ -1872,6 +2397,7 @@ mod tests {
             "start_desktop_update",
             "open_update_dialog",
             "open_external_url",
+            "test_remote_connection",
             "plugin:event|listen",
         ];
         for cmd in settings_cmds {
@@ -1908,6 +2434,49 @@ mod tests {
                 .is_none(),
             "main window should not receive local settings permissions"
         );
+    }
+
+    #[test]
+    fn local_offline_page_in_main_can_only_retry_or_open_settings() {
+        // R3-M-16: the offline page runs at the local origin inside "main".
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+        for cmd in ["reload_main_window", "open_settings_dialog"] {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &Origin::Local)
+                    .is_some(),
+                "offline page must be allowed to call '{cmd}'"
+            );
+        }
+        for cmd in [
+            "get_desktop_config",
+            "save_desktop_config",
+            "test_remote_connection",
+            "open_external_url",
+            "start_desktop_update",
+            "set_active_session",
+            "plugin:event|emit",
+            "plugin:image|from_path",
+        ] {
+            assert!(
+                authority
+                    .resolve_access(cmd, "main", "main", &Origin::Local)
+                    .is_none(),
+                "offline page must not get '{cmd}'"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_page_navigation_is_one_shot_and_rust_armed() {
+        let offline = agentmux_core::shell::offline_page_url(true, "x", 1);
+        assert!(is_offline_page_url(&offline));
+        let mut state = MainLoadState::default();
+        assert!(!state.take_offline_navigation());
+        state.arm_offline_navigation();
+        assert!(state.take_offline_navigation());
+        assert!(!state.take_offline_navigation());
     }
 
     #[test]
@@ -2085,15 +2654,19 @@ mod tests {
         let ok = serde_json::to_value(SaveDesktopConfigResponse {
             config: cfg.clone(),
             main_window_warning: None,
+            autostart_warning: None,
         })
         .unwrap();
         assert_eq!(ok["remote_url"], cfg.remote_url.as_str());
         assert_eq!(ok["auth_token"], "tok");
         assert!(ok.get("main_window_warning").is_none());
+        assert!(ok.get("autostart_warning").is_none());
+        assert_eq!(ok["launch_at_login"], false);
 
         let warned = serde_json::to_value(SaveDesktopConfigResponse {
             config: cfg,
             main_window_warning: Some(main_window_recreate_warning("等待旧主窗口销毁超时，请重试")),
+            autostart_warning: None,
         })
         .unwrap();
         let warning = warned["main_window_warning"].as_str().unwrap();
@@ -2223,11 +2796,17 @@ mod tests {
             decide_window_close("main", true, true),
             WindowCloseDecision::HideToTray
         );
-        // Settings window hides when main exists or close_to_tray is enabled.
+        // R3-L-20: with main present the settings window is destroyed (rebuilt on demand)
+        // instead of keeping a hidden webview that receives every broadcast event.
         assert_eq!(
             decide_window_close("settings", false, true),
-            WindowCloseDecision::HideToTray
+            WindowCloseDecision::AllowClose
         );
+        assert_eq!(
+            decide_window_close("settings", true, true),
+            WindowCloseDecision::AllowClose
+        );
+        // Without main, the tray is the only entry: keep it alive hidden.
         assert_eq!(
             decide_window_close("settings", true, false),
             WindowCloseDecision::HideToTray
@@ -2244,7 +2823,7 @@ mod tests {
                 false,
                 should_treat_main_as_present(false, true),
             ),
-            WindowCloseDecision::HideToTray
+            WindowCloseDecision::AllowClose
         );
         assert_eq!(
             decide_window_close("update", false, true),
