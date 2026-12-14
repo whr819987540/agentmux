@@ -630,6 +630,21 @@ WHERE id = ?;`
 	return nil
 }
 
+// PruneSettledPendingContinuations deletes the settled rows nothing reads any more
+// (R3-L-26): synced rows last updated before syncedBefore and failed rows last
+// updated before failedBefore. Pending rows are never touched.
+func (s *Store) PruneSettledPendingContinuations(ctx context.Context, syncedBefore, failedBefore time.Time) (int64, error) {
+	const layout = "2006-01-02T15:04:05.000Z" // what strftime('%Y-%m-%dT%H:%M:%fZ') stores
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM pending_continuations
+WHERE (status = 'synced' AND updated_at < ?) OR (status = 'failed' AND updated_at < ?)`,
+		syncedBefore.UTC().Format(layout), failedBefore.UTC().Format(layout))
+	if err != nil {
+		return 0, fmt.Errorf("prune pending_continuations: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) DeletePendingContinuationByID(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pending_continuations WHERE id = ?`, id)
 	return err

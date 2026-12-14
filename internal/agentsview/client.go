@@ -169,6 +169,19 @@ func (c *HTTPClient) InvalidateCache() {
 	c.continuationsCache = nil
 }
 
+// invalidateContinuation forgets what a continuation write can change: the
+// continuation list and the sessions involved (R3-L-24: a successful PUT used to
+// drop every cached session, so the next poll fetched all of them again).
+func (c *HTTPClient) invalidateContinuation(ids ...string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.continuationsCache = nil
+	for _, id := range ids {
+		delete(c.sessionsCache, id)
+		delete(c.unknownCache, id)
+	}
+}
+
 func (c *HTTPClient) doRequest(ctx context.Context, method, reqURL string, body any) ([]byte, int, error) {
 	var bodyReader io.Reader
 	if body != nil {
@@ -437,7 +450,7 @@ func (c *HTTPClient) PutContinuation(ctx context.Context, sessionID, previousSes
 	if status != http.StatusOK && status != http.StatusNoContent {
 		return parseAPIError(status, body)
 	}
-	c.InvalidateCache()
+	c.invalidateContinuation(sessionID, previousSessionID)
 	return nil
 }
 
@@ -451,7 +464,7 @@ func (c *HTTPClient) DeleteContinuation(ctx context.Context, sessionID string) e
 		return err
 	}
 	if status == http.StatusNoContent || status == http.StatusOK || status == http.StatusNotFound {
-		c.InvalidateCache()
+		c.invalidateContinuation(sessionID)
 		return nil
 	}
 	return parseAPIError(status, body)

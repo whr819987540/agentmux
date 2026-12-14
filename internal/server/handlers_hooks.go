@@ -293,7 +293,11 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			armWriteDeadline()
-			if err := writeSSEFrame(w, evt.Event, evt.Data); err != nil {
+			payload, err := evt.EncodedData()
+			if err != nil {
+				return
+			}
+			if err := writeSSEPayload(w, evt.Event, payload); err != nil {
 				return
 			}
 			flush()
@@ -313,11 +317,16 @@ func writeSSEFrame(w io.Writer, eventName string, data any) error {
 	if err != nil {
 		return err
 	}
+	return writeSSEPayload(w, eventName, payload)
+}
+
+// writeSSEPayload writes one SSE frame whose data is already JSON.
+func writeSSEPayload(w io.Writer, eventName string, payload []byte) error {
 	if eventName != "" {
 		if _, err := fmt.Fprintf(w, "event: %s\n", eventName); err != nil {
 			return err
 		}
 	}
-	_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
+	_, err := fmt.Fprintf(w, "data: %s\n\n", payload)
 	return err
 }

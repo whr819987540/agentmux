@@ -97,6 +97,8 @@ func main() {
 		sm.BroadcastTreeUpdated(reason)
 	})
 	builder.SetOnPendingCIDCallback(syncer.Trigger)
+	// R3-L-24: the poller hands its tmux listing to the syncer every poll.
+	builder.SetContinuationSyncer(syncer)
 	// Session archive (R2-F-01): every poll records the live sessions; sessions lost
 	// with their tmux server can be restored from the UI.
 	sessionArchive := archive.New(archive.Options{

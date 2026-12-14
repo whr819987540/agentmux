@@ -76,6 +76,7 @@ type Builder struct {
 	stateMachine *state.Machine
 	onPendingCID func()
 	archiver     *archive.Archiver
+	syncer       *ContinuationSyncer
 
 	// avMemo remembers the last agent detection that carried an AV session ID per
 	// tmux session, to bridge transient detection misses (see bridgeTransientAVMiss).
@@ -214,6 +215,12 @@ func (b *Builder) SetOnPendingCIDCallback(fn func()) {
 	b.onPendingCID = fn
 }
 
+// SetContinuationSyncer makes PollLiveSessions hand every poll's tmux listing to s,
+// which then needs no tmux calls of its own (R3-L-24).
+func (b *Builder) SetContinuationSyncer(s *ContinuationSyncer) {
+	b.syncer = s
+}
+
 // SetArchiver makes PollLiveSessions record every poll in the session archive and
 // Build report recoverable sessions (R2-F-01).
 func (b *Builder) SetArchiver(a *archive.Archiver) {
@@ -250,6 +257,7 @@ func (b *Builder) PollLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 }
 
 func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV bool) ([]state.LiveSessionInfo, error) {
+	listedAt := time.Now() // wall clock: the syncer compares it with row timestamps
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -270,6 +278,10 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 		avSessions = b.fetchLiveAVSessions(ctx, inspected)
 	} else {
 		avSessions = b.cachedLiveAVSnapshot(inspected)
+	}
+	if record && b.syncer != nil {
+		// Last use of sessions / panes here: the syncer reads them from now on.
+		b.syncer.OfferSnapshot(listedAt, sessions, panes)
 	}
 	return toStateLiveSessions(inspected, avSessions), nil
 }

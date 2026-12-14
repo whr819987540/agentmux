@@ -382,8 +382,10 @@ func (m *Manager) BridgeWebSocketWithOptions(
 		for {
 			n, readErr := sess.Read(buf)
 			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
+				// R3-L-26: the read buffer is sent as is. writeFrame is synchronous and
+				// the WebSocket library does not keep the slice after Write returns;
+				// the scanner below only reads it. A copy per read was garbage.
+				chunk := buf[:n]
 
 				if err := writeFrame(websocket.MessageBinary, chunk); err != nil {
 					cancel()

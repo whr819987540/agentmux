@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strconv"
@@ -95,6 +96,18 @@ type JumpTarget struct {
 type SSEEvent struct {
 	Event string `json:"-"`
 	Data  any    `json:"data"`
+
+	// encoded is Data as JSON, set once by Broadcast for all subscribers (R3-L-26).
+	encoded []byte
+}
+
+// EncodedData returns Data as JSON: the encoding Broadcast made once for every
+// subscriber, or a fresh one for an event that did not come from Broadcast.
+func (e SSEEvent) EncodedData() ([]byte, error) {
+	if e.encoded != nil {
+		return e.encoded, nil
+	}
+	return json.Marshal(e.Data)
 }
 
 type StateChangedPayload struct {
@@ -2469,6 +2482,12 @@ func (m *Machine) Broadcast(evt SSEEvent) {
 	m.broadcastSeq.Add(1)
 	var overflowed []uint64
 	m.subMu.RLock()
+	if len(m.subscribers) > 0 && evt.encoded == nil {
+		// R3-L-26: encode once here instead of once per subscriber stream.
+		if b, err := json.Marshal(evt.Data); err == nil {
+			evt.encoded = b
+		}
+	}
 	for id, ch := range m.subscribers {
 		select {
 		case ch <- evt:
