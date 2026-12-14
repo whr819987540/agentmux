@@ -116,19 +116,78 @@ var shortcutActionOrder = []string{
 	"jump_urgent",
 }
 
+// DefaultShortcuts are the Web UI's default key bindings (kept in step with
+// web/src/lib/utils/shortcuts.ts). R3-M-06: none of them takes a key the terminal needs
+// (xterm.js never sends Ctrl+Shift+<letter> to the PTY; Ctrl+Shift+arrows are unbound in
+// bash, zsh, tmux and Claude Code), and none is a key the browser keeps for itself.
 func DefaultShortcuts() map[string]string {
 	return map[string]string{
 		"font_zoom_in":         "Ctrl++",
 		"font_zoom_out":        "Ctrl+-",
-		"toggle_sidebar":       "Ctrl+B",
-		"toggle_project_tags":  "Ctrl+P",
-		"nav_back":             "Alt+ArrowLeft",
-		"nav_forward":          "Alt+ArrowRight",
+		"toggle_sidebar":       "Ctrl+Shift+B",
+		"toggle_project_tags":  "Ctrl+Shift+L",
+		"nav_back":             "Ctrl+Shift+ArrowLeft",
+		"nav_forward":          "Ctrl+Shift+ArrowRight",
 		"nav_list_prev":        "Alt+Shift+ArrowLeft",
 		"nav_list_next":        "Alt+Shift+ArrowRight",
-		"new_project_terminal": "Alt+ArrowDown",
-		"jump_urgent":          "Alt+N",
+		"new_project_terminal": "Ctrl+Shift+ArrowDown",
+		"jump_urgent":          "Ctrl+Shift+G",
 	}
+}
+
+// legacyDefaultShortcuts are the defaults before R3-M-06. They took tmux's prefix
+// (Ctrl+B), readline's previous-history (Ctrl+P), word movement (Alt+arrows) and a Meta
+// key (Alt+N) away from the terminal.
+var legacyDefaultShortcuts = map[string]string{
+	"toggle_sidebar":       "Ctrl+B",
+	"toggle_project_tags":  "Ctrl+P",
+	"nav_back":             "Alt+ArrowLeft",
+	"nav_forward":          "Alt+ArrowRight",
+	"new_project_terminal": "Alt+ArrowDown",
+	"jump_urgent":          "Alt+N",
+}
+
+// migrateLegacyShortcutBindings moves every stored binding that still holds its old
+// default to the new default, in place. A binding the user changed is kept, and so is an
+// old default whose new key another action already uses (moving it would create a
+// duplicate). Reports whether anything changed.
+func migrateLegacyShortcutBindings(stored map[string]string) bool {
+	effective := DefaultShortcuts()
+	for action, binding := range stored {
+		if isAllowedShortcutAction(action) {
+			effective[action] = binding
+		}
+	}
+	defaults := DefaultShortcuts()
+	changed := false
+	for _, action := range shortcutActionOrder {
+		legacy, ok := legacyDefaultShortcuts[action]
+		if !ok {
+			continue
+		}
+		cur, ok := stored[action]
+		if !ok {
+			continue
+		}
+		if norm, err := normalizeShortcutBinding(cur); err != nil || norm != legacy {
+			continue
+		}
+		target := defaults[action]
+		taken := false
+		for other, binding := range effective {
+			if other != action && binding == target {
+				taken = true
+				break
+			}
+		}
+		if taken {
+			continue
+		}
+		stored[action] = target
+		effective[action] = target
+		changed = true
+	}
+	return changed
 }
 
 func isAllowedShortcutAction(action string) bool {
@@ -316,6 +375,70 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 	}
 	if err := s.migrateSessionArchive(ctx); err != nil {
 		return err
+	}
+	if err := s.migrateLegacyShortcutDefaults(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+const legacyShortcutDefaultsMigration = "r3-m-06-shortcut-defaults"
+
+// migrateLegacyShortcutDefaults (R3-M-06) moves stored bindings that still hold a pre-R3-M-06
+// default to the new default, exactly once per database: a user who later binds an old key
+// again keeps it. Bindings that were never stored already read as the new defaults.
+func (s *Store) migrateLegacyShortcutDefaults(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS applied_migrations (
+    name       TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);`); err != nil {
+		return fmt.Errorf("create applied_migrations: %w", err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin shortcut defaults migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var applied int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM applied_migrations WHERE name = ?`, legacyShortcutDefaultsMigration,
+	).Scan(&applied); err != nil {
+		return fmt.Errorf("check shortcut defaults migration: %w", err)
+	}
+	if applied > 0 {
+		return nil
+	}
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT value_json FROM preferences WHERE key = 'shortcuts'`).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("read stored shortcuts: %w", err)
+	default:
+		var stored map[string]string
+		// A row that does not parse is left alone: GetPreferences ignores it as before.
+		if json.Unmarshal([]byte(raw), &stored) == nil && stored != nil && migrateLegacyShortcutBindings(stored) {
+			b, err := json.Marshal(stored)
+			if err != nil {
+				return fmt.Errorf("marshal migrated shortcuts: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+UPDATE preferences SET value_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE key = 'shortcuts'`, string(b)); err != nil {
+				return fmt.Errorf("save migrated shortcuts: %w", err)
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO applied_migrations (name) VALUES (?)`, legacyShortcutDefaultsMigration,
+	); err != nil {
+		return fmt.Errorf("record shortcut defaults migration: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit shortcut defaults migration: %w", err)
 	}
 	return nil
 }
