@@ -23,6 +23,7 @@
     "allow-dismiss-update-window",
     "allow-open-update-dialog",
     "allow-open-external-url",
-    "allow-open-release-page"
+    "allow-open-release-page",
+    "allow-test-remote-connection"
   ]
 }

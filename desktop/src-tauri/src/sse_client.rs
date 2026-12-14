@@ -232,7 +232,7 @@ fn record_failure(
     }
 }
 
-fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
+pub(crate) fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         // R3-H-02: never follow redirects. reqwest drops `Authorization` on a cross-host hop,
         // so following `av.whrpc/term/*` -> `agentmux.whrpc` turned into an endless 401 that
@@ -279,7 +279,7 @@ fn is_event_stream_content_type(header_val: Option<&str>) -> bool {
 }
 
 /// Full error text including the source chain (reqwest's `Display` hides the TLS/DNS cause).
-fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -431,6 +431,14 @@ async fn run_single_connection(app: &AppHandle, cfg: &DesktopConfig, sse: &mut S
 
     if sse.health.on_connected() {
         clear_channel_alert(app);
+    }
+    if crate::main_load_failed(app) {
+        // R3-M-16: the server is reachable again; reload a workbench stuck on the offline
+        // page without changing its visibility.
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::reload_main_window_async(handle, false).await;
+        });
     }
     let health = &sse.health;
     update_notification_status(app, |st| {
