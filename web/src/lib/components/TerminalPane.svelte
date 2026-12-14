@@ -32,6 +32,7 @@
   } from '../utils/terminalSyncCoalescer';
   import { TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalTheme';
   import { shouldAutoFocusTerminal } from '../utils/terminalFocus';
+  import { createTerminalClipboardProvider } from '../utils/terminalClipboard';
   import {
     MAX_WS_INPUT_CHUNK_BYTES,
     chunkBinaryBytes,
@@ -389,7 +390,9 @@
     terminal.loadAddon(unicode11);
     terminal.unicode.activeVersion = '11';
 
-    const clipboardAddon = new ClipboardAddon();
+    // OSC 52: tmux's own copies carry an empty selection target, which the addon's
+    // default provider drops (see terminalClipboard.ts).
+    const clipboardAddon = new ClipboardAddon(undefined, createTerminalClipboardProvider());
     terminal.loadAddon(clipboardAddon);
 
     terminal.open(containerEl);
