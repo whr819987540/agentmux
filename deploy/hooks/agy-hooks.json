@@ -1,0 +1,57 @@
+{
+  "agentmux": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+        "timeout": 2
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+        "timeout": 2
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+        "timeout": 2
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -I $HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py --agent agy",
+        "timeout": 2
+      }
+    ]
+  }
+}

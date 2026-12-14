@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -46,6 +48,9 @@ type Config struct {
 	// Runtime-only fields (never serialized to agentmux config.toml)
 	AVAuthToken string `toml:"-"`
 	ConfigPath  string `toml:"-"`
+	// Warnings lists problems that do not stop AgentMux from starting, e.g.
+	// unknown keys in config.toml (R3-L-16). Callers log them.
+	Warnings []string `toml:"-"`
 }
 
 func DefaultConfig() Config {
@@ -113,9 +118,13 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	if err == nil && len(bytes.TrimSpace(data)) > 0 {
-		if _, err := toml.Decode(string(data), &cfg); err != nil {
+		meta, err := toml.Decode(string(data), &cfg)
+		if err != nil {
 			return nil, fmt.Errorf("parse config %s: %w", path, err)
 		}
+		// R3-L-16: a misspelt key used to be ignored silently. Only warn: an old
+		// key left in the live config must not keep the service from starting.
+		cfg.Warnings = append(cfg.Warnings, unknownKeyWarnings(path, meta.Undecoded())...)
 	}
 
 	applyEnvOverrides(&cfg)
@@ -133,46 +142,123 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// EnvVar documents one environment variable read by Load (R3-L-16: they were
+// undocumented). The list drives `agentmux --help` and is checked against the
+// README by tests.
+type EnvVar struct {
+	Name string
+	// Key is the config.toml key it overrides ("" when it has none).
+	Key  string
+	Desc string
+	set  func(cfg *Config, v string)
+}
+
+// EnvVars lists every environment variable Load reads, besides AGENTMUX_CONFIG
+// (the config file path). Set values override config.toml.
+var EnvVars = []EnvVar{
+	{"AGENTMUX_LISTEN_ADDR", "listen_addr", "HTTP listen address", func(c *Config, v string) { c.ListenAddr = v }},
+	{EnvAuthToken, "auth_token", "access token (secret; overrides the file, so --rotate-token cannot change it)", func(c *Config, v string) { c.AuthToken = v }},
+	{"AGENTMUX_DATA_DIR", "data_dir", "state directory (state.db, uploads)", func(c *Config, v string) { c.DataDir = v }},
+	{"AGENTMUX_AGENTSVIEW_URL", "agentsview_url", "AgentsView API base URL", func(c *Config, v string) { c.AgentsViewURL = v }},
+	{"AGENTMUX_AGENTSVIEW_PUBLIC_URL", "agentsview_public_url", "AgentsView URL for links shown in the UI", func(c *Config, v string) { c.AgentsViewPublicURL = v }},
+	{"AGENTMUX_AGENTSVIEW_CONFIG_PATH", "agentsview_config_path", "AgentsView config.toml to read its auth_token from", func(c *Config, v string) { c.AgentsViewConfigPath = v }},
+	{EnvAVAuthToken, "", "AgentsView token (secret; instead of agentsview_config_path)", func(c *Config, v string) { c.AVAuthToken = v }},
+	{"AGENTMUX_PROJECTS_TOML_PATH", "projects_toml_path", "projects.toml with project names, paths and colors", func(c *Config, v string) { c.ProjectsTOMLPath = v }},
+	{"AGENTMUX_AGY_MAIN_DIR", "agy_main_dir", "Antigravity CLI main directory", func(c *Config, v string) { c.AGYMainDir = v }},
+	{"AGENTMUX_AGY_PROFILES_DIR", "agy_profiles_dir", "Antigravity profiles directory", func(c *Config, v string) { c.AGYProfilesDir = v }},
+	{"AGENTMUX_TMUX_SOCKET", "tmux_socket", "tmux socket path (tmux -S); empty = default server", func(c *Config, v string) { c.TmuxSocket = v }},
+	{"AGENTMUX_UPDATE_REPO", "update_repo", "GitHub owner/repo checked for server updates", func(c *Config, v string) { c.UpdateRepo = v }},
+	{"AGENTMUX_WS_ALLOWED_ORIGINS", "ws_allowed_origins", "extra browser origins for the terminal WebSocket (comma separated)", func(c *Config, v string) { c.WSAllowedOrigins = splitList(v) }},
+}
+
 func applyEnvOverrides(cfg *Config) {
-	if v := os.Getenv("AGENTMUX_LISTEN_ADDR"); v != "" {
-		cfg.ListenAddr = v
+	for _, ev := range EnvVars {
+		if v := os.Getenv(ev.Name); v != "" {
+			ev.set(cfg, v)
+		}
 	}
-	if v := os.Getenv(EnvAuthToken); v != "" {
-		cfg.AuthToken = v
+}
+
+// KnownKeys lists the config.toml keys AgentMux reads.
+func KnownKeys() []string {
+	t := reflect.TypeOf(Config{})
+	var keys []string
+	for i := 0; i < t.NumField(); i++ {
+		tag := strings.Split(t.Field(i).Tag.Get("toml"), ",")[0]
+		if tag != "" && tag != "-" {
+			keys = append(keys, tag)
+		}
 	}
-	if v := os.Getenv("AGENTMUX_DATA_DIR"); v != "" {
-		cfg.DataDir = v
+	return keys
+}
+
+func unknownKeyWarnings(path string, undecoded []toml.Key) []string {
+	var out []string
+	known := KnownKeys()
+	for i, k := range undecoded {
+		name := k.String()
+		// A table is reported through its keys ("tmux.socket", not also "tmux").
+		parent := false
+		for j, other := range undecoded {
+			if j != i && strings.HasPrefix(other.String(), name+".") {
+				parent = true
+				break
+			}
+		}
+		if parent {
+			continue
+		}
+		msg := fmt.Sprintf("%s: unknown key %q is ignored", path, name)
+		// "tmux.socket" is most likely meant as tmux_socket.
+		if best := closestKey(strings.Join(k, "_"), known); best != "" {
+			msg += fmt.Sprintf(" (did you mean %q?)", best)
+		} else if best := closestKey(k[len(k)-1], known); best != "" {
+			msg += fmt.Sprintf(" (did you mean %q?)", best)
+		}
+		out = append(out, msg)
 	}
-	if v := os.Getenv("AGENTMUX_AGENTSVIEW_URL"); v != "" {
-		cfg.AgentsViewURL = v
+	return out
+}
+
+// closestKey returns the known key nearest to name by edit distance, or "" if
+// none is close enough to be a likely typo.
+func closestKey(name string, known []string) string {
+	name = strings.ToLower(strings.ReplaceAll(name, "-", "_"))
+	best, bestDist := "", -1
+	for _, k := range known {
+		d := editDistance(name, k)
+		if bestDist < 0 || d < bestDist {
+			best, bestDist = k, d
+		}
 	}
-	if v := os.Getenv("AGENTMUX_AGENTSVIEW_PUBLIC_URL"); v != "" {
-		cfg.AgentsViewPublicURL = v
+	limit := len(name) / 3
+	if limit < 2 {
+		limit = 2
 	}
-	if v := os.Getenv("AGENTMUX_AGENTSVIEW_CONFIG_PATH"); v != "" {
-		cfg.AgentsViewConfigPath = v
+	if bestDist < 0 || bestDist > limit {
+		return ""
 	}
-	if v := os.Getenv("AGENTMUX_PROJECTS_TOML_PATH"); v != "" {
-		cfg.ProjectsTOMLPath = v
+	return best
+}
+
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
 	}
-	if v := os.Getenv("AGENTMUX_AGY_MAIN_DIR"); v != "" {
-		cfg.AGYMainDir = v
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
 	}
-	if v := os.Getenv("AGENTMUX_AGY_PROFILES_DIR"); v != "" {
-		cfg.AGYProfilesDir = v
-	}
-	if v := os.Getenv("AGENTMUX_TMUX_SOCKET"); v != "" {
-		cfg.TmuxSocket = v
-	}
-	if v := os.Getenv("AGENTMUX_UPDATE_REPO"); v != "" {
-		cfg.UpdateRepo = v
-	}
-	if v := os.Getenv(EnvAVAuthToken); v != "" {
-		cfg.AVAuthToken = v
-	}
-	if v := os.Getenv("AGENTMUX_WS_ALLOWED_ORIGINS"); v != "" {
-		cfg.WSAllowedOrigins = splitList(v)
-	}
+	return prev[len(b)]
 }
 
 // splitList parses a comma- or whitespace-separated list, dropping empty items.
@@ -206,6 +292,82 @@ func GenerateToken() (string, error) {
 		return "", fmt.Errorf("generate random token: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// RotateAuthToken replaces auth_token in the config file with a new random
+// token and returns it (R3-L-16: rotation took four manual steps). Only the
+// auth_token line changes; comments and the other keys stay as they are. The
+// running server keeps the old token until it is restarted (the config is not
+// reloaded). It refuses when AGENTMUX_AUTH_TOKEN is set, because that variable
+// overrides the file.
+func (c *Config) RotateAuthToken() (string, error) {
+	if os.Getenv(EnvAuthToken) != "" {
+		return "", fmt.Errorf("%s is set and overrides auth_token in %s: change the token there instead", EnvAuthToken, c.ConfigPath)
+	}
+	if c.ConfigPath == "" {
+		return "", errors.New("no config file path")
+	}
+	tok, err := GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	path := ExpandPath(c.ConfigPath)
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read config %s: %w", path, err)
+	}
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		if err := persistAuthToken(path, tok); err != nil {
+			return "", err
+		}
+	} else {
+		updated, err := replaceTopLevelKey(data, "auth_token", tok)
+		if err != nil {
+			return "", fmt.Errorf("update %s: %w", path, err)
+		}
+		if err := writeConfigFileAtomic(path, updated); err != nil {
+			return "", err
+		}
+	}
+	c.AuthToken = tok
+	return tok, nil
+}
+
+// replaceTopLevelKey sets a top-level string key in TOML text, editing only its
+// line (or adding one at the top), and checks the result still parses.
+func replaceTopLevelKey(data []byte, key, value string) ([]byte, error) {
+	lines := strings.SplitAfter(string(data), "\n")
+	quoted := strconv.Quote(value)
+	replaced := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			break // tables start: top-level keys end here
+		}
+		k, _, ok := strings.Cut(trimmed, "=")
+		if !ok || strings.TrimSpace(k) != key {
+			continue
+		}
+		nl := ""
+		if strings.HasSuffix(line, "\n") {
+			nl = "\n"
+		}
+		lines[i] = key + " = " + quoted + nl
+		replaced = true
+		break
+	}
+	out := strings.Join(lines, "")
+	if !replaced {
+		out = key + " = " + quoted + "\n" + out
+	}
+	var check map[string]any
+	if _, err := toml.Decode(out, &check); err != nil {
+		return nil, err
+	}
+	if got, _ := check[key].(string); got != value {
+		return nil, fmt.Errorf("%s did not end up as a top-level string key", key)
+	}
+	return []byte(out), nil
 }
 
 // EnsureAuthToken generates and persists a random auth_token with 0600 permissions

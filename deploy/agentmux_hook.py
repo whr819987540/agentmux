@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Fast (<150 ms) hook forwarder for AgentMux (Claude Code and Antigravity CLI).
+
+Reads the agent's JSON hook payload from stdin and posts it to AgentMux's
+loopback hook endpoint, POST /api/hooks/<agent>. It never blocks or fails the
+agent: it always exits 0, with the stdout each agent expects.
+
+    agentmux_hook.py --agent claude      # Claude Code settings.json hooks
+    agentmux_hook.py --agent agy         # Antigravity CLI hooks.json
+
+Options / environment (the first one set wins):
+  --agent claude|agy   AGENTMUX_HOOK_AGENT; else from the file name
+                       (agy_hook_agentmux.py -> agy), else agy.
+  --url URL            AGENTMUX_HOOK_URL: a full hook URL (…/api/hooks/<agent>)
+                       or a base URL (http://127.0.0.1:22180); else
+                       http://<listen_addr>/api/hooks/<agent> with listen_addr
+                       read from AGENTMUX_LISTEN_ADDR or the AgentMux config
+                       (AGENTMUX_CONFIG, default ~/.config/agentmux/config.toml),
+                       else 127.0.0.1:22180.
+  --timeout SECONDS    AGENTMUX_HOOK_TIMEOUT (default 0.15).
+  --log PATH           AGENTMUX_HOOK_LOG; default
+                       $XDG_STATE_HOME/agentmux/hook-forward.log
+                       (~/.local/state/agentmux/hook-forward.log).
+
+The tmux pane ($TMUX_PANE) is sent as X-Tmux-Pane so AgentMux can bind the
+event to its session. A failed post appends one line (time, agent, event,
+error; never the payload) to the log, which is capped at 256 KiB.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+DEFAULT_LISTEN = "127.0.0.1:22180"
+DEFAULT_TIMEOUT = 0.15
+LOG_MAX_BYTES = 256 * 1024
+AGENTS = ("claude", "agy")
+PANE_RE = re.compile(r"^%[0-9]+$")
+LISTEN_RE = re.compile(r'^\s*listen_addr\s*=\s*"([^"]*)"\s*(?:#.*)?$', re.MULTILINE)
+
+
+def parse_args(argv: list[str]) -> dict:
+    opts: dict = {}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        key, val = arg, None
+        if arg.startswith("--") and "=" in arg:
+            key, val = arg.split("=", 1)
+        if key in ("--agent", "--url", "--timeout", "--log"):
+            if val is None:
+                i += 1
+                val = argv[i] if i < len(argv) else ""
+            opts[key[2:]] = val
+        i += 1
+    return opts
+
+
+def resolve_agent(opts: dict) -> str:
+    agent = (opts.get("agent") or os.environ.get("AGENTMUX_HOOK_AGENT") or "").strip().lower()
+    if not agent:
+        name = os.path.basename(sys.argv[0]).lower()
+        agent = "claude" if name.startswith("claude") else "agy"
+    if agent == "antigravity":
+        agent = "agy"
+    return agent if agent in AGENTS else "agy"
+
+
+def config_path() -> str:
+    path = os.environ.get("AGENTMUX_CONFIG", "").strip()
+    if not path:
+        path = os.path.join(os.path.expanduser("~"), ".config", "agentmux", "config.toml")
+    return os.path.expanduser(path)
+
+
+def listen_addr() -> str:
+    addr = os.environ.get("AGENTMUX_LISTEN_ADDR", "").strip()
+    if not addr:
+        try:
+            with open(config_path(), "r", encoding="utf-8", errors="replace") as f:
+                # Only listen_addr is read; the file also holds the auth token.
+                m = LISTEN_RE.search(f.read(64 * 1024))
+            if m:
+                addr = m.group(1).strip()
+        except OSError:
+            pass
+    addr = addr or DEFAULT_LISTEN
+    host, sep, port = addr.rpartition(":")
+    if not sep:
+        host, port = addr, "22180"
+    # Hooks are accepted from loopback only: a wildcard listener is reached on 127.0.0.1.
+    if host in ("", "0.0.0.0", "[::]", "::"):
+        host = "127.0.0.1"
+    return f"{host}:{port}"
+
+
+def resolve_url(opts: dict, agent: str) -> str:
+    url = (opts.get("url") or os.environ.get("AGENTMUX_HOOK_URL") or "").strip()
+    if not url:
+        return f"http://{listen_addr()}/api/hooks/{agent}"
+    if "/api/hooks/" in url:
+        return url
+    return url.rstrip("/") + f"/api/hooks/{agent}"
+
+
+def resolve_timeout(opts: dict) -> float:
+    raw = opts.get("timeout") or os.environ.get("AGENTMUX_HOOK_TIMEOUT") or ""
+    try:
+        val = float(raw)
+        if 0 < val <= 10:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_TIMEOUT
+
+
+def log_path(opts: dict) -> str:
+    path = opts.get("log") or os.environ.get("AGENTMUX_HOOK_LOG") or ""
+    if not path:
+        state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        path = os.path.join(state, "agentmux", "hook-forward.log")
+    return os.path.expanduser(path)
+
+
+def log_failure(path: str, agent: str, event: str, url: str, err: BaseException) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            if os.path.getsize(path) > LOG_MAX_BYTES:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        reason = f"{type(err).__name__}: {err}".replace("\n", " ")[:300]
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} agent={agent} event={event or '?'} url={url} error={reason}\n")
+    except Exception:
+        pass
+
+
+def event_name(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("hookEventName") or data.get("hook_event_name") or "")
+
+
+def post(url: str, body: bytes, timeout: float) -> None:
+    headers = {"Content-Type": "application/json"}
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    if PANE_RE.match(pane):
+        headers["X-Tmux-Pane"] = pane
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    # Never through a proxy: AgentMux accepts hooks from loopback only.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        resp.read(256)
+
+
+def main(argv: list[str]) -> int:
+    opts = parse_args(argv)
+    agent = resolve_agent(opts)
+    try:
+        raw = sys.stdin.buffer.read()
+    except Exception:
+        raw = b""
+    event = event_name(raw)
+    url = resolve_url(opts, agent)
+    body = raw if raw.strip() else b"{}"
+    try:
+        post(url, body, resolve_timeout(opts))
+    except Exception as err:  # noqa: BLE001 - the agent must never see a failure
+        log_failure(log_path(opts), agent, event, url, err)
+
+    if agent == "agy":
+        # Antigravity expects JSON on stdout; PreToolUse needs a decision.
+        sys.stdout.write('{"decision": "allow"}\n' if event == "PreToolUse" else "{}\n")
+        sys.stdout.flush()
+    # Claude Code: print nothing. Its SessionStart / UserPromptSubmit stdout would
+    # be added to the conversation, and a PreToolUse / PermissionRequest answer
+    # would change the permission decision.
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit(0)

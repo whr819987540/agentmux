@@ -13,7 +13,7 @@ Active-session tree terminal cockpit integrating `tmux`, `AgentsView`, multi-pro
   - `internal/pty`, `internal/server`, `internal/webui`: `creack/pty` `tmux attach-session` WebSocket bridge (`/ws/pty/{tmuxID}`; an optional `created_at=<tmux_created_at>` pins the session generation: if `$N` now belongs to another session the socket closes with `{"type":"closed","reason":"session_ended"}` and close code 1000 / `session_ended`), loopback-guarded `/api/hooks/{agent}`, REST/SSE/WebSocket APIs authenticated by `Authorization: Bearer` (scripts, desktop client) or an HttpOnly browser session cookie (web UI, see [Authentication](#authentication)), and embedded Svelte frontend.
 - **Web Frontend (`web/`)**: Svelte 5 + TypeScript + `@xterm/xterm` (`WebGL` + `Fit` + `Unicode11` + `Clipboard`), built with `base: './'` into `internal/webui/dist/`.
 - **Windows Thin Client (`desktop/`)**: Cargo workspace (`agentmux-core` pure-Rust logic + `src-tauri` Tauri v2 tray/WebView2/Win32 `FlashWindowEx`/WinRT Toast client) targeting the AgentMux origin (e.g. `https://agentmux.whrpc/`).
-- **Deployment (`deploy/`)**: `systemd --user` unit (`KillMode=process`, so tmux outlives agentmux restarts), Caddy snippet serving AgentMux on its own origin (`https://agentmux.whrpc`; legacy `https://av.whrpc/term/*` redirects there), fast `<150ms` AGY hook forwarder, and `verify-e2e.sh`.
+- **Deployment (`deploy/`)**: `systemd --user` unit (`KillMode=process`, so tmux outlives agentmux restarts), Caddy snippet serving AgentMux on its own origin (`https://agentmux.whrpc`; legacy `https://av.whrpc/term/*` redirects there), the `<150ms` hook forwarder for Claude Code and AGY (`agentmux_hook.py`, also shipped as `agy_hook_agentmux.py`) with ready-to-merge hook configs in `deploy/hooks/`, and `verify-e2e.sh`.
 
 ## Development & Release Workflow
 
@@ -66,16 +66,59 @@ cd desktop && cargo test -p agentmux-core
    **Rollback.** Each self-update keeps the replaced binary as `~/.local/bin/agentmux.prev`. If the new version misbehaves (or crash-loops), run `~/.local/bin/agentmux --rollback` (it swaps `agentmux` and `agentmux.prev`; run it again to roll forward), then `systemctl --user restart agentmux.service`. A crash-looping service picks the restored binary up on its next automatic restart. Without the new binary working at all, `mv ~/.local/bin/agentmux.prev ~/.local/bin/agentmux` does the same.
 
    **Diagnostics.** `GET /api/diagnostics` (authenticated, e.g. `curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:22180/api/diagnostics`) reports tmux (binary, socket, version, reachable, poller state), AgentsView (URL, whether a token is configured, reachable, token accepted), per provider the last hook received and how many live sessions have hooks, the systemd unit settings, self-update / rollback availability, uptime, listen address and data directory. It never includes the auth token, the session-cookie key or the AgentsView token. Poller and AgentsView failures are also logged (first failure at once, then at most every 5 min, and the recovery), and `GET /api/tree` carries `agentsview_ok` / `agentsview_error` so the web UI can say "AgentsView unavailable" instead of showing a silently flat tree.
-2. Serve AgentMux on its **own origin**, never under a path of the AgentsView origin (AgentsView renders untrusted transcripts; a same-origin XSS could read the AgentMux token and open `/ws/pty/*` as a shell). Merge `deploy/caddy-av-whrpc.snippet` into `~/.agentsview/caddy/Caddyfile` (`https://agentmux.whrpc` → `127.0.0.1:22180`; legacy `https://av.whrpc/term/*` redirects there), create the DNS record for the new name, validate with `caddy validate`, and reload `agentsview-caddy.service`. Then point the desktop client at the new URL. When migrating from the old `/term/` layout, rotate the token (the old one stays readable in the AgentsView origin's `localStorage`): remove `auth_token` from `~/.config/agentmux/config.toml`, run `~/.local/bin/agentmux --init-token`, restart the service, and re-enter the token in the clients (rotation also revokes every browser session cookie). The PTY WebSocket only accepts browser handshakes from AgentMux's own origin (plus loopback dev proxies); list extra origins in `ws_allowed_origins = ["https://..."]` (or `AGENTMUX_WS_ALLOWED_ORIGINS`) only if really needed.
-3. Install `~/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py` (`0755`), merge `"agentmux"` into `~/.gemini/antigravity-cli/hooks/hooks.json` and `~/.gemini/config/hooks.json`, then run `~/.local/bin/agy-sync-config --all`.
-4. Run live E2E verification (`AM_BASE` defaults to `https://agentmux.whrpc`; use `AM_BASE=https://av.whrpc/term` for the legacy layout):
+2. Serve AgentMux on its **own origin**, never under a path of the AgentsView origin (AgentsView renders untrusted transcripts; a same-origin XSS could read the AgentMux token and open `/ws/pty/*` as a shell). Merge `deploy/caddy-av-whrpc.snippet` into `~/.agentsview/caddy/Caddyfile` (`https://agentmux.whrpc` → `127.0.0.1:22180`; legacy `https://av.whrpc/term/*` redirects there), create the DNS record for the new name, validate with `caddy validate`, and reload `agentsview-caddy.service`. Then point the desktop client at the new URL. When migrating from the old `/term/` layout, rotate the token (the old one stays readable in the AgentsView origin's `localStorage`): `~/.local/bin/agentmux --rotate-token`, restart the service, and re-enter the token in the clients (rotation also revokes every browser session cookie). The PTY WebSocket only accepts browser handshakes from AgentMux's own origin (plus loopback dev proxies); list extra origins in `ws_allowed_origins = ["https://..."]` (or `AGENTMUX_WS_ALLOWED_ORIGINS`) only if really needed.
+3. Send agent hooks to AgentMux (Layer 1: exact working / waiting / done instead of screen heuristics). Without hooks every session falls back to pane heuristics; `agentmux doctor` and `GET /api/diagnostics` show how many live sessions send hooks.
    ```bash
+   agentmux hooks install agy      # forwarder -> ~/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py,
+                                   # "agentmux" block -> ~/.gemini/antigravity-cli/hooks/hooks.json
+   agentmux hooks install agy --settings ~/.gemini/config/hooks.json && ~/.local/bin/agy-sync-config --all
+   agentmux hooks install claude   # forwarder -> ~/.local/share/agentmux/hooks/agentmux_hook.py,
+                                   # hooks -> $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json
+   ```
+   `install` is idempotent: events that already run an AgentMux forwarder are left alone, nothing else in the file changes (key order kept), and every changed file is first saved as `<file>.bak-agentmux-<time>`. Add `--dry-run` to see the result first, `--settings` for another settings file (e.g. a Claude Code started through a wrapper with its own config directory), `agentmux hooks print claude|agy` to merge by hand. The static snippets are `deploy/hooks/claude-settings.json` (all 10 Claude Code events the provider reads) and `deploy/hooks/agy-hooks.json` (all 6 AGY events). Restart running agent sessions afterwards.
+
+   The forwarder (`deploy/agentmux_hook.py --agent claude|agy`) posts the payload to `http://<listen_addr>/api/hooks/<agent>` (listen_addr from the AgentMux config, or `AGENTMUX_HOOK_URL` / `--url` with a full hook URL or a base URL), sends the tmux pane as `X-Tmux-Pane`, waits at most 0.15 s (`AGENTMUX_HOOK_TIMEOUT`), and never blocks the agent. A failed post appends one line (time, agent, event, error; never the payload) to `~/.local/state/agentmux/hook-forward.log` (`AGENTMUX_HOOK_LOG`). It prints nothing for Claude Code (its SessionStart / UserPromptSubmit output would enter the conversation) and the JSON AGY expects for AGY.
+4. Check the installation, then run the live E2E verification (`AM_BASE` defaults to `https://agentmux.whrpc`; use `AM_BASE=https://av.whrpc/term` for the legacy layout; `./deploy/verify-e2e.sh --help` lists the overridable paths, `--preflight` only checks the tools):
+   ```bash
+   ~/.local/bin/agentmux doctor
    ./deploy/verify-e2e.sh
    ```
+
+## Command Line & Configuration
+
+`agentmux --help` prints everything below.
+
+| Command | What it does |
+|---|---|
+| `agentmux` | Run the server. |
+| `agentmux --init-token` | Create `auth_token` if missing, print it. |
+| `agentmux --rotate-token` | Replace `auth_token` in the config file (only that line changes), print the new one. Then restart the service, sign in again in each browser, and put the new token into the desktop client's settings. This is the only way to lock out a client that holds the token. |
+| `agentmux --rollback` | Swap the binary with the copy the last self-update kept (`<binary>.prev`); restart the service afterwards. |
+| `agentmux doctor` | Read-only checks: config (unknown keys), data directory, tmux, AgentsView and its token, the running server (`/api/health`, `/api/diagnostics`), the systemd unit's `KillMode` / `Restart`, and whether Claude Code / AGY hooks are registered. Exit 1 on failures. Never prints secrets. |
+| `agentmux hooks print\|install claude\|agy` | Hook configuration, see Host Deployment step 3. |
+
+The config file is `$AGENTMUX_CONFIG` or `~/.config/agentmux/config.toml`. Unknown keys are logged as warnings at startup (with the nearest valid key) and never stop the server. **The server reads the config once at start**: restart it (`systemctl --user restart agentmux.service`) after editing the file. Environment variables override the file:
+
+| Variable | Config key | Meaning |
+|---|---|---|
+| `AGENTMUX_CONFIG` | | config file path |
+| `AGENTMUX_LISTEN_ADDR` | `listen_addr` | HTTP listen address (default `127.0.0.1:22180`) |
+| `AGENTMUX_AUTH_TOKEN` | `auth_token` | access token (overrides the file, so `--rotate-token` refuses while it is set) |
+| `AGENTMUX_DATA_DIR` | `data_dir` | state directory (`state.db`, uploads) |
+| `AGENTMUX_AGENTSVIEW_URL` | `agentsview_url` | AgentsView API base URL |
+| `AGENTMUX_AGENTSVIEW_PUBLIC_URL` | `agentsview_public_url` | AgentsView URL for links in the UI |
+| `AGENTMUX_AGENTSVIEW_CONFIG_PATH` | `agentsview_config_path` | AgentsView `config.toml` to read its `auth_token` from |
+| `AGENTMUX_AV_TOKEN` | | AgentsView token (instead of `agentsview_config_path`) |
+| `AGENTMUX_PROJECTS_TOML_PATH` | `projects_toml_path` | `projects.toml` with project names, paths and colors |
+| `AGENTMUX_AGY_MAIN_DIR` | `agy_main_dir` | AGY main directory |
+| `AGENTMUX_AGY_PROFILES_DIR` | `agy_profiles_dir` | AGY profiles directory |
+| `AGENTMUX_TMUX_SOCKET` | `tmux_socket` | tmux socket path; empty = default server |
+| `AGENTMUX_UPDATE_REPO` | `update_repo` | GitHub `owner/repo` checked for server updates |
+| `AGENTMUX_WS_ALLOWED_ORIGINS` | `ws_allowed_origins` | extra browser origins for the terminal WebSocket (comma separated) |
 
 ## Authentication
 
 - **Scripts and the desktop client's own notification stream** send `Authorization: Bearer <auth_token>` on every request, including `GET /api/events` and the `/ws/pty/{tmuxID}` handshake. `?token=` is still accepted on `GET /api/events`, `/ws/pty/*` and `/api/auth/check` for older clients, but is deprecated: URLs end up in proxy logs, so prefer the header.
 - **The web UI never keeps the token.** The token entered on the login screen (or passed once as `?token=` in the page URL, or handed over by the desktop client) is exchanged at `POST /api/auth/session` for an `HttpOnly`, `SameSite=Strict` session cookie (`Secure` behind HTTPS, 30-day sliding expiry). Fetches, the SSE stream and the PTY WebSocket then authenticate with that cookie, so no token sits in `localStorage` or in a URL. Cookie-authenticated requests must come from AgentMux's own origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin` on older browsers). Any cookie-authenticated request renews a cookie older than a day, so a window left open for weeks stays signed in.
-- **Logging out**: "Log out" in Settings calls `DELETE /api/auth/session`, which revokes that cookie's session on the server (copies of the cookie stop working too, also after a restart) and closes the SSE stream and terminal WebSockets it has open, e.g. in another tab. `DELETE /api/auth/sessions` (authenticated; for a cookie caller from AgentMux's own page) signs out **every** browser and desktop window: it increments a session epoch stored in `state.db`, so every cookie issued so far is invalid, and closes all their connections. Example: `curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:22180/api/auth/sessions`. Bearer clients are not affected and the token is unchanged; a desktop window signs in again by itself through its token hand-over. Rotating `auth_token` also revokes every session.
+- **Logging out**: "Log out" in Settings calls `DELETE /api/auth/session`, which revokes that cookie's session on the server (copies of the cookie stop working too, also after a restart) and closes the SSE stream and terminal WebSockets it has open, e.g. in another tab. `DELETE /api/auth/sessions` (authenticated; for a cookie caller from AgentMux's own page) signs out **every** browser and desktop window: it increments a session epoch stored in `state.db`, so every cookie issued so far is invalid, and closes all their connections. Example: `curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:22180/api/auth/sessions`. Bearer clients are not affected and the token is unchanged. **Signing out everywhere revokes browser session cookies only, not access:** a desktop client holds the token, so its window signs in again by itself through the token hand-over (its 401 reloads the page once). To really lock out a client that holds the token (a lost laptop, a leaked `desktop.toml`), rotate it: `agentmux --rotate-token`, restart the service, then enter the new token in the browsers and in the desktop client's settings. Rotating also revokes every session cookie.
 - **Desktop client**: its WebView init script exposes the configured token to the configured origin only, through a one-shot `window.__agentmuxTakeDesktopToken()` that the web UI calls once to sign in. Desktop builds up to v0.5.3 still seed `localStorage['agentmux_token']`; the web UI exchanges such a leftover for the cookie and deletes it.
