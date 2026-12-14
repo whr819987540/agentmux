@@ -629,6 +629,37 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(savePrefsSpy).not.toHaveBeenCalled();
   });
 
+  it('SettingsModal shows type_filter_whole_tree checked by default and saves only the toggled flag', async () => {
+    appStore.preferences = {
+      ...DEFAULT_PREFERENCES,
+      default_profile: 'agy',
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+    };
+    appStore.settingsModalOpen = true;
+
+    const savePrefsSpy = vi.spyOn(appStore, 'savePreferences').mockResolvedValue();
+    mountComponent(SettingsModal);
+
+    const row = Array.from(target.querySelectorAll<HTMLLabelElement>('label.checkbox-row')).find(
+      (el) => el.textContent?.includes('按会话类型筛选时对同树节点类型豁免'),
+    );
+    expect(row).toBeTruthy();
+    const checkbox = row!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(checkbox.checked).toBe(true);
+
+    checkbox.click();
+    flushSync();
+    expect(checkbox.checked).toBe(false);
+
+    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(appStore.settingsModalOpen).toBe(false);
+    });
+    expect(savePrefsSpy).toHaveBeenCalledTimes(1);
+    expect(savePrefsSpy).toHaveBeenCalledWith({ type_filter_whole_tree: false });
+  });
+
   it('R2-M-02: SettingsModal logout expires the session cookie server-side before reloading, and stays put on failure', async () => {
     appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
     appStore.settingsModalOpen = true;

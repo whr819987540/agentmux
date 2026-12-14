@@ -88,6 +88,9 @@ type Preferences struct {
 	// AutoRestoreSessions restores every recoverable (lost) archived session when
 	// AgentMux starts (R2-F-01). Off by default.
 	AutoRestoreSessions bool `json:"auto_restore_sessions"`
+	// TypeFilterWholeTree keeps an entire session tree visible under an agent type
+	// filter whenever any node in that tree matches the selected type. On by default.
+	TypeFilterWholeTree bool `json:"type_filter_whole_tree"`
 }
 
 var shortcutActionOrder = []string{
@@ -140,6 +143,7 @@ func DefaultPreferences() Preferences {
 		SkippedUpdateVersion:  "",
 		Shortcuts:             DefaultShortcuts(),
 		AutoRestoreSessions:   false,
+		TypeFilterWholeTree:   true,
 	}
 }
 
@@ -815,7 +819,7 @@ func isAllowedPreferenceKey(k string) bool {
 		"inject_parent_context", "context_prompt_template",
 		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients", "auto_check_updates", "skipped_update_version",
-		"shortcuts", "auto_restore_sessions":
+		"shortcuts", "auto_restore_sessions", "type_filter_whole_tree":
 		return true
 	default:
 		return false
@@ -1078,6 +1082,12 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 			return fmt.Errorf("invalid auto_restore_sessions: %w", err)
 		}
 		p.AutoRestoreSessions = v
+	case "type_filter_whole_tree":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid type_filter_whole_tree: %w", err)
+		}
+		p.TypeFilterWholeTree = v
 	case "shortcuts":
 		var incoming map[string]string
 		if err := json.Unmarshal(raw, &incoming); err != nil {
@@ -1153,6 +1163,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.SkippedUpdateVersion)
 	case "auto_restore_sessions":
 		return json.Marshal(p.AutoRestoreSessions)
+	case "type_filter_whole_tree":
+		return json.Marshal(p.TypeFilterWholeTree)
 	case "shortcuts":
 		return json.Marshal(p.Shortcuts)
 	default:

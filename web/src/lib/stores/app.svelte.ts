@@ -179,6 +179,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   detach_other_clients: false,
   auto_check_updates: true,
   auto_restore_sessions: false,
+  type_filter_whole_tree: true,
   skipped_update_version: '',
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };
@@ -416,25 +417,26 @@ export function filterAgyProfiles(profiles: Profile[]): Profile[] {
   return profiles.filter(isAgyProfile);
 }
 
+export function matchesNodeTypeFilter(node: TreeNode, typeFilter: AgentTypeFilter): boolean {
+  if (typeFilter === 'agy') return node.agent_type === 'agy';
+  if (typeFilter === 'claude') return node.agent_type === 'claude';
+  if (typeFilter === 'other') {
+    return node.agent_type !== 'agy' && node.agent_type !== 'claude';
+  }
+  return true;
+}
+
 export function matchesNodeFilter(
   node: TreeNode,
   typeFilter: AgentTypeFilter,
   projectFilter: string,
 ): boolean {
-  if (typeFilter === 'agy' && node.agent_type !== 'agy') return false;
-  if (typeFilter === 'claude' && node.agent_type !== 'claude') return false;
-  if (typeFilter === 'other' && (node.agent_type === 'agy' || node.agent_type === 'claude')) {
-    return false;
-  }
+  if (!matchesNodeTypeFilter(node, typeFilter)) return false;
   if (projectFilter && node.project !== projectFilter) return false;
   return true;
 }
 
-/**
- * Filters the active projection tree while preserving full skeleton ancestor chains
- * above every matching live node.
- */
-export function filterTreeNodes(
+function filterTreeNodesStrict(
   nodes: TreeNode[],
   typeFilter: AgentTypeFilter,
   projectFilter: string,
@@ -444,7 +446,7 @@ export function filterTreeNodes(
   }
   const out: TreeNode[] = [];
   for (const node of nodes) {
-    const filteredChildren = filterTreeNodes(node.children ?? [], typeFilter, projectFilter);
+    const filteredChildren = filterTreeNodesStrict(node.children ?? [], typeFilter, projectFilter);
     const selfLiveMatch = node.kind === 'live' && matchesNodeFilter(node, typeFilter, projectFilter);
     if (selfLiveMatch || filteredChildren.length > 0) {
       out.push({
@@ -454,6 +456,49 @@ export function filterTreeNodes(
     }
   }
   return out;
+}
+
+function treeHasLiveNode(root: TreeNode): boolean {
+  if (root.kind === 'live') return true;
+  for (const child of root.children ?? []) {
+    if (treeHasLiveNode(child)) return true;
+  }
+  return false;
+}
+
+function treeHasTypeMatch(root: TreeNode, typeFilter: AgentTypeFilter): boolean {
+  if (matchesNodeTypeFilter(root, typeFilter)) return true;
+  for (const child of root.children ?? []) {
+    if (treeHasTypeMatch(child, typeFilter)) return true;
+  }
+  return false;
+}
+
+/**
+ * Filters the active projection tree while preserving full skeleton ancestor chains
+ * above every matching live node.
+ *
+ * When `wholeTreeTypeFilter` is true and a specific agent type filter is active,
+ * any tree (after project filtering, if any) that contains at least one node
+ * matching `typeFilter` is kept intact — exempting other nodes in the same tree
+ * from the agent type filter so mixed-type trees stay complete.
+ */
+export function filterTreeNodes(
+  nodes: TreeNode[],
+  typeFilter: AgentTypeFilter,
+  projectFilter: string,
+  wholeTreeTypeFilter = true,
+): TreeNode[] {
+  if (typeFilter === 'all' && !projectFilter) {
+    return nodes;
+  }
+  if (!wholeTreeTypeFilter || typeFilter === 'all') {
+    return filterTreeNodesStrict(nodes, typeFilter, projectFilter);
+  }
+  const projectScoped = projectFilter
+    ? filterTreeNodesStrict(nodes, 'all', projectFilter)
+    : nodes;
+  return projectScoped.filter((root) => treeHasLiveNode(root) && treeHasTypeMatch(root, typeFilter));
 }
 
 export function flattenTree(nodes: TreeNode[]): TreeNode[] {
@@ -1247,10 +1292,11 @@ export class AppStore {
   );
 
   filteredRoots = $derived.by(() => {
+    const wholeTree = this.preferences.type_filter_whole_tree;
     if (this.activeWorkspace) {
-      return filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '');
+      return filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree);
     }
-    return filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter);
+    return filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree);
   });
 
   filteredCollapsed = $derived.by(() => {
@@ -2072,8 +2118,18 @@ export class AppStore {
     if (!this.activeWorkspace && this.projectFilter && node.project !== this.projectFilter) {
       this.projectFilter = '';
     }
-    if (this.typeFilter !== 'all' && !matchesNodeFilter(node, this.typeFilter, '')) {
-      this.typeFilter = 'all';
+    if (this.typeFilter !== 'all') {
+      const visible = Boolean(
+        findNodeInTree(
+          this.filteredRoots,
+          (n) =>
+            n.node_key === node.node_key ||
+            (Boolean(node.tmux_session_id) && n.tmux_session_id === node.tmux_session_id),
+        ),
+      );
+      if (!visible) {
+        this.typeFilter = 'all';
+      }
     }
   }
 

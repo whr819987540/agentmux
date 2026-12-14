@@ -268,6 +268,52 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     expect(activeChip()).toBe('AGY');
   });
 
+  it('TreeSidebar keeps Claude children inside an AGY tree under the AGY filter when type_filter_whole_tree is enabled', () => {
+    const claudeChild = makeNode({
+      node_key: 'av:claude-code:autodl-16',
+      av_session_id: 'claude-code:autodl-16',
+      tmux_session_id: '$16',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      title: 'autodl-tmp-16',
+    });
+    const agyParent = makeNode({
+      node_key: 'av:antigravity-cli:parent-1',
+      av_session_id: 'antigravity-cli:parent-1',
+      tmux_session_id: '$10',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      title: 'AGY Parent',
+      children: [claudeChild],
+    });
+    appStore.tree = makeTree([agyParent, claudeB]);
+
+    mountComponent(TreeSidebar, {
+      onToggleCollapse: () => {},
+      onResizeWidth: () => {},
+      onRequestKill: () => {},
+    });
+
+    const chip = (label: string) =>
+      Array.from(target.querySelectorAll<HTMLButtonElement>('.seg-btn')).find(
+        (b) => b.textContent?.trim() === label,
+      )!;
+    const rowTitles = () =>
+      Array.from(target.querySelectorAll<HTMLElement>('.tree-row .node-title')).map((el) =>
+        el.textContent?.trim(),
+      );
+
+    chip('AGY').click();
+    flushSync();
+    // Default ON: AGY Parent + its Claude child appear; standalone Claude B does not
+    expect(rowTitles()).toEqual(['AGY Parent', 'autodl-tmp-16']);
+
+    // Disabled: only AGY Parent appears under AGY filter
+    appStore.preferences = { ...appStore.preferences, type_filter_whole_tree: false };
+    flushSync();
+    expect(rowTitles()).toEqual(['AGY Parent']);
+  });
+
   it('TreeSidebar project tag toggle hides project names only in the active workspace', () => {
     const members = [
       { member_key: agyA.node_key, av_session_id: 'antigravity-cli:a' },

@@ -654,10 +654,18 @@
                   侧边栏终端条目末尾的项目名按工作区分别显示 / 隐藏：用筛选栏右侧的标签按钮切换{projectTagShortcutHint}，每个工作区单独记忆。
                 </p>
 
-                <label class="checkbox-row">
-                  <input type="checkbox" bind:checked={form.detach_other_clients} />
-                  <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
-                </label>
+                <div class="check-stack">
+                  <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.type_filter_whole_tree} />
+                    <span>
+                      按会话类型筛选时对同树节点类型豁免（默认开启；树中只要包含所选类型会话，整棵树都会完整显示，如 AGY 树中的 Claude 会话）
+                    </span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" bind:checked={form.detach_other_clients} />
+                    <span>打开终端时断开其他 tmux 客户端（关闭则支持与 Windows Terminal 同时查看）</span>
+                  </label>
+                </div>
               </div>
             </section>
 

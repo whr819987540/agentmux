@@ -119,6 +119,219 @@ describe('tree filtering, projection, priority jump, and derive payload', () => 
     ]);
   });
 
+  it('keeps entire mixed-type trees under type filter when whole-tree exemption is enabled (default) and filters per-node when disabled', () => {
+    const claudeChild = makeNode({
+      node_key: 'av:claude-code:autodl-16',
+      kind: 'live',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      tmux_session_id: '$16',
+      tmux_session_name: 'autodl-tmp-16',
+      title: 'autodl-tmp-16',
+    });
+    const agySibling = makeNode({
+      node_key: 'av:antigravity-cli:child-agy',
+      kind: 'live',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: 'alpha',
+      tmux_session_id: '$15',
+      title: 'agy-child',
+    });
+    const agyLiveParent = makeNode({
+      node_key: 'av:antigravity-cli:parent-live',
+      kind: 'live',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: 'alpha',
+      tmux_session_id: '$14',
+      title: 'agy-parent',
+      children: [agySibling, claudeChild],
+    });
+    const claudeUnderGhostAgy = makeNode({
+      node_key: 'av:claude-code:under-ghost',
+      kind: 'live',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      tmux_session_id: '$17',
+      title: 'claude-under-ghost-agy',
+    });
+    const agyGhostParent = makeNode({
+      node_key: 'av:antigravity-cli:parent-ghost',
+      kind: 'ghost',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: '',
+      state: 'ghost',
+      children: [claudeUnderGhostAgy],
+    });
+    const standaloneClaude = makeNode({
+      node_key: 'av:claude-code:solo',
+      kind: 'live',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      tmux_session_id: '$18',
+      title: 'solo-claude',
+    });
+    const deadGhostAgy = makeNode({
+      node_key: 'av:antigravity-cli:dead-ghost',
+      kind: 'ghost',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: 'alpha',
+      state: 'ghost',
+      children: [],
+    });
+    const crossProjAgyChild = makeNode({
+      node_key: 'av:antigravity-cli:beta-child',
+      kind: 'live',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: 'beta',
+      tmux_session_id: '$19',
+      title: 'beta-agy',
+    });
+    const crossProjClaudeRoot = makeNode({
+      node_key: 'av:claude-code:alpha-root',
+      kind: 'live',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      tmux_session_id: '$20',
+      title: 'alpha-claude',
+      children: [crossProjAgyChild],
+    });
+
+    const roots = [agyLiveParent, agyGhostParent, standaloneClaude, deadGhostAgy, crossProjClaudeRoot];
+
+    // Default (wholeTreeTypeFilter = true): AGY filter keeps every active tree containing any AGY node intact
+    const exemptAgy = filterTreeNodes(roots, 'agy', '');
+    expect(exemptAgy.map((n) => n.node_key)).toEqual([
+      agyLiveParent.node_key,
+      agyGhostParent.node_key,
+      crossProjClaudeRoot.node_key,
+    ]);
+    // Claude child inside AGY tree is exempted and stays intact
+    expect(exemptAgy[0].children.map((n) => n.node_key)).toEqual([
+      agySibling.node_key,
+      claudeChild.node_key,
+    ]);
+    expect(exemptAgy[1].children.map((n) => n.node_key)).toEqual([claudeUnderGhostAgy.node_key]);
+    expect(exemptAgy[2].children.map((n) => n.node_key)).toEqual([crossProjAgyChild.node_key]);
+
+    // Claude filter also keeps entire mixed trees intact (including AGY siblings/children)
+    const exemptClaude = filterTreeNodes(roots, 'claude', '');
+    expect(exemptClaude.map((n) => n.node_key)).toEqual([
+      agyLiveParent.node_key,
+      agyGhostParent.node_key,
+      standaloneClaude.node_key,
+      crossProjClaudeRoot.node_key,
+    ]);
+    expect(exemptClaude[0].children.map((n) => n.node_key)).toEqual([
+      agySibling.node_key,
+      claudeChild.node_key,
+    ]);
+
+    // Shell filter excludes all trees with no shell/other node
+    expect(filterTreeNodes(roots, 'other', '')).toEqual([]);
+
+    // Combined with projectFilter='alpha': crossProjClaudeRoot loses its beta AGY child first,
+    // so the surviving alpha-only Claude tree has no AGY node and is excluded from AGY+alpha.
+    const exemptAgyAlpha = filterTreeNodes(roots, 'agy', 'alpha', true);
+    expect(exemptAgyAlpha.map((n) => n.node_key)).toEqual([
+      agyLiveParent.node_key,
+      agyGhostParent.node_key,
+    ]);
+    expect(exemptAgyAlpha[0].children.map((n) => n.node_key)).toEqual([
+      agySibling.node_key,
+      claudeChild.node_key,
+    ]);
+
+    // Disabled (wholeTreeTypeFilter = false): strict per-node filtering drops non-matching children/siblings
+    const strictAgy = filterTreeNodes(roots, 'agy', '', false);
+    expect(strictAgy.map((n) => n.node_key)).toEqual([
+      agyLiveParent.node_key,
+      crossProjClaudeRoot.node_key,
+    ]);
+    expect(strictAgy[0].children.map((n) => n.node_key)).toEqual([agySibling.node_key]);
+
+    const strictClaude = filterTreeNodes(roots, 'claude', '', false);
+    expect(strictClaude.map((n) => n.node_key)).toEqual([
+      agyLiveParent.node_key,
+      agyGhostParent.node_key,
+      standaloneClaude.node_key,
+      crossProjClaudeRoot.node_key,
+    ]);
+    expect(strictClaude[0].children.map((n) => n.node_key)).toEqual([claudeChild.node_key]);
+    expect(strictClaude[3].children).toEqual([]);
+  });
+
+  it('AppStore respects type_filter_whole_tree preference and preserves AGY filter when jumping to an exempted Claude child', async () => {
+    const store = new AppStore();
+    const claudeChild = makeNode({
+      node_key: 'av:claude-code:autodl-16',
+      av_session_id: 'claude-code:autodl-16',
+      tmux_session_id: '$16',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      title: 'autodl-tmp-16',
+      state: 'waiting_input',
+    });
+    const agyRoot = makeNode({
+      node_key: 'av:antigravity-cli:root-1',
+      av_session_id: 'antigravity-cli:root-1',
+      tmux_session_id: '$10',
+      agent_type: 'agy',
+      profile_id: 'agy',
+      project: 'alpha',
+      title: 'agy-root',
+      state: 'idle',
+      children: [claudeChild],
+    });
+    const soloClaude = makeNode({
+      node_key: 'av:claude-code:solo-1',
+      av_session_id: 'claude-code:solo-1',
+      tmux_session_id: '$20',
+      agent_type: 'claude',
+      profile_id: 'claude',
+      project: 'alpha',
+      title: 'solo-claude',
+      state: 'idle',
+    });
+    store.tree = {
+      roots: [agyRoot, soloClaude],
+      collapsed: [],
+      unread_count: 1,
+      projects: ['alpha'],
+      synced_at: '',
+    };
+    store.typeFilter = 'agy';
+
+    // Default preference is true: AGY filter shows agyRoot + claudeChild, hides soloClaude
+    expect(store.preferences.type_filter_whole_tree).toBe(true);
+    expect(store.filteredRoots.map((n) => n.node_key)).toEqual([agyRoot.node_key]);
+    expect(store.filteredRoots[0].children.map((n) => n.node_key)).toEqual([claudeChild.node_key]);
+
+    // Focusing/jumping to claudeChild keeps typeFilter='agy' because it is already visible
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ unread_count: 0, state: 'waiting_input' }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await store.focusNodeByKey(claudeChild.node_key, claudeChild.tmux_session_id);
+    expect(store.selectedNodeKey).toBe(claudeChild.node_key);
+    expect(store.typeFilter).toBe('agy');
+
+    // Turning off the preference switches back to strict filtering, and focusing claudeChild resets to 'all'
+    store.preferences = { ...store.preferences, type_filter_whole_tree: false };
+    expect(store.filteredRoots[0].children).toEqual([]);
+    await store.focusNodeByKey(claudeChild.node_key, claudeChild.tmux_session_id);
+    expect(store.typeFilter).toBe('all');
+  });
+
   it('clears done -> idle on focus and updates unread count', () => {
     const n1 = makeNode({
       node_key: 'av:antigravity-cli:c1',
