@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -9,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
 	"github.com/whr-pc/agentmux/internal/config"
@@ -25,8 +25,10 @@ import (
 type Deps struct {
 	AuthToken string
 	// AllowedOrigins lists extra browser origins (e.g. "https://agentmux.example"
-	// or a bare host "agentmux.example:8443") allowed to open /ws/pty/*, in
-	// addition to the request's own origin. See checkWebSocketOrigin.
+	// or a bare host "agentmux.example:8443") allowed to open /ws/pty/* and, for
+	// browsers that send no Sec-Fetch-Site, to make cookie-authenticated
+	// state-changing requests, in addition to the request's own origin. See
+	// checkWebSocketOrigin and checkSameOriginRequest.
 	AllowedOrigins      []string
 	DataDir             string
 	AgentsViewPublicURL string
@@ -46,12 +48,14 @@ type Deps struct {
 type Server struct {
 	deps Deps
 	mux  *http.ServeMux
+	now  func() time.Time
 }
 
 func New(deps Deps) *Server {
 	s := &Server{
 		deps: deps,
 		mux:  http.NewServeMux(),
+		now:  time.Now,
 	}
 	s.registerRoutes()
 	return s
@@ -64,6 +68,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/auth/check", s.handleAuthCheck)
+	s.mux.HandleFunc("POST /api/auth/session", s.handleCreateSession)
+	s.mux.HandleFunc("DELETE /api/auth/session", s.handleDeleteSession)
 
 	s.mux.HandleFunc("GET /api/tree", s.handleGetTree)
 	s.mux.HandleFunc("POST /api/sessions/derive", s.handleDeriveSession)
@@ -120,10 +126,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleAuthCheck(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
-}
-
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	p, _ := routingPath(r)
 	if strings.HasPrefix(p, "/api/") || p == "/api" ||
@@ -167,42 +169,31 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// Login / logout authenticate (or need no credential) themselves.
+		if p == "/api/auth/session" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		if strings.HasPrefix(p, "/api/") || p == "/api" || strings.HasPrefix(p, "/ws/") || p == "/ws" {
-			if !s.isAuthorized(r) {
+			method := s.authenticate(r)
+			if method == authNone {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
+			// A browser attaches the session cookie by itself, so a cookie alone
+			// does not show that AgentMux's own page sent the request (CSRF).
+			if method == authCookie {
+				if err := checkSameOriginRequest(r, s.deps.AllowedOrigins, true); err != nil {
+					writeJSONError(w, http.StatusForbidden, "forbidden: "+err.Error())
+					return
+				}
+			}
+			r = withAuthMethod(r, method)
 		}
 
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (s *Server) isAuthorized(r *http.Request) bool {
-	expected := s.deps.AuthToken
-	if expected == "" {
-		return false
-	}
-
-	provided := extractBearerToken(r.Header.Get("Authorization"))
-	if provided == "" && allowsQueryToken(r) {
-		provided = r.URL.Query().Get("token")
-	}
-	if provided == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
-}
-
-func allowsQueryToken(r *http.Request) bool {
-	if r.Method != http.MethodGet {
-		return false
-	}
-	p, ok := routingPath(r)
-	if !ok {
-		return false
-	}
-	return p == "/api/events" || strings.HasPrefix(p, "/ws/pty/") || p == "/api/auth/check"
 }
 
 // routingPath returns the cleaned request path used for auth decisions, with

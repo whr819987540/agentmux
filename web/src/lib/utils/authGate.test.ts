@@ -72,17 +72,23 @@ describe('authGate URL & hash parsing helpers (M-10)', () => {
     expect(hrefWithoutFocusHash('not a url')).toBeNull();
   });
 
-  it('R2-L-26: orders URL token before the stored token and skips duplicates / blanks', () => {
-    expect(resolveStartupTokenCandidates(' url-tok ', 'stored-tok')).toEqual([
+  it('R2-L-26 / R2-M-02: orders URL, desktop, then legacy stored tokens and skips duplicates / blanks', () => {
+    expect(
+      resolveStartupTokenCandidates({ url: ' url-tok ', desktop: 'desk-tok', stored: 'stored-tok' }),
+    ).toEqual([
       { source: 'url', token: 'url-tok' },
+      { source: 'desktop', token: 'desk-tok' },
       { source: 'stored', token: 'stored-tok' },
     ]);
-    expect(resolveStartupTokenCandidates('same', ' same ')).toEqual([
+    expect(resolveStartupTokenCandidates({ url: 'same', desktop: ' same ', stored: 'same' })).toEqual([
       { source: 'url', token: 'same' },
     ]);
-    expect(resolveStartupTokenCandidates('', 'stored-tok')).toEqual([
+    expect(resolveStartupTokenCandidates({ desktop: 'tok', stored: ' tok ' })).toEqual([
+      { source: 'desktop', token: 'tok' },
+    ]);
+    expect(resolveStartupTokenCandidates({ url: '', stored: 'stored-tok' })).toEqual([
       { source: 'stored', token: 'stored-tok' },
     ]);
-    expect(resolveStartupTokenCandidates('  ', null)).toEqual([]);
+    expect(resolveStartupTokenCandidates({ url: '  ', desktop: null, stored: undefined })).toEqual([]);
   });
 });

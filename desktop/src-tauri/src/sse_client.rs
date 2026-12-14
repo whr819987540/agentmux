@@ -131,7 +131,7 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
                 update_notification_status(&app, |st| {
                     st.sse_state = "idle".to_string();
                     st.sse_url = cfg
-                        .sse_events_url(false)
+                        .sse_events_url()
                         .map(|u| u.to_string())
                         .unwrap_or_default();
                     st.sse_error = Some("未配置访问令牌 (Auth Token)".to_string());
@@ -245,7 +245,7 @@ async fn run_single_connection(
     router: &mut NotificationRouter,
     backoff: &mut ReconnectBackoff,
 ) {
-    let events_url = match cfg.sse_events_url(false) {
+    let events_url = match cfg.sse_events_url() {
         Ok(u) => u,
         Err(e) => {
             update_notification_status(app, |st| {

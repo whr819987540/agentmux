@@ -1,6 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearStoredToken, setStoredToken } from '../api';
 import { AppStore, DEFAULT_PREFERENCES, appStore } from '../stores/app.svelte';
 import type { TreeNode, TreeResponse, Workspace } from '../types';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
@@ -95,7 +94,6 @@ describe('per-workspace agent type filter (store)', () => {
 
   beforeEach(() => {
     storage = stubStorage();
-    setStoredToken('tok');
   });
 
   afterEach(() => {
@@ -208,7 +206,6 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
     stubStorage();
     target = document.createElement('div');
     document.body.appendChild(target);
-    setStoredToken('tok');
     appStore.tree = makeTree([]);
     appStore.workspaces = [];
     appStore.activeWorkspaceId = '';
@@ -227,7 +224,6 @@ describe('workspace filter, searchable reparent picker, and drag & drop relation
   afterEach(() => {
     while (mounted.length) unmount(mounted.pop()!);
     target.remove();
-    clearStoredToken();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });

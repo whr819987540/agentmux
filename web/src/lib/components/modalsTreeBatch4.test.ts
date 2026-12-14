@@ -1,6 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearStoredToken, getStoredToken, setStoredToken } from '../api';
 import { DEFAULT_PREFERENCES, appStore } from '../stores/app.svelte';
 import type { Profile, TreeNode, UpdateStatus, Workspace } from '../types';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
@@ -72,7 +71,6 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
 
-    clearStoredToken();
     appStore.tree = {
       roots: [],
       collapsed: [],
@@ -552,8 +550,7 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     );
   });
 
-  it('M-14 + L-09 + L-14: SettingsModal filters AGY default profiles, sends minimal diff patch, and gates token updates with checkAuth', async () => {
-    setStoredToken('existing-valid-token');
+  it('M-14 + L-09 + L-14: SettingsModal filters AGY default profiles and sends a minimal diff patch without touching auth', async () => {
     appStore.preferences = {
       ...DEFAULT_PREFERENCES,
       theme: 'dark',
@@ -566,6 +563,7 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
 
     const savePrefsSpy = vi.spyOn(appStore, 'savePreferences').mockResolvedValue();
     const connectSseSpy = vi.spyOn(appStore, 'connectSSE').mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
 
     mountComponent(SettingsModal);
 
@@ -575,43 +573,9 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(profileValues).toEqual(['agy', 'agy2']);
     expect(profileSelect.value).toBe('agy');
 
-    // L-14 token gate (invalid token -> checkAuth returns 401 -> stored token unchanged, modal stays open)
-    const tokenInput = target.querySelector<HTMLInputElement>('#local-token')!;
-    tokenInput.value = 'bad-token';
-    tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
-    );
-
-    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await vi.waitFor(() => {
-      expect(target.querySelector('.error-box')).not.toBeNull();
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(getStoredToken()).toBe('existing-valid-token');
-    expect(appStore.authGeneration).toBe(0);
-    expect(savePrefsSpy).not.toHaveBeenCalled();
-    expect(connectSseSpy).not.toHaveBeenCalled();
-    expect(appStore.settingsModalOpen).toBe(true);
-
-    // L-14 token gate (cleared empty token -> blocked, stored token preserved)
-    tokenInput.value = '   ';
-    tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await vi.waitFor(() => {
-      expect(target.querySelector('.error-box')?.textContent).toContain('访问令牌不能为空');
-    });
-    expect(getStoredToken()).toBe('existing-valid-token');
-    expect(appStore.settingsModalOpen).toBe(true);
-
-    // L-14 token gate (valid new token -> checkAuth returns 200 -> updates stored token + minimal diff patch)
-    tokenInput.value = 'new-valid-token';
-    tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // R2-M-02: the page never holds the access token, so settings neither show nor edit it.
+    expect(target.querySelector('#local-token')).toBeNull();
+    expect(target.querySelector('input[type="password"]')).toBeNull();
 
     // Simulate concurrent external changes to theme & skipped_update_version while modal is open
     appStore.preferences = {
@@ -621,28 +585,21 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     };
     flushSync();
 
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ authenticated: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
+    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await vi.waitFor(() => {
       expect(appStore.settingsModalOpen).toBe(false);
     });
 
-    expect(getStoredToken()).toBe('new-valid-token');
-    expect(appStore.authGeneration).toBe(1);
-    expect(connectSseSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(appStore.authGeneration).toBe(0);
+    expect(connectSseSpy).not.toHaveBeenCalled();
     // Patch contains ONLY normalized default_profile ('claude' -> 'agy'), NEVER theme or skipped_update_version!
     expect(savePrefsSpy).toHaveBeenCalledTimes(1);
     expect(savePrefsSpy).toHaveBeenCalledWith({ default_profile: 'agy' });
   });
 
-  it('L-14: SettingsModal keeps stored token intact on checkAuth network failure and tracks externally synced font_size in baseline', async () => {
-    setStoredToken('stable-token');
+  it('L-14: SettingsModal tracks externally synced font_size in baseline without a spurious diff patch', async () => {
     appStore.preferences = {
       ...DEFAULT_PREFERENCES,
       default_profile: 'agy',
@@ -662,34 +619,58 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     };
     flushSync();
 
-    // Attempt token change when network fails
-    const tokenInput = target.querySelector<HTMLInputElement>('#local-token')!;
-    tokenInput.value = 'candidate-token';
-    tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-
-    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Failed to fetch'));
-
-    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
-    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await vi.waitFor(() => {
-      expect(target.querySelector('.error-box')?.textContent).toContain('校验访问令牌失败');
-    });
-    expect(getStoredToken()).toBe('stable-token');
-    expect(appStore.settingsModalOpen).toBe(true);
-    expect(savePrefsSpy).not.toHaveBeenCalled();
-
-    // Revert token to original and save without changing any form field manually:
+    // Save without changing any form field manually:
     // externally synced font_size must NOT cause a spurious diff patch!
-    tokenInput.value = 'stable-token';
-    tokenInput.dispatchEvent(new Event('input', { bubbles: true }));
-    flushSync();
-
+    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await vi.waitFor(() => {
       expect(appStore.settingsModalOpen).toBe(false);
     });
     expect(savePrefsSpy).not.toHaveBeenCalled();
+  });
+
+  it('R2-M-02: SettingsModal logout expires the session cookie server-side before reloading, and stays put on failure', async () => {
+    appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
+    appStore.settingsModalOpen = true;
+    const disconnectSpy = vi.spyOn(appStore, 'disconnectSSE');
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('Failed to fetch'))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const reloadMock = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    });
+
+    try {
+      mountComponent(SettingsModal);
+      const logoutBtn = Array.from(target.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.includes('退出登录'),
+      )!;
+      expect(logoutBtn).toBeDefined();
+
+      logoutBtn.click();
+      await vi.waitFor(() => {
+        expect(target.querySelector('.error-box')?.textContent).toContain('退出登录失败');
+      });
+      expect(reloadMock).not.toHaveBeenCalled();
+      expect(disconnectSpy).not.toHaveBeenCalled();
+
+      logoutBtn.click();
+      await vi.waitFor(() => {
+        expect(reloadMock).toHaveBeenCalledTimes(1);
+      });
+      expect(disconnectSpy).toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+      expect(url).toBe('./api/auth/session');
+      expect(init.method).toBe('DELETE');
+      expect((init.headers as Headers).has('Authorization')).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
   });
 
   it('L-09: SettingsModal desktop check_for_updates toasts error/checking/up_to_date accurately and never falsely toasts up-to-date', async () => {

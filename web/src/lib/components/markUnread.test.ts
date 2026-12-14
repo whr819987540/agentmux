@@ -1,6 +1,5 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearStoredToken, setStoredToken } from '../api';
 import { DEFAULT_PREFERENCES, appStore } from '../stores/app.svelte';
 import type { TreeNode } from '../types';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
@@ -51,7 +50,6 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
   beforeEach(() => {
     target = document.createElement('div');
     document.body.appendChild(target);
-    setStoredToken('tok');
     appStore.setAuthState({ checking: false, authenticated: true });
     appStore.workspaces = [];
     appStore.activeWorkspaceId = '';
@@ -73,7 +71,6 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
       }
     }
     appStore.disconnectSSE();
-    clearStoredToken();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     target.remove();

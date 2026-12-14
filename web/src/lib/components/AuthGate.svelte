@@ -2,10 +2,12 @@
   import { onMount, onDestroy, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import {
-    checkAuth,
-    getStoredToken,
-    setStoredToken,
+    checkSession,
+    clearLegacyStoredToken,
+    createSession,
+    readLegacyStoredToken,
     setUnauthorizedHandler,
+    takeDesktopToken,
   } from '../api';
   import { appStore } from '../stores/app.svelte';
   import {
@@ -67,22 +69,32 @@
     void appStore.focusNodeByKey(key);
   }
 
-  async function verifyToken(candidate: string): Promise<boolean> {
+  // The server accepted the token but the follow-up check without it failed: the browser did
+  // not keep (or send) the session cookie.
+  const COOKIE_NOT_KEPT_MESSAGE =
+    '令牌有效，但浏览器没有保存会话 Cookie；请允许本站点使用 Cookie，并确认 HTTPS 与反向代理配置正确';
+
+  /**
+   * R2-M-02: exchanges a token for the HttpOnly session cookie. Resolves false when the server
+   * rejected the token (401). Nothing is persisted on the page side.
+   */
+  async function signInWithToken(candidate: string): Promise<boolean> {
     const trimmed = candidate.trim();
     if (!trimmed) return false;
-    const ok = await checkAuth(trimmed);
-    if (ok) {
-      // Only a verified token is ever persisted.
-      setStoredToken(trimmed);
-      authenticated = true;
-      hasMountedApp = true;
-      errorText = '';
-      appStore.renewPendingFocusTarget();
-      appStore.setAuthState({ authenticated: true, bumpGeneration: true });
-      await appStore.bootstrap();
-      return true;
+    if (!(await createSession(trimmed))) return false;
+    if (!(await checkSession())) {
+      throw new Error(COOKIE_NOT_KEPT_MESSAGE);
     }
-    return false;
+    return true;
+  }
+
+  async function enterApp(): Promise<void> {
+    authenticated = true;
+    hasMountedApp = true;
+    errorText = '';
+    appStore.renewPendingFocusTarget();
+    appStore.setAuthState({ authenticated: true, bumpGeneration: true });
+    await appStore.bootstrap();
   }
 
   async function handleSubmit(e: Event): Promise<void> {
@@ -95,8 +107,12 @@
     submitting = true;
     errorText = '';
     try {
-      const ok = await verifyToken(trimmed);
-      if (!ok) {
+      const ok = await signInWithToken(trimmed);
+      if (ok) {
+        tokenInput = '';
+        clearLegacyStoredToken();
+        await enterApp();
+      } else {
         errorText = '访问令牌无效或已过期 (401)';
       }
     } catch (err) {
@@ -201,35 +217,63 @@
         appStore.setPendingFocusTarget(focusKey);
       }
 
-      // R2-L-26: an invalid / expired URL token (old bookmark or link) falls back to the
-      // locally stored token before showing the login screen.
-      const candidates = resolveStartupTokenCandidates(urlToken, getStoredToken());
+      // R2-M-02: a valid session cookie wins; tokens are only exchanged when it is missing,
+      // expired or revoked. R2-L-26: an invalid URL token (old bookmark or link) falls back to
+      // the desktop client's token and then to one left in localStorage by an older build.
+      const candidates = resolveStartupTokenCandidates({
+        url: urlToken,
+        desktop: takeDesktopToken(),
+        stored: readLegacyStoredToken(),
+      });
       const rejected: StartupTokenCandidate[] = [];
-      let unreachable: { candidate: StartupTokenCandidate; message: string } | null = null;
-      for (const candidate of candidates) {
-        try {
-          if (await verifyToken(candidate.token)) break;
-          rejected.push(candidate);
-        } catch (err) {
-          // Server unreachable: the token was not proven wrong, and trying the next one
-          // against the same server would fail the same way.
-          unreachable = {
-            candidate,
-            message: err instanceof Error ? err.message : '无法连接到 AgentMux 服务',
-          };
-          break;
+      let unreachable: { candidate: StartupTokenCandidate | null; message: string } | null = null;
+      const unreachableMessage = (err: unknown) =>
+        err instanceof Error ? err.message : '无法连接到 AgentMux 服务';
+
+      let signedIn = false;
+      try {
+        signedIn = await checkSession();
+      } catch (err) {
+        unreachable = { candidate: candidates[0] ?? null, message: unreachableMessage(err) };
+      }
+      if (!signedIn && !unreachable) {
+        for (const candidate of candidates) {
+          try {
+            if (await signInWithToken(candidate.token)) {
+              signedIn = true;
+              break;
+            }
+            rejected.push(candidate);
+          } catch (err) {
+            // Server unreachable: the token was not proven wrong, and trying the next one
+            // against the same server would fail the same way.
+            unreachable = { candidate, message: unreachableMessage(err) };
+            break;
+          }
         }
       }
-      if (!authenticated) {
+      // A legacy localStorage token is dropped once the outcome is definitive: either the
+      // session cookie now holds the login, or the server rejected the token.
+      if (!unreachable) {
+        clearLegacyStoredToken();
+      }
+
+      if (signedIn) {
+        try {
+          await enterApp();
+        } catch {
+          // Signed in; a failed initial load surfaces through the store's own error handling.
+        }
+      } else {
         // Never pre-fill a token that the server just rejected.
-        tokenInput = unreachable?.candidate.token ?? '';
+        tokenInput = unreachable?.candidate?.token ?? '';
         if (unreachable) {
           errorText = unreachable.message;
         } else if (rejected.length > 0) {
           const urlRejected = rejected.some((c) => c.source === 'url');
-          const storedRejected = rejected.some((c) => c.source === 'stored');
+          const otherRejected = rejected.some((c) => c.source !== 'url');
           errorText =
-            urlRejected && storedRejected
+            urlRejected && otherRejected
               ? 'URL 中的访问令牌与本地保存的令牌均验证失败，请重新输入'
               : urlRejected
                 ? 'URL 中的访问令牌无效，请核对后重新输入'
@@ -270,7 +314,7 @@
         <Icon name="logo" size={24} strokeWidth={1.7} />
       </div>
       <div class="auth-heading">AgentMux</div>
-      <p class="auth-subtitle">正在校验访问令牌...</p>
+      <p class="auth-subtitle">正在校验登录状态...</p>
     </div>
   </div>
 {:else if !authenticated}

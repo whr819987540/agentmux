@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setSessionProject, setStoredToken } from '../api';
+import { setSessionProject } from '../api';
 import { appStore } from '../stores/app.svelte';
 import type { TreeNode } from '../types';
 import ProjectModal from './ProjectModal.svelte';
@@ -51,7 +51,6 @@ describe('manual project reassignment', () => {
   beforeEach(() => {
     target = document.createElement('div');
     document.body.appendChild(target);
-    setStoredToken('secret-tok');
     appStore.authChecking = false;
     appStore.authAuthenticated = true;
     appStore.projectTargetNode = null;
