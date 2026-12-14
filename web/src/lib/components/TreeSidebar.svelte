@@ -24,7 +24,6 @@
   let openMenuKey = $state('');
   let collapsedDrawerOpen = $state(false);
   let resizing = $state(false);
-  let collapsedNodeKeys = $state<Set<string>>(new Set());
 
   const activePathKeys = $derived(
     collectActivePathKeys(
@@ -35,17 +34,11 @@
   );
 
   const canvasMinWidthPx = $derived(
-    treeCanvasMinWidthPx(appStore.filteredRoots, collapsedNodeKeys),
+    treeCanvasMinWidthPx(appStore.filteredRoots, appStore.treeFoldedKeys),
   );
 
   function handleToggleExpand(nodeKey: string): void {
-    const next = new Set(collapsedNodeKeys);
-    if (next.has(nodeKey)) {
-      next.delete(nodeKey);
-    } else {
-      next.add(nodeKey);
-    }
-    collapsedNodeKeys = next;
+    appStore.toggleTreeFold(nodeKey);
   }
 
   const filterChips: Array<{ id: AgentTypeFilter; label: string }> = [
@@ -361,7 +354,7 @@
               depth={0}
               isLastChild={idx === appStore.filteredRoots.length - 1}
               {activePathKeys}
-              collapsedKeys={collapsedNodeKeys}
+              collapsedKeys={appStore.treeFoldedKeys}
               onToggleExpand={handleToggleExpand}
               {openMenuKey}
               onToggleMenu={handleToggleMenu}

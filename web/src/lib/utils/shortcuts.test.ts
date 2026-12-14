@@ -189,6 +189,19 @@ describe('shortcuts engine', () => {
         DEFAULT_SHORTCUTS,
       ),
     ).toBe('nav_forward');
+    // Shift tells list navigation apart from history navigation on the same arrows.
+    expect(
+      findMatchingShortcutAction(
+        { key: 'ArrowLeft', ctrlKey: false, shiftKey: true, altKey: true, metaKey: false },
+        DEFAULT_SHORTCUTS,
+      ),
+    ).toBe('nav_list_prev');
+    expect(
+      findMatchingShortcutAction(
+        { key: 'ArrowRight', ctrlKey: false, shiftKey: true, altKey: true, metaKey: false },
+        DEFAULT_SHORTCUTS,
+      ),
+    ).toBe('nav_list_next');
     expect(
       findMatchingShortcutAction(
         { key: 'ArrowDown', ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },

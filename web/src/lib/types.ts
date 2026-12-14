@@ -202,6 +202,8 @@ export type ShortcutActionId =
   | 'toggle_project_tags'
   | 'nav_back'
   | 'nav_forward'
+  | 'nav_list_prev'
+  | 'nav_list_next'
   | 'new_project_terminal'
   | 'jump_urgent';
 

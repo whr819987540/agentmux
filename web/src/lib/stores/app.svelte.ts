@@ -94,6 +94,7 @@ import {
   writeStoredHiddenProjectTagScopes,
 } from '../utils/projectTagScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
+import { findAdjacentListTerminal } from '../utils/listNavigation';
 import {
   createPendingFocusTarget,
   findFocusTargetNode,
@@ -1153,6 +1154,12 @@ export class AppStore {
   settingsModalOpen = $state<boolean>(false);
   updateModalOpen = $state<boolean>(false);
   reparentTargetNode = $state<TreeNode | null>(null);
+  /**
+   * Sidebar rows whose children are folded away (chevron). Kept in the store so list
+   * navigation (nav_list_prev / nav_list_next) skips the rows that are hidden.
+   */
+  treeFoldedKeys = $state<Set<string>>(new Set());
+
   /** Tree node currently being dragged onto another node to change their relation. */
   dragSourceNode = $state<TreeNode | null>(null);
   dropTargetNodeKey = $state<string>('');
@@ -1470,6 +1477,12 @@ export class AppStore {
       case 'nav_forward':
         void this.navigateForward();
         break;
+      case 'nav_list_prev':
+        void this.selectAdjacentListTerminal(-1);
+        break;
+      case 'nav_list_next':
+        void this.selectAdjacentListTerminal(1);
+        break;
       case 'new_project_terminal':
         void this.quickCreateTerminalInCurrentProject();
         break;
@@ -1487,6 +1500,8 @@ export class AppStore {
       toggle_project_tags: () => this.executeShortcutAction('toggle_project_tags'),
       nav_back: () => this.executeShortcutAction('nav_back'),
       nav_forward: () => this.executeShortcutAction('nav_forward'),
+      nav_list_prev: () => this.executeShortcutAction('nav_list_prev'),
+      nav_list_next: () => this.executeShortcutAction('nav_list_next'),
       new_project_terminal: () => this.executeShortcutAction('new_project_terminal'),
       jump_urgent: () => this.executeShortcutAction('jump_urgent'),
     };
@@ -1548,6 +1563,28 @@ export class AppStore {
     this.navHistoryIndex = target.index;
     this.ensureNodeVisibleInCurrentScope(target.node);
     await this.selectNode(target.node, { recordHistory: false });
+    return true;
+  }
+
+  /**
+   * Moves the selection one terminal up (-1) or down (1) the sidebar list of the current
+   * scope, skipping ghost rows and rows inside folded subtrees, wrapping at either end.
+   * Unlike navigateBack/Forward this follows list order, not the visit history, and it
+   * records the visit like a click does.
+   */
+  async selectAdjacentListTerminal(delta: 1 | -1): Promise<boolean> {
+    const target = findAdjacentListTerminal(
+      this.filteredRoots,
+      this.treeFoldedKeys,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+      delta,
+    );
+    if (!target) {
+      this.showToast('当前列表没有其他终端', 1200);
+      return false;
+    }
+    await this.selectNode(target);
     return true;
   }
 
@@ -3036,6 +3073,16 @@ export class AppStore {
     this.reparentTargetNode = null;
     await this.refreshTree(true);
     this.showToast('已更新父子关系');
+  }
+
+  toggleTreeFold(nodeKey: string): void {
+    const next = new Set(this.treeFoldedKeys);
+    if (next.has(nodeKey)) {
+      next.delete(nodeKey);
+    } else {
+      next.add(nodeKey);
+    }
+    this.treeFoldedKeys = next;
   }
 
   beginNodeDrag(node: TreeNode): void {
