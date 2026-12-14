@@ -1,15 +1,43 @@
 use agentmux_core::{
-    parse_state_changed, remote_url_from_redirect, DesktopConfig, NotificationRouter,
-    ReconnectBackoff, SseParser,
+    parse_snapshot, parse_state_changed, remote_url_from_redirect, should_retract_toast,
+    toast_tag_for_node, ChannelFailure, ChannelHealth, DesktopConfig, NotificationRouter,
+    NotificationStatusSnapshot, ReconnectBackoff, SessionTracker, SseParser, TOAST_TAG_SUMMARY,
 };
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::sync::watch;
 
+use crate::notifications::{
+    apply_channel, clear_channel_alert, is_muted, main_window_focused, main_window_visible,
+    queue_toast, raise_channel_alert, retract_toast,
+};
 use crate::{update_notification_status, win32, AppState};
+
+/// Per-subscription state that survives reconnects.
+#[derive(Default)]
+struct SseState {
+    router: NotificationRouter,
+    /// Last known session states, for offline catch-up (R3-M-05).
+    tracker: SessionTracker,
+    /// Channel health and alerting (R3-H-04).
+    health: ChannelHealth,
+    backoff: ReconnectBackoff,
+}
+
+impl SseState {
+    /// The connection settings changed (other server or token): start over.
+    fn reconfigured(&mut self, app: &AppHandle) {
+        self.backoff.reset();
+        self.tracker.reset();
+        if self.health.alert_active() {
+            clear_channel_alert(app);
+        }
+        self.health.on_reconfigured();
+    }
+}
 
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SSE_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
@@ -123,12 +151,17 @@ fn live_notification_config(app: &AppHandle, fallback: &DesktopConfig) -> Deskto
 
 pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<DesktopConfig>) {
     tauri::async_runtime::spawn(async move {
-        let mut router = NotificationRouter::new();
-        let mut backoff = ReconnectBackoff::default();
+        let mut sse = SseState::default();
 
         loop {
             let cfg = config_rx.borrow_and_update().clone();
             if cfg.auth_token.trim().is_empty() {
+                if sse.health.alert_active() {
+                    clear_channel_alert(&app);
+                }
+                sse.health.on_unconfigured();
+                sse.tracker.reset();
+                let health = &sse.health;
                 update_notification_status(&app, |st| {
                     st.sse_state = "idle".to_string();
                     st.sse_url = cfg
@@ -136,40 +169,67 @@ pub fn spawn_sse_subscriber(app: AppHandle, mut config_rx: watch::Receiver<Deskt
                         .map(|u| u.to_string())
                         .unwrap_or_default();
                     st.sse_error = Some("未配置访问令牌 (Auth Token)".to_string());
+                    st.unread_count = None;
+                    apply_channel(st, health);
+                    st.channel_detail = Some("未配置访问令牌 (Auth Token)".to_string());
                 });
                 if config_rx.changed().await.is_err() {
                     break;
                 }
-                backoff.reset();
+                sse.reconfigured(&app);
                 continue;
             }
 
             let reconfigured = tokio::select! {
-                _ = run_single_connection(&app, &cfg, &mut router, &mut backoff) => None,
+                _ = run_single_connection(&app, &cfg, &mut sse) => None,
                 changed = wait_for_sse_reconfigure(&mut config_rx, &cfg) => Some(changed),
             };
 
             match reconfigured {
                 Some(false) => break,
                 Some(true) => {
-                    backoff.reset();
+                    sse.reconfigured(&app);
                     continue;
                 }
                 None => {}
             }
 
-            let delay = backoff.next_delay();
+            let delay = sse.backoff.next_delay();
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 changed = wait_for_sse_reconfigure(&mut config_rx, &cfg) => {
                     if !changed {
                         break;
                     }
-                    backoff.reset();
+                    sse.reconfigured(&app);
                 }
             }
         }
     });
+}
+
+/// Records a failed attempt (or a dropped stream): updates the status payload and raises the
+/// one-per-outage alert when the failure persists (R3-H-04).
+fn record_failure(
+    app: &AppHandle,
+    sse: &mut SseState,
+    kind: ChannelFailure,
+    message: String,
+    extra: impl FnOnce(&mut NotificationStatusSnapshot),
+) {
+    let alert = sse.health.on_failure(kind, message.clone(), Instant::now());
+    let health = &sse.health;
+    update_notification_status(app, |st| {
+        st.sse_state = "error".to_string();
+        st.sse_error = Some(message);
+        apply_channel(st, health);
+        extra(st);
+    });
+    if let Some(alert) = alert {
+        if !is_muted(app) {
+            raise_channel_alert(app, &alert);
+        }
+    }
 }
 
 fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
@@ -210,16 +270,6 @@ fn build_http_client(cfg: &DesktopConfig) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
-fn is_window_focused_and_active(app: &AppHandle) -> bool {
-    let Some(win) = app.get_webview_window("main") else {
-        return false;
-    };
-    let visible = win.is_visible().unwrap_or(false);
-    let minimized = win.is_minimized().unwrap_or(false);
-    let focused = win.is_focused().unwrap_or(false);
-    visible && !minimized && focused
-}
-
 fn is_event_stream_content_type(header_val: Option<&str>) -> bool {
     let Some(raw) = header_val else {
         return false;
@@ -228,19 +278,40 @@ fn is_event_stream_content_type(header_val: Option<&str>) -> bool {
     media_type.eq_ignore_ascii_case("text/event-stream")
 }
 
-fn format_reqwest_error(err: &reqwest::Error) -> String {
-    let base = err.to_string();
-    let lower = base.to_ascii_lowercase();
-    if err.is_timeout() {
-        format!("SSE 连接超时: {base}")
-    } else if lower.contains("cert")
+/// Full error text including the source chain (reqwest's `Display` hides the TLS/DNS cause).
+fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let part = cause.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+fn is_tls_error_text(lower: &str) -> bool {
+    lower.contains("cert")
         || lower.contains("tls")
         || lower.contains("ssl")
         || lower.contains("schannel")
-    {
-        format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）")
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> (ChannelFailure, String) {
+    let base = error_chain_text(err);
+    let lower = base.to_ascii_lowercase();
+    if err.is_timeout() {
+        (ChannelFailure::Transient, format!("SSE 连接超时: {base}"))
+    } else if is_tls_error_text(&lower) {
+        (
+            ChannelFailure::Tls,
+            format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）"),
+        )
     } else {
-        format!("SSE 连接失败: {base}")
+        (ChannelFailure::Transient, format!("SSE 连接失败: {base}"))
     }
 }
 
@@ -257,28 +328,23 @@ fn sse_redirect_message(code: u16, location: &str, suggestion: Option<&str>) -> 
     }
 }
 
-async fn run_single_connection(
-    app: &AppHandle,
-    cfg: &DesktopConfig,
-    router: &mut NotificationRouter,
-    backoff: &mut ReconnectBackoff,
-) {
+async fn run_single_connection(app: &AppHandle, cfg: &DesktopConfig, sse: &mut SseState) {
     let events_url = match cfg.sse_events_url() {
         Ok(u) => u,
         Err(e) => {
-            update_notification_status(app, |st| {
-                st.sse_state = "error".to_string();
-                st.sse_error = Some(format!("远端地址无效: {e}"));
-            });
+            record_failure(app, sse, ChannelFailure::BadResponse, format!("远端地址无效: {e}"), |_| {});
             return;
         }
     };
 
     let url_str = events_url.to_string();
+    sse.health.on_attempt();
+    let health = &sse.health;
     update_notification_status(app, |st| {
         st.sse_state = "connecting".to_string();
         st.sse_url = url_str.clone();
         st.sse_error = None;
+        apply_channel(st, health);
     });
 
     let cfg_for_client = cfg.clone();
@@ -289,10 +355,8 @@ async fn run_single_connection(
     {
         Ok(c) => c,
         Err(e) => {
-            update_notification_status(app, |st| {
-                st.sse_state = "error".to_string();
-                st.sse_error = Some(e);
-            });
+            // Unreadable / invalid custom CA bundle.
+            record_failure(app, sse, ChannelFailure::Tls, e, |_| {});
             return;
         }
     };
@@ -309,21 +373,16 @@ async fn run_single_connection(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            let msg = format_reqwest_error(&e);
-            update_notification_status(app, |st| {
-                st.sse_state = "error".to_string();
-                st.sse_error = Some(msg);
-            });
+            let (kind, msg) = classify_reqwest_error(&e);
+            record_failure(app, sse, kind, msg, |_| {});
             return;
         }
         Err(_) => {
-            update_notification_status(app, |st| {
-                st.sse_state = "error".to_string();
-                st.sse_error = Some(format!(
-                    "SSE 连接响应超时（{}s 未收到服务端响应），正在自动重连...",
-                    SSE_RESPONSE_HEADER_TIMEOUT.as_secs()
-                ));
-            });
+            let msg = format!(
+                "SSE 连接响应超时（{}s 未收到服务端响应），正在自动重连...",
+                SSE_RESPONSE_HEADER_TIMEOUT.as_secs()
+            );
+            record_failure(app, sse, ChannelFailure::Transient, msg, |_| {});
             return;
         }
     };
@@ -338,9 +397,7 @@ async fn run_single_connection(
             .to_string();
         let suggestion = remote_url_from_redirect(resp.url(), &location);
         let msg = sse_redirect_message(code, &location, suggestion.as_deref());
-        update_notification_status(app, |st| {
-            st.sse_state = "error".to_string();
-            st.sse_error = Some(msg);
+        record_failure(app, sse, ChannelFailure::Redirect, msg, |st| {
             if suggestion.is_some() {
                 st.suggested_remote_url = suggestion;
             }
@@ -355,10 +412,7 @@ async fn run_single_connection(
         } else {
             format!("SSE 服务端返回异常状态码: HTTP {code}")
         };
-        update_notification_status(app, |st| {
-            st.sse_state = "error".to_string();
-            st.sse_error = Some(msg);
-        });
+        record_failure(app, sse, ChannelFailure::from_http_status(code.as_u16()), msg, |_| {});
         return;
     }
 
@@ -368,18 +422,21 @@ async fn run_single_connection(
         .and_then(|v| v.to_str().ok());
     if !is_event_stream_content_type(content_type) {
         let actual = content_type.unwrap_or("<missing>");
-        update_notification_status(app, |st| {
-            st.sse_state = "error".to_string();
-            st.sse_error = Some(format!(
-                "SSE 响应类型异常（期望 text/event-stream，实际 {actual}），请检查远端地址配置"
-            ));
-        });
+        let msg = format!(
+            "SSE 响应类型异常（期望 text/event-stream，实际 {actual}），请检查远端地址配置"
+        );
+        record_failure(app, sse, ChannelFailure::BadResponse, msg, |_| {});
         return;
     }
 
+    if sse.health.on_connected() {
+        clear_channel_alert(app);
+    }
+    let health = &sse.health;
     update_notification_status(app, |st| {
         st.sse_state = "connected".to_string();
         st.sse_error = None;
+        apply_channel(st, health);
     });
 
     let mut parser = SseParser::new();
@@ -393,11 +450,21 @@ async fn run_single_connection(
         match watchdog.next_chunk().await {
             SseChunkEvent::Chunk { bytes, is_first } => {
                 if is_first {
-                    backoff.reset();
+                    sse.backoff.reset();
                 }
                 for frame in parser.push_bytes(&bytes) {
+                    if frame.event == "snapshot" {
+                        handle_snapshot_frame(app, cfg, sse, &frame);
+                        continue;
+                    }
                     match parse_state_changed(&frame) {
                         Ok(Some(ev)) => {
+                            // R3-M-05: remember the state for offline catch-up.
+                            sse.tracker.observe_state_changed(&ev);
+                            // R3-M-15: the session moved on; its toast is stale.
+                            if should_retract_toast(&ev.state, ev.unread_done) {
+                                retract_toast(app, toast_tag_for_node(&ev.node_key));
+                            }
                             let ev_label = if !ev.title.trim().is_empty() {
                                 ev.title.trim().to_string()
                             } else {
@@ -407,12 +474,18 @@ async fn run_single_connection(
                                 "{} · {} (should_notify={})",
                                 ev.state, ev_label, ev.should_notify
                             );
+                            let unread = ev.unread_count as u64;
+                            if unread == 0 {
+                                // Nothing pending any more: a merged summary is stale too.
+                                retract_toast(app, TOAST_TAG_SUMMARY.to_string());
+                            }
                             update_notification_status(app, |st| {
                                 st.events_received = st.events_received.saturating_add(1);
                                 st.last_event_summary = Some(summary);
+                                st.unread_count = Some(unread);
                             });
 
-                            let focused = is_window_focused_and_active(app);
+                            let focused = main_window_focused(app);
                             let active_session = app
                                 .state::<AppState>()
                                 .active_session
@@ -421,54 +494,13 @@ async fn run_single_connection(
                                 .and_then(|g| g.clone());
                             let notify_cfg = live_notification_config(app, cfg);
 
-                            if let Some(action) =
-                                router.evaluate(&ev, &notify_cfg, focused, active_session.as_ref())
-                            {
-                                if action.flash_taskbar {
-                                    if let Some(win) = app.get_webview_window("main") {
-                                        win32::flash_window(&win);
-                                    }
-                                }
-                                if action.show_toast {
-                                    let app_clone = app.clone();
-                                    let title = action.title.clone();
-                                    let body = action.body.clone();
-                                    let node_key = action.node_key.clone();
-                                    let toast_summary =
-                                        format!("{} — {}", action.title, action.body);
-
-                                    let dispatch_res =
-                                        tauri::async_runtime::spawn_blocking(move || {
-                                            win32::show_toast_with_click(
-                                                app_clone, title, body, node_key,
-                                            )
-                                        })
-                                        .await;
-
-                                    match dispatch_res {
-                                        Ok(Ok(report)) => {
-                                            update_notification_status(app, |st| {
-                                                st.toasts_sent = st.toasts_sent.saturating_add(1);
-                                                st.aumid = report.aumid;
-                                                st.windows_setting = report.windows_setting;
-                                                st.last_toast_summary = Some(toast_summary);
-                                                st.last_toast_error = None;
-                                            });
-                                        }
-                                        Ok(Err(err)) => {
-                                            update_notification_status(app, |st| {
-                                                st.last_toast_error = Some(err);
-                                            });
-                                        }
-                                        Err(join_err) => {
-                                            update_notification_status(app, |st| {
-                                                st.last_toast_error = Some(format!(
-                                                    "Toast 后台任务异常: {join_err}"
-                                                ));
-                                            });
-                                        }
-                                    }
-                                }
+                            if let Some(action) = sse.router.evaluate(
+                                &ev,
+                                &notify_cfg,
+                                focused,
+                                active_session.as_ref(),
+                            ) {
+                                deliver(app, action);
                             }
                         }
                         Ok(None) => {}
@@ -501,10 +533,77 @@ async fn run_single_connection(
         }
     };
 
-    update_notification_status(app, |st| {
-        st.sse_state = "error".to_string();
-        st.sse_error = Some(err_msg);
-    });
+    record_failure(app, sse, ChannelFailure::Transient, err_msg, |_| {});
+}
+
+/// Flashes the taskbar (unless muted) and queues the toast; never waits for WinRT
+/// (R3-M-15: the read loop used to await every toast for up to 5 s).
+fn deliver(app: &AppHandle, action: agentmux_core::NotificationAction) {
+    let muted = is_muted(app);
+    if action.flash_taskbar && !muted {
+        if let Some(win) = app.get_webview_window("main") {
+            win32::flash_window(&win);
+        }
+    }
+    if action.show_toast {
+        queue_toast(app, action);
+    }
+}
+
+/// Handles the server's per-connection `snapshot` (R3-M-05): reconcile it with the states
+/// known before the disconnect, retract toasts of sessions that were handled meanwhile and
+/// summarise what started waiting or finished while offline in one toast.
+fn handle_snapshot_frame(
+    app: &AppHandle,
+    cfg: &DesktopConfig,
+    sse: &mut SseState,
+    frame: &agentmux_core::SseFrame,
+) {
+    let snap = match parse_snapshot(frame) {
+        Ok(Some(snap)) => snap,
+        Ok(None) => return,
+        Err(e) => {
+            update_notification_status(app, |st| {
+                st.last_event_summary = Some(format!("解析 snapshot 失败: {e}"));
+            });
+            return;
+        }
+    };
+    let reconcile = sse.tracker.reconcile_snapshot(&snap);
+    for tag in reconcile.resolved_tags {
+        retract_toast(app, tag);
+    }
+    if let Some(count) = snap.unread_count {
+        if count == 0 {
+            retract_toast(app, TOAST_TAG_SUMMARY.to_string());
+        }
+        update_notification_status(app, |st| st.unread_count = Some(count));
+    }
+
+    let focused = main_window_focused(app);
+    // First snapshot after start-up: only worth a toast when the workbench is not on screen
+    // (hidden to the tray, minimized, autostarted). After a reconnect: unless the user is
+    // looking at the workbench right now.
+    let wanted = if reconcile.summary.startup {
+        !main_window_visible(app)
+    } else {
+        !focused
+    };
+    if !wanted || reconcile.summary.is_empty() {
+        return;
+    }
+    let notify_cfg = live_notification_config(app, cfg);
+    if let Some(mut action) = reconcile.summary.to_action(&notify_cfg) {
+        let now = Instant::now();
+        for entry in &reconcile.summary.waiting {
+            sse.router.mark_notified(&entry.node_key, "waiting_input", now);
+        }
+        for entry in &reconcile.summary.done {
+            sse.router.mark_notified(&entry.node_key, "done", now);
+        }
+        action.flash_taskbar = action.flash_taskbar && !focused;
+        deliver(app, action);
+    }
 }
 
 #[cfg(test)]
@@ -602,6 +701,38 @@ mod tests {
             Some("http://moved.invalid/")
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn tls_errors_are_recognised_in_the_error_chain() {
+        assert!(is_tls_error_text("error sending request: schannel: the certificate chain was issued by an authority that is not trusted"));
+        assert!(is_tls_error_text("invalid peer certificate"));
+        assert!(!is_tls_error_text("connection refused"));
+
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "certificate verify failed")
+            }
+        }
+        impl std::error::Error for Inner {}
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "error sending request")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        assert_eq!(
+            error_chain_text(&Outer(Inner)),
+            "error sending request: certificate verify failed"
+        );
     }
 
     #[test]

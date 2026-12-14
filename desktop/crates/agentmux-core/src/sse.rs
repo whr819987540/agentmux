@@ -1,4 +1,9 @@
+use crate::config::DesktopConfig;
+use crate::notify::{
+    toast_tag_for_node, NotificationAction, ToastClick, ToastXmlOptions, TOAST_TAG_SUMMARY,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,267 @@ pub fn parse_state_changed(frame: &SseFrame) -> Result<Option<StateChangedEvent>
     }
     let event: StateChangedEvent = serde_json::from_str(&frame.data)?;
     Ok(Some(event))
+}
+
+/// One entry of the `states` map of the server's `snapshot` frame
+/// (`internal/state.SessionState`). Only the fields the desktop needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSessionState {
+    #[serde(default)]
+    pub node_key: String,
+    #[serde(default)]
+    pub tmux_session_id: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub unread_done: bool,
+}
+
+/// The `snapshot` frame the server sends first on every SSE connection. The (large) `tree`
+/// is skipped: only the authoritative per-session states and the pending count are used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SnapshotEvent {
+    #[serde(default)]
+    pub states: HashMap<String, SnapshotSessionState>,
+    #[serde(default)]
+    pub unread_count: Option<u64>,
+}
+
+/// Parses a `snapshot` frame (R3-M-05). `Ok(None)` for other frames.
+pub fn parse_snapshot(frame: &SseFrame) -> Result<Option<SnapshotEvent>, serde_json::Error> {
+    if frame.event != "snapshot" {
+        return Ok(None);
+    }
+    let mut snap: SnapshotEvent = serde_json::from_str(&frame.data)?;
+    for (key, st) in snap.states.iter_mut() {
+        if st.node_key.trim().is_empty() {
+            st.node_key = key.clone();
+        }
+    }
+    Ok(Some(snap))
+}
+
+/// What a session needs from the user, as far as offline catch-up is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attention {
+    None,
+    Waiting,
+    Done,
+}
+
+fn attention_of(state: &str, unread_done: bool) -> Attention {
+    match state {
+        "waiting_input" => Attention::Waiting,
+        "done" => Attention::Done,
+        _ if unread_done => Attention::Done,
+        _ => Attention::None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnownSession {
+    tmux_session_id: String,
+    attention: Attention,
+}
+
+/// A session that needs attention in an offline summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryEntry {
+    pub node_key: String,
+    pub name: String,
+}
+
+/// Sessions that started waiting or finished while the desktop was not connected (R3-M-05).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineSummary {
+    pub waiting: Vec<SummaryEntry>,
+    pub done: Vec<SummaryEntry>,
+    /// First snapshot since the process started (or the server changed): `waiting` lists
+    /// every session currently waiting, `done` is empty.
+    pub startup: bool,
+}
+
+impl OfflineSummary {
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.done.is_empty()
+    }
+
+    /// One summary toast honoring the waiting/done toggles, or `None`.
+    pub fn to_action(&self, config: &DesktopConfig) -> Option<NotificationAction> {
+        let waiting: &[SummaryEntry] = if config.notify_on_waiting {
+            &self.waiting
+        } else {
+            &[]
+        };
+        let done: &[SummaryEntry] = if config.notify_on_done {
+            &self.done
+        } else {
+            &[]
+        };
+        let total = waiting.len() + done.len();
+        if total == 0 {
+            return None;
+        }
+        let first = waiting.first().or(done.first())?;
+        let names = |list: &[SummaryEntry]| {
+            let mut out = list
+                .iter()
+                .take(3)
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+                .join("、");
+            if list.len() > 3 {
+                out.push_str(&format!(" 等 {} 个", list.len()));
+            }
+            out
+        };
+        let mut lines = Vec::new();
+        if !waiting.is_empty() {
+            lines.push(format!("等待确认：{}", names(waiting)));
+        }
+        if !done.is_empty() {
+            lines.push(format!("已完成：{}", names(done)));
+        }
+        let title = if self.startup {
+            format!("{total} 个会话正在等待确认")
+        } else {
+            format!("离线期间 {total} 个会话待处理")
+        };
+        Some(NotificationAction {
+            node_key: first.node_key.clone(),
+            title,
+            body: lines.join("\n"),
+            state: "summary".to_string(),
+            flash_taskbar: config.flash_taskbar,
+            show_toast: true,
+            tag: TOAST_TAG_SUMMARY.to_string(),
+            click: ToastClick::for_node(&first.node_key),
+            options: ToastXmlOptions {
+                long_duration: !waiting.is_empty(),
+                silent: waiting.is_empty(),
+            },
+        })
+    }
+}
+
+/// Result of reconciling a `snapshot` with what the desktop knew before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotReconcile {
+    pub summary: OfflineSummary,
+    /// Sessions that no longer need attention: their toasts can be retracted (R3-M-15).
+    pub resolved_tags: Vec<String>,
+}
+
+/// Last known attention state of every session (R3-M-05). Before, the desktop ignored the
+/// `snapshot` frame entirely, so a session that started waiting during a disconnect, sleep
+/// or server restart (its `state_changed` was never received, R2-L-16) never notified.
+#[derive(Debug, Default)]
+pub struct SessionTracker {
+    known: HashMap<String, KnownSession>,
+    names: HashMap<String, String>,
+    has_baseline: bool,
+}
+
+const MAX_TRACKED_NAMES: usize = 2048;
+
+impl SessionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The connection now points at another server/config: start over (the next snapshot
+    /// is treated like the first one after start-up).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records a `state_changed` event (also remembers the session title for summaries).
+    pub fn observe_state_changed(&mut self, ev: &StateChangedEvent) {
+        let key = ev.node_key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        let title = ev.title.trim();
+        let name = if !title.is_empty() { title } else { ev.project.trim() };
+        if !name.is_empty() {
+            if self.names.len() >= MAX_TRACKED_NAMES && !self.names.contains_key(&key) {
+                self.names.clear();
+            }
+            self.names.insert(key.clone(), name.to_string());
+        }
+        self.known.insert(
+            key,
+            KnownSession {
+                tmux_session_id: ev.tmux_session_id.trim().to_string(),
+                attention: attention_of(&ev.state, ev.unread_done),
+            },
+        );
+    }
+
+    fn name_of(&self, key: &str) -> String {
+        self.names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    /// Replaces the known states with the snapshot and reports what changed meanwhile.
+    pub fn reconcile_snapshot(&mut self, snap: &SnapshotEvent) -> SnapshotReconcile {
+        let startup = !self.has_baseline;
+        let mut next: HashMap<String, KnownSession> = HashMap::with_capacity(snap.states.len());
+        let mut summary = OfflineSummary {
+            startup,
+            ..Default::default()
+        };
+        let mut keys: Vec<&String> = snap.states.keys().collect();
+        keys.sort();
+        for key in keys {
+            let st = &snap.states[key];
+            let tmux = st.tmux_session_id.trim().to_string();
+            let attention = attention_of(&st.state, st.unread_done);
+            // Like the live router, only tmux-backed sessions notify.
+            if !tmux.is_empty() {
+                let before = self.known.get(key).map(|k| k.attention);
+                let entry = || SummaryEntry {
+                    node_key: key.clone(),
+                    name: self.name_of(key),
+                };
+                match attention {
+                    Attention::Waiting if startup || before != Some(Attention::Waiting) => {
+                        summary.waiting.push(entry());
+                    }
+                    Attention::Done if !startup && before != Some(Attention::Done) => {
+                        summary.done.push(entry());
+                    }
+                    _ => {}
+                }
+            }
+            next.insert(
+                key.clone(),
+                KnownSession {
+                    tmux_session_id: tmux,
+                    attention,
+                },
+            );
+        }
+        let resolved_tags = self
+            .known
+            .iter()
+            .filter(|(key, k)| {
+                k.attention != Attention::None
+                    && next.get(*key).map_or(true, |n| n.attention == Attention::None)
+            })
+            .map(|(key, _)| toast_tag_for_node(key))
+            .collect();
+        self.known = next;
+        self.has_baseline = true;
+        SnapshotReconcile {
+            summary,
+            resolved_tags,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -316,6 +582,135 @@ mod tests {
         let frames = parser.push_str("event: heartbeat\ndata: {\"ts\":\"2026-12-11T00:00:00Z\"}\n\n");
         assert_eq!(frames.len(), 1);
         assert!(parse_state_changed(&frames[0]).unwrap().is_none());
+    }
+
+    fn snapshot_frame(json: &str) -> SseFrame {
+        SseFrame {
+            event: "snapshot".to_string(),
+            data: json.to_string(),
+            id: None,
+            retry_ms: None,
+        }
+    }
+
+    fn state_event(key: &str, tmux: &str, state: &str, title: &str) -> StateChangedEvent {
+        StateChangedEvent {
+            node_key: key.to_string(),
+            tmux_session_id: tmux.to_string(),
+            av_session_id: String::new(),
+            title: title.to_string(),
+            project: String::new(),
+            profile_id: String::new(),
+            state: state.to_string(),
+            detail: String::new(),
+            unread_done: false,
+            unread_count: 0,
+            should_notify: true,
+            timestamp: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_snapshot_states_and_skips_the_tree() {
+        let frame = snapshot_frame(
+            r#"{"tree":{"roots":[{"big":"x"}]},"unread_count":2,"states":{"tmux:$1:1":{"node_key":"tmux:$1:1","tmux_session_id":"$1","agent_type":"claude","state":"waiting_input","unread_done":false,"updated_at":"t"},"av:x":{"state":"done","unread_done":true}}}"#,
+        );
+        let snap = parse_snapshot(&frame).unwrap().unwrap();
+        assert_eq!(snap.unread_count, Some(2));
+        assert_eq!(snap.states.len(), 2);
+        assert_eq!(snap.states["tmux:$1:1"].state, "waiting_input");
+        assert_eq!(snap.states["av:x"].node_key, "av:x", "missing node_key falls back to the map key");
+        assert!(parse_snapshot(&SseFrame { event: "heartbeat".into(), data: "{}".into(), id: None, retry_ms: None })
+            .unwrap()
+            .is_none());
+        // A states-only snapshot (Build failed or timed out on the server) parses too.
+        let states_only = parse_snapshot(&snapshot_frame(r#"{"states":{},"unread_count":0}"#)).unwrap().unwrap();
+        assert!(states_only.states.is_empty());
+    }
+
+    #[test]
+    fn reconnect_snapshot_reports_sessions_that_started_waiting_while_offline() {
+        // R3-M-05: only `state_changed` was handled, so a session that started waiting during a
+        // disconnect never produced a toast after reconnecting.
+        let mut tracker = SessionTracker::new();
+        let first = parse_snapshot(&snapshot_frame(
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"working"},"tmux:$2:1":{"tmux_session_id":"$2","state":"waiting_input"},"tmux:$3:1":{"tmux_session_id":"$3","state":"done","unread_done":true}}}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        let startup = tracker.reconcile_snapshot(&first);
+        assert!(startup.summary.startup);
+        assert_eq!(
+            startup.summary.waiting.iter().map(|e| e.node_key.as_str()).collect::<Vec<_>>(),
+            vec!["tmux:$2:1"],
+            "start-up lists what is waiting now"
+        );
+        assert!(startup.summary.done.is_empty(), "old done sessions are not re-announced at start-up");
+
+        tracker.observe_state_changed(&state_event("tmux:$1:1", "$1", "working", "Build API"));
+
+        // Disconnected; meanwhile $1 started waiting, $2 was approved and finished, $4 appeared.
+        let after = parse_snapshot(&snapshot_frame(
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"waiting_input"},"tmux:$2:1":{"tmux_session_id":"$2","state":"done","unread_done":true},"tmux:$3:1":{"tmux_session_id":"$3","state":"done","unread_done":true},"tmux:$4:1":{"tmux_session_id":"$4","state":"waiting_input"},"av:only":{"state":"waiting_input"}}}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        let rec = tracker.reconcile_snapshot(&after);
+        assert!(!rec.summary.startup);
+        let waiting: Vec<_> = rec.summary.waiting.iter().map(|e| e.node_key.as_str()).collect();
+        assert_eq!(waiting, vec!["tmux:$1:1", "tmux:$4:1"], "non-tmux sessions never notify");
+        assert_eq!(rec.summary.waiting[0].name, "Build API", "titles come from earlier events");
+        let done: Vec<_> = rec.summary.done.iter().map(|e| e.node_key.as_str()).collect();
+        assert_eq!(done, vec!["tmux:$2:1"], "$3 was already done before");
+
+        let cfg = DesktopConfig::default();
+        let action = rec.summary.to_action(&cfg).unwrap();
+        assert_eq!(action.title, "离线期间 3 个会话待处理");
+        assert_eq!(action.body, "等待确认：Build API、tmux:$4:1\n已完成：tmux:$2:1");
+        assert_eq!(action.click, ToastClick::Node("tmux:$1:1".to_string()));
+        assert!(action.options.long_duration);
+
+        // Toggles are honored.
+        let only_done = DesktopConfig { notify_on_waiting: false, ..Default::default() };
+        assert_eq!(rec.summary.to_action(&only_done).unwrap().title, "离线期间 1 个会话待处理");
+        let none = DesktopConfig { notify_on_waiting: false, notify_on_done: false, ..Default::default() };
+        assert!(rec.summary.to_action(&none).is_none());
+
+        // An identical snapshot right after reports nothing new.
+        let again = tracker.reconcile_snapshot(&after);
+        assert!(again.summary.is_empty());
+        assert!(again.resolved_tags.is_empty());
+    }
+
+    #[test]
+    fn snapshot_reports_resolved_sessions_for_toast_retraction() {
+        let mut tracker = SessionTracker::new();
+        tracker.reconcile_snapshot(&parse_snapshot(&snapshot_frame(
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"waiting_input"},"tmux:$2:1":{"tmux_session_id":"$2","state":"done"}}}"#,
+        )).unwrap().unwrap());
+        let rec = tracker.reconcile_snapshot(&parse_snapshot(&snapshot_frame(
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"working"}}}"#,
+        )).unwrap().unwrap());
+        let mut tags = rec.resolved_tags.clone();
+        tags.sort();
+        let mut expected = vec![toast_tag_for_node("tmux:$1:1"), toast_tag_for_node("tmux:$2:1")];
+        expected.sort();
+        assert_eq!(tags, expected);
+    }
+
+    #[test]
+    fn reset_makes_the_next_snapshot_a_startup_one() {
+        let mut tracker = SessionTracker::new();
+        let snap = parse_snapshot(&snapshot_frame(
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"waiting_input"}}}"#,
+        )).unwrap().unwrap();
+        tracker.reconcile_snapshot(&snap);
+        assert!(tracker.reconcile_snapshot(&snap).summary.is_empty());
+        tracker.reset();
+        let rec = tracker.reconcile_snapshot(&snap);
+        assert!(rec.summary.startup);
+        assert_eq!(rec.summary.waiting.len(), 1);
+        assert_eq!(rec.summary.to_action(&DesktopConfig::default()).unwrap().title, "1 个会话正在等待确认");
     }
 
     #[test]

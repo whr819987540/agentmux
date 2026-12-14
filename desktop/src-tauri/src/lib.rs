@@ -1,12 +1,13 @@
+mod notifications;
 mod sse_client;
 mod updater;
 mod win32;
 
 use agentmux_core::{
     build_init_script, normalize_external_http_url, normalize_tag,
-    remote_url_from_redirect, ActiveSession, ConfigNotice, DesktopConfig, MainNavigationDecision,
-    MainNavigationTracker, NotificationStatusSnapshot, UpdateStatusSnapshot,
-    STATIC_TRUSTED_ORIGINS,
+    remote_url_from_redirect, toast_tag_for_node, ActiveSession, ConfigNotice, DesktopConfig,
+    MainNavigationDecision, MainNavigationTracker, NotificationStatusSnapshot, ToastClick,
+    UpdateStatusSnapshot, STATIC_TRUSTED_ORIGINS,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::ipc::CapabilityBuilder;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{
@@ -43,10 +44,13 @@ const APP_STATE_UNAVAILABLE: &str = "应用状态尚未初始化，请稍后重�
 /// granted `core:image:default` (`from_path` reads any PNG on disk), `core:tray:default`
 /// (`remove_by_id`), `core:event:default` (`emit`/`emit_to`, i.e. forging desktop events) and
 /// the window/webview/menu/app/path/resources sets, none of which the Web UI uses.
+/// R3-H-04: `get_notification_status` (read-only) gives the Web UI the current channel state
+/// before the first `agentmux://notification-status` event arrives.
 const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-set-active-session",
+    "allow-get-notification-status",
     "allow-get-update-status",
     "allow-check-for-updates",
     "allow-open-update-dialog",
@@ -283,6 +287,8 @@ pub(crate) struct AppState {
     /// Problems found while loading `desktop.toml` (R3-M-18) and automatic migrations
     /// (R3-H-02), shown by the settings page until the next successful save.
     pub(crate) config_notices: RwLock<Vec<ConfigNotice>>,
+    /// Toast dispatcher, mute state and tray indicator (R3-M-14, R3-M-15).
+    pub(crate) notifications: notifications::NotificationHub,
 }
 
 impl AppState {
@@ -433,7 +439,10 @@ pub(crate) fn update_notification_status(
         mutate(&mut guard);
         guard.clone()
     };
+    // R3-H-04: broadcast to every webview, including the remote `"main"` window (its
+    // capability grants `core:event:allow-listen`), so the Web UI can show a banner.
     let _ = app.emit(NOTIFICATION_STATUS_EVENT, &snapshot);
+    notifications::refresh_tray(app, &snapshot);
     snapshot
 }
 
@@ -1151,6 +1160,7 @@ async fn save_desktop_config(
 
 #[tauri::command]
 fn set_active_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     node_key: Option<String>,
     tmux_session_id: Option<String>,
@@ -1161,6 +1171,10 @@ fn set_active_session(
         tmux_session_id: tmux_session_id.unwrap_or_default().trim().to_string(),
         av_session_id: av_session_id.unwrap_or_default().trim().to_string(),
     };
+    // R3-M-15: the user is looking at this session now; its toast is stale.
+    if !candidate.node_key.is_empty() {
+        notifications::retract_toast(&app, toast_tag_for_node(&candidate.node_key));
+    }
     let mut guard = state.active_session.write().map_err(|e| e.to_string())?;
     if candidate.is_empty() {
         *guard = None;
@@ -1188,9 +1202,14 @@ async fn send_test_notification(app: AppHandle) -> Result<NotificationStatusSnap
     let body = "如果你看到这条 Windows Toast，说明桌面通知工作正常。点击可返回工作台。".to_string();
     let summary = format!("{title} — {body}");
 
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        win32::show_toast_with_click(app_for_toast, title, body, String::new())
-    })
+    let spec = win32::ToastSpec {
+        title,
+        body,
+        click: ToastClick::Main,
+        tag: None,
+        options: Default::default(),
+    };
+    let res = tauri::async_runtime::spawn_blocking(move || win32::show_toast(app_for_toast, spec))
     .await
     .map_err(|e| format!("测试通知任务异常: {e}"))?;
 
@@ -1353,18 +1372,54 @@ async fn open_release_page(url: String) -> Result<(), String> {
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    // R3-M-14: the first line shows the notification channel state and pending count.
+    let status_item = MenuItem::with_id(app, "status", "通知：连接中…", false, None::<&str>)?;
     let open_item = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "设置...", true, None::<&str>)?;
+    // R3-M-15: pause toasts (and taskbar flashing) without turning them off in settings.
+    let mute_30_item = MenuItem::with_id(app, "mute_30", "暂停通知 30 分钟", true, None::<&str>)?;
+    let mute_60_item = MenuItem::with_id(app, "mute_60", "暂停通知 1 小时", true, None::<&str>)?;
+    let unmute_item = MenuItem::with_id(app, "unmute", "恢复通知", false, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "check_update", "检查更新...", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let separator_top = PredefinedMenuItem::separator(app)?;
+    let separator_mute = PredefinedMenuItem::separator(app)?;
+    let separator_bottom = PredefinedMenuItem::separator(app)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &settings_item, &update_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status_item,
+            &separator_top,
+            &open_item,
+            &settings_item,
+            &separator_mute,
+            &mute_30_item,
+            &mute_60_item,
+            &unmute_item,
+            &separator_bottom,
+            &update_item,
+            &quit_item,
+        ],
+    )?;
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut tray = state
+            .notifications
+            .tray
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tray.status_item = Some(status_item.clone());
+        tray.unmute_item = Some(unmute_item.clone());
+    }
 
-    let mut builder = TrayIconBuilder::with_id("agentmux-tray")
+    let mut builder = TrayIconBuilder::with_id(notifications::TRAY_ID)
         .menu(&menu)
         .tooltip("AgentMux")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
+            "mute_30" => notifications::mute_for_minutes(app, 30),
+            "mute_60" => notifications::mute_for_minutes(app, 60),
+            "unmute" => notifications::unmute(app),
             "open" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -1461,6 +1516,11 @@ pub fn run() {
 
             let initial_notif_status = NotificationStatusSnapshot {
                 aumid: win32::AUMID.to_string(),
+                channel_state: if initial_config.auth_token.trim().is_empty() {
+                    agentmux_core::ChannelState::Unconfigured.as_str().to_string()
+                } else {
+                    agentmux_core::ChannelState::Connecting.as_str().to_string()
+                },
                 ..Default::default()
             };
 
@@ -1468,6 +1528,7 @@ pub fn run() {
                 static_remote_origin_patterns().into_iter().collect();
 
             let handle = app.handle().clone();
+            let (notification_hub, toast_rx) = notifications::NotificationHub::new();
 
             // Startup order matters (R2-M-08): manage state, then build the initial window,
             // and only then start anything that can open/activate windows asynchronously
@@ -1490,6 +1551,7 @@ pub fn run() {
                 main_window_config: Mutex::new(None),
                 single_instance: Mutex::new(Some(single_instance)),
                 config_notices: RwLock::new(initial_config_notices),
+                notifications: notification_hub,
             });
 
             grant_remote_origin_capability(&handle, &initial_config)
@@ -1513,7 +1575,20 @@ pub fn run() {
             }
 
             setup_tray(app)?;
+            {
+                // Paint the tray from the initial status (tooltip, status line).
+                let snapshot = app_state(&handle)
+                    .map(|st| {
+                        st.notif_status
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                notifications::refresh_tray(&handle, &snapshot);
+            }
 
+            notifications::spawn_toast_dispatcher(handle.clone(), toast_rx);
             sse_client::spawn_sse_subscriber(handle.clone(), config_rx);
             updater::spawn_auto_update_checker(handle.clone());
             {
@@ -1567,6 +1642,10 @@ pub fn run() {
                             }
                             api.prevent_close();
                             let _ = window.hide();
+                            if label == "main" {
+                                // R3-M-14: say once that closing did not quit the app.
+                                notifications::show_tray_hint_once(app_handle);
+                            }
                         }
                         WindowCloseDecision::ExitApp => {
                             if label == "main" {
@@ -1614,6 +1693,8 @@ mod tests {
 
     const REMOTE_ALLOWED_COMMANDS: &[&str] = &[
         "set_active_session",
+        // R3-H-04: initial notification channel state for the Web banner.
+        "get_notification_status",
         "get_update_status",
         "check_for_updates",
         "open_update_dialog",

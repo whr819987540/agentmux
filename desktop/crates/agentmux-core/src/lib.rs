@@ -1,3 +1,4 @@
+pub mod channel;
 pub mod config;
 pub mod notify;
 pub mod sse;
@@ -11,11 +12,21 @@ pub use config::{
     ConfigNotice, DesktopConfig, MainNavigationDecision, MainNavigationTracker,
     DEFAULT_REMOTE_URL, LEGACY_DEFAULT_REMOTE_URLS, MAIN_REDIRECT_WINDOW, STATIC_TRUSTED_ORIGINS,
 };
-pub use notify::{
-    build_toast_xml, is_valid_xml_1_0_char, sanitize_notification_text, xml_escape, ActiveSession,
-    NotificationAction, NotificationRouter, NotificationStatusSnapshot,
+pub use channel::{
+    badge_rgba, channel_alert_toast, tray_view, ChannelAlert, ChannelFailure, ChannelHealth,
+    ChannelState, MuteState, TrayBadge, TrayView,
 };
-pub use sse::{parse_state_changed, ReconnectBackoff, SseFrame, SseParser, StateChangedEvent};
+pub use notify::{
+    build_toast_xml, build_toast_xml_with, coalesce_burst, is_valid_xml_1_0_char,
+    sanitize_notification_text, should_retract_toast, toast_tag_for_node, xml_escape,
+    ActiveSession, NotificationAction, NotificationRouter, NotificationStatusSnapshot, ToastClick,
+    ToastXmlOptions, TOAST_BURST_WINDOW, TOAST_GROUP, TOAST_TAG_CHANNEL, TOAST_TAG_SUMMARY,
+};
+pub use sse::{
+    parse_snapshot, parse_state_changed, OfflineSummary, ReconnectBackoff, SessionTracker,
+    SnapshotEvent, SnapshotReconcile, SnapshotSessionState, SseFrame, SseParser,
+    StateChangedEvent, SummaryEntry,
+};
 pub use update::{
     build_portable_replace_ps1, detect_install_kind, evaluate_release, installer_launch,
     is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
