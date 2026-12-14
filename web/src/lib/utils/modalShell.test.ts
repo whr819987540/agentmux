@@ -143,6 +143,22 @@ describe('R3-M-10 / R3-L-12: modal shell', () => {
     expect(document.activeElement).toBe(opener);
   });
 
+  it('never starts on a slider or a checkbox (arrow keys / Space would change it)', async () => {
+    const { backdrop } = buildDialog(
+      '<button id="x">×</button><input id="size" type="range" /><input type="checkbox" /><input id="name" type="text" />',
+    );
+    open(backdrop);
+    await flushMicrotasks();
+    expect(document.activeElement?.id).toBe('name');
+
+    while (shells.length) shells.pop()!.destroy();
+    document.body.innerHTML = '';
+    const only = buildDialog('<button id="x">×</button><input id="size" type="range" />');
+    open(only.backdrop);
+    await flushMicrotasks();
+    expect(document.activeElement?.id).toBe('x');
+  });
+
   it('[data-autofocus] wins; with the opener gone, focus returns to the terminal', async () => {
     const terminalInput = document.createElement('textarea');
     terminalInput.className = 'xterm-helper-textarea';

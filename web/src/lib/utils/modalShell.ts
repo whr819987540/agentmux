@@ -47,10 +47,11 @@ const FOCUSABLE = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
-const TEXT_ENTRY = [
-  'input:not([disabled]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"])',
-  'textarea:not([disabled])',
-].join(',');
+/** Fields a dialog may start in: text-like ones (a slider or a checkbox would take arrow keys / Space). */
+const TEXT_ENTRY = ['', '[type="text"]', '[type="search"]', '[type="url"]', '[type="email"]', '[type="number"]', '[type="password"]', '[type="tel"]']
+  .map((type) => `input${type || ':not([type])'}:not([disabled]):not([readonly])`)
+  .concat('textarea:not([disabled]):not([readonly])')
+  .join(',');
 
 /** Open dialogs, bottom to top: only the topmost one handles Esc and Tab. */
 const openShells: HTMLElement[] = [];

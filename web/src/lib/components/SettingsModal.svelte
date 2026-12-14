@@ -508,10 +508,13 @@
 
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置分类">
+          <!-- R3-L-12: the dialog opens on its current section, not inside a form field. -->
           <button
             type="button"
             class="nav-item"
             class:active={activeTab === 'general'}
+            aria-current={activeTab === 'general' ? 'page' : undefined}
+            data-autofocus={activeTab === 'general' ? '' : undefined}
             onclick={() => switchTab('general')}
           >
             <Icon name="sliders" size={14} />
@@ -521,6 +524,8 @@
             type="button"
             class="nav-item"
             class:active={activeTab === 'shortcuts'}
+            aria-current={activeTab === 'shortcuts' ? 'page' : undefined}
+            data-autofocus={activeTab === 'shortcuts' ? '' : undefined}
             onclick={() => switchTab('shortcuts')}
           >
             <Icon name="keyboard" size={14} />

@@ -192,7 +192,7 @@ describe('Round 3 Batch D: dialogs and keyboard (R3-M-06, R3-M-10, R3-M-11, R3-L
     expect(host.querySelector('[data-testid="update-progress-pill"]')).toBeNull();
   });
 
-  it('R3-M-06: the cheat sheet lists every binding and opens the shortcuts tab of the settings', () => {
+  it('R3-M-06: the cheat sheet lists every binding and opens the shortcuts tab of the settings', async () => {
     appStore.shortcutsHelpOpen = true;
     render(ShortcutsModal);
     const sheet = host.querySelector('[data-testid="shortcuts-modal"]')!;
@@ -215,6 +215,10 @@ describe('Round 3 Batch D: dialogs and keyboard (R3-M-06, R3-M-10, R3-M-11, R3-L
       shortcuts: { ...DEFAULT_SHORTCUTS, toggle_sidebar: 'Ctrl+B' },
     };
     render(SettingsModal);
+    // R3-L-12: it opens focused on its current section, not on a form control.
+    await flushAsync(1);
+    expect(document.activeElement?.textContent).toContain('快捷键');
+    expect(document.activeElement?.getAttribute('aria-current')).toBe('page');
     expect(host.querySelector('[data-testid="terminal-capture-toggle_sidebar"]')?.getAttribute('title')).toContain(
       'tmux 前缀',
     );
