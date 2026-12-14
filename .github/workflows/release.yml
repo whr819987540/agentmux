@@ -225,6 +225,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Rust dependencies
+        id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
@@ -236,6 +237,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: tauri-cli@2
+
+      # Skips the 12-18 s "Updating crates.io index" when the restored cache covers Cargo.lock.
+      - name: Let cargo build offline from the restored cache
+        if: steps.rust-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: bash scripts/ci/cargo-offline.sh probe desktop x86_64-pc-windows-msvc
 
       - name: Prepare Tauri release config
         shell: bash
@@ -257,7 +264,15 @@ jobs:
 
       - name: Build Windows portable exe, NSIS & MSI installers
         working-directory: desktop/src-tauri
-        run: cargo tauri build --config ./tauri.release.conf.json --verbose
+        shell: bash
+        # Retries online if the offline build fails (see scripts/ci/cargo-offline.sh).
+        run: bash ../../scripts/ci/cargo-offline.sh run cargo tauri build --config ./tauri.release.conf.json --verbose
+
+      # Before rust-cache's post step runs cargo to clean and save the cache.
+      - name: Put cargo back online
+        if: always()
+        shell: bash
+        run: bash scripts/ci/cargo-offline.sh online
 
       - name: Collect Windows release artifacts
         shell: bash

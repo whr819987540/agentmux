@@ -1,0 +1,2 @@
+# Shell scripts run under Git Bash on Windows runners too: keep LF endings.
+*.sh text eol=lf

@@ -35,13 +35,32 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           workspaces: desktop -> target
           cache-bin: false
 
+      # Skips the crates.io index update when the restored cache covers Cargo.lock.
+      - name: Let cargo build offline from the restored cache
+        if: steps.rust-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: bash scripts/ci/cargo-offline.sh probe desktop x86_64-pc-windows-msvc
+
+      # Compiling is retried online if it fails offline; the tests themselves run once.
+      - name: Build desktop workspace tests (Windows)
+        working-directory: desktop
+        shell: bash
+        run: bash ../scripts/ci/cargo-offline.sh run cargo test --workspace --all-targets --no-run
+
       - name: Run desktop workspace unit tests (Windows)
         working-directory: desktop
         run: cargo test --workspace --all-targets
+
+      # Before rust-cache's post step runs cargo to clean and save the cache.
+      - name: Put cargo back online
+        if: always()
+        shell: bash
+        run: bash scripts/ci/cargo-offline.sh online
 
   warm-release-cache:
     name: Warm Windows Release Cache
