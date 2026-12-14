@@ -180,7 +180,14 @@ func Open(dbPath string) (*Store, error) {
 		Scheme: "file",
 		Path:   absPath,
 	}
-	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// R3-M-22: synchronous(NORMAL) instead of the default FULL. In WAL mode a commit
+	// then only appends to the WAL; fsync happens at checkpoints. Durability across a
+	// power loss is reduced to "the last few transactions may roll back", never
+	// corruption, which is fine for this state (the poller re-derives most of it).
+	// journal_size_limit truncates the WAL back to 1 MiB after a checkpoint instead
+	// of leaving it at its high-water mark.
+	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(1048576)" +
+		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

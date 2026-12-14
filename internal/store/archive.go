@@ -223,24 +223,13 @@ ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
 // it) keeps the ID recorded at launch. Only a switch to the other agent kind
 // (agy <-> claude) drops the old profile and conversation ID.
 func (s *Store) ObserveArchiveSession(ctx context.Context, a SessionArchive, now time.Time) error {
-	if strings.TrimSpace(a.TmuxSessionID) == "" {
-		return errors.New("observe archive session: empty tmux session id")
-	}
-	if a.AgentType == "" {
-		a.AgentType = "other"
-	}
-	if a.LaunchSource == "" {
-		a.LaunchSource = LaunchSourceExternal
-	}
-	ts := archiveNow(now)
-	const q = `
-INSERT INTO session_archive (
-    tmux_session_id, tmux_created_at, session_name, name_origin, cc_project, project, cwd,
-    agent_type, profile_id, av_session_id, raw_cid,
-    launch_command, launch_mode, launch_source, hidden,
-    first_seen_at, last_seen_at, status, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', ?)
-ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
+	return s.RecordArchiveObservations(ctx, []SessionArchive{a}, nil, now)
+}
+
+// archiveObserveSet merges an observation (the "excluded" row) into a known row. It
+// is shared by the plain UPDATE of an active row and by the INSERT … ON CONFLICT
+// path, so both apply the same rules (see ObserveArchiveSession).
+const archiveObserveSet = `
     session_name = CASE WHEN excluded.session_name <> '' THEN excluded.session_name ELSE session_archive.session_name END,
     name_origin = excluded.name_origin,
     cc_project = excluded.cc_project,
@@ -262,18 +251,91 @@ ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
     launch_command = CASE WHEN session_archive.launch_command = '' THEN excluded.launch_command ELSE session_archive.launch_command END,
     hidden = excluded.hidden,
     last_seen_at = excluded.last_seen_at,
+    updated_at = excluded.updated_at`
+
+// archiveObserveUpdate refreshes an active row in place. Unlike the upsert it
+// neither consumes an AUTOINCREMENT value nor rewrites status (and with it the
+// status index) (R3-H-05).
+const archiveObserveUpdate = `
+UPDATE session_archive SET` + archiveObserveSet + `
+FROM (SELECT ? AS session_name, ? AS name_origin, ? AS cc_project, ? AS project, ? AS cwd,
+             ? AS agent_type, ? AS profile_id, ? AS av_session_id, ? AS raw_cid,
+             ? AS launch_command, ? AS hidden, ? AS last_seen_at, ? AS updated_at) AS excluded
+WHERE session_archive.tmux_session_id = ? AND session_archive.tmux_created_at = ? AND session_archive.status = 'active';`
+
+// archiveObserveUpsert inserts a new row or re-activates a lost one.
+const archiveObserveUpsert = `
+INSERT INTO session_archive (
+    tmux_session_id, tmux_created_at, session_name, name_origin, cc_project, project, cwd,
+    agent_type, profile_id, av_session_id, raw_cid,
+    launch_command, launch_mode, launch_source, hidden,
+    first_seen_at, last_seen_at, status, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', ?)
+ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET` + archiveObserveSet + `,
     status = 'active',
     ended_at = '',
-    end_reason = '',
-    updated_at = excluded.updated_at
+    end_reason = ''
 WHERE session_archive.status IN ('active','lost');`
-	if _, err := s.db.ExecContext(ctx, q,
-		a.TmuxSessionID, a.TmuxCreatedAt, a.SessionName, a.NameOrigin, a.CCProject, a.Project, a.CWD,
-		a.AgentType, a.ProfileID, a.AVSessionID, a.RawCID,
-		truncateArchiveCommand(a.LaunchCommand), a.LaunchSource, boolInt(a.Hidden),
-		ts, ts, ts,
-	); err != nil {
-		return fmt.Errorf("observe archive session: %w", err)
+
+// RecordArchiveObservations writes one poll's worth of archive changes in a single
+// transaction (R3-H-05): observed are new or changed live sessions (merged as
+// ObserveArchiveSession describes), seen are unchanged live sessions whose
+// last_seen_at is moved to now. Nothing is written when both are empty.
+func (s *Store) RecordArchiveObservations(ctx context.Context, observed []SessionArchive, seen []TmuxIdentity, now time.Time) error {
+	if len(observed) == 0 && len(seen) == 0 {
+		return nil
+	}
+	for _, a := range observed {
+		if strings.TrimSpace(a.TmuxSessionID) == "" {
+			return errors.New("observe archive session: empty tmux session id")
+		}
+	}
+	ts := archiveNow(now)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin archive observations tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, a := range observed {
+		if a.AgentType == "" {
+			a.AgentType = "other"
+		}
+		if a.LaunchSource == "" {
+			a.LaunchSource = LaunchSourceExternal
+		}
+		cmd := truncateArchiveCommand(a.LaunchCommand)
+		res, err := tx.ExecContext(ctx, archiveObserveUpdate,
+			a.SessionName, a.NameOrigin, a.CCProject, a.Project, a.CWD,
+			a.AgentType, a.ProfileID, a.AVSessionID, a.RawCID,
+			cmd, boolInt(a.Hidden), ts, ts,
+			a.TmuxSessionID, a.TmuxCreatedAt,
+		)
+		if err != nil {
+			return fmt.Errorf("observe archive session %s: %w", a.TmuxSessionID, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, archiveObserveUpsert,
+			a.TmuxSessionID, a.TmuxCreatedAt, a.SessionName, a.NameOrigin, a.CCProject, a.Project, a.CWD,
+			a.AgentType, a.ProfileID, a.AVSessionID, a.RawCID,
+			cmd, a.LaunchSource, boolInt(a.Hidden),
+			ts, ts, ts,
+		); err != nil {
+			return fmt.Errorf("observe archive session %s: %w", a.TmuxSessionID, err)
+		}
+	}
+	for _, id := range seen {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE session_archive SET last_seen_at = ?
+WHERE tmux_session_id = ? AND tmux_created_at = ? AND status = 'active' AND last_seen_at < ?`,
+			ts, id.TmuxSessionID, id.TmuxCreatedAt, ts); err != nil {
+			return fmt.Errorf("touch archive session %s: %w", id.TmuxSessionID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit archive observations: %w", err)
 	}
 	return nil
 }
@@ -365,21 +427,59 @@ func (s *Store) GetSessionArchiveByIdentity(ctx context.Context, tmuxSessionID s
 // marked killed (or the poller already ended) is left alone. It reports whether the
 // row changed.
 func (s *Store) MarkSessionArchiveEnded(ctx context.Context, id int64, status, reason string, now time.Time) (bool, error) {
-	switch status {
-	case ArchiveLost, ArchiveExited:
-	default:
-		return false, fmt.Errorf("invalid end status %q", status)
+	changed, err := s.MarkSessionArchivesEnded(ctx, []ArchiveEnd{{ID: id, Status: status, Reason: reason}}, now)
+	return len(changed) > 0, err
+}
+
+// ArchiveEnd is one active row MarkSessionArchivesEnded ends.
+type ArchiveEnd struct {
+	ID     int64
+	Status string // ArchiveLost or ArchiveExited
+	Reason string
+	// LastSeen, when set, is the last poll that saw the session alive. The archiver
+	// keeps it in memory and only writes it here, since last_seen_at is no longer
+	// re-written on every poll (R3-H-05). It never moves last_seen_at backwards.
+	LastSeen time.Time
+}
+
+// MarkSessionArchivesEnded applies MarkSessionArchiveEnded to every entry in a
+// single transaction and returns the IDs of the rows that changed.
+func (s *Store) MarkSessionArchivesEnded(ctx context.Context, ends []ArchiveEnd, now time.Time) ([]int64, error) {
+	for _, e := range ends {
+		switch e.Status {
+		case ArchiveLost, ArchiveExited:
+		default:
+			return nil, fmt.Errorf("invalid end status %q", e.Status)
+		}
+	}
+	if len(ends) == 0 {
+		return nil, nil
 	}
 	ts := archiveNow(now)
-	res, err := s.db.ExecContext(ctx, `
-UPDATE session_archive
-SET status = ?, ended_at = ?, end_reason = ?, updated_at = ?
-WHERE id = ? AND status = 'active'`, status, ts, reason, ts, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("mark session_archive %d %s: %w", id, status, err)
+		return nil, fmt.Errorf("begin mark session_archive ended tx: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	defer func() { _ = tx.Rollback() }()
+	var changed []int64
+	for _, e := range ends {
+		lastSeen := FormatArchiveTime(e.LastSeen)
+		res, err := tx.ExecContext(ctx, `
+UPDATE session_archive
+SET status = ?, ended_at = ?, end_reason = ?, updated_at = ?,
+    last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END
+WHERE id = ? AND status = 'active'`, e.Status, ts, e.Reason, ts, lastSeen, lastSeen, e.ID)
+		if err != nil {
+			return nil, fmt.Errorf("mark session_archive %d %s: %w", e.ID, e.Status, err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			changed = append(changed, e.ID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit mark session_archive ended: %w", err)
+	}
+	return changed, nil
 }
 
 // MarkSessionArchiveKilled records that the user destroyed a session from the UI.

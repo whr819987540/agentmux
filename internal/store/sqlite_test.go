@@ -31,6 +31,23 @@ func TestStoreMigrationsAndPragmas(t *testing.T) {
 	if bt != 5000 {
 		t.Errorf("busy_timeout = %d, want 5000", bt)
 	}
+
+	// R3-M-22: commits must not fsync (synchronous NORMAL = 1 under WAL) and the
+	// WAL is truncated after checkpoints.
+	var syncMode int
+	if err := st.DB().QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous error = %v", err)
+	}
+	if syncMode != 1 {
+		t.Errorf("synchronous = %d, want 1 (NORMAL)", syncMode)
+	}
+	var jsl int64
+	if err := st.DB().QueryRow(`PRAGMA journal_size_limit`).Scan(&jsl); err != nil {
+		t.Fatalf("PRAGMA journal_size_limit error = %v", err)
+	}
+	if jsl != 1<<20 {
+		t.Errorf("journal_size_limit = %d, want %d", jsl, 1<<20)
+	}
 }
 
 func TestPendingContinuationsCRUD(t *testing.T) {

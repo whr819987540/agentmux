@@ -5,17 +5,32 @@
 // Every poll the archiver records what it sees. A session that disappears is never
 // deleted, only re-classified, and only after a fresh tmux probe confirms it:
 //
-//   - lost:   tmux explicitly reports that no server runs (tmux.IsNoServerRunning);
-//     the session can be restored.
-//   - exited: the server still runs but the session is gone.
+//   - exited: the session ended while its tmux server kept running; or it was the
+//     only session of a server that is now gone (R3-H-01, see below).
+//   - lost:   the tmux server the session lived in went away with other sessions
+//     still in it: tmux explicitly reports that no server runs
+//     (tmux.IsNoServerRunning), or the running server started after the session
+//     was created (a replaced server, R3-L-07). A server gone after a reboot is
+//     lost too. Lost sessions can be restored.
 //   - killed: the session was destroyed from the AgentMux UI (recorded by the kill
 //     handler); it is never offered for restore.
+//
+// R3-H-01: tmux stops its server when the last session ends (exit-empty, on by
+// default), so a server gone right after its only session vanished looks exactly
+// like a crash. AgentMux connects to the user's own tmux server and does not
+// change its global options or hooks to tell the two apart; it infers instead: a
+// lone vanished session of a gone server is exited unless it predates the current
+// boot. A crash of a one-session server is therefore not offered for restore (the
+// conversation can still be revived from the tree), which is the cheaper mistake:
+// the opposite one would make auto-restore resume a finished conversation on every
+// start for the 30-day retention.
 //
 // Timeouts and any other tmux error leave the record active, so a hung tmux server
 // or an AgentMux restart can never produce false "lost" records.
 package archive
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log"
@@ -37,10 +52,13 @@ const (
 	DefaultRetention = 30 * 24 * time.Hour
 
 	pruneInterval = time.Hour
-	// refreshInterval re-writes an unchanged live session at most this often, to keep
-	// last_seen_at reasonably fresh without a database write on every 2 s poll.
-	refreshInterval = 5 * time.Minute
-	probeTimeout    = 5 * time.Second
+	// lastSeenFlushInterval bounds how stale last_seen_at of a live, unchanged
+	// session gets in the database (R3-H-05). Unchanged sessions are never
+	// re-upserted: the archiver keeps their last sighting in memory, writes it when
+	// the session ends, and otherwise only refreshes last_seen_at this often, for all
+	// live sessions in one transaction.
+	lastSeenFlushInterval = 30 * time.Minute
+	probeTimeout          = 5 * time.Second
 )
 
 // Restore kinds.
@@ -79,9 +97,10 @@ func keyOf(a store.SessionArchive) observationKey {
 	}
 }
 
+// cacheEntry is a live session whose current observation is in the database.
 type cacheEntry struct {
-	key       observationKey
-	writtenAt time.Time
+	key      observationKey
+	lastSeen time.Time
 }
 
 // Options configures an Archiver.
@@ -106,9 +125,14 @@ type Archiver struct {
 
 	nowFn       func() time.Time
 	readCmdline func(pid int) string
+	bootTime    func() int64
 
-	mu          sync.Mutex
-	cache       map[store.TmuxIdentity]cacheEntry
+	mu    sync.Mutex
+	cache map[store.TmuxIdentity]cacheEntry
+	// goneSeen remembers the last sighting of sessions that vanished but are not
+	// classified yet (e.g. the probe timed out), for their last_seen_at.
+	goneSeen    map[store.TmuxIdentity]time.Time
+	lastFlush   time.Time
 	lastPrune   time.Time
 	startupDone bool
 	onStartup   func()
@@ -129,7 +153,9 @@ func New(opts Options) *Archiver {
 		onChange:    opts.OnChange,
 		nowFn:       time.Now,
 		readCmdline: ReadProcCmdline,
+		bootTime:    ReadBootTime,
 		cache:       make(map[store.TmuxIdentity]cacheEntry),
+		goneSeen:    make(map[store.TmuxIdentity]time.Time),
 	}
 }
 
@@ -140,6 +166,17 @@ func (a *Archiver) SetNowFunc(fn func() time.Time) {
 	}
 	a.mu.Lock()
 	a.nowFn = fn
+	a.mu.Unlock()
+}
+
+// SetBootTimeFunc overrides how the system boot time (Unix seconds, 0 = unknown) is
+// read (tests).
+func (a *Archiver) SetBootTimeFunc(fn func() int64) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.bootTime = fn
 	a.mu.Unlock()
 }
 
@@ -173,11 +210,13 @@ func (a *Archiver) Registry() *provider.Registry {
 	return a.registry
 }
 
+// now keeps the monotonic clock reading (R3-L-08): intervals are measured with it,
+// and timestamps are converted to UTC only when they are stored.
 func (a *Archiver) now() time.Time {
 	if a.nowFn != nil {
-		return a.nowFn().UTC()
+		return a.nowFn()
 	}
-	return time.Now().UTC()
+	return time.Now()
 }
 
 func (a *Archiver) logErr(format string, args ...any) {
@@ -193,13 +232,31 @@ func (a *Archiver) logErr(format string, args ...any) {
 // list of sessions the poll saw; call it only when listing tmux succeeded. Active
 // records missing from live are re-checked with a fresh probe and marked lost or
 // exited (see the package documentation). It reports whether any record became lost.
+//
+// R3-H-05: only new or changed sessions are written, plus a periodic last_seen_at
+// refresh, all in one transaction; a steady poll writes nothing.
 func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 	if a == nil || a.store == nil {
 		return false
 	}
 	a.mu.Lock()
 	now := a.now()
+	active, listErr := a.store.ListSessionArchive(ctx, store.ArchiveActive)
+	if listErr != nil {
+		a.logErr("list active: %v", listErr)
+	}
+	known := make(map[store.TmuxIdentity]store.SessionArchive, len(active))
+	for _, row := range active {
+		known[row.Identity()] = row
+	}
+
+	flush := now.Sub(a.lastFlush) >= lastSeenFlushInterval
 	seen := make(map[store.TmuxIdentity]bool, len(live))
+	var (
+		changed     []store.SessionArchive
+		changedKeys []observationKey
+		touched     []store.TmuxIdentity
+	)
 	for _, obs := range live {
 		row := obs.Session
 		if strings.TrimSpace(row.TmuxSessionID) == "" {
@@ -212,25 +269,55 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 		seen[id] = true
 		key := keyOf(row)
 		entry, cached := a.cache[id]
-		if cached && entry.key == key && now.Sub(entry.writtenAt) < refreshInterval {
-			continue
+		needsCmd := false
+		if !cached {
+			// Not seen by this process yet (e.g. AgentMux restarted): a session the
+			// archive already holds with the same fields needs no write.
+			dbRow, ok := known[id]
+			if ok {
+				entry, cached = cacheEntry{key: keyOf(dbRow)}, true
+			}
+			needsCmd = !ok || dbRow.LaunchCommand == ""
 		}
-		if !cached && row.LaunchCommand == "" && obs.PanePID > 0 && a.readCmdline != nil {
+		if needsCmd && row.LaunchCommand == "" && obs.PanePID > 0 && a.readCmdline != nil {
 			row.LaunchCommand = a.readCmdline(obs.PanePID)
 		}
-		if err := a.store.ObserveArchiveSession(ctx, row, now); err != nil {
-			a.logErr("record %s: %v", row.TmuxSessionID, err)
+		if cached && entry.key == key && !(needsCmd && row.LaunchCommand != "") {
+			entry.lastSeen = now
+			a.cache[id] = entry
+			if flush {
+				touched = append(touched, id)
+			}
 			continue
 		}
-		a.cache[id] = cacheEntry{key: key, writtenAt: now}
+		changed = append(changed, row)
+		changedKeys = append(changedKeys, key)
 	}
-	for id := range a.cache {
+	if err := a.store.RecordArchiveObservations(ctx, changed, touched, now); err != nil {
+		// Nothing was written; the changed sessions stay uncached and are retried.
+		a.logErr("record observations: %v", err)
+	} else {
+		for i, row := range changed {
+			a.cache[row.Identity()] = cacheEntry{key: changedKeys[i], lastSeen: now}
+		}
+		if flush {
+			a.lastFlush = now
+		}
+	}
+	for id, entry := range a.cache {
 		if !seen[id] {
+			a.goneSeen[id] = entry.lastSeen
 			delete(a.cache, id)
 		}
 	}
 
-	becameLost, startupFn := a.reconcileLocked(ctx, seen, now)
+	var (
+		becameLost bool
+		startupFn  func()
+	)
+	if listErr == nil {
+		becameLost, startupFn = a.reconcileLocked(ctx, active, seen, now)
+	}
 
 	if now.Sub(a.lastPrune) >= pruneInterval {
 		a.lastPrune = now
@@ -250,19 +337,21 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 	return becameLost
 }
 
-// reconcileLocked classifies active records that the poll did not see. It returns
-// whether any became lost, and the startup callback when this was the first
+// reconcileLocked classifies the active records that the poll did not see. It
+// returns whether any became lost, and the startup callback when this was the first
 // complete reconciliation since the archiver was created.
-func (a *Archiver) reconcileLocked(ctx context.Context, seen map[store.TmuxIdentity]bool, now time.Time) (bool, func()) {
-	active, err := a.store.ListSessionArchive(ctx, store.ArchiveActive)
-	if err != nil {
-		a.logErr("list active: %v", err)
-		return false, nil
-	}
+func (a *Archiver) reconcileLocked(ctx context.Context, active []store.SessionArchive, seen map[store.TmuxIdentity]bool, now time.Time) (bool, func()) {
 	var missing []store.SessionArchive
+	stillGone := make(map[store.TmuxIdentity]bool)
 	for _, row := range active {
 		if !seen[row.Identity()] {
 			missing = append(missing, row)
+			stillGone[row.Identity()] = true
+		}
+	}
+	for id := range a.goneSeen {
+		if !stillGone[id] {
+			delete(a.goneSeen, id)
 		}
 	}
 	if len(missing) == 0 {
@@ -274,7 +363,7 @@ func (a *Archiver) reconcileLocked(ctx context.Context, seen map[store.TmuxIdent
 
 	// Re-check with a fresh probe instead of trusting the (possibly stale) poll: a
 	// session created after the poll read tmux must not be marked exited, and only
-	// tmux's explicit "no server running" may mark sessions lost.
+	// tmux's explicit "no server running" or a replaced server may mark sessions lost.
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeTimeout)
 	probe, err := a.prober.ProbeServer(probeCtx)
 	cancel()
@@ -285,27 +374,79 @@ func (a *Archiver) reconcileLocked(ctx context.Context, seen map[store.TmuxIdent
 		return false, nil
 	}
 
+	ends := a.classifyLocked(missing, probe)
+	changed, err := a.store.MarkSessionArchivesEnded(ctx, ends, now)
+	if err != nil {
+		// Nothing changed: retry on the next poll before declaring startup done.
+		a.logErr("mark ended: %v", err)
+		return false, nil
+	}
+	changedIDs := make(map[int64]bool, len(changed))
+	for _, id := range changed {
+		changedIDs[id] = true
+	}
 	becameLost := false
-	for _, row := range missing {
-		var status, reason string
-		switch {
-		case !probe.Running:
-			status, reason = store.ArchiveLost, "tmux server not running"
-		case probe.Has(row.TmuxSessionID, row.TmuxCreatedAt):
-			continue
-		default:
-			status, reason = store.ArchiveExited, "tmux session ended"
-		}
-		changed, err := a.store.MarkSessionArchiveEnded(ctx, row.ID, status, reason, now)
-		if err != nil {
-			a.logErr("mark %s %s: %v", row.TmuxSessionID, status, err)
-			continue
-		}
-		if changed && status == store.ArchiveLost {
+	for _, e := range ends {
+		if e.Status == store.ArchiveLost && changedIDs[e.ID] {
 			becameLost = true
 		}
 	}
+	ended := make(map[int64]bool, len(ends))
+	for _, e := range ends {
+		ended[e.ID] = true
+	}
+	for _, row := range missing {
+		if ended[row.ID] {
+			delete(a.goneSeen, row.Identity())
+		}
+	}
 	return becameLost, a.finishStartupLocked()
+}
+
+// classifyLocked decides how each missing record ended, given a fresh probe (see
+// the package documentation). Records the probe still sees are skipped.
+func (a *Archiver) classifyLocked(missing []store.SessionArchive, probe tmux.ServerProbe) []store.ArchiveEnd {
+	end := func(row store.SessionArchive, status, reason string) store.ArchiveEnd {
+		return store.ArchiveEnd{ID: row.ID, Status: status, Reason: reason, LastSeen: a.goneSeen[row.Identity()]}
+	}
+	var ends []store.ArchiveEnd
+	var gone []store.SessionArchive
+	for _, row := range missing {
+		switch {
+		case !probe.Running:
+			gone = append(gone, row)
+		case probe.Has(row.TmuxSessionID, row.TmuxCreatedAt):
+			continue
+		case probe.ServerStarted > 0 && row.TmuxCreatedAt > 0 && row.TmuxCreatedAt < probe.ServerStarted:
+			// R3-L-07: created before the running server started, so it lived in an
+			// earlier server that went away before this poll.
+			gone = append(gone, row)
+		default:
+			ends = append(ends, end(row, store.ArchiveExited, "tmux session ended"))
+		}
+	}
+	serverReason := "tmux server not running"
+	if probe.Running {
+		serverReason = "tmux server restarted"
+	}
+	if len(gone) == 1 {
+		// R3-H-01: the server went away together with its only session, which is
+		// what tmux does when the last session ends normally (exit-empty). Only a
+		// reboot since the session was created says otherwise.
+		row := gone[0]
+		var boot int64
+		if a.bootTime != nil {
+			boot = a.bootTime()
+		}
+		if boot > 0 && row.TmuxCreatedAt > 0 && row.TmuxCreatedAt < boot {
+			return append(ends, end(row, store.ArchiveLost, serverReason+" (host rebooted)"))
+		}
+		return append(ends, end(row, store.ArchiveExited, "last tmux session ended (tmux server exited with it)"))
+	}
+	for _, row := range gone {
+		ends = append(ends, end(row, store.ArchiveLost, serverReason))
+	}
+	return ends
 }
 
 func (a *Archiver) finishStartupLocked() func() {
@@ -560,6 +701,28 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// ReadBootTime returns the system boot time in Unix seconds ("btime" in /proc/stat),
+// or 0 when it cannot be read.
+func ReadBootTime() int64 {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(sc.Text(), "btime "); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				return 0
+			}
+			return n
+		}
+	}
+	return 0
 }
 
 // ReadProcCmdline returns /proc/<pid>/cmdline as a shell-like string ("" on any error).

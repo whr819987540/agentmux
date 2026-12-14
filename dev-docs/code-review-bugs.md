@@ -88,7 +88,8 @@
 
 ## Batch A：Go 正确性（归档 / 恢复 / 状态机 / 存储）
 
-### - [ ] `R3-H-01` [Batch A] [Go] tmux 最后一个会话正常结束后被判为 lost；开启自动恢复时，下次启动会把已结束的对话 `--resume` 拉起来
+### - [x] `R3-H-01` [Batch A] [Go] tmux 最后一个会话正常结束后被判为 lost；开启自动恢复时，下次启动会把已结束的对话 `--resume` 拉起来 — PR #71
+- **修复（PR #71）**：采用方案三（纯推断，不改用户 tmux 的全局选项或 hook）。server 消失时如果只带走一个会话，判为 exited；该会话创建于本次开机之前（`/proc/stat` btime）时仍判为 lost。取舍见 PR 描述。
 - **位置**：
   - `internal/archive/archive.go:292-293`（`case !probe.Running → ArchiveLost`）
   - `internal/tmux/client.go:326-331`（`isNoServerError` 让 `ListSessions` 返回 `nil, nil`）、`:596-606`（`ProbeServer`）
@@ -116,7 +117,7 @@
   同时补充“唯一会话正常退出”的测试。
 - **置信度**：confirmed。两个视角各自用真实 tmux（独立 `-L` socket、`-f /dev/null`）复现：`becameLost=true status=lost`。
 
-### - [ ] `R3-H-05` [Batch A] [Go] 归档每 5 分钟同步重写全部未变化的行，每行一次 fsync，期间整个 DB 被卡住
+### - [x] `R3-H-05` [Batch A] [Go] 归档每 5 分钟同步重写全部未变化的行，每行一次 fsync，期间整个 DB 被卡住 — PR #71
 - **位置**：
   - `internal/archive/archive.go:42`（`refreshInterval = 5m`）、`:213-226`（逐行自动提交）
   - `internal/store/archive.go:236-275`（upsert 里 SET 了 `status`，每次 upsert 都消耗一个 AUTOINCREMENT 值）、`:102`
@@ -192,7 +193,7 @@
   - `/ws/pty` 增加**可选**参数 `created_at`：服务端用 `ListSessions` 校验，不一致时拒绝（返回可区分的关闭码或 `session_ended`）。不带参数时保持现有行为，以兼容旧客户端。
 - **置信度**：续接被删已用 store 测试 confirmed。
 
-### - [ ] `R3-M-22` [Batch A] [Go] SQLite 使用默认的 `synchronous=FULL`，每次提交都 fsync；WAL 长期 4 MB 不截断，checkpoint 在调用方路径中同步执行
+### - [x] `R3-M-22` [Batch A] [Go] SQLite 使用默认的 `synchronous=FULL`，每次提交都 fsync；WAL 长期 4 MB 不截断，checkpoint 在调用方路径中同步执行 — PR #71
 - **位置**：`internal/store/sqlite.go` 的 DSN（基线 `:174`，只有 `journal_mode(WAL)`、`busy_timeout(5000)`、`foreign_keys(1)`）。modernc 的 `SQLITE_DEFAULT_SYNCHRONOUS` 和 `SQLITE_DEFAULT_WAL_SYNCHRONOUS` 都是 2（FULL）。
 - **影响**：
   - runtime_states 状态迁移、归档、pending 等每次提交都 fsync，合计约 750 次/h。
@@ -200,7 +201,7 @@
 - **修复方向**：DSN 增加 `_pragma=synchronous(NORMAL)`。WAL 模式下这是安全的，断电时最多丢掉最后几个事务，对“tmux 挂掉后恢复”的场景可以接受。可选再加 `journal_size_limit`。
 - **置信度**：配置 confirmed；fsync 次数为估算。
 
-- [ ] **`R3-L-07` [Batch A] [Go] lost 判定识别不出 tmux server 换代**
+- [x] **`R3-L-07` [Batch A] [Go] lost 判定识别不出 tmux server 换代** — PR #71（未加表结构：探测读取 server 的 `#{start_time}`，创建时间早于当前 server 启动时间的会话按“旧 server 已消失”处理）
   - 位置：`internal/archive/archive.go:292-297`（只看 `probe.Running`，再用 `probe.Has(id, createdAt)` 判断）
   - 现象：旧 server 崩溃后，只要 agentmux 下一次 poll 之前已经有新 server 在跑（用户或脚本 2 s 内重开、tmux-resurrect、开机自启，或 agentmux 停机期间 tmux 重启过），旧会话就一律被判为 exited，无法恢复，自动恢复也不会处理。
   - 修复方向：持久化 server 的 `#{pid}` / `#{start_time}`，在不同代 server 上消失的会话按 lost 处理。
@@ -209,6 +210,7 @@
   - 位置：`internal/state/machine.go:407` 的 `now()`、`internal/archive/archive.go` 的 `now()`
   - 现象：`.UTC()` 会剥掉 monotonic reading，`Sub` 退化为墙钟差。NTP 大步校时或休眠唤醒导致时钟回拨时，working 卡住不转 done；焦点租约（90 s）不过期，后续 Stop 直接转为 idle、不再提醒。时钟前跳时，状态会过早切换。受影响的还有 Layer 2/3 阈值、avMiss 宽限、`restoredWorkingQuietAfter`，以及归档的 5 min 刷新和每小时清理。
   - 修复方向：计时用 `time.Now()`，只在序列化或持久化时转成 UTC。测试注入的 `nowFn` 需要同步调整。
+  - 部分完成（PR #71）：已做 `internal/archive` 的 `now()`；未做 `internal/state` 部分，原因：随状态机 PR 一起改。
 
 ---
 

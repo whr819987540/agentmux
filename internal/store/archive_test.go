@@ -350,3 +350,72 @@ func TestAutoRestoreSessionsPreference(t *testing.T) {
 		t.Fatalf("invalid auto_restore_sessions accepted: %v", err)
 	}
 }
+
+func archiveSeq(t *testing.T, st *Store) int64 {
+	t.Helper()
+	var seq int64
+	if err := st.DB().QueryRow(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'session_archive'), 0)`).Scan(&seq); err != nil {
+		t.Fatal(err)
+	}
+	return seq
+}
+
+// R3-H-05: refreshing a known active row is an in-place UPDATE (no AUTOINCREMENT
+// value consumed, status untouched); last_seen_at-only refreshes leave updated_at
+// alone; a lost row seen alive again is still re-activated.
+func TestRecordArchiveObservationsUpdatesKnownRowsInPlace(t *testing.T) {
+	st, _ := openArchiveTestStore(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	a := SessionArchive{TmuxSessionID: "$1", TmuxCreatedAt: 100, SessionName: "one", AgentType: "claude", CWD: "/w"}
+	b := SessionArchive{TmuxSessionID: "$2", TmuxCreatedAt: 200, SessionName: "two", AgentType: "shell"}
+	if err := st.RecordArchiveObservations(ctx, []SessionArchive{a, b}, nil, t0); err != nil {
+		t.Fatal(err)
+	}
+	seq := archiveSeq(t, st)
+
+	a.SessionName = "renamed"
+	t1 := t0.Add(time.Minute)
+	if err := st.RecordArchiveObservations(ctx, []SessionArchive{a}, []TmuxIdentity{b.Identity()}, t1); err != nil {
+		t.Fatal(err)
+	}
+	if got := archiveSeq(t, st); got != seq {
+		t.Fatalf("AUTOINCREMENT counter %d -> %d on an update of known rows", seq, got)
+	}
+	ra, rb := mustArchiveRow(t, st, "$1", 100), mustArchiveRow(t, st, "$2", 200)
+	if ra.SessionName != "renamed" || ra.Status != ArchiveActive || ra.LastSeenAt != FormatArchiveTime(t1) || ra.UpdatedAt != FormatArchiveTime(t1) {
+		t.Fatalf("updated row = %+v", ra)
+	}
+	if rb.LastSeenAt != FormatArchiveTime(t1) || rb.UpdatedAt != FormatArchiveTime(t0) {
+		t.Fatalf("touched row = %+v, want only last_seen_at moved", rb)
+	}
+
+	// Ended rows: last_seen_at takes the last sighting, never moves backwards.
+	changed, err := st.MarkSessionArchivesEnded(ctx, []ArchiveEnd{
+		{ID: ra.ID, Status: ArchiveLost, Reason: "gone", LastSeen: t1.Add(time.Minute)},
+		{ID: rb.ID, Status: ArchiveExited, Reason: "ended", LastSeen: t0},
+	}, t1.Add(2*time.Minute))
+	if err != nil || len(changed) != 2 {
+		t.Fatalf("MarkSessionArchivesEnded = %v, %v", changed, err)
+	}
+	if got := mustArchiveRow(t, st, "$1", 100).LastSeenAt; got != FormatArchiveTime(t1.Add(time.Minute)) {
+		t.Fatalf("lost row last_seen_at = %q", got)
+	}
+	if got := mustArchiveRow(t, st, "$2", 200).LastSeenAt; got != FormatArchiveTime(t1) {
+		t.Fatalf("exited row last_seen_at = %q, must not move backwards", got)
+	}
+	if _, err := st.MarkSessionArchivesEnded(ctx, []ArchiveEnd{{ID: ra.ID, Status: ArchiveKilled}}, t1); err == nil {
+		t.Fatal("MarkSessionArchivesEnded accepted status killed")
+	}
+
+	// The lost row is seen alive again: active, and its exited neighbour stays ended.
+	if err := st.RecordArchiveObservations(ctx, []SessionArchive{a, b}, nil, t1.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustArchiveRow(t, st, "$1", 100); got.Status != ArchiveActive || got.EndedAt != "" {
+		t.Fatalf("lost row seen alive = %+v", got)
+	}
+	if got := mustArchiveRow(t, st, "$2", 200).Status; got != ArchiveExited {
+		t.Fatalf("exited row status = %q", got)
+	}
+}
