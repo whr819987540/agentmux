@@ -626,6 +626,7 @@
   }
 
   .state-dot {
+    position: relative;
     width: 7px;
     height: 7px;
     border-radius: 50%;
@@ -633,15 +634,38 @@
     background: var(--signal-idle);
   }
 
+  /*
+   * Pulse ring: a pseudo-element animated ONLY with transform + opacity so Chromium /
+   * WebView2 runs it on the compositor. Animating box-shadow (the previous approach)
+   * forced a main-thread repaint of every pulsing dot on every frame, which kept the
+   * renderer, browser and GPU processes busy whenever the window was visible.
+   * Scale = (7px dot + 2 * old spread) / 7px, so the ring reaches the same size.
+   */
+  .state-dot.state-working::after,
+  .state-dot.state-waiting_input::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    pointer-events: none;
+    opacity: 0;
+  }
+
   .state-dot.state-working {
     background: var(--signal-working);
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-working) 70%, transparent);
+  }
+
+  .state-dot.state-working::after {
+    background: color-mix(in srgb, var(--signal-working) 65%, transparent);
     animation: pulse-working 1.8s infinite;
   }
 
   .state-dot.state-waiting_input {
     background: var(--signal-waiting);
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-waiting) 80%, transparent);
+  }
+
+  .state-dot.state-waiting_input::after {
+    background: color-mix(in srgb, var(--signal-waiting) 75%, transparent);
     animation: pulse-waiting 1.3s infinite;
   }
 
@@ -667,25 +691,33 @@
 
   @keyframes pulse-working {
     0% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-working) 65%, transparent);
+      transform: scale(1);
+      opacity: 1;
     }
     70% {
-      box-shadow: 0 0 0 5px transparent;
+      /* old: box-shadow spread 5px */
+      transform: scale(2.43);
+      opacity: 0;
     }
     100% {
-      box-shadow: 0 0 0 0 transparent;
+      transform: scale(1);
+      opacity: 0;
     }
   }
 
   @keyframes pulse-waiting {
     0% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--signal-waiting) 75%, transparent);
+      transform: scale(1);
+      opacity: 1;
     }
     70% {
-      box-shadow: 0 0 0 6px transparent;
+      /* old: box-shadow spread 6px */
+      transform: scale(2.71);
+      opacity: 0;
     }
     100% {
-      box-shadow: 0 0 0 0 transparent;
+      transform: scale(1);
+      opacity: 0;
     }
   }
 

@@ -120,16 +120,22 @@ func (p *ClaudeProvider) Profiles() []Profile {
 	}
 }
 
+func (p *ClaudeProvider) procRootDir() string { return p.procRoot }
+
 func (p *ClaudeProvider) MatchCommand(paneCmd string, panePID int) bool {
+	return p.matchCommandIn(newProcView(p.procRoot), paneCmd, panePID)
+}
+
+func (p *ClaudeProvider) matchCommandIn(v *procView, paneCmd string, panePID int) bool {
 	if claudeCmdRe.MatchString(strings.TrimSpace(paneCmd)) {
 		return true
 	}
 	if panePID <= 0 {
 		return false
 	}
-	pids := collectDescendantPIDs(p.procRoot, panePID, procMaxDepth, procMaxVisitedPIDs)
+	pids := v.Descendants(panePID)
 	for _, pid := range pids {
-		if isClaudeProcess(p.procRoot, pid) {
+		if isClaudeProcess(v, pid) {
 			return true
 		}
 	}
@@ -137,6 +143,10 @@ func (p *ClaudeProvider) MatchCommand(paneCmd string, panePID int) bool {
 }
 
 func (p *ClaudeProvider) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
+	return p.inspectPaneIn(newProcView(p.procRoot), paneCmd, panePID, paneTitle)
+}
+
+func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
 	prof := p.Profiles()[0]
 	det := &DetectedSession{
 		AgentType: "claude",
@@ -151,13 +161,13 @@ func (p *ClaudeProvider) InspectPane(paneCmd string, panePID int, paneTitle stri
 	)
 
 	if panePID > 0 {
-		allPIDs := collectDescendantPIDs(p.procRoot, panePID, procMaxDepth, procMaxVisitedPIDs)
+		allPIDs := v.Descendants(panePID)
 		var interactivePIDs, helperPIDs []int
 		for _, pid := range allPIDs {
-			if !isClaudeProcess(p.procRoot, pid) {
+			if !isClaudeProcess(v, pid) {
 				continue
 			}
-			if isClaudeHelperProcess(p.procRoot, pid) {
+			if isClaudeHelperProcess(v, pid) {
 				helperPIDs = append(helperPIDs, pid)
 			} else {
 				interactivePIDs = append(interactivePIDs, pid)
@@ -213,7 +223,7 @@ func (p *ClaudeProvider) InspectPane(paneCmd string, panePID int, paneTitle stri
 		// P3: /proc/<pid>/cmdline (--session-id, or --resume/-r without --fork-session)
 		if matchedCID == "" {
 			for _, cand := range candidates {
-				if cid := extractClaudeCmdlineCID(readProcCmdline(p.procRoot, cand.pid)); cid != "" {
+				if cid := extractClaudeCmdlineCID(v.Cmdline(cand.pid)); cid != "" {
 					matchedCID = cid
 					matchedConfigDir = cand.configDir
 					matchedCWD = cand.procCWD
@@ -546,12 +556,12 @@ func claudeArgStartIndex(args []string) int {
 	return 1
 }
 
-func isClaudeProcess(procRoot string, pid int) bool {
-	comm := readProcComm(procRoot, pid)
+func isClaudeProcess(v *procView, pid int) bool {
+	comm := v.Comm(pid)
 	if !IsShellCommand(comm) && claudeCmdRe.MatchString(comm) {
 		return true
 	}
-	if exe := readProcExe(procRoot, pid); exe != "" {
+	if exe := v.Exe(pid); exe != "" {
 		exeSlash := filepath.ToSlash(exe)
 		exeBase := filepath.Base(exeSlash)
 		if !IsShellCommand(exeBase) &&
@@ -559,7 +569,7 @@ func isClaudeProcess(procRoot string, pid int) bool {
 			return true
 		}
 	}
-	args := readProcCmdline(procRoot, pid)
+	args := v.Cmdline(pid)
 	if len(args) > 0 {
 		arg0Slash := filepath.ToSlash(args[0])
 		arg0Base := filepath.Base(arg0Slash)
@@ -574,8 +584,8 @@ func isClaudeProcess(procRoot string, pid int) bool {
 	return false
 }
 
-func isClaudeHelperProcess(procRoot string, pid int) bool {
-	args := readProcCmdline(procRoot, pid)
+func isClaudeHelperProcess(v *procView, pid int) bool {
+	args := v.Cmdline(pid)
 	start := claudeArgStartIndex(args)
 	if start >= len(args) {
 		return false

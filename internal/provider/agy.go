@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/whr-pc/agentmux/internal/tmux"
@@ -54,6 +55,11 @@ type AGYProvider struct {
 	binDir      string
 	procRoot    string
 	profiles    []Profile
+
+	titleMu    sync.Mutex
+	titleCache map[string]agyTitleCacheEntry
+	// titleResolver overrides ResolveAGYTitle (tests only); nil means ResolveAGYTitle.
+	titleResolver func(profileDir, cid string) string
 }
 
 func NewAGYProvider(opts AGYOptions) *AGYProvider {
@@ -220,20 +226,26 @@ func (p *AGYProvider) discoverProfiles() []Profile {
 	return profiles
 }
 
+func (p *AGYProvider) procRootDir() string { return p.procRoot }
+
 func (p *AGYProvider) MatchCommand(paneCmd string, panePID int) bool {
+	return p.matchCommandIn(newProcView(p.procRoot), paneCmd, panePID)
+}
+
+func (p *AGYProvider) matchCommandIn(v *procView, paneCmd string, panePID int) bool {
 	if agyCmdRe.MatchString(strings.TrimSpace(paneCmd)) {
 		return true
 	}
 	if panePID <= 0 {
 		return false
 	}
-	pids := collectDescendantPIDs(p.procRoot, panePID, procMaxDepth, procMaxVisitedPIDs)
+	pids := v.Descendants(panePID)
 	for _, pid := range pids {
-		comm := readProcComm(p.procRoot, pid)
+		comm := v.Comm(pid)
 		if agyCmdRe.MatchString(comm) {
 			return true
 		}
-		args := readProcCmdline(p.procRoot, pid)
+		args := v.Cmdline(pid)
 		if len(args) > 0 && agyCmdRe.MatchString(filepath.Base(args[0])) {
 			return true
 		}
@@ -242,6 +254,10 @@ func (p *AGYProvider) MatchCommand(paneCmd string, panePID int) bool {
 }
 
 func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
+	return p.inspectPaneIn(newProcView(p.procRoot), paneCmd, panePID, paneTitle)
+}
+
+func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
 	det := &DetectedSession{
 		AgentType: "agy",
 	}
@@ -258,9 +274,9 @@ func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string)
 	}
 
 	if panePID > 0 {
-		pids := collectDescendantPIDs(p.procRoot, panePID, procMaxDepth, procMaxVisitedPIDs)
+		pids := v.Descendants(panePID)
 		for _, pid := range pids {
-			args := readProcCmdline(p.procRoot, pid)
+			args := v.Cmdline(pid)
 			if len(args) > 0 {
 				if appDir := extractAppDataDir(args); appDir != "" {
 					resolvedDir := p.resolveAppDataDir(appDir)
@@ -311,7 +327,7 @@ func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string)
 		det.RawCID = rawCID
 		det.AVSessionID = "antigravity-cli:" + rawCID
 		if matchedProfile != nil {
-			det.Title = ResolveAGYTitle(matchedProfile.DataDir, rawCID)
+			det.Title = p.resolveTitleCached(matchedProfile.DataDir, rawCID)
 		}
 	}
 
@@ -605,7 +621,7 @@ func extractAppDataDir(args []string) string {
 	return ""
 }
 
-func collectDescendantPIDs(procRoot string, rootPID int, maxDepth, maxVisited int) []int {
+func collectDescendantPIDs(childrenOf func(pid int) []int, rootPID int, maxDepth, maxVisited int) []int {
 	if rootPID <= 0 {
 		return nil
 	}
@@ -626,7 +642,7 @@ func collectDescendantPIDs(procRoot string, rootPID int, maxDepth, maxVisited in
 		if cur.depth >= maxDepth {
 			continue
 		}
-		children := readProcChildren(procRoot, cur.pid)
+		children := childrenOf(cur.pid)
 		for _, child := range children {
 			if _, seen := visited[child]; seen {
 				continue
@@ -649,7 +665,7 @@ func readProcChildren(procRoot string, pid int) []int {
 	}
 	var out []int
 	for _, tid := range tids {
-		data, err := os.ReadFile(filepath.Join(taskDir, tid.Name(), "children"))
+		data, err := readSmallProcFile(filepath.Join(taskDir, tid.Name(), "children"))
 		if err != nil {
 			continue
 		}
@@ -663,7 +679,7 @@ func readProcChildren(procRoot string, pid int) []int {
 }
 
 func readProcComm(procRoot string, pid int) string {
-	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "comm"))
+	data, err := readSmallProcFile(filepath.Join(procRoot, strconv.Itoa(pid), "comm"))
 	if err != nil {
 		return ""
 	}
