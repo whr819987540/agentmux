@@ -16,7 +16,12 @@
     { keys: ['Ctrl', 'C'], label: '终端里有选中文字时复制，否则发送中断（SIGINT）' },
     { keys: ['Ctrl', 'V'], label: '在终端里粘贴（含图片 / 文件）' },
     { keys: ['Shift', 'Enter'], label: '在终端里换行而不提交' },
-    { keys: ['Esc'], label: '关闭对话框' },
+    { keys: ['Esc'], label: '关闭对话框或菜单' },
+    // R3-L-14: the session tree is one Tab stop.
+    { keys: ['↑ / ↓'], label: '在会话树中移动（焦点在树上时）' },
+    { keys: ['← / →'], label: '折叠 / 展开，或回到上级 / 进入子会话' },
+    { keys: ['Enter'], label: '打开焦点所在的会话' },
+    { keys: ['Shift', 'F10'], label: '打开会话的操作菜单（也可用菜单键）' },
   ];
 
   function close(): void {

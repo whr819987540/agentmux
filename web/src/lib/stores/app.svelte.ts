@@ -99,6 +99,7 @@ import {
 } from '../utils/projectTagScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
+import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
 import { isBrowserOffline, reconnectDelayMs } from '../utils/reconnectBackoff';
 import {
   createPendingFocusTarget,
@@ -1353,6 +1354,8 @@ function writeStoredActiveWorkspace(id: string): void {
 }
 
 const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
+/** R3-M-13: the folds in effect while the name filter shows every match. */
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 /** R3-M-06: the "shortcuts changed" notice was read in this browser. */
 export const SHORTCUT_DEFAULTS_NOTICE_KEY = 'agentmux_shortcut_defaults_notice_seen';
 
@@ -1490,6 +1493,13 @@ export class AppStore {
    * R3-M-07: remembered across reloads; selecting a session unfolds the rows that hide it.
    */
   treeFoldedKeys = $state<Set<string>>(readStoredFoldedKeys());
+  /**
+   * R3-M-13: the sidebar's name filter (title, tmux session name, project, `$N`). Not
+   * remembered across reloads: a forgotten filter would hide sessions on the next visit.
+   */
+  treeQuery = $state<string>('');
+  /** R3-M-13: the quick switcher (quick_switch, Ctrl+Shift+K). */
+  quickSwitchOpen = $state<boolean>(false);
 
   /** Tree node currently being dragged onto another node to change their relation. */
   dragSourceNode = $state<TreeNode | null>(null);
@@ -1688,11 +1698,18 @@ export class AppStore {
 
   filteredRoots = $derived.by(() => {
     const wholeTree = this.preferences.type_filter_whole_tree;
-    if (this.activeWorkspace) {
-      return filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree);
-    }
-    return filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree);
+    const scoped = this.activeWorkspace
+      ? filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree)
+      : filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree);
+    // R3-M-13: the name filter keeps every match with its ancestors.
+    return filterTreeByQuery(scoped, this.treeQuery);
   });
+
+  /** R3-M-13: while the name filter is on, folds are ignored so every match is shown. */
+  treeQueryActive = $derived(queryTokens(this.treeQuery).length > 0);
+  visibleFoldedKeys = $derived<ReadonlySet<string>>(
+    this.treeQueryActive ? EMPTY_KEY_SET : this.treeFoldedKeys,
+  );
 
   filteredCollapsed = $derived.by(() => {
     if (this.activeWorkspace) {
@@ -1832,6 +1849,7 @@ export class AppStore {
       this.recoveryModalOpen ||
       this.killConfirmOpen ||
       this.shortcutsHelpOpen ||
+      this.quickSwitchOpen ||
       this.shortcutRecordingActive,
   );
 
@@ -1928,6 +1946,9 @@ export class AppStore {
       case 'jump_urgent':
         void this.jumpToNextUrgent();
         break;
+      case 'quick_switch':
+        this.openQuickSwitch();
+        break;
     }
   }
 
@@ -1943,6 +1964,7 @@ export class AppStore {
       nav_list_next: () => this.executeShortcutAction('nav_list_next'),
       new_project_terminal: () => this.executeShortcutAction('new_project_terminal'),
       jump_urgent: () => this.executeShortcutAction('jump_urgent'),
+      quick_switch: () => this.executeShortcutAction('quick_switch'),
     };
   }
 
@@ -2020,7 +2042,7 @@ export class AppStore {
   async selectAdjacentListTerminal(delta: 1 | -1): Promise<boolean> {
     const target = findAdjacentListTerminal(
       this.filteredRoots,
-      this.treeFoldedKeys,
+      this.visibleFoldedKeys,
       this.selectedTmuxSessionID,
       this.selectedNodeKey,
       delta,
@@ -2718,6 +2740,11 @@ export class AppStore {
       changes.push(`清除了项目筛选「${this.projectFilter}」`);
       this.projectFilter = '';
     }
+    // R3-M-13: the row stays listed under the name filter if it, or a session under it, matches.
+    if (this.treeQueryActive && filterTreeByQuery([node], this.treeQuery).length === 0) {
+      changes.push(`清除了名称筛选「${this.treeQuery.trim()}」`);
+      this.treeQuery = '';
+    }
     if (this.typeFilter !== 'all') {
       const visible = Boolean(
         findNodeInTree(
@@ -3411,6 +3438,23 @@ export class AppStore {
   openSettings(tab: 'general' | 'shortcuts' = 'general'): void {
     this.settingsInitialTab = tab;
     this.settingsModalOpen = true;
+  }
+
+  openQuickSwitch(): void {
+    this.quickSwitchOpen = true;
+  }
+
+  closeQuickSwitch(): void {
+    this.quickSwitchOpen = false;
+  }
+
+  /**
+   * R3-M-13: an explicit pick from the quick switcher (or the sidebar filter): makes the
+   * session visible in the sidebar (announcing any scope / filter change) and selects it.
+   */
+  async switchToNode(node: TreeNode): Promise<void> {
+    this.ensureNodeVisibleInCurrentScope(node);
+    await this.selectNode(node);
   }
 
   openShortcutsHelp(): void {

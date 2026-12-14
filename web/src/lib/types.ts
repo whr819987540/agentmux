@@ -212,7 +212,8 @@ export type ShortcutActionId =
   | 'nav_list_prev'
   | 'nav_list_next'
   | 'new_project_terminal'
-  | 'jump_urgent';
+  | 'jump_urgent'
+  | 'quick_switch';
 
 export type ShortcutMap = Record<ShortcutActionId, string>;
 

@@ -27,12 +27,14 @@
   /* Typography inks */
   --ink-primary: #eceef2;
   --ink-secondary: #a4aab8;
-  --ink-muted: #6c7384;
+  /* R3-L-14: ≥ 4.5:1 on every dark surface (was #6c7384, 3.2–3.9:1). */
+  --ink-muted: #8a91a1;
 
   /* Studio accent (calm periwinkle-cobalt) */
   --accent: #6e8efb;
   --accent-hover: #83a0ff;
-  --accent-ink: #ffffff;
+  /* R3-L-14: dark text on the light periwinkle accent: 6.2:1 (white was 3.0:1). */
+  --accent-ink: #0b1020;
   --accent-soft: rgba(110, 142, 251, 0.14);
   --accent-border: rgba(110, 142, 251, 0.36);
 
@@ -104,7 +106,8 @@
 
   --ink-primary: #18191d;
   --ink-secondary: #505663;
-  --ink-muted: #7f8694;
+  /* R3-L-14: ≥ 4.5:1 on every light surface (was #7f8694, 3.0–3.7:1). */
+  --ink-muted: #5f6673;
 
   --accent: #4361ee;
   --accent-hover: #3651d4;
@@ -113,12 +116,13 @@
   --accent-border: rgba(67, 97, 238, 0.32);
 
   --signal-working: #0284c7;
-  --signal-waiting: #d97706;
+  /* R3-L-14: the waiting / done inks reach 4.5:1 on their own tinted tags (were 2.9 / 3.1:1). */
+  --signal-waiting: #92400e;
   --signal-waiting-bg: rgba(217, 119, 6, 0.1);
-  --signal-waiting-border: rgba(217, 119, 6, 0.35);
-  --signal-done: #059669;
+  --signal-waiting-border: rgba(217, 119, 6, 0.4);
+  --signal-done: #03724f;
   --signal-done-bg: rgba(5, 150, 105, 0.09);
-  --signal-done-border: rgba(5, 150, 105, 0.32);
+  --signal-done-border: rgba(5, 150, 105, 0.34);
   --signal-idle: #8b93a1;
   --signal-danger: #dc2626;
   --signal-danger-bg: rgba(220, 38, 38, 0.08);

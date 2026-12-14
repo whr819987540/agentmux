@@ -102,6 +102,13 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     defaultBinding: 'Ctrl+Shift+G',
   },
   {
+    id: 'quick_switch',
+    category: 'navigation',
+    label: '快速切换终端',
+    description: '按名称、项目或 $ID 查找并切换到任意终端，等待输入的会话排在最前',
+    defaultBinding: 'Ctrl+Shift+K',
+  },
+  {
     id: 'new_project_terminal',
     category: 'session',
     label: '同项目新建终端',
@@ -146,6 +153,8 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   nav_list_next: 'Alt+Shift+ArrowRight',
   new_project_terminal: 'Ctrl+Shift+ArrowDown',
   jump_urgent: 'Ctrl+Shift+G',
+  // R3-M-13: Ctrl+K is the shell's kill-line; with Shift it never reaches the terminal.
+  quick_switch: 'Ctrl+Shift+K',
 };
 
 /**

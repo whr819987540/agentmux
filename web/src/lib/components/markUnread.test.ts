@@ -151,7 +151,9 @@ describe('Mark terminal unread UI integration (TopStatusBar + TreeNodeItem)', ()
     expect(unreadCountEl()).toBe('0');
     expect(jumpBtn()?.classList.contains('has-unread')).toBe(false);
 
-    // Click quick "设为未读" button on Term B row
+    // Click quick "设为未读" button on Term B row (R3-L-22: rendered once the row is hovered)
+    rowBWrap.querySelector('.tree-row')!.dispatchEvent(new Event('pointerenter'));
+    flushSync();
     const markBtn = rowBWrap.querySelector<HTMLButtonElement>('.mark-unread-quick');
     expect(markBtn).not.toBeNull();
     markBtn!.click();
