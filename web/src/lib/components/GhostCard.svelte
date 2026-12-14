@@ -1,7 +1,9 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import SessionTranscript from './SessionTranscript.svelte';
   import { appStore } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
+  import { formatTranscriptTime } from '../utils/transcriptView';
 
   let { node }: { node: TreeNode } = $props();
 
@@ -28,7 +30,7 @@
 </script>
 
 <div class="ghost-wrap">
-  <div class="ghost-sheet">
+  <section class="ghost-head">
     <div class="ghost-top">
       <span class="ghost-tag">历史骨架节点</span>
       <span
@@ -49,45 +51,13 @@
 
     <h2 class="ghost-title">{node.title || node.av_session_id || node.node_key}</h2>
 
-    <div class="meta-table">
-      <div class="meta-row">
-        <span class="meta-label">AgentsView 会话 ID</span>
-        <code class="meta-value">{node.av_session_id || '—'}</code>
-      </div>
-      <div class="meta-row">
-        <span class="meta-label">工作目录</span>
-        <code class="meta-value">{node.cwd || '—'}</code>
-      </div>
-      <div class="meta-row">
-        <span class="meta-label">时间范围</span>
-        <span class="meta-value">{formatTime(node.started_at)} — {formatTime(node.ended_at)}</span>
-      </div>
-      <div class="meta-row">
-        <span class="meta-label">记录规模</span>
-        <span class="meta-value">
-          {node.message_count ?? 0} 条消息，前驱为
-          {parentNode ? parentNode.title || parentNode.node_key : '无（根节点）'}
-        </span>
-      </div>
-    </div>
-
-    {#if node.children?.length}
-      <div class="children-section">
-        <span class="section-label">下属子分支 ({node.children.length})</span>
-        <div class="child-chips">
-          {#each node.children as child (child.node_key)}
-            <button
-              type="button"
-              class="child-chip"
-              onclick={() => void appStore.selectNode(child)}
-            >
-              <span class="chip-dot kind-{child.kind}"></span>
-              <span>{child.title || child.tmux_session_name || child.node_key}</span>
-            </button>
-          {/each}
-        </div>
-      </div>
-    {/if}
+    <p class="ghost-summary">
+      {#if node.started_at || node.ended_at}
+        <span>{formatTranscriptTime(node.started_at) || '—'} — {formatTranscriptTime(node.ended_at) || '—'}</span>
+      {/if}
+      <span>{node.message_count ?? 0} 条消息</span>
+      <span>终端已关闭</span>
+    </p>
 
     <div class="ghost-actions">
       <button
@@ -119,31 +89,122 @@
         <span>在 AgentsView 中查看</span>
       </button>
     </div>
-  </div>
+
+    <details class="ghost-more">
+      <summary>
+        会话详情{#if node.children?.length}<span class="more-hint"> · {node.children.length} 个子分支</span>{/if}
+      </summary>
+
+      <div class="meta-table">
+        <div class="meta-row">
+          <span class="meta-label">AgentsView 会话 ID</span>
+          <code class="meta-value">{node.av_session_id || '—'}</code>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">工作目录</span>
+          <code class="meta-value">{node.cwd || '—'}</code>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">时间范围</span>
+          <span class="meta-value">{formatTime(node.started_at)} — {formatTime(node.ended_at)}</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">记录规模</span>
+          <span class="meta-value">
+            {node.message_count ?? 0} 条消息，前驱为
+            {parentNode ? parentNode.title || parentNode.node_key : '无（根节点）'}
+          </span>
+        </div>
+      </div>
+
+      {#if node.children?.length}
+        <div class="children-section">
+          <span class="section-label">下属子分支 ({node.children.length})</span>
+          <div class="child-chips">
+            {#each node.children as child (child.node_key)}
+              <button
+                type="button"
+                class="child-chip"
+                onclick={() => void appStore.selectNode(child)}
+              >
+                <span class="chip-dot kind-{child.kind}"></span>
+                <span>{child.title || child.tmux_session_name || child.node_key}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    </details>
+  </section>
+
+  {#if node.av_session_id}
+    <SessionTranscript
+      avSessionId={node.av_session_id}
+      agentType={node.agent_type}
+      profileId={node.profile_id}
+    />
+  {:else}
+    <div class="no-transcript">这个节点没有 AgentsView 会话 ID，无法显示会话记录。</div>
+  {/if}
 </div>
 
 <style>
   .ghost-wrap {
     flex: 1;
+    min-height: 0;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 32px 24px;
+    flex-direction: column;
     background: var(--surface-canvas);
+  }
+
+  .ghost-head {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 24px 12px;
+    background: var(--surface-panel);
+    border-bottom: 1px solid var(--border-strong);
+    border-left: 3px solid var(--ink-muted);
+    max-height: 55%;
     overflow-y: auto;
   }
 
-  .ghost-sheet {
-    width: 100%;
-    max-width: 640px;
-    background: var(--surface-panel);
-    border: 1px solid var(--border-strong);
-    border-left: 3px solid var(--ink-muted);
-    border-radius: var(--radius-lg);
-    padding: 26px 28px;
+  .ghost-summary {
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .ghost-more summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    user-select: none;
+  }
+
+  .ghost-more[open] summary {
+    margin-bottom: 10px;
+  }
+
+  .ghost-more[open] {
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 12px;
+  }
+
+  .more-hint {
+    color: var(--ink-muted);
+  }
+
+  .no-transcript {
+    padding: 28px 20px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--ink-muted);
   }
 
   .ghost-top {
@@ -182,7 +243,7 @@
 
   .ghost-title {
     margin: 0;
-    font-size: 19px;
+    font-size: 17px;
     font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--ink-primary);
@@ -277,7 +338,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    padding-top: 4px;
   }
 
   .btn {
@@ -288,8 +348,8 @@
     background: var(--surface-chip);
     color: var(--ink-primary);
     border-radius: var(--radius-md);
-    padding: 8px 14px;
-    font-size: 13px;
+    padding: 6px 12px;
+    font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
   }
@@ -314,6 +374,10 @@
   }
 
   @media (max-width: 600px) {
+    .ghost-head {
+      padding: 12px 12px 10px;
+    }
+
     .meta-row {
       grid-template-columns: 1fr;
       gap: 3px;

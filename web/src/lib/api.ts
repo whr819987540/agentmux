@@ -21,6 +21,7 @@ import type {
   SetSessionProjectResponse,
   SessionAgentsResponse,
   RenameAgentSessionResponse,
+  TranscriptPage,
   TreeResponse,
   UpdateStatus,
   UpdateWorkspaceRequest,
@@ -323,6 +324,21 @@ export function renameAgentSession(
       body: JSON.stringify({ av_session_id: avSessionId, name }),
     },
   );
+}
+
+/**
+ * Reads one page of an AgentsView session's transcript through AgentMux, oldest message first.
+ * Without `before` it is the newest page; pass the previous page's `next_before` for older ones.
+ */
+export function fetchTranscript(
+  avSessionId: string,
+  before?: number,
+  limit?: number,
+): Promise<TranscriptPage> {
+  const params = new URLSearchParams({ id: avSessionId });
+  if (before !== undefined) params.set('before', String(before));
+  if (limit !== undefined) params.set('limit', String(limit));
+  return request<TranscriptPage>(`./api/transcript?${params.toString()}`, {}, { timeoutMs: 20000 });
 }
 
 export function setSessionProject(

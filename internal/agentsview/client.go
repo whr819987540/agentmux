@@ -88,7 +88,41 @@ type Client interface {
 	// RenameSession sets the session's display name in AgentsView. An empty
 	// name clears the override, so AgentsView shows the agent's own title again.
 	RenameSession(ctx context.Context, sessionID, displayName string) (*Session, error)
+	// GetMessages reads one page of a session's transcript, newest first.
+	GetMessages(ctx context.Context, sessionID string, q MessageQuery) ([]Message, error)
 	InvalidateCache()
+}
+
+// MessageQuery selects one page of GET /api/v1/sessions/{id}/messages, read
+// newest first (direction=desc).
+type MessageQuery struct {
+	// Before, when set, returns only messages with an ordinal below it; nil
+	// starts at the newest message.
+	Before *int
+	// Limit caps the page; AgentsView clamps it to 1..1000 (default 100).
+	Limit int
+}
+
+// Message is one transcript row as GET /api/v1/sessions/{id}/messages returns
+// it. Content carries AgentsView's inline renderings: "[Thinking]…[/Thinking]"
+// blocks and one "[Tool: label]" block per tool call (see transcript.go).
+type Message struct {
+	Ordinal      int        `json:"ordinal"`
+	Role         string     `json:"role"`
+	Content      string     `json:"content"`
+	ThinkingText string     `json:"thinking_text,omitempty"`
+	Timestamp    string     `json:"timestamp,omitempty"`
+	HasThinking  bool       `json:"has_thinking"`
+	HasToolUse   bool       `json:"has_tool_use"`
+	IsSystem     bool       `json:"is_system"`
+	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
+}
+
+// ToolCall is the part of AgentsView's structured tool call AgentMux reads.
+type ToolCall struct {
+	ToolName  string `json:"tool_name"`
+	Category  string `json:"category,omitempty"`
+	InputJSON string `json:"input_json,omitempty"`
 }
 
 type HTTPClient struct {
@@ -468,6 +502,69 @@ func (c *HTTPClient) DeleteContinuation(ctx context.Context, sessionID string) e
 		return nil
 	}
 	return parseAPIError(status, body)
+}
+
+// maxMessagesResponseBytes caps one messages page. Rows carry every tool
+// call's full result (a subagent hand-back can be tens of MB), so the page is
+// decoded as a stream instead of being read through doRequest's 16 MB buffer.
+const maxMessagesResponseBytes = 96 << 20
+
+// ErrResponseTooLarge reports a messages page above maxMessagesResponseBytes;
+// a smaller page may still fit.
+var ErrResponseTooLarge = errors.New("agentsview response too large")
+
+// GetMessages calls GET /api/v1/sessions/{id}/messages?direction=desc. Results
+// are not cached: a transcript page is read once, when the user opens it.
+func (c *HTTPClient) GetMessages(ctx context.Context, sessionID string, mq MessageQuery) ([]Message, error) {
+	if sessionID == "" {
+		return nil, errors.New("sessionID is required")
+	}
+	q := url.Values{}
+	q.Set("direction", "desc")
+	if mq.Limit > 0 {
+		q.Set("limit", strconv.Itoa(mq.Limit))
+	}
+	if mq.Before != nil {
+		if *mq.Before <= 0 {
+			// Nothing has an ordinal below 0; AgentsView would read "from=-1" as
+			// a request for the newest page instead.
+			return []Message{}, nil
+		}
+		// AgentsView's descending "from" is inclusive (ordinal <= from).
+		q.Set("from", strconv.Itoa(*mq.Before-1))
+	}
+	reqURL := c.baseURL + "/api/v1/sessions/" + url.PathEscape(sessionID) + "/messages?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("agentsview GET %s: %w", reqURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, parseAPIError(resp.StatusCode, body)
+	}
+	lr := &io.LimitedReader{R: resp.Body, N: maxMessagesResponseBytes + 1}
+	var payload struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
+		if lr.N <= 0 {
+			return nil, fmt.Errorf("%w: messages of %s exceed %d MB per page", ErrResponseTooLarge, sessionID, maxMessagesResponseBytes>>20)
+		}
+		return nil, fmt.Errorf("decode messages of %s: %w", sessionID, err)
+	}
+	if payload.Messages == nil {
+		payload.Messages = []Message{}
+	}
+	return payload.Messages, nil
 }
 
 // RenameSession calls PATCH /api/v1/sessions/{id}/rename. AgentsView stores the

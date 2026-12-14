@@ -349,6 +349,34 @@ export interface SessionAgentsResponse {
   agentsview_error?: string;
 }
 
+/** One part of a transcript message, in the order the agent wrote it. */
+export interface TranscriptSegment {
+  kind: 'text' | 'thinking' | 'tool';
+  /** Message text, thinking text, or what the tool rendering showed below its header. */
+  text?: string;
+  /** Tool header name ("Bash", "Read", …) and its label, for `kind: 'tool'`. */
+  tool?: string;
+  label?: string;
+  /** The server cut this segment short; AgentsView has the full text. */
+  truncated?: boolean;
+}
+
+export interface TranscriptMessage {
+  ordinal: number;
+  role: string;
+  timestamp?: string;
+  segments: TranscriptSegment[];
+}
+
+/** One page of GET /api/transcript, oldest message first. */
+export interface TranscriptPage {
+  session_id: string;
+  messages: TranscriptMessage[];
+  /** Older messages exist: read them with `before = next_before`. */
+  has_more: boolean;
+  next_before: number;
+}
+
 /** What a rename from the session menu changes: the tmux name, one agent's name, or both. */
 export interface RenamePlan {
   tmux?: { name: string; full: boolean };

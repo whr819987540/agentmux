@@ -84,7 +84,13 @@ describe('GhostCard + ReviveModal UI integration', () => {
 
   it('opens ReviveModal from GhostCard instead of firing revive immediately', () => {
     const ghost = makeGhostNode();
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL) =>
+        new Response(
+          JSON.stringify({ session_id: ghost.av_session_id, messages: [], has_more: false, next_before: 0 }),
+          { status: 200 },
+        ),
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     mountComponent(GhostCard, { node: ghost });
@@ -95,7 +101,11 @@ describe('GhostCard + ReviveModal UI integration', () => {
     reviveBtn!.click();
     flushSync();
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    // The card reads the transcript (GET /api/transcript); nothing may revive yet.
+    const revivePosts = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/api/sessions/revive'),
+    );
+    expect(revivePosts).toHaveLength(0);
     expect(appStore.reviveTargetNode?.node_key).toBe(ghost.node_key);
   });
 
