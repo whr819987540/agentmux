@@ -209,6 +209,10 @@ func TestManagerCheckAndSelfUpdate(t *testing.T) {
 	if !bytes.Equal(replaced, newBinary) {
 		t.Fatalf("replaced binary content mismatch: got %q, want %q", replaced, newBinary)
 	}
+	// R3-M-19: the replaced version is kept for `agentmux --rollback`.
+	if prev, err := os.ReadFile(PreviousPath(exePath)); err != nil || !bytes.Equal(prev, origContent) {
+		t.Fatalf("%s = %q (%v), want the old binary", PreviousPath(exePath), prev, err)
+	}
 
 	finalSt := mgr.Status()
 	if finalSt.State != StateRestarting {

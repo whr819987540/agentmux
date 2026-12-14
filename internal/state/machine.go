@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/whr-pc/agentmux/internal/health"
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/store"
 	"github.com/whr-pc/agentmux/internal/tmux"
@@ -411,6 +412,8 @@ type liveTopologyEntry struct {
 type Machine struct {
 	store *store.Store
 	nowFn atomic.Pointer[func() time.Time]
+	// pollHealth records the poller's scan outcomes (R3-M-20).
+	pollHealth *health.Probe
 
 	mu      sync.RWMutex
 	records []*sessionRecord
@@ -459,6 +462,7 @@ func NewMachine(st *store.Store) *Machine {
 		focusClients: make(map[string]focusTarget),
 		persistCh:    make(chan persistOp, 512),
 		subscribers:  make(map[uint64]chan SSEEvent),
+		pollHealth:   health.NewProbe("state poller (tmux scan)"),
 	}
 	defaultNow := time.Now
 	m.nowFn.Store(&defaultNow)
@@ -686,22 +690,38 @@ func (m *Machine) RunPoller(ctx context.Context, tmuxClient tmux.Client, liveFn 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if liveFn == nil {
-				continue
-			}
-			// Reserve the snapshot ticket BEFORE reading tmux so the result is ordered
-			// against concurrent Build / scan snapshots (R2-M-03).
-			seq := m.BeginLiveSnapshot()
-			scanCtx, cancel := context.WithTimeout(ctx, pollScanTimeout)
-			live, err := liveFn(scanCtx)
-			cancel()
-			if err != nil {
-				tmux.LogIfTimeout("state poller", err)
-				continue
-			}
-			m.pollTick(ctx, tmuxClient, seq, live)
+			m.pollOnce(ctx, tmuxClient, liveFn)
 		}
 	}
+}
+
+// pollOnce runs one poller iteration. Scan errors (tmux unreachable, a broken
+// socket, a timeout) used to be dropped unless they were timeouts; they are now
+// reported to PollerHealth, which logs them rate-limited and logs the recovery
+// (R3-M-20).
+func (m *Machine) pollOnce(ctx context.Context, tmuxClient tmux.Client, liveFn func(context.Context) ([]LiveSessionInfo, error)) {
+	if liveFn == nil {
+		return
+	}
+	// Reserve the snapshot ticket BEFORE reading tmux so the result is ordered
+	// against concurrent Build / scan snapshots (R2-M-03).
+	seq := m.BeginLiveSnapshot()
+	scanCtx, cancel := context.WithTimeout(ctx, pollScanTimeout)
+	live, err := liveFn(scanCtx)
+	cancel()
+	if ctx.Err() != nil {
+		return // shutting down
+	}
+	m.pollHealth.Report(err)
+	if err != nil {
+		return
+	}
+	m.pollTick(ctx, tmuxClient, seq, live)
+}
+
+// PollerHealth tracks whether the poller's tmux scans succeed (R3-M-20).
+func (m *Machine) PollerHealth() *health.Probe {
+	return m.pollHealth
 }
 
 // invalidateOlderSnapshotsLocked makes every snapshot taken before now stale. Used by

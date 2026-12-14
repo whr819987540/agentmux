@@ -119,7 +119,7 @@ func TestPerformRestartCancelsContextFirstWithLiveSSE(t *testing.T) {
 
 	var execPathGot string
 	start := time.Now()
-	err = performRestart(
+	_, err = performRestart(
 		"/usr/local/bin/agentmux-updated",
 		shutdownDeps{
 			stop: func() {
@@ -215,7 +215,7 @@ func TestPerformRestartUnderSystemdSkipsExec(t *testing.T) {
 		closed bool
 		execed bool
 	)
-	err := performRestart(
+	code, err := performRestart(
 		"/usr/local/bin/agentmux-updated",
 		shutdownDeps{
 			stop:       stop,
@@ -224,6 +224,7 @@ func TestPerformRestartUnderSystemdSkipsExec(t *testing.T) {
 		},
 		restartHooks{
 			isSystemd: func() bool { return true },
+			exitCode:  func() int { return 75 },
 			execFn: func(string, []string, []string) error {
 				execed = true
 				return nil
@@ -232,6 +233,10 @@ func TestPerformRestartUnderSystemdSkipsExec(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("performRestart under systemd error = %v", err)
+	}
+	// R3-M-19: the exit status the unit needs to restart (here Restart=on-failure).
+	if code != 75 {
+		t.Fatalf("exit code = %d, want 75", code)
 	}
 	if ctx.Err() == nil {
 		t.Errorf("expected root ctx to be cancelled")

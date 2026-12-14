@@ -179,6 +179,7 @@ func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.hooks.note(agent, s.now())
 	if sig != nil {
 		if sig.TmuxPaneID == "" {
 			paneHint := strings.TrimSpace(r.Header.Get("X-Tmux-Pane"))

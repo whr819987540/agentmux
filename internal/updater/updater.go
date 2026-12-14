@@ -292,6 +292,10 @@ type Options struct {
 	OnStatusChange        func(Status)
 	OnRestart             func(exePath string)
 	NowFunc               func() time.Time
+	// SupervisorCheck reports whether the process supervisor (systemd) restarts
+	// AgentMux safely after an update (R3-M-19). When it returns false, self-update
+	// is unavailable and reason (with the fix) is shown in the update status.
+	SupervisorCheck func(ctx context.Context) (ok bool, reason string)
 }
 
 // Manager handles version discovery, SHA-256 verification, and atomic binary replacement.
@@ -670,6 +674,14 @@ func (m *Manager) runApply(exePath, assetName, assetURL, checksumsURL string) {
 		return
 	}
 
+	// R3-M-19: keep the running version as <exe>.prev so a new version that does
+	// not start can be undone with `agentmux --rollback` (before, the old binary
+	// was simply overwritten).
+	if err := KeepPrevious(exePath); err != nil {
+		fail(fmt.Errorf("keep a copy of the current binary for rollback: %w", err))
+		return
+	}
+
 	if err := os.Rename(stagedPath, exePath); err != nil {
 		fail(fmt.Errorf("replace binary %s: %w", exePath, err))
 		return
@@ -864,6 +876,15 @@ func (m *Manager) evaluateSelfUpdateSupport() (bool, string, string) {
 	probeName := probe.Name()
 	_ = probe.Close()
 	_ = os.Remove(probeName)
+
+	if m.opts.SupervisorCheck != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ok, reason := m.opts.SupervisorCheck(ctx)
+		cancel()
+		if !ok {
+			return false, reason, exePath
+		}
+	}
 
 	return true, "", exePath
 }
