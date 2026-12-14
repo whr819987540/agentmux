@@ -59,9 +59,9 @@ type ContinuationSyncer struct {
 	// lastOffer is when the poller last offered a snapshot (UnixNano); while it
 	// does, the interval timer only prunes.
 	lastOffer atomic.Int64
-	// mayHavePending is cleared by a cycle that found no pending row and set by
-	// Trigger, which every writer of a pending row calls: an idle poll then costs
-	// no query at all.
+	// mayHavePending is cleared by a cycle that found no pending row (nor a live
+	// session whose row failed waiting for its child) and set by Trigger, which
+	// every writer of a pending row calls: an idle poll then costs no query at all.
 	mayHavePending atomic.Bool
 
 	mu        sync.Mutex // one cycle at a time; guards backoff and lastPrune
@@ -192,16 +192,33 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mayHavePending.Store(false) // before listing: a Trigger from now on sets it again
-	pending, err := s.store.ListPendingContinuations(ctx, "pending")
+	rows, err := s.store.ListPendingContinuations(ctx, "pending", "failed")
 	if err != nil {
 		s.mayHavePending.Store(true)
 		return err
+	}
+	// Rows that failed before any child was detected (the no-child timeout) are still
+	// watched: AGY creates its conversation only on the first prompt, which may come
+	// hours after the session was derived. They keep the syncer cycling only while
+	// their tmux session lives (see the loop below); any other failure is final.
+	pending := rows[:0]
+	hasPending := false
+	for _, row := range rows {
+		switch {
+		case row.Status == "pending":
+			hasPending = true
+			pending = append(pending, row)
+		case row.ChildAVSessionID == "":
+			pending = append(pending, row)
+		}
 	}
 	s.dropStaleBackoffLocked(pending)
 	if len(pending) == 0 {
 		return nil
 	}
-	s.mayHavePending.Store(true)
+	if hasPending {
+		s.mayHavePending.Store(true)
+	}
 
 	var (
 		sessions []tmux.Session
@@ -216,6 +233,7 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 		listCancel()
 		if err != nil {
 			tmux.LogIfTimeout("continuation sync", err)
+			s.mayHavePending.Store(true)
 			return err
 		}
 		if s.registry != nil {
@@ -248,11 +266,38 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 			// Written after (or just before) the poll listed tmux: a derive or restore
 			// may have created its session after the listing, which would then read as
 			// closed. The Trigger that came with the write, or the next poll, handles it.
+			s.mayHavePending.Store(true)
 			continue
 		}
 		ts, alive := liveByID[row.TmuxSessionID]
 		tmuxAlive := alive && (row.TmuxCreatedAt == 0 || ts.CreatedAt == row.TmuxCreatedAt)
-		if !tmuxAlive {
+		if row.Status == "failed" {
+			// Failed before any child was detected. A dead session's row is left for a
+			// restore (which makes it pending again) or the prune.
+			if !tmuxAlive {
+				continue
+			}
+			s.mayHavePending.Store(true)
+			if s.registry == nil || panesBySess == nil {
+				continue
+			}
+			det := detectLiveChildSession(s.registry, panesBySess[row.TmuxSessionID])
+			if det == nil || det.AVSessionID == "" || det.AVSessionID == row.ParentAVSessionID {
+				continue
+			}
+			ok, err := s.store.RevivePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID, now)
+			if err != nil || !ok {
+				continue
+			}
+			row.Status = "pending"
+			row.ErrorMessage = ""
+			row.ChildCID = det.RawCID
+			row.ChildAVSessionID = det.AVSessionID
+			row.ChildDetectedAt = now.Format(time.RFC3339Nano)
+			changed = true
+			reason = "continuation_revived"
+			// Push it in this cycle, like a freshly detected child.
+		} else if !tmuxAlive {
 			if row.ChildAVSessionID == "" {
 				if err := s.store.DeletePendingContinuationByID(ctx, row.ID); err == nil {
 					changed = true

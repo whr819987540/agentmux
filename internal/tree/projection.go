@@ -540,16 +540,30 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 				if !ok {
 					continue
 				}
-				if row.Status == "pending" &&
-					liveMatch.detected != nil &&
-					liveMatch.detected.AVSessionID != "" &&
-					liveMatch.detected.AVSessionID != row.ChildAVSessionID &&
-					liveMatch.detected.AVSessionID != row.ParentAVSessionID {
-					if err := b.store.UpdatePendingContinuationChild(ctx, row.ID, liveMatch.detected.RawCID, liveMatch.detected.AVSessionID); err == nil {
-						row.ChildCID = liveMatch.detected.RawCID
-						row.ChildAVSessionID = liveMatch.detected.AVSessionID
-						if b.onPendingCID != nil {
-							b.onPendingCID()
+				if det := liveMatch.detected; det != nil &&
+					det.AVSessionID != "" &&
+					det.AVSessionID != row.ChildAVSessionID &&
+					det.AVSessionID != row.ParentAVSessionID {
+					switch {
+					case row.Status == "pending":
+						if err := b.store.UpdatePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID); err == nil {
+							row.ChildCID = det.RawCID
+							row.ChildAVSessionID = det.AVSessionID
+							if b.onPendingCID != nil {
+								b.onPendingCID()
+							}
+						}
+					case row.Status == "failed" && row.ChildAVSessionID == "":
+						// Failed waiting for its child, which has now started (an AGY
+						// conversation begins with the first prompt): pending again.
+						if ok, err := b.store.RevivePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID, time.Now()); err == nil && ok {
+							row.Status = "pending"
+							row.ErrorMessage = ""
+							row.ChildCID = det.RawCID
+							row.ChildAVSessionID = det.AVSessionID
+							if b.onPendingCID != nil {
+								b.onPendingCID()
+							}
 						}
 					}
 				}

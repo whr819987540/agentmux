@@ -697,6 +697,39 @@ WHERE id = ?;`
 	return nil
 }
 
+// RevivePendingContinuationChild gives a row that failed before any child was
+// detected (the no-child timeout) the child the pane now shows and makes it pending
+// again, so the relation is still pushed when the agent's conversation starts late
+// (AGY creates it only on the first prompt). Compare-and-set: rows that failed with a
+// child (AgentsView rejected or never ingested it) are left alone. It reports
+// whether the row was revived.
+func (s *Store) RevivePendingContinuationChild(ctx context.Context, id int64, childCID, childAVSessionID string, detectedAt time.Time) (bool, error) {
+	if childAVSessionID == "" {
+		return false, nil
+	}
+	if detectedAt.IsZero() {
+		detectedAt = time.Now()
+	}
+	const q = `
+UPDATE pending_continuations
+SET status = 'pending',
+    error_message = '',
+    child_cid = ?,
+    child_av_session_id = ?,
+    child_detected_at = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND status = 'failed' AND child_av_session_id = '';`
+	res, err := s.db.ExecContext(ctx, q, childCID, childAVSessionID, detectedAt.UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, fmt.Errorf("revive pending_continuation: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("revive pending_continuation: %w", err)
+	}
+	return n > 0, nil
+}
+
 // MarkPendingContinuationSynced marks row id as synced only if it is still pending
 // with exactly the child/parent pair that was pushed to AgentsView (compare-and-set).
 // It reports false, leaving the row untouched, when the row was deleted, re-parented,
