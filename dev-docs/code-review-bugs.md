@@ -139,7 +139,13 @@
 - **收益**：归档写入和 fsync 减少 95% 以上，周期性卡顿消除。
 - **置信度**：confirmed（实测）
 
-### - [ ] `R3-M-01` [Batch A] [Go] 恢复流程的后续记账绑在 `r.Context()` 上：请求被取消后，记录仍是 lost，再恢复一次就会出现两个进程 `--resume` 同一个对话；恢复前也不检查这个对话是否已在运行
+### - [x] `R3-M-01` [Batch A] [Go] 恢复流程的后续记账绑在 `r.Context()` 上：请求被取消后，记录仍是 lost，再恢复一次就会出现两个进程 `--resume` 同一个对话；恢复前也不检查这个对话是否已在运行 — PR #77
+- **修复（PR #77）**：
+  - `NewSession` 之前先把记录 CAS 成新状态 `restoring`，建会话失败时退回 lost。
+  - 会话建出来之后的记账（恢复、派生、revive、销毁）改用 `WithoutCancel` + 10 s 超时；失败项写进结果的 `warnings`。
+  - 对话已在 live 会话中运行时，不再新建会话：lost 行直接标记 restored 并指向那个会话，结果带 `already_running`。同一 CID 的多代 lost 行只恢复最新一代，旧行指向它。
+  - 自动恢复经 `Archiver.SetSpawner(startBG)` 纳入 `bgWG`。
+  - 取舍：进程若恰好在 claim 与记账之间被 SIGKILL，行会停在 `restoring`，不再提供恢复，30 天后清理。宁可少一次恢复入口，也不冒重复 `--resume` 的风险。
 - **位置**：
   - `internal/server/handlers_archive.go:127`（传入 `r.Context()`）
   - `:282-351`：`NewSession` 之后依次执行 `RecordSessionLaunch` → `MarkSessionArchiveRestored`（失败只打日志）→ `Rebind` → `MovePendingContinuation`，并且照样返回 `OK:true`
@@ -180,7 +186,14 @@
 - **修复方向**：Layer 3 在把 working 转为 done 之前，先跑一次 `matchApprovalPrompt`，命中则转为 `waiting_input`；或者对符合 Layer 3 条件的会话，把 Layer 2 阈值降到 5 s 以下，并放在 Layer 3 之前判断。
 - **置信度**：confirmed（审批画面静止 12 s 后为 `state=done unread=true`）
 
-### - [ ] `R3-M-04`（服务端）[Batch A] [Go] tmux `$N` 被当作稳定身份：server 重启或恢复后 ID 被复用，续接关系被误删，PTY 没有会话代次校验
+### - [x] `R3-M-04`（服务端）[Batch A] [Go] tmux `$N` 被当作稳定身份：server 重启或恢复后 ID 被复用，续接关系被误删，PTY 没有会话代次校验 — PR #77
+- **修复（PR #77）**：
+  - `pending_continuations` 唯一键改为 `(tmux_session_id, tmux_created_at)`，旧库在事务中重建该表。
+  - `MovePendingContinuation` 只替换目标代次的行；销毁、续接 PUT/DELETE 改为按代次删除（`DeletePendingContinuationByTmuxIdentity`）。
+- **跨通道约定（Web 侧 `R3-M-04`（Web）按此实现）**：
+  - 参数：`/ws/pty/{tmuxID}?created_at=<n>`，可选。取值等于树节点 JSON 的 `tmux_created_at`，即 tmux `#{session_created}`，**Unix 秒，int64**。
+  - 不一致（tmux 里没有该 ID，或该 ID 的创建时间不同）时：握手完成后，先发文本帧 `{"type":"closed","reason":"session_ended"}`，再以 **1000（normal closure）、reason `session_ended`** 关闭。这与已 attach 的会话结束时 PTY 桥发出的内容完全相同，现有 `handleClosedControlMessage` 会按 `ended` 处理：不自动重连，并刷新树。不会 attach PTY，也不会踢掉其他客户端。
+  - 不带参数，或参数为空、`0`、非正整数：忽略，行为与原来完全一致。`tmux list-sessions` 失败时放行（fail-open）。
 - **问题描述（Web 部分见 Batch C）**：
   - 新 tmux server 从 `$0` 重新编号。R2-F-01 恢复出的会话保留 `av:` 键，但拿到的是新的 `$N`。
   - Web 端把 `$N` 当成稳定身份，选中项、导航历史、PTY 重连都可能落到另一个会话上。
