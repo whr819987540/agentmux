@@ -122,7 +122,19 @@ import {
 } from '../utils/sidebarMemory';
 import { readLayoutMedia } from '../utils/responsiveLayout';
 import { describeLoadError } from '../utils/loadError';
-import type { DesktopChannelStatus } from '../utils/desktopBridge';
+import { parseDesktopUpdateSnapshot, type DesktopChannelStatus } from '../utils/desktopBridge';
+import type { DesktopUpdateSnapshot } from '../utils/modalsTreeHelpers';
+import {
+  clearOneClickIntent,
+  decideOneClickResume,
+  describeOneClickManualPart,
+  describeOneClickNothingToDo,
+  loadOneClickIntent,
+  normalizeVersionTag,
+  oneClickHasWork,
+  planOneClickUpdate,
+  saveOneClickIntent,
+} from '../utils/oneClickUpdate';
 
 const ACTIVE_WORKSPACE_STORAGE_KEY = 'agentmux_active_workspace';
 
@@ -167,6 +179,24 @@ const RESTART_HEALTH_TIMEOUT_MS = 60_000;
  * (which force-reloads the page once health answers).
  */
 const UPDATE_POLL_FAILURES_BEFORE_RESTART_WAIT = 3;
+/** One-click update: how long to wait for an update check already in flight (server or desktop). */
+const ONE_CLICK_CHECK_WAIT_MS = 30_000;
+const ONE_CLICK_CHECK_POLL_MS = 400;
+/** One-click toasts say what happens next across several steps: keep them up longer. */
+const ONE_CLICK_TOAST_MS = 8000;
+
+function isDesktopInstallPhase(phase: string | undefined): boolean {
+  return phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+}
+
+function describeInvokeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err ?? '') || '未知错误';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -1555,6 +1585,17 @@ export class AppStore {
   /** R3-M-10: the user collapsed the update dialog while the update runs (top-bar pill). */
   updateModalCollapsed = $state<boolean>(false);
   updateActionError = $state<string>('');
+  /** Running inside the Windows desktop client (the Tauri bridge is present). */
+  desktopBridge = $state<boolean>(false);
+  /** The desktop client's own updater status (null outside the client / before it answers). */
+  desktopUpdate = $state<DesktopUpdateSnapshot | null>(null);
+  /** One-click update is checking both sides or handing off to an updater. */
+  oneClickBusy = $state<boolean>(false);
+  /**
+   * The server update running in this page continues with the desktop client at this version
+   * once the server is back ('' when it does not).
+   */
+  oneClickDesktopTarget = $state<string>('');
 
   // Pending focus target from URL (?focus= / #focus=) or Tauri notification click.
   // R2-L-23: expires after PENDING_FOCUS_TTL_MS so a reused tmux `$N` cannot match later.
@@ -1832,6 +1873,36 @@ export class AppStore {
       this.updateBannerDismissed,
     ),
   );
+
+  /** The desktop client reports a newer version of itself. */
+  hasDesktopUpdate = $derived.by(() =>
+    Boolean(
+      this.desktopBridge && this.desktopUpdate?.update_available && this.desktopUpdate?.latest_version,
+    ),
+  );
+
+  /** One-click would install both a server update and a desktop client update by itself. */
+  oneClickCoversBoth = $derived.by(
+    () =>
+      this.hasAvailableUpdate &&
+      Boolean(this.updateStatus?.can_self_update) &&
+      this.hasDesktopUpdate &&
+      Boolean(this.desktopUpdate?.can_auto_install),
+  );
+
+  /**
+   * The update dialog offers one-click: the server can update itself and the desktop client
+   * has (or may have, not checked yet) an update it can install by itself.
+   */
+  oneClickOffered = $derived.by(() => {
+    if (!this.desktopBridge || !this.hasAvailableUpdate || !this.updateStatus?.can_self_update) {
+      return false;
+    }
+    const desktop = this.desktopUpdate;
+    if (!desktop) return true;
+    if (desktop.update_available) return Boolean(desktop.can_auto_install);
+    return desktop.phase !== 'up_to_date';
+  });
 
   shortcuts = $derived.by<ShortcutMap>(() => mergeShortcuts(this.preferences.shortcuts));
 
@@ -2163,6 +2234,8 @@ export class AppStore {
     try {
       const status = await fetchUpdateStatus();
       this.handleUpdateStatusEvent(status);
+      // One-click update: this load may be the reload after its server step.
+      this.resumeOneClickUpdate(status);
       if (status.state === 'idle' && this.preferences.auto_check_updates) {
         void this.checkForUpdates(true);
       }
@@ -2210,21 +2283,249 @@ export class AppStore {
     }
   }
 
-  async applyUpdate(): Promise<void> {
-    if (!this.updateStatus?.update_available || !this.updateStatus?.latest_version) return;
-    if (this.applyingUpdate || this.restartingAfterUpdate) return;
+  /** Starts the server update; false when it could not be started. */
+  async applyUpdate(): Promise<boolean> {
+    if (!this.updateStatus?.update_available || !this.updateStatus?.latest_version) return false;
+    if (this.applyingUpdate || this.restartingAfterUpdate) return false;
     this.applyingUpdate = true;
     this.updateActionError = '';
     try {
       const status = await applyServerUpdate(this.updateStatus.latest_version);
       this.handleUpdateStatusEvent(status);
       this.startUpdateProgressPolling();
+      return true;
     } catch (err) {
       this.applyingUpdate = false;
       const msg = err instanceof Error ? err.message : '触发更新失败';
       this.updateActionError = msg;
       this.showToast(`更新失败: ${msg}`);
+      return false;
     }
+  }
+
+  /** Records the desktop updater's status (from its event, a command reply or a check). */
+  setDesktopUpdate(snap: DesktopUpdateSnapshot | null): void {
+    if (snap) this.desktopBridge = true;
+    this.desktopUpdate = snap;
+  }
+
+  /**
+   * One-click update of the server and the desktop client (see `utils/oneClickUpdate.ts`).
+   * Outside the desktop client it is the plain server update.
+   */
+  async startOneClickUpdate(): Promise<void> {
+    if (this.oneClickBusy) return;
+    if (this.updateInProgress) {
+      this.settingsModalOpen = false;
+      this.openUpdateModal();
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      if (this.hasAvailableUpdate) {
+        this.settingsModalOpen = false;
+        this.openUpdateModal();
+        await this.applyUpdate();
+      } else {
+        await this.checkForUpdates(false);
+      }
+      return;
+    }
+    this.desktopBridge = true;
+    this.oneClickBusy = true;
+    try {
+      const [server, desktop] = await Promise.all([
+        this.freshServerStatusForOneClick(),
+        this.freshDesktopStatusForOneClick(invoke),
+      ]);
+      const plan = planOneClickUpdate(server, desktop);
+      if (!oneClickHasWork(plan)) {
+        this.showToast(describeOneClickNothingToDo(plan), ONE_CLICK_TOAST_MS);
+        return;
+      }
+      const manualNote = describeOneClickManualPart(plan);
+      if (plan.server === 'update') {
+        const queueDesktop = plan.desktop === 'update';
+        if (queueDesktop) {
+          // Saved before the apply request: its reload must find the intent.
+          saveOneClickIntent({
+            serverFrom: normalizeVersionTag(server?.current_version),
+            serverTarget: plan.serverTarget,
+            desktopTarget: plan.desktopTarget,
+            createdAt: Date.now(),
+          });
+          this.oneClickDesktopTarget = plan.desktopTarget;
+        }
+        this.settingsModalOpen = false;
+        this.openUpdateModal();
+        const started = await this.applyUpdate();
+        if (!started) {
+          if (queueDesktop) this.cancelOneClickIntent();
+          return;
+        }
+        const desktopNote =
+          plan.desktop === 'unknown' ? '未能获取桌面客户端的更新信息，本次只更新服务端' : '';
+        if (manualNote || desktopNote) {
+          this.showToast(manualNote || desktopNote, ONE_CLICK_TOAST_MS);
+        }
+        return;
+      }
+      // Only the desktop client has an update it can install.
+      const unknownServer =
+        plan.server === 'unknown' ? '未能获取服务端版本信息，服务端稍后可再次更新' : '';
+      await this.runOneClickDesktopStep(invoke, plan.desktopTarget, manualNote || unknownServer);
+    } finally {
+      this.oneClickBusy = false;
+    }
+  }
+
+  private cancelOneClickIntent(): void {
+    clearOneClickIntent();
+    this.oneClickDesktopTarget = '';
+  }
+
+  /** A failed server update cancels the desktop step queued behind it. */
+  private abortOneClickOnServerError(status: UpdateStatus): void {
+    const intent = loadOneClickIntent();
+    if (!intent) {
+      this.oneClickDesktopTarget = '';
+      return;
+    }
+    const decision = decideOneClickResume(intent, status, false);
+    if (decision.kind !== 'abort') return;
+    this.cancelOneClickIntent();
+    this.showToast(decision.reason, ONE_CLICK_TOAST_MS);
+  }
+
+  /** The server's update status after a check (waits for a check already in flight). */
+  private async freshServerStatusForOneClick(): Promise<UpdateStatus | null> {
+    if (this.hasAvailableUpdate) return this.updateStatus;
+    const deadline = Date.now() + ONE_CLICK_CHECK_WAIT_MS;
+    while (this.checkingUpdates && Date.now() < deadline) {
+      await sleep(ONE_CLICK_CHECK_POLL_MS);
+    }
+    if (this.hasAvailableUpdate) return this.updateStatus;
+    return this.checkForUpdates(true);
+  }
+
+  /** Polls the desktop updater while a check started elsewhere is still running. */
+  private async settleDesktopCheck(
+    invoke: TauriInvokeFn,
+    snap: DesktopUpdateSnapshot | null,
+  ): Promise<DesktopUpdateSnapshot | null> {
+    const deadline = Date.now() + ONE_CLICK_CHECK_WAIT_MS;
+    let current = snap;
+    while (current?.phase === 'checking' && Date.now() < deadline) {
+      await sleep(ONE_CLICK_CHECK_POLL_MS);
+      current = parseDesktopUpdateSnapshot(await invoke('get_update_status')) ?? current;
+    }
+    return current;
+  }
+
+  /** The desktop updater's status after a check; null when the client could not answer. */
+  private async freshDesktopStatusForOneClick(
+    invoke: TauriInvokeFn,
+  ): Promise<DesktopUpdateSnapshot | null> {
+    const known = this.desktopUpdate;
+    if (known?.update_available && known.can_auto_install && known.phase !== 'checking') {
+      return known;
+    }
+    try {
+      let snap = parseDesktopUpdateSnapshot(
+        await invoke('check_for_updates', { openDialogIfAvailable: false }),
+      );
+      snap = await this.settleDesktopCheck(invoke, snap);
+      if (snap) this.setDesktopUpdate(snap);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Starts the desktop update and shows the client's own progress window; the client quits
+   * and relaunches when it is done. `note` is added to the toast.
+   */
+  private async runOneClickDesktopStep(
+    invoke: TauriInvokeFn,
+    expectedTarget: string,
+    note = '',
+  ): Promise<boolean> {
+    const toast = (msg: string) => this.showToast(note ? `${msg}；${note}` : msg, ONE_CLICK_TOAST_MS);
+    try {
+      try {
+        await invoke('open_update_dialog');
+      } catch {
+        // the progress window is a nicety; the update itself does not need it
+      }
+      let snap = parseDesktopUpdateSnapshot(await invoke('get_update_status'));
+      if (snap && isDesktopInstallPhase(snap.phase)) {
+        this.setDesktopUpdate(snap);
+        toast('桌面客户端正在更新中，请在更新窗口查看进度');
+        return true;
+      }
+      const stale =
+        !snap?.update_available ||
+        !snap.can_auto_install ||
+        snap.phase === 'checking' ||
+        (Boolean(expectedTarget) && normalizeVersionTag(snap.latest_version) !== expectedTarget);
+      if (stale) {
+        snap = parseDesktopUpdateSnapshot(
+          await invoke('check_for_updates', { openDialogIfAvailable: false }),
+        );
+        snap = await this.settleDesktopCheck(invoke, snap);
+      }
+      if (!snap) throw new Error('无法获取桌面客户端的更新状态');
+      this.setDesktopUpdate(snap);
+      if (!snap.update_available) {
+        if (snap.phase === 'error' && snap.last_error) {
+          throw new Error(snap.last_error);
+        }
+        toast(`桌面客户端已是最新版本${snap.current_version ? ` (${snap.current_version})` : ''}`);
+        return false;
+      }
+      if (!snap.can_auto_install) {
+        toast(`桌面客户端无法自动安装：${snap.auto_install_reason || '请前往 GitHub 手动下载'}`);
+        return false;
+      }
+      await invoke('start_desktop_update');
+      toast(`正在更新桌面客户端至 ${snap.latest_version}，下载校验完成后客户端会自动重启`);
+      return true;
+    } catch (err) {
+      toast(`桌面客户端更新失败: ${describeInvokeError(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * One-click update, second half: runs on page load. A server now on the target version starts
+   * the desktop step; a server update that failed or never happened drops the intent.
+   */
+  private resumeOneClickUpdate(status: UpdateStatus): void {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    const intent = loadOneClickIntent();
+    const decision = decideOneClickResume(
+      intent,
+      status,
+      this.applyingUpdate || this.restartingAfterUpdate,
+    );
+    if (decision.kind === 'none' || decision.kind === 'wait') return;
+    // Cleared before any await, so a second load or event cannot start the step twice.
+    this.cancelOneClickIntent();
+    if (decision.kind === 'abort') {
+      this.showToast(decision.reason, ONE_CLICK_TOAST_MS);
+      return;
+    }
+    this.desktopBridge = true;
+    this.oneClickBusy = true;
+    void this.runOneClickDesktopStep(
+      invoke,
+      decision.intent.desktopTarget,
+      `服务端已更新至 ${normalizeVersionTag(status.current_version)}`,
+    ).finally(() => {
+      this.oneClickBusy = false;
+    });
   }
 
   async skipLatestUpdate(): Promise<void> {
@@ -2291,6 +2592,7 @@ export class AppStore {
   }
 
   handleUpdateStatusEvent(status: UpdateStatus): void {
+    if (status.state === 'error') this.abortOneClickOnServerError(status);
     const prevLatest = this.updateStatus?.latest_version;
     const prevCur = (this.updateStatus?.current_version || '').trim();
     const normalizedCur = (status.current_version || '').trim();

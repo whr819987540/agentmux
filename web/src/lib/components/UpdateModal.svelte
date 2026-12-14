@@ -11,6 +11,11 @@
   const modalView = $derived(classifyServerUpdateModalView(status, appStore.checkingUpdates));
   const isChecking = $derived(appStore.checkingUpdates || status?.state === 'checking');
   const busy = $derived(appStore.updateInProgress);
+  // One-click update: inside the desktop client the dialog also covers the client itself.
+  const desktop = $derived(appStore.desktopBridge ? appStore.desktopUpdate : null);
+  const desktopCanInstall = $derived(
+    Boolean(appStore.hasDesktopUpdate && desktop?.can_auto_install),
+  );
 
   const progressPercent = $derived(
     serverUpdateProgressPercent(status, appStore.restartingAfterUpdate),
@@ -115,7 +120,7 @@
     {#if status}
       <div class="version-compare">
         <div class="ver-box">
-          <span class="ver-label">当前版本</span>
+          <span class="ver-label">{desktop?.current_version ? '服务端当前版本' : '当前版本'}</span>
           <code class="ver-tag">{status.current_version}</code>
         </div>
         {#if status.update_available && status.latest_version}
@@ -132,6 +137,19 @@
           </div>
         {/if}
       </div>
+
+      {#if desktop?.current_version}
+        <div class="desktop-line" data-testid="update-desktop-line">
+          <span class="desktop-label">桌面客户端</span>
+          <code class="ver-tag small">{desktop.current_version}</code>
+          {#if appStore.hasDesktopUpdate && desktop.latest_version}
+            <span class="ver-arrow small">→</span>
+            <code class="ver-tag small accent">{desktop.latest_version}</code>
+          {:else if desktop.phase === 'up_to_date'}
+            <span class="desktop-note">已是最新</span>
+          {/if}
+        </div>
+      {/if}
 
       {#if modalView === 'available'}
         <div class="meta-row">
@@ -156,6 +174,9 @@
         <div class="info-note">
           更新服务端期间所有后台 <code>tmux</code> 会话均保持运行不中断；下载完成后会校验
           <code>SHA256SUMS.txt</code> 并自动重启刷新页面。
+          {#if appStore.oneClickOffered}
+            「一键更新」会在服务端重启、页面刷新后自动下载并安装桌面客户端（客户端随后自动重启）。
+          {/if}
         </div>
 
         {#if !status.can_self_update && status.self_update_reason}
@@ -177,6 +198,11 @@
       {#if busy || isChecking}
         <div class="progress-section">
           <div class="progress-text">{stateLabel()}</div>
+          {#if appStore.oneClickDesktopTarget}
+            <div class="progress-text sub" data-testid="update-desktop-queued">
+              服务端完成后将自动更新桌面客户端至 {appStore.oneClickDesktopTarget}
+            </div>
+          {/if}
           <div class="progress-track">
             <div
               class="progress-bar"
@@ -233,7 +259,25 @@
                 稍后提醒
               </button>
             {/if}
-            {#if status.can_self_update}
+            {#if status.can_self_update && appStore.oneClickOffered && !busy}
+              <button
+                type="button"
+                class="btn"
+                disabled={appStore.oneClickBusy}
+                onclick={() => void appStore.applyUpdate()}
+              >
+                仅更新服务端
+              </button>
+              <button
+                type="button"
+                class="btn primary"
+                data-testid="update-one-click"
+                disabled={appStore.oneClickBusy}
+                onclick={() => void appStore.startOneClickUpdate()}
+              >
+                {appStore.oneClickBusy ? '准备中...' : '一键更新（服务端 + 客户端）'}
+              </button>
+            {:else if status.can_self_update}
               <button
                 type="button"
                 class="btn primary"
@@ -261,13 +305,26 @@
             >
               {isChecking ? '检查中...' : '重新检查'}
             </button>
-            <button
-              type="button"
-              class="btn primary"
-              onclick={() => appStore.closeUpdateModal()}
-            >
-              关闭
-            </button>
+            {#if desktopCanInstall && !busy}
+              <!-- The server is current; one-click then only updates the desktop client. -->
+              <button
+                type="button"
+                class="btn primary"
+                data-testid="update-desktop-only"
+                disabled={appStore.oneClickBusy}
+                onclick={() => void appStore.startOneClickUpdate()}
+              >
+                {appStore.oneClickBusy ? '准备中...' : `更新桌面客户端 (${desktop?.latest_version})`}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn primary"
+                onclick={() => appStore.closeUpdateModal()}
+              >
+                关闭
+              </button>
+            {/if}
           {/if}
         </div>
       </div>
@@ -447,6 +504,34 @@
     font-size: 15px;
   }
 
+  .desktop-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    font-size: 12px;
+  }
+
+  .desktop-label {
+    color: var(--ink-muted);
+  }
+
+  .desktop-note {
+    color: var(--signal-done);
+  }
+
+  .ver-tag.small {
+    font-size: 12px;
+  }
+
+  .ver-arrow.small {
+    font-size: 12px;
+  }
+
   .meta-row {
     display: flex;
     flex-wrap: wrap;
@@ -546,6 +631,10 @@
     color: var(--ink-primary);
   }
 
+  .progress-text.sub {
+    color: var(--ink-muted);
+  }
+
   .progress-track {
     width: 100%;
     height: 6px;
@@ -610,7 +699,10 @@
   .footer-actions {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 8px;
+    margin-left: auto;
   }
 
   .btn {
@@ -623,6 +715,7 @@
     font-weight: 500;
     cursor: pointer;
     text-decoration: none;
+    white-space: nowrap;
     display: inline-flex;
     align-items: center;
     justify-content: center;

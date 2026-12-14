@@ -16,7 +16,11 @@
   import { modalShell } from './lib/utils/modalShell';
   import { guardStrayDrop } from './lib/utils/strayDrop';
   import { attentionLevel, buildAttentionFavicon, formatAttentionTitle } from './lib/utils/attention';
-  import { subscribeDesktopChannelStatus } from './lib/utils/desktopBridge';
+  import {
+    hasDesktopBridge,
+    subscribeDesktopChannelStatus,
+    subscribeDesktopUpdateStatus,
+  } from './lib/utils/desktopBridge';
   import { watchLayoutMedia } from './lib/utils/responsiveLayout';
   import { installViewportFit } from './lib/utils/viewportFit';
 
@@ -99,6 +103,8 @@
 
   // R3-H-04 (Web): follow the desktop client's notification channel (no-op in a browser).
   let stopDesktopChannel: (() => void) | null = null;
+  // One-click update: follow the desktop client's own updater (no-op in a browser).
+  let stopDesktopUpdate: (() => void) | null = null;
   // R3-M-12: phone / tablet layout and the iOS soft keyboard.
   let stopLayoutMedia: (() => void) | null = null;
   let stopViewportFit: (() => void) | null = null;
@@ -121,6 +127,11 @@
       if (destroyed) stop();
       else stopDesktopChannel = stop;
     });
+    appStore.desktopBridge = hasDesktopBridge();
+    void subscribeDesktopUpdateStatus((snap) => appStore.setDesktopUpdate(snap)).then((stop) => {
+      if (destroyed) stop();
+      else stopDesktopUpdate = stop;
+    });
   });
 
   onDestroy(() => {
@@ -129,6 +140,8 @@
     stopViewportFit?.();
     stopDesktopChannel?.();
     stopDesktopChannel = null;
+    stopDesktopUpdate?.();
+    stopDesktopUpdate = null;
     appStore.desktopChannel = null;
     document.removeEventListener('visibilitychange', handleNotificationPermissionRecheck);
     document.title = formatAttentionTitle({ waiting: 0, unread: 0 });
@@ -180,7 +193,9 @@
             <Icon name="download" size={14} />
             <span>
               发现新版本 <strong>{appStore.updateStatus.latest_version}</strong>（当前
-              {appStore.updateStatus.current_version}），是否立即更新？
+              {appStore.updateStatus.current_version}）{appStore.oneClickCoversBoth
+                ? '，服务端与桌面客户端可一键同时更新'
+                : ''}，是否立即更新？
             </span>
           </div>
           <div class="update-strip-actions">

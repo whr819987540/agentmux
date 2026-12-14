@@ -9,6 +9,8 @@
  * missing `window.__TAURI__` (plain browser) or any other value shows nothing.
  */
 
+import type { DesktopUpdateSnapshot } from './modalsTreeHelpers';
+
 export const NOTIFICATION_STATUS_EVENT = 'agentmux://notification-status';
 
 export interface DesktopChannelStatus {
@@ -114,4 +116,63 @@ export async function openDesktopSettings(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Emitted by the desktop updater on every phase / progress change (desktop `updater.rs`). */
+export const DESKTOP_UPDATE_STATUS_EVENT = 'agentmux://update-status';
+
+/** True inside the desktop client (the Tauri bridge is injected into the page). */
+export function hasDesktopBridge(): boolean {
+  if (typeof tauriGlobal()?.core?.invoke === 'function') return true;
+  if (typeof window === 'undefined') return false;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function';
+}
+
+/** Reads a desktop UpdateStatusSnapshot; null when the payload is not one. */
+export function parseDesktopUpdateSnapshot(payload: unknown): DesktopUpdateSnapshot | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const p = payload as Record<string, unknown>;
+  if (typeof p.phase !== 'string' && typeof p.update_available !== 'boolean') return null;
+  return payload as DesktopUpdateSnapshot;
+}
+
+/**
+ * Follows the desktop client's own updater (one-click update shows both sides). Does nothing
+ * outside the desktop client. Returns the unsubscribe function.
+ */
+export async function subscribeDesktopUpdateStatus(
+  onStatus: (snap: DesktopUpdateSnapshot) => void,
+): Promise<() => void> {
+  const tauri = tauriGlobal();
+  if (!tauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let stopped = false;
+  let gotEvent = false;
+  try {
+    if (typeof tauri.event?.listen === 'function') {
+      unlisten = await tauri.event.listen(DESKTOP_UPDATE_STATUS_EVENT, (ev) => {
+        if (stopped) return;
+        const snap = parseDesktopUpdateSnapshot(ev?.payload);
+        if (!snap) return;
+        gotEvent = true;
+        onStatus(snap);
+      });
+    }
+  } catch {
+    // listen not permitted: the initial snapshot below still works
+  }
+  try {
+    if (typeof tauri.core?.invoke === 'function') {
+      const snap = parseDesktopUpdateSnapshot(await tauri.core.invoke('get_update_status'));
+      if (snap && !stopped && !gotEvent) onStatus(snap);
+    }
+  } catch {
+    // command missing in older desktop builds
+  }
+  return () => {
+    stopped = true;
+    unlisten?.();
+  };
 }

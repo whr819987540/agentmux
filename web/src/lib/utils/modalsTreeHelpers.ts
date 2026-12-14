@@ -7,6 +7,7 @@ export interface DesktopUpdateSnapshot {
   update_available?: boolean;
   phase?: string;
   can_auto_install?: boolean;
+  auto_install_reason?: string | null;
   last_error?: string | null;
 }
 

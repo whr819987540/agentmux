@@ -119,7 +119,8 @@
 
   // Optional Windows Tauri desktop client update state (shown only when running inside Tauri)
   let hasDesktopBridge = $state(false);
-  let desktopUpdate = $state<DesktopUpdateSnapshot | null>(null);
+  // Shared with UpdateModal / one-click update (App.svelte follows the desktop updater).
+  const desktopUpdate = $derived(appStore.desktopUpdate);
   let checkingDesktop = $state(false);
   let openingDesktopUpdate = $state(false);
   let sendingTestNotif = $state(false);
@@ -289,7 +290,7 @@
     void invoke('get_update_status')
       .then((snap) => {
         if (snap && typeof snap === 'object') {
-          desktopUpdate = snap as DesktopUpdateSnapshot;
+          appStore.setDesktopUpdate(snap as DesktopUpdateSnapshot);
         }
       })
       .catch(() => {
@@ -343,7 +344,7 @@
       const snap = (await invoke('check_for_updates', {
         openDialogIfAvailable: false,
       })) as DesktopUpdateSnapshot;
-      desktopUpdate = snap;
+      appStore.setDesktopUpdate(snap);
       const toastMsg = formatDesktopCheckUpdateToast(snap);
       if (toastMsg) {
         appStore.showToast(toastMsg);
@@ -369,7 +370,7 @@
         const snap = (await invoke('check_for_updates', {
           openDialogIfAvailable: false,
         })) as DesktopUpdateSnapshot;
-        desktopUpdate = snap;
+        appStore.setDesktopUpdate(snap);
       }
     } catch (err) {
       appStore.showToast(
@@ -378,6 +379,22 @@
     } finally {
       openingDesktopUpdate = false;
     }
+  }
+
+  // One-click update: the server first, then (after the page reloads) the desktop client.
+  const oneClickBlocked = $derived(
+    appStore.oneClickBusy || appStore.checkingUpdates || checkingDesktop || openingDesktopUpdate,
+  );
+
+  const oneClickLabel = $derived.by(() => {
+    if (appStore.oneClickBusy) return '准备中...';
+    if (serverBusy) return '查看进度';
+    if (appStore.oneClickCoversBoth) return '一键更新全部';
+    return '一键检查并更新';
+  });
+
+  function handleOneClickUpdate(): void {
+    void appStore.startOneClickUpdate();
   }
 
   async function handleDesktopTestNotification(): Promise<void> {
@@ -548,7 +565,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.8.0'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v0.8.1'}</code>
                     {#if serverUpdateBadge}
                       <span
                         class="version-badge"
@@ -596,7 +613,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.8.0'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v0.8.1'}</code>
                       {#if desktopUpdateBadge}
                         <span
                           class="version-badge"
@@ -633,6 +650,27 @@
                         </span>
                       </button>
                     </div>
+                  </div>
+                {/if}
+
+                {#if hasDesktopBridge}
+                  <div class="section-divider"></div>
+                  <div class="one-click-row" data-testid="settings-one-click">
+                    <div class="one-click-meta">
+                      <span class="update-target">一键更新</span>
+                      <span class="one-click-hint">
+                        同时更新服务端与桌面客户端：先更新服务端（会话不中断，页面自动刷新），再自动下载安装桌面客户端并重启客户端
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={oneClickBlocked}
+                      onclick={handleOneClickUpdate}
+                    >
+                      <Icon name="download" size={12} />
+                      <span>{oneClickLabel}</span>
+                    </button>
                   </div>
                 {/if}
 
@@ -1295,6 +1333,28 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+
+  .one-click-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .one-click-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 260px;
+  }
+
+  .one-click-hint {
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    line-height: 1.45;
   }
 
   .section-divider {
