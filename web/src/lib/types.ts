@@ -320,10 +320,21 @@ export interface JumpNextResponse {
   state?: NodeState | string;
 }
 
+/** One live session's state as carried by the SSE `snapshot` (Go `state.SessionState`). */
+export interface SseSnapshotSessionState {
+  node_key?: string;
+  tmux_session_id?: string;
+  av_session_id?: string;
+  state?: string;
+  detail?: string;
+  unread_done?: boolean;
+}
+
 export interface SseSnapshotEvent {
-  tree: TreeResponse;
-  states?: Record<string, unknown>;
-  unread_count: number;
+  /** Missing when the server could not build the tree in time: then only `states` (R3-M-05). */
+  tree?: TreeResponse;
+  states?: Record<string, SseSnapshotSessionState>;
+  unread_count?: number;
 }
 
 export interface SseStateChangedEvent {

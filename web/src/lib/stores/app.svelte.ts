@@ -49,6 +49,7 @@ import type {
   ShortcutActionId,
   ShortcutMap,
   SseSnapshotEvent,
+  SseSnapshotSessionState,
   SseStateChangedEvent,
   TreeNode,
   TreeResponse,
@@ -95,6 +96,7 @@ import {
 } from '../utils/projectTagScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
+import { isBrowserOffline, reconnectDelayMs } from '../utils/reconnectBackoff';
 import {
   createPendingFocusTarget,
   findFocusTargetNode,
@@ -126,6 +128,15 @@ export const UNMATCHED_STATE_REFRESH_DEBOUNCE_MS = 150;
 export const TREE_UPDATED_REFRESH_DEBOUNCE_MS = 300;
 /** R3-M-28: how long bootstrap waits for the SSE snapshot's tree before fetching /api/tree. */
 export const INITIAL_SNAPSHOT_FALLBACK_MS = 4000;
+/**
+ * R3-H-03: the server sends a heartbeat every 15 s, so a stream silent for this long is dead
+ * (typically a half-open TCP connection after sleep, roaming or a proxy dropping it quietly).
+ */
+export const SSE_STALL_TIMEOUT_MS = 45_000;
+/** R3-H-03: on `online` / page shown again, a stream silent this long is replaced at once. */
+export const SSE_PROBE_STALE_MS = 20_000;
+/** R3-L-18: cap of the SSE reconnect backoff (1 s, 2 s, 4 s ... 30 s, with jitter). */
+export const SSE_RECONNECT_MAX_MS = 30_000;
 const RESTART_HEALTH_POLL_INTERVAL_MS = 1200;
 const RESTART_HEALTH_INITIAL_DELAY_MS = 800;
 const RESTART_HEALTH_FORCE_RELOAD_MS = 12_000;
@@ -1185,6 +1196,66 @@ export function clearDoneOnNodeInTree(
   return withPatchedRoots(tree, roots);
 }
 
+const NODE_STATES = new Set<string>(['working', 'waiting_input', 'done', 'idle', 'shell', 'other', 'ghost']);
+
+/**
+ * R3-M-05: applies the `states` of a states-only SSE snapshot (sent when the server could not
+ * build the tree in time) to the current tree, so sessions that changed while the stream was
+ * down do not stay stuck until the next topology change. Records are matched like
+ * state_changed events (tmux id first, never across different tmux ids); nodes without a
+ * record keep their state. Unchanged subtrees keep their references.
+ */
+export function applySnapshotStatesToTree(
+  tree: TreeResponse,
+  states: Record<string, SseSnapshotSessionState> | undefined,
+  unreadCount?: number,
+): TreeResponse {
+  const byTmux = new Map<string, SseSnapshotSessionState>();
+  const byKey = new Map<string, SseSnapshotSessionState>();
+  const byAv = new Map<string, SseSnapshotSessionState>();
+  for (const [key, rec] of Object.entries(states ?? {})) {
+    if (!rec || typeof rec !== 'object' || !NODE_STATES.has(rec.state ?? '')) continue;
+    const tmux = (rec.tmux_session_id ?? '').trim();
+    if (tmux) byTmux.set(tmux, rec);
+    const nodeKey = rec.node_key || key;
+    if (nodeKey) byKey.set(nodeKey, rec);
+    if (rec.av_session_id) byAv.set(rec.av_session_id, rec);
+  }
+
+  const patch = (node: TreeNode): TreeNode => {
+    if (node.kind !== 'live') return node;
+    const tmux = (node.tmux_session_id ?? '').trim();
+    let rec = tmux ? byTmux.get(tmux) : undefined;
+    if (!rec) {
+      const candidate =
+        byKey.get(node.node_key) ?? (node.av_session_id ? byAv.get(node.av_session_id) : undefined);
+      const candidateTmux = (candidate?.tmux_session_id ?? '').trim();
+      if (candidate && !(tmux && candidateTmux && candidateTmux !== tmux)) rec = candidate;
+    }
+    if (!rec) return node;
+    const state = rec.state as TreeNode['state'];
+    const detail = rec.detail ?? '';
+    const unreadDone = Boolean(rec.unread_done);
+    if (node.state === state && node.unread_done === unreadDone && (node.state_detail ?? '') === detail) {
+      return node;
+    }
+    return { ...node, state, state_detail: detail, unread_done: unreadDone };
+  };
+
+  const roots = patchTreeNodes(tree.roots, patch);
+  const collapsed = patchTreeNodes(tree.collapsed, patch);
+  const unread =
+    typeof unreadCount === 'number'
+      ? unreadCount
+      : roots !== tree.roots
+        ? countUnreadNodes(roots)
+        : tree.unread_count;
+  if (roots === tree.roots && collapsed === tree.collapsed && unread === tree.unread_count) {
+    return tree;
+  }
+  return { ...tree, roots, collapsed, unread_count: unread };
+}
+
 function createClientId(): string {
   try {
     const existing = sessionStorage.getItem('agentmux_client_id');
@@ -1267,6 +1338,11 @@ export class AppStore {
   selectedTmuxSessionID = $state<string>('');
   wsStatus = $state<WsConnectionStatus>('disconnected');
   sseConnected = $state<boolean>(false);
+  /**
+   * R3-H-03: the live event stream broke (error or a stall the watchdog caught) and has not
+   * delivered a frame since: session states shown may be out of date. Shown in the top bar.
+   */
+  sseLost = $state<boolean>(false);
   loadingTree = $state<boolean>(false);
   actionError = $state<string>('');
   toastMessage = $state<string>('');
@@ -1328,6 +1404,19 @@ export class AppStore {
   readonly clientId = createClientId();
   private eventSource: EventSource | null = null;
   private sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** R3-L-18: consecutive failed connections; reset once a snapshot proves the stream healthy. */
+  private sseReconnectAttempt = 0;
+  /** R3-H-03: when the current stream last delivered anything (open, event, heartbeat). */
+  private sseLastFrameAt = 0;
+  private sseWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  /** R3-M-05: a snapshot arrived on an earlier stream, so the next one is a resync. */
+  private sseHadSnapshot = false;
+  /**
+   * R3-L-01: state_changed events received while /api/tree requests are in flight. A response
+   * replays the ones received after its request started, so an older REST snapshot cannot
+   * roll back a newer state (done is often a session's last event: nothing would fix it).
+   */
+  private stateEventsDuringRefresh: SseStateChangedEvent[] = [];
   private sseConnectionSeq = 0;
   private unmatchedStateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** R3-M-28: coalescing window for tree_updated events. */
@@ -2230,11 +2319,19 @@ export class AppStore {
     // R3-M-28: this request reflects every tree_updated received so far.
     this.treeStale = false;
     const seq = ++this.treeRefreshSeq;
+    const replayFrom = this.stateEventsDuringRefresh.length;
     this.activeTreeRefreshes += 1;
     this.loadingTree = true;
     try {
-      const nextTree = await fetchTree(forceRefresh);
+      let nextTree = await fetchTree(forceRefresh);
       if (seq === this.treeRefreshSeq) {
+        // R3-L-01: re-apply, in order, the state changes that arrived while this request was
+        // in flight; the response may predate them. Replaying one it already reflects is a
+        // no-op, so the newest state always wins.
+        for (const evt of this.stateEventsDuringRefresh.slice(replayFrom)) {
+          const patched = applyStateChangedToTree(nextTree, evt);
+          if (patched.matched) nextTree = patched.tree;
+        }
         this.applyTreeSnapshot(nextTree);
         this.actionError = '';
       }
@@ -2246,6 +2343,7 @@ export class AppStore {
       this.activeTreeRefreshes = Math.max(0, this.activeTreeRefreshes - 1);
       if (this.activeTreeRefreshes === 0) {
         this.loadingTree = false;
+        this.stateEventsDuringRefresh = [];
         // R3-M-28 single-flight: catch up once on tree_updated events that arrived while the
         // request(s) were in flight, unless the coalescing timer is about to do it anyway.
         if (this.treeStale && !this.treeResyncTimer && this.authAuthenticated) {
@@ -2655,6 +2753,10 @@ export class AppStore {
       clearTimeout(this.sseReconnectTimer);
       this.sseReconnectTimer = null;
     }
+    if (this.sseWatchdogTimer) {
+      clearTimeout(this.sseWatchdogTimer);
+      this.sseWatchdogTimer = null;
+    }
     if (this.unmatchedStateRefreshTimer) {
       clearTimeout(this.unmatchedStateRefreshTimer);
       this.unmatchedStateRefreshTimer = null;
@@ -2683,7 +2785,58 @@ export class AppStore {
     }, UNMATCHED_STATE_REFRESH_DEBOUNCE_MS);
   }
 
+  /** R3-H-03: any frame (or the open itself) proves the stream is alive. */
+  private noteSseFrame(): void {
+    this.sseLastFrameAt = Date.now();
+    this.sseConnected = true;
+    this.sseLost = false;
+  }
+
+  /**
+   * R3-H-03: EventSource only reports errors it notices; a half-open connection stays "open"
+   * forever while the tree silently freezes. The watchdog replaces a stream that delivered
+   * nothing (not even a heartbeat) for SSE_STALL_TIMEOUT_MS.
+   */
+  private armSseWatchdog(connSeq: number, delay = SSE_STALL_TIMEOUT_MS): void {
+    if (this.sseWatchdogTimer) clearTimeout(this.sseWatchdogTimer);
+    this.sseWatchdogTimer = setTimeout(() => {
+      this.sseWatchdogTimer = null;
+      if (this.sseConnectionSeq !== connSeq || !this.eventSource) return;
+      const silentFor = Date.now() - this.sseLastFrameAt;
+      if (silentFor < SSE_STALL_TIMEOUT_MS) {
+        this.armSseWatchdog(connSeq, SSE_STALL_TIMEOUT_MS - silentFor);
+        return;
+      }
+      this.dropSseStream(connSeq);
+    }, delay);
+  }
+
+  /** Closes the current stream after an error or a stall and starts the reconnect path. */
+  private dropSseStream(connSeq: number): void {
+    if (this.sseConnectionSeq !== connSeq) return;
+    if (this.sseWatchdogTimer) {
+      clearTimeout(this.sseWatchdogTimer);
+      this.sseWatchdogTimer = null;
+    }
+    this.sseConnected = false;
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    if (!this.authAuthenticated) {
+      return;
+    }
+    this.sseLost = true;
+    void this.handleSSEErrorProbe(connSeq);
+  }
+
   private async handleSSEErrorProbe(connSeq: number): Promise<void> {
+    // R3-L-18: without any network, probing and reconnecting can only fail: wait for the
+    // `online` event (probeRealtimeChannel) instead of retrying blind.
+    if (isBrowserOffline()) {
+      return;
+    }
+
     let authValid: boolean | null = null;
     try {
       authValid = await checkSession();
@@ -2707,11 +2860,41 @@ export class AppStore {
       return;
     }
 
+    // R3-L-18: exponential backoff with jitter (1 s ... 30 s) instead of a fixed 3 s.
+    const delay = reconnectDelayMs(this.sseReconnectAttempt, { maxMs: SSE_RECONNECT_MAX_MS });
+    this.sseReconnectAttempt += 1;
     if (this.sseReconnectTimer) clearTimeout(this.sseReconnectTimer);
     this.sseReconnectTimer = setTimeout(() => {
+      this.sseReconnectTimer = null;
       if (this.sseConnectionSeq !== connSeq || !this.authAuthenticated) return;
       this.connectSSE();
-    }, 3000);
+    }, delay);
+  }
+
+  /**
+   * R3-H-03 / R3-L-18: called when the network comes back (`online`) or the page is shown
+   * again. A stream waiting for its backoff timer (or for `online`) reconnects now, and one
+   * that has been silent longer than a heartbeat interval (possibly half-open after sleep or
+   * roaming) is replaced; a healthy stream is left alone.
+   */
+  probeRealtimeChannel(): void {
+    if (!this.focusLifecycleActive || !this.authAuthenticated) return;
+    if (typeof EventSource === 'undefined') return;
+    if (this.eventSource && Date.now() - this.sseLastFrameAt < SSE_PROBE_STALE_MS) return;
+    this.sseReconnectAttempt = 0;
+    this.connectSSE();
+  }
+
+  /** R3-M-05: re-reads the update status after a reconnect (update_status events may be missed). */
+  private async refreshUpdateStatus(): Promise<void> {
+    try {
+      const status = await fetchUpdateStatus();
+      if (status?.current_version) {
+        this.handleUpdateStatusEvent(status);
+      }
+    } catch {
+      // keep the last known status
+    }
   }
 
   connectSSE(): void {
@@ -2724,31 +2907,62 @@ export class AppStore {
     // onerror closes the stream and reconnects manually after probing the session.
     const es = new EventSource(buildEventsUrl());
     this.eventSource = es;
+    // The stall clock starts now: a stream that never opens is replaced like a silent one.
+    this.sseLastFrameAt = Date.now();
+    this.armSseWatchdog(connSeq);
+    const isCurrent = () => this.eventSource === es && this.sseConnectionSeq === connSeq;
 
     es.onopen = () => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
-      this.sseConnected = true;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
     };
 
     es.addEventListener('snapshot', (ev: MessageEvent) => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
-      this.sseConnected = true;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
+      // R3-L-18: a snapshot proves the server is back: the next failure starts at 1 s again.
+      this.sseReconnectAttempt = 0;
+      // R3-M-05: every stream after the first one of this session resyncs what it missed.
+      const resync = this.sseHadSnapshot;
+      this.sseHadSnapshot = true;
+      let hasTree = false;
       try {
         const payload = JSON.parse(ev.data) as SseSnapshotEvent;
         if (payload.tree) {
+          hasTree = true;
           // Built after this stream subscribed: newer than any tree_updated of an older stream.
           this.treeStale = false;
+          // R3-L-01: a /api/tree response still in flight may predate this snapshot.
+          this.treeRefreshSeq += 1;
           this.applyTreeSnapshot(payload.tree);
+        } else {
+          // R3-M-05: the server could not build the tree in time and sent states only:
+          // apply them now, and fetch the topology through the regular coalesced refresh.
+          const merged = applySnapshotStatesToTree(this.tree, payload.states, payload.unread_count);
+          if (merged !== this.tree) this.tree = merged;
         }
       } catch {
         // ignore malformed event
       }
+      if (!hasTree || resync) {
+        // R3-M-05: refetch what the stream could not carry (workspaces always; the tree when
+        // the snapshot had none).
+        this.scheduleTreeResync(!hasTree);
+      }
+      if (resync) {
+        void this.refreshUpdateStatus();
+      }
     });
 
     es.addEventListener('state_changed', (ev: MessageEvent) => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
       try {
         const payload = JSON.parse(ev.data) as SseStateChangedEvent;
+        if (this.activeTreeRefreshes > 0) {
+          // R3-L-01: replayed onto the /api/tree response(s) still in flight.
+          this.stateEventsDuringRefresh.push(payload);
+        }
         const { tree, matched } = applyStateChangedToTree(this.tree, payload);
         if (matched) {
           this.tree = tree;
@@ -2771,7 +2985,8 @@ export class AppStore {
     });
 
     es.addEventListener('tree_updated', (ev: MessageEvent) => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
       let workspacesOnly = false;
       try {
         const parsed = JSON.parse(ev.data) as { reason?: string };
@@ -2784,12 +2999,13 @@ export class AppStore {
     });
 
     es.addEventListener('heartbeat', () => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
-      this.sseConnected = true;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
     });
 
     es.addEventListener('update_status', (ev: MessageEvent) => {
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) return;
+      if (!isCurrent()) return;
+      this.noteSseFrame();
       try {
         const payload = JSON.parse(ev.data) as UpdateStatus;
         if (payload && payload.current_version) {
@@ -2801,22 +3017,20 @@ export class AppStore {
     });
 
     es.onerror = () => {
-      this.sseConnected = false;
       es.close();
-      if (this.eventSource !== es || this.sseConnectionSeq !== connSeq) {
+      if (!isCurrent()) {
         return;
       }
-      this.eventSource = null;
-      if (!this.authAuthenticated) {
-        return;
-      }
-      void this.handleSSEErrorProbe(connSeq);
+      this.dropSseStream(connSeq);
     };
   }
 
   disconnectSSE(): void {
     this.focusLifecycleActive = false;
     this.clearInitialTreeFallback();
+    this.sseLost = false;
+    this.sseHadSnapshot = false;
+    this.sseReconnectAttempt = 0;
     this.clearManualUnreadSelectionGuard();
     this.stopFocusHeartbeat();
     this.stopUpdateProgressPolling();

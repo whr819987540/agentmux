@@ -306,7 +306,7 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     mounted.push(comp);
   }
 
-  it('R2-M-02: a valid session cookie wins: no token is sent, the desktop hand-over is consumed and a legacy token dropped', async () => {
+  it('R2-M-02 / R3-L-04: a valid session cookie wins: no token is sent, the desktop hand-over is left untaken and a legacy token dropped', async () => {
     storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'legacy-tok');
     const take = vi.fn(() => 'desk-tok');
     (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = take;
@@ -318,7 +318,8 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
 
     expect(state.sessionTokens).toEqual([]);
     expect(state.checkAuthHeaders).toEqual(['']);
-    expect(take).toHaveBeenCalledTimes(1);
+    // R3-L-04: the one-shot desktop token is only taken after the session check failed.
+    expect(take).not.toHaveBeenCalled();
     expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
     expect(setItem).not.toHaveBeenCalled();
     expect(appStore.authAuthenticated).toBe(true);
@@ -383,17 +384,77 @@ describe('AuthGate.svelte & App.svelte (M-10)', () => {
     expect(host.querySelector('[data-testid="protected-child"]')).toBeNull();
   });
 
-  it('R2-M-02: an unreachable server keeps the legacy token for the next attempt and pre-fills it', async () => {
+  it('R2-M-02 / R3-L-05: an unreachable server keeps the gate connecting, keeps the legacy token, and signs in once the server is back', async () => {
     storage.setItem(LEGACY_TOKEN_STORAGE_KEY, 'legacy-tok');
+    const take = vi.fn(() => 'desk-tok');
+    (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = take;
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Failed to fetch')));
 
     mountGate();
     await flushAsync(10);
 
+    // No token form: it could not work against an unreachable server.
+    expect(host.querySelector('#agentmux-token-input')).toBeNull();
+    expect(host.querySelector('[data-testid="auth-connect-error"]')?.textContent).toContain('Failed to fetch');
+    expect(host.querySelector('.auth-retry')).not.toBeNull();
+    expect(appStore.authChecking).toBe(true);
     expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBe('legacy-tok');
-    expect(appStore.authAuthenticated).toBe(false);
-    expect((host.querySelector('#agentmux-token-input') as HTMLInputElement).value).toBe('legacy-tok');
-    expect(host.querySelector('.auth-error')?.textContent).toContain('Failed to fetch');
+    expect(take).not.toHaveBeenCalled();
+
+    // A 5xx (proxy up, server restarting) is still "connecting".
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('bad gateway', { status: 502 })));
+    host.querySelector<HTMLButtonElement>('.auth-retry')!.click();
+    await flushAsync(10);
+    expect(host.querySelector('#agentmux-token-input')).toBeNull();
+    expect(host.querySelector('[data-testid="auth-connect-error"]')).not.toBeNull();
+
+    // The server is back (no cookie): the retry runs the normal startup sign-in.
+    const { state } = sessionServer({ validTokens: ['legacy-tok'] });
+    window.dispatchEvent(new Event('online'));
+    await flushAsync(10);
+    expect(take).toHaveBeenCalledTimes(1);
+    expect(state.sessionTokens).toEqual(['Bearer desk-tok', 'Bearer legacy-tok']);
+    expect(storage.getItem(LEGACY_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(appStore.authAuthenticated).toBe(true);
+    expect(appStore.authChecking).toBe(false);
+    expect(host.querySelector('[data-testid="protected-child"]')).not.toBeNull();
+  });
+
+  it('R3-L-05: a token exchange cut off by the network keeps the taken desktop token for the retry', async () => {
+    const take = vi.fn(() => 'desk-tok');
+    (window as unknown as Record<string, unknown>).__agentmuxTakeDesktopToken = take;
+    // Session check answers 401, then the exchange itself fails at the network level.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (String(input).includes('/api/auth/check')) return new Response('unauthorized', { status: 401 });
+        throw new Error('Failed to fetch');
+      }),
+    );
+
+    mountGate();
+    await flushAsync(10);
+    expect(take).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="auth-connect-error"]')).not.toBeNull();
+
+    const { state } = sessionServer({ validTokens: ['desk-tok'] });
+    host.querySelector<HTMLButtonElement>('.auth-retry')!.click();
+    await flushAsync(10);
+    // The one-shot hook was not called again, yet the same token was sent.
+    expect(take).toHaveBeenCalledTimes(1);
+    expect(state.sessionTokens).toEqual(['Bearer desk-tok']);
+    expect(appStore.authAuthenticated).toBe(true);
+  });
+
+  it('R3-L-05: a non-transient 4xx answer shows the token form with the error instead of retrying', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"error":"forbidden origin"}', { status: 403 })));
+
+    mountGate();
+    await flushAsync(10);
+
+    expect(host.querySelector('[data-testid="auth-connect-error"]')).toBeNull();
+    expect(host.querySelector('#agentmux-token-input')).not.toBeNull();
+    expect(host.querySelector('.auth-error')?.textContent).toContain('forbidden origin');
   });
 
   it('R2-M-02: reports a session cookie the browser did not keep instead of looping on 401', async () => {

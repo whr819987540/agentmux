@@ -50,6 +50,14 @@
     shouldScheduleAutoReconnect,
     type TerminalClosedKind,
   } from '../utils/terminalTransport';
+  import { isBrowserOffline, isPageHidden, reconnectDelayMs } from '../utils/reconnectBackoff';
+
+  /** R3-H-03: the server answers every ping with a pong (internal/pty/manager.go). */
+  const WS_PING_INTERVAL_MS = 15_000;
+  /** R3-H-03: pings in a row without any frame back before the socket counts as dead. */
+  const WS_MAX_UNANSWERED_PINGS = 2;
+  /** R3-H-03: after `online` / the page is shown again, an open socket must answer this fast. */
+  const WS_PROBE_TIMEOUT_MS = 5_000;
 
   let { tmuxSessionId }: { tmuxSessionId: string } = $props();
   // Capture an immutable snapshot of this pane's session ID at init so Svelte 5's
@@ -74,6 +82,14 @@
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let probeTimer: ReturnType<typeof setTimeout> | null = null;
+  let unansweredPings = 0;
+  // R3-H-03: the connection dropped (or a keystroke found no open socket): the banner says
+  // input is not being sent, instead of keys vanishing silently during a reconnect.
+  let linkDown = $state(false);
+  let inputDropped = $state(false);
+  // R3-L-18: a reconnect is parked until the network is back or the page is visible again.
+  let waitingForResume = $state<'offline' | 'hidden' | null>(null);
   let destroyed = false;
   let mounted = false;
   let pendingResizeAfterComposition = false;
@@ -92,8 +108,19 @@
   );
   const uploadMaxMb = $derived(effectiveUploadMaxMb(appStore.preferences.upload_max_mb));
 
+  /** R3-H-03: input typed while no socket is open is lost: make that visible. */
+  function noteDroppedInput(): void {
+    if (!destroyed && closedKind === 'none') {
+      inputDropped = true;
+    }
+  }
+
   function sendBinaryText(text: string): void {
-    if (!ws || ws.readyState !== WebSocket.OPEN || !text) return;
+    if (!text) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      noteDroppedInput();
+      return;
+    }
     const chunks = chunkUtf8Text(text, MAX_WS_INPUT_CHUNK_BYTES, textEncoder);
     for (const chunk of chunks) {
       if (!ws || ws.readyState !== WebSocket.OPEN) break;
@@ -295,15 +322,25 @@
     enqueueUploads(files);
   }
 
+  function stopLivenessTimers(): void {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (probeTimer) {
+      clearTimeout(probeTimer);
+      probeTimer = null;
+    }
+    unansweredPings = 0;
+  }
+
   function suspendWebSocketForAuthLock(): void {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    if (pingTimer) {
-      clearInterval(pingTimer);
-      pingTimer = null;
-    }
+    waitingForResume = null;
+    stopLivenessTimers();
     if (ws) {
       const prev = ws;
       ws = null;
@@ -327,6 +364,8 @@
     }
     closedKind = 'none';
     reconnectAttempt = 0;
+    waitingForResume = null;
+    stopLivenessTimers();
     // Clicking 重新连接 is an explicit request to use this terminal again.
     explicitFocusIntent = true;
     if (ws) {
@@ -368,6 +407,9 @@
       }
       closedKind = 'none';
       reconnectAttempt = 0;
+      linkDown = false;
+      inputDropped = false;
+      waitingForResume = null;
       syncCoalescer?.reset();
       appStore.wsStatus = 'connected';
       fitAndResize();
@@ -375,16 +417,28 @@
       explicitFocusIntent = false;
       maybeAutoFocusTerminal(explicitIntent);
 
-      if (pingTimer) clearInterval(pingTimer);
+      // R3-H-03: a half-open connection (sleep, roaming, a proxy dropping it quietly) never
+      // fires onclose; pings that get no frame back at all mark the socket dead.
+      stopLivenessTimers();
       pingTimer = setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping' }));
+        if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        if (unansweredPings >= WS_MAX_UNANSWERED_PINGS) {
+          dropDeadSocket(socket);
+          return;
         }
-      }, 25000);
+        unansweredPings += 1;
+        socket.send(JSON.stringify({ type: 'ping' }));
+      }, WS_PING_INTERVAL_MS);
     };
 
     socket.onmessage = (ev: MessageEvent) => {
       if (destroyed || ws !== socket || !term) return;
+      // Any frame (output or pong) proves the connection is alive.
+      unansweredPings = 0;
+      if (probeTimer) {
+        clearTimeout(probeTimer);
+        probeTimer = null;
+      }
       if (ev.data instanceof ArrayBuffer) {
         const chunk = new Uint8Array(ev.data);
         if (syncCoalescer) {
@@ -405,6 +459,9 @@
               reconnectTimer = null;
             }
             syncCoalescer?.flush();
+            stopLivenessTimers();
+            linkDown = false;
+            inputDropped = false;
             appStore.wsStatus = 'disconnected';
             term.write(decision.terminalNotice);
             if (decision.shouldRefreshTree) {
@@ -426,38 +483,109 @@
       if (destroyed || ws !== socket) {
         return;
       }
-      syncCoalescer?.flush();
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      ws = null;
-      // A failed first attempt ends the selection intent: the retry is a background reconnect.
-      explicitFocusIntent = false;
-      if (!appStore.authAuthenticated) {
-        pausedForAuth = true;
-        appStore.wsStatus = 'disconnected';
-        return;
-      }
-      if (!shouldScheduleAutoReconnect(destroyed, closedKind)) {
-        appStore.wsStatus = 'disconnected';
-        return;
-      }
-      appStore.wsStatus = 'reconnecting';
-      const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttempt));
-      reconnectAttempt += 1;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(() => {
-        if (
-          destroyed ||
-          !appStore.authAuthenticated ||
-          !shouldScheduleAutoReconnect(destroyed, closedKind)
-        ) {
-          return;
-        }
-        connectWebSocket();
-      }, delay);
+      handleSocketGone();
     };
+  }
+
+  /** Socket closed (or declared dead): flush, then reconnect unless the session is over. */
+  function handleSocketGone(): void {
+    syncCoalescer?.flush();
+    stopLivenessTimers();
+    ws = null;
+    // A failed first attempt ends the selection intent: the retry is a background reconnect.
+    explicitFocusIntent = false;
+    if (!appStore.authAuthenticated) {
+      pausedForAuth = true;
+      appStore.wsStatus = 'disconnected';
+      return;
+    }
+    if (!shouldScheduleAutoReconnect(destroyed, closedKind)) {
+      appStore.wsStatus = 'disconnected';
+      return;
+    }
+    linkDown = true;
+    appStore.wsStatus = 'reconnecting';
+    scheduleReconnect();
+  }
+
+  /**
+   * R3-L-18: 1 s, 2 s, 4 s ... 30 s with jitter (was: up to 8 s forever, ~450 handshakes per
+   * hour offline). Nothing is retried while the browser is offline or the page is hidden:
+   * `online` / becoming visible reconnects at once (resumeConnection).
+   */
+  function scheduleReconnect(): void {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const parkReason = isBrowserOffline() ? 'offline' : isPageHidden() ? 'hidden' : null;
+    if (parkReason) {
+      waitingForResume = parkReason;
+      return;
+    }
+    waitingForResume = null;
+    const delay = reconnectDelayMs(reconnectAttempt);
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (
+        destroyed ||
+        !appStore.authAuthenticated ||
+        !shouldScheduleAutoReconnect(destroyed, closedKind)
+      ) {
+        return;
+      }
+      if (isBrowserOffline() || isPageHidden()) {
+        scheduleReconnect();
+        return;
+      }
+      connectWebSocket();
+    }, delay);
+  }
+
+  /** R3-H-03: declares a socket that stopped answering dead and reconnects right away. */
+  function dropDeadSocket(socket: WebSocket): void {
+    if (destroyed || ws !== socket) return;
+    handleSocketGone();
+    try {
+      socket.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * R3-H-03 / R3-L-18: the network came back or the page is visible again. A parked or
+   * backing-off reconnect runs now; an open socket must answer a ping within
+   * WS_PROBE_TIMEOUT_MS or it is replaced (it may be half-open after sleep or roaming).
+   */
+  function resumeConnection(): void {
+    if (destroyed || !mounted || !term || !appStore.authAuthenticated) return;
+    if (isBrowserOffline() || isPageHidden()) return;
+    if (!shouldScheduleAutoReconnect(destroyed, closedKind)) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      if (probeTimer) return;
+      const socket = ws;
+      socket.send(JSON.stringify({ type: 'ping' }));
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        dropDeadSocket(socket);
+      }, WS_PROBE_TIMEOUT_MS);
+      return;
+    }
+    if (ws) return; // still connecting
+    if (reconnectTimer || waitingForResume) {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      waitingForResume = null;
+      // The next failure starts the backoff at 1 s again.
+      reconnectAttempt = 0;
+      connectWebSocket();
+      if (ws) appStore.wsStatus = 'reconnecting';
+    }
+  }
+
+  function handleResumeEvent(): void {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    resumeConnection();
   }
 
   onMount(() => {
@@ -593,7 +721,11 @@
     });
 
     terminal.onBinary((data) => {
-      if (!ws || ws.readyState !== WebSocket.OPEN || !data) return;
+      if (!data) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        noteDroppedInput();
+        return;
+      }
       const bytes = new Uint8Array(data.length);
       for (let i = 0; i < data.length; i++) {
         bytes[i] = data.charCodeAt(i) & 0xff;
@@ -615,6 +747,9 @@
       scheduleResize();
     });
     resizeObserver.observe(containerEl);
+
+    window.addEventListener('online', handleResumeEvent);
+    document.addEventListener('visibilitychange', handleResumeEvent);
 
     mounted = true;
     connectWebSocket();
@@ -650,10 +785,8 @@
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
+      waitingForResume = null;
+      stopLivenessTimers();
       if (ws) {
         const prev = ws;
         ws = null;
@@ -690,7 +823,9 @@
     mounted = false;
     if (resizeTimer) clearTimeout(resizeTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    if (pingTimer) clearInterval(pingTimer);
+    stopLivenessTimers();
+    window.removeEventListener('online', handleResumeEvent);
+    document.removeEventListener('visibilitychange', handleResumeEvent);
     resizeObserver?.disconnect();
     containerEl?.removeEventListener('paste', handlePasteEvent, true);
     outerEl?.removeEventListener('dragenter', handleFileDragOver);
@@ -735,7 +870,24 @@
     role="presentation"
   ></div>
 
-  {#if closedKind === 'detached'}
+  {#if closedKind === 'none' && (linkDown || inputDropped)}
+    <div class="terminal-status-banner link-down" role="status" aria-live="polite" data-testid="terminal-link-down">
+      <div class="status-copy">
+        <span class="status-dot"></span>
+        <span>
+          连接已中断，输入不会发送 ·
+          {waitingForResume === 'offline'
+            ? '网络恢复后自动重连'
+            : waitingForResume === 'hidden'
+              ? '回到页面后自动重连'
+              : '正在重连…'}
+        </span>
+      </div>
+      <button type="button" class="reconnect-btn" onclick={handleManualReconnect}>
+        立即重连
+      </button>
+    </div>
+  {:else if closedKind === 'detached'}
     <div class="terminal-status-banner detached" role="status" aria-live="polite">
       <div class="status-copy">
         <span class="status-dot"></span>
@@ -825,6 +977,14 @@
 
   .terminal-status-banner.detached {
     border-color: var(--signal-waiting-border);
+  }
+
+  .terminal-status-banner.link-down {
+    border-color: var(--signal-waiting-border);
+  }
+
+  .terminal-status-banner.link-down .status-dot {
+    background: var(--signal-waiting);
   }
 
   .terminal-status-banner.ended {

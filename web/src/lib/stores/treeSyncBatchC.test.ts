@@ -3,8 +3,10 @@ import { setUnauthorizedHandler } from '../api';
 import type { TreeNode, TreeResponse, Workspace } from '../types';
 import {
   AppStore,
+  SSE_STALL_TIMEOUT_MS,
   TREE_UPDATED_REFRESH_DEBOUNCE_MS,
   INITIAL_SNAPSHOT_FALLBACK_MS,
+  applySnapshotStatesToTree,
   clearDoneOnNodeInTree,
   clearPendingOnNodeInTree,
   countWorkspaceUnread,
@@ -395,5 +397,252 @@ describe('Round 3 Batch C: R3-M-28 tree_updated coalescing, workspace dedupe, sn
     await store2.bootstrap();
     expect(server2.treeFetches()).toBe(1);
     store2.disconnectSSE();
+  });
+});
+
+describe('Round 3 Batch C: R3-H-03 / R3-L-18 SSE watchdog and backoff, R3-M-05 resync, R3-L-01 replay', () => {
+  beforeEach(() => {
+    FakeEventSource.instances = [];
+    setUnauthorizedHandler(null);
+    vi.stubGlobal('EventSource', FakeEventSource);
+    vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:22180/' } });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function fetchLog(handler?: (url: string) => Response | null | Promise<Response | null>) {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        urls.push(url);
+        const custom = await handler?.(url);
+        if (custom) return custom;
+        if (url.includes('/api/auth/check')) return json({ authenticated: true });
+        if (url.includes('/api/workspaces')) return json({ workspaces: [] });
+        if (url.includes('/api/update/status')) {
+          return json({ current_version: 'v1', update_available: false, state: 'up_to_date', can_self_update: false });
+        }
+        if (url.includes('/api/tree')) return json(tree([]));
+        return json({});
+      }),
+    );
+    return urls;
+  }
+
+  const last = () => FakeEventSource.instances[FakeEventSource.instances.length - 1];
+
+  it('R3-H-03: a stream silent past the stall timeout is closed, flagged lost and reconnected', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    fetchLog();
+    const store = new AppStore();
+    store.connectSSE();
+    const es1 = last();
+    es1.onopen?.();
+    es1.emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    expect(store.sseConnected).toBe(true);
+
+    // Heartbeats keep it alive well past the timeout.
+    for (let i = 0; i < 4; i += 1) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      es1.emit('heartbeat', { ts: '' });
+    }
+    expect(es1.closed).toBe(false);
+
+    // Half-open: nothing arrives any more.
+    await vi.advanceTimersByTimeAsync(SSE_STALL_TIMEOUT_MS);
+    expect(es1.closed).toBe(true);
+    expect(store.sseConnected).toBe(false);
+    expect(store.sseLost).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    last().emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    expect(store.sseLost).toBe(false);
+    store.disconnectSSE();
+  });
+
+  it('R3-L-18: SSE reconnects back off 1 s, 2 s, 4 s ... and reset after a snapshot', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const urls = fetchLog();
+    const store = new AppStore();
+    store.connectSSE();
+    for (const delay of [1000, 2000, 4000, 8000]) {
+      const count = FakeEventSource.instances.length;
+      last().onerror?.();
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(FakeEventSource.instances).toHaveLength(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeEventSource.instances).toHaveLength(count + 1);
+    }
+    expect(urls.filter((u) => u.includes('/api/auth/check'))).toHaveLength(4);
+
+    last().emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    const count = FakeEventSource.instances.length;
+    last().onerror?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeEventSource.instances).toHaveLength(count + 1);
+    store.disconnectSSE();
+  });
+
+  it('R3-L-18: offline pauses SSE retries (no probes); probeRealtimeChannel reconnects at once', async () => {
+    vi.useFakeTimers();
+    let online = false;
+    vi.stubGlobal('navigator', {
+      get onLine() {
+        return online;
+      },
+    });
+    const urls = fetchLog();
+    const store = new AppStore();
+    await store.bootstrap();
+    last().emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    const before = urls.length;
+    last().onerror?.();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(urls.length).toBe(before);
+
+    online = true;
+    store.probeRealtimeChannel();
+    expect(FakeEventSource.instances).toHaveLength(2);
+
+    // A healthy stream is left alone; a silent one is replaced on probe.
+    last().emit('heartbeat', {});
+    store.probeRealtimeChannel();
+    expect(FakeEventSource.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(25_000);
+    store.probeRealtimeChannel();
+    expect(FakeEventSource.instances).toHaveLength(3);
+    store.disconnectSSE();
+  });
+
+  it('R3-M-05: a states-only snapshot updates node states at once and refetches the tree', async () => {
+    vi.useFakeTimers();
+    const refreshed = tree([
+      makeNode({ node_key: 'av:agy:X', tmux_session_id: '$3', state: 'done', unread_done: true }),
+      makeNode({ node_key: 'tmux:$4:4', tmux_session_id: '$4' }),
+    ]);
+    const urls = fetchLog((url) => (url.includes('/api/tree') ? json(refreshed) : null));
+    const store = new AppStore();
+    store.tree = tree([
+      makeNode({ node_key: 'av:agy:X', tmux_session_id: '$3', state: 'working' }),
+      makeNode({ node_key: 'av:agy:Y', tmux_session_id: '$5', state: 'idle' }),
+    ]);
+    const untouched = store.tree.roots[1];
+    store.connectSSE();
+    last().emit('snapshot', {
+      states: {
+        'av:agy:X': { node_key: 'av:agy:X', tmux_session_id: '$3', state: 'done', unread_done: true },
+        // Same node key but another tmux session: must not touch $5.
+        'av:agy:Y': { node_key: 'av:agy:Y', tmux_session_id: '$9', state: 'waiting_input', unread_done: false },
+      },
+      unread_count: 1,
+    });
+    expect(store.tree.roots[0].state).toBe('done');
+    expect(store.tree.roots[0].unread_done).toBe(true);
+    expect(store.tree.roots[1]).toBe(untouched);
+    expect(store.tree.unread_count).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(TREE_UPDATED_REFRESH_DEBOUNCE_MS + 10);
+    expect(urls.filter((u) => u.includes('/api/tree'))).toHaveLength(1);
+    expect(store.tree.roots.map((n) => n.tmux_session_id)).toEqual(['$3', '$4']);
+    store.disconnectSSE();
+  });
+
+  it('R3-M-05: a reconnect snapshot also reloads workspaces and the update status', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const urls = fetchLog();
+    const store = new AppStore();
+    store.connectSSE();
+    last().emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    await vi.advanceTimersByTimeAsync(TREE_UPDATED_REFRESH_DEBOUNCE_MS + 10);
+    expect(urls.filter((u) => u.includes('/api/workspaces'))).toHaveLength(0);
+
+    last().onerror?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    last().emit('snapshot', { tree: tree([]), states: {}, unread_count: 0 });
+    await vi.advanceTimersByTimeAsync(TREE_UPDATED_REFRESH_DEBOUNCE_MS + 10);
+    expect(urls.filter((u) => u.includes('/api/workspaces'))).toHaveLength(1);
+    expect(urls.filter((u) => u.includes('/api/update/status'))).toHaveLength(1);
+    expect(urls.filter((u) => u.includes('/api/tree'))).toHaveLength(0);
+    store.disconnectSSE();
+  });
+
+  it('R3-L-01: an in-flight /api/tree response does not roll back a newer state_changed', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    // The user looks at $1; $3 finishes in the background.
+    const stale = tree([
+      makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1' }),
+      makeNode({ node_key: 'av:agy:X', tmux_session_id: '$3', state: 'working' }),
+    ]);
+    fetchLog(async (url) => {
+      if (!url.includes('/api/tree')) return null;
+      await new Promise<void>((r) => (release = r));
+      return json(stale);
+    });
+    const store = new AppStore();
+    store.tree = structuredClone(stale);
+    await store.selectNode(store.tree.roots[0], { recordHistory: false });
+    store.connectSSE();
+    last().emit('tree_updated', { reason: 'sessions_changed' });
+    await vi.advanceTimersByTimeAsync(TREE_UPDATED_REFRESH_DEBOUNCE_MS + 10);
+
+    last().emit('state_changed', {
+      node_key: 'av:agy:X',
+      tmux_session_id: '$3',
+      state: 'done',
+      unread_done: true,
+      unread_count: 1,
+      should_notify: false,
+      timestamp: '',
+    });
+    expect(store.tree.roots[1].state).toBe('done');
+    release();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(store.tree.roots[1].state).toBe('done');
+    expect(store.tree.roots[1].unread_done).toBe(true);
+    expect(store.tree.unread_count).toBe(1);
+    store.disconnectSSE();
+  });
+
+  it('R3-L-01: a snapshot that lands while /api/tree is in flight wins over the older response', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    fetchLog(async (url) => {
+      if (!url.includes('/api/tree')) return null;
+      await new Promise<void>((r) => (release = r));
+      return json(tree([makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1', title: 'old' })]));
+    });
+    const store = new AppStore();
+    store.connectSSE();
+    const pending = store.refreshTree(false);
+    last().emit('snapshot', {
+      tree: tree([makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1', title: 'new' })]),
+      states: {},
+      unread_count: 0,
+    });
+    release();
+    await pending;
+    expect(store.tree.roots[0].title).toBe('new');
+    store.disconnectSSE();
+  });
+
+  it('applySnapshotStatesToTree returns the same tree when nothing differs', () => {
+    const t = tree([makeNode({ node_key: 'tmux:$1:1', tmux_session_id: '$1', state: 'idle' })]);
+    const same = applySnapshotStatesToTree(
+      t,
+      { 'tmux:$1:1': { node_key: 'tmux:$1:1', tmux_session_id: '$1', state: 'idle', unread_done: false } },
+      0,
+    );
+    expect(same).toBe(t);
   });
 });
