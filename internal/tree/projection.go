@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/archive"
 	"github.com/whr-pc/agentmux/internal/config"
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/state"
@@ -56,6 +57,9 @@ type TreeResponse struct {
 	UnreadCount int         `json:"unread_count"`
 	Projects    []string    `json:"projects"`
 	SyncedAt    string      `json:"synced_at"`
+	// RecoverableSessions lists archived sessions lost with their tmux server
+	// (R2-F-01); empty when nothing can be restored.
+	RecoverableSessions []archive.RecoverableSession `json:"recoverable_sessions"`
 }
 
 type BuildResult struct {
@@ -71,6 +75,7 @@ type Builder struct {
 	projects     *config.ProjectRegistry
 	stateMachine *state.Machine
 	onPendingCID func()
+	archiver     *archive.Archiver
 
 	// avMemo remembers the last agent detection that carried an AV session ID per
 	// tmux session, to bridge transient detection misses (see bridgeTransientAVMiss).
@@ -183,6 +188,12 @@ func (b *Builder) SetOnPendingCIDCallback(fn func()) {
 	b.onPendingCID = fn
 }
 
+// SetArchiver makes PollLiveSessions record every poll in the session archive and
+// Build report recoverable sessions (R2-F-01).
+func (b *Builder) SetArchiver(a *archive.Archiver) {
+	b.archiver = a
+}
+
 type inspectedLive struct {
 	tmuxSess     tmux.Session
 	selectedPane tmux.Pane
@@ -198,6 +209,18 @@ type inspectedLive struct {
 // To apply the result with state.Machine.SyncLiveSessionsAt, reserve the snapshot
 // ticket with BeginLiveSnapshot before calling it.
 func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
+	return b.scanLiveSessions(ctx, false)
+}
+
+// PollLiveSessions is ScanLiveSessions for the background poller: after a
+// successful scan it also records the live sessions in the session archive, which
+// re-checks and classifies archived sessions that disappeared. A failed scan
+// (timeout or any tmux error) records nothing.
+func (b *Builder) PollLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
+	return b.scanLiveSessions(ctx, true)
+}
+
+func (b *Builder) scanLiveSessions(ctx context.Context, record bool) ([]state.LiveSessionInfo, error) {
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -219,7 +242,38 @@ func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 			}
 		}
 	}
+	if record && b.archiver != nil {
+		b.archiver.Observe(ctx, toArchiveObservations(inspected))
+	}
 	return toStateLiveSessions(inspected), nil
+}
+
+// toArchiveObservations converts inspected live sessions into session archive observations.
+func toArchiveObservations(inspected []inspectedLive) []archive.Observation {
+	out := make([]archive.Observation, 0, len(inspected))
+	for _, it := range inspected {
+		row := store.SessionArchive{
+			TmuxSessionID: it.tmuxSess.ID,
+			TmuxCreatedAt: it.tmuxSess.CreatedAt,
+			SessionName:   it.tmuxSess.Name,
+			NameOrigin:    it.tmuxSess.NameOrigin,
+			CCProject:     it.tmuxSess.CCProject,
+			Project:       it.project,
+			CWD:           it.selectedPane.CWD,
+			AgentType:     "other",
+			Hidden:        it.hidden,
+		}
+		if it.detected != nil {
+			row.AgentType = it.detected.AgentType
+			row.AVSessionID = it.detected.AVSessionID
+			row.RawCID = it.detected.RawCID
+			if it.detected.Profile != nil {
+				row.ProfileID = it.detected.Profile.ID
+			}
+		}
+		out = append(out, archive.Observation{Session: row, PanePID: it.selectedPane.PID})
+	}
+	return out
 }
 
 // Build constructs the active projection tree and updates state.Machine's live session registry.
@@ -723,13 +777,19 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	unreadCount := countUnreadRecursive(roots)
 	projects := collectProjects(b.projects, roots, collapsedNodes)
 
+	recoverable := []archive.RecoverableSession{}
+	if b.archiver != nil {
+		recoverable = b.archiver.Recoverable(ctx)
+	}
+
 	return &BuildResult{
 		Tree: &TreeResponse{
-			Roots:       roots,
-			Collapsed:   collapsedNodes,
-			UnreadCount: unreadCount,
-			Projects:    projects,
-			SyncedAt:    time.Now().UTC().Format(time.RFC3339),
+			Roots:               roots,
+			Collapsed:           collapsedNodes,
+			UnreadCount:         unreadCount,
+			Projects:            projects,
+			SyncedAt:            time.Now().UTC().Format(time.RFC3339),
+			RecoverableSessions: recoverable,
 		},
 		LiveSessions: liveStateInfos,
 	}, nil

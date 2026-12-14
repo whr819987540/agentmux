@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/archive"
 	"github.com/whr-pc/agentmux/internal/config"
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/pty"
@@ -96,6 +97,15 @@ func main() {
 		sm.BroadcastTreeUpdated(reason)
 	})
 	builder.SetOnPendingCIDCallback(syncer.Trigger)
+	// Session archive (R2-F-01): every poll records the live sessions; sessions lost
+	// with their tmux server can be restored from the UI.
+	sessionArchive := archive.New(archive.Options{
+		Store:    st,
+		Prober:   tmuxClient,
+		Registry: reg,
+		OnChange: func(reason string) { sm.BroadcastTreeUpdated(reason) },
+	})
+	builder.SetArchiver(sessionArchive)
 
 	ptyMgr := pty.NewManager(tmuxClient.Bin(), cfg.TmuxSocket)
 
@@ -142,6 +152,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	sessionArchive.SetOnStartupReconciled(func() { srv.AutoRestoreOnStartup(ctx) })
+
 	var bgWG sync.WaitGroup
 	startBG := func(fn func()) {
 		bgWG.Add(1)
@@ -154,7 +166,7 @@ func main() {
 	sm.Start(ctx)
 	startBG(func() {
 		sm.RunPoller(ctx, tmuxClient, func(c context.Context) ([]state.LiveSessionInfo, error) {
-			return builder.ScanLiveSessions(c)
+			return builder.PollLiveSessions(c)
 		})
 	})
 	startBG(func() {

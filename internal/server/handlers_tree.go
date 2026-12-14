@@ -182,6 +182,29 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	launchSource := store.LaunchSourceNew
+	if parentAV != "" {
+		launchSource = store.LaunchSourceDerive
+	}
+	archived := store.SessionArchive{
+		TmuxSessionID:     sess.ID,
+		TmuxCreatedAt:     sess.CreatedAt,
+		SessionName:       sess.Name,
+		NameOrigin:        nameOrigin,
+		CCProject:         project,
+		Project:           project,
+		CWD:               cwd,
+		AgentType:         agentType,
+		LaunchCommand:     launchCommandOf(plan.ShellCommand, plan.PrefillText),
+		LaunchMode:        launchMode,
+		LaunchSource:      launchSource,
+		ParentAVSessionID: parentAV,
+	}
+	if agentType == "agy" || agentType == "claude" {
+		archived.ProfileID = profileID
+	}
+	s.recordSessionLaunch(ctx, archived)
+
 	if wsID := strings.TrimSpace(req.WorkspaceID); wsID != "" && s.deps.Store != nil {
 		_, _ = s.deps.Store.AddWorkspaceMembers(ctx, wsID, []store.WorkspaceMember{
 			{
@@ -344,6 +367,23 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 	if avID != "" && launchMode != "shell" {
 		nodeKey = "av:" + avID
 	}
+
+	s.recordSessionLaunch(ctx, store.SessionArchive{
+		TmuxSessionID: sess.ID,
+		TmuxCreatedAt: sess.CreatedAt,
+		SessionName:   sess.Name,
+		NameOrigin:    nameOrigin,
+		CCProject:     project,
+		Project:       project,
+		CWD:           cwd,
+		AgentType:     agentType,
+		ProfileID:     profileID,
+		AVSessionID:   avID,
+		RawCID:        rawCID,
+		LaunchCommand: launchCommandOf(plan.ShellCommand, plan.PrefillText),
+		LaunchMode:    launchMode,
+		LaunchSource:  store.LaunchSourceRevive,
+	})
 
 	if wsID := strings.TrimSpace(req.WorkspaceID); wsID != "" && s.deps.Store != nil {
 		_, _ = s.deps.Store.AddWorkspaceMembers(ctx, wsID, []store.WorkspaceMember{
@@ -606,6 +646,7 @@ func (s *Server) handleCollapseSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.deps.Store.SetSessionArchiveHidden(ctx, target.ID, target.CreatedAt, true, time.Now())
 
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.SetSessionHidden(tmuxID, true)
@@ -628,6 +669,7 @@ func (s *Server) handleRestoreSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.deps.Store.SetSessionArchiveHidden(r.Context(), tmuxID, 0, false, time.Now())
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.SetSessionHidden(tmuxID, false)
 		s.deps.StateMachine.BroadcastTreeUpdated("session_restored")
@@ -647,6 +689,19 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	// Remember which generation of tmuxID is killed, so the session archive marks
+	// exactly that one killed (never offered for restore).
+	var createdAt int64
+	if s.deps.Store != nil {
+		if sessions, err := s.deps.Tmux.ListSessions(ctx); err == nil {
+			for _, ts := range sessions {
+				if ts.ID == tmuxID {
+					createdAt = ts.CreatedAt
+					break
+				}
+			}
+		}
+	}
 	if err := s.deps.Tmux.KillSession(ctx, tmuxID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -655,6 +710,7 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		s.deps.StateMachine.RemoveTmuxSession(tmuxID)
 	}
 	if s.deps.Store != nil {
+		_, _ = s.deps.Store.MarkSessionArchiveKilled(ctx, tmuxID, createdAt, time.Now())
 		_ = s.deps.Store.UnhideSession(ctx, tmuxID)
 		_ = s.deps.Store.DeletePendingContinuationByTmux(ctx, tmuxID)
 		_ = s.deps.Store.DeleteRuntimeStateByTmux(ctx, tmuxID)
