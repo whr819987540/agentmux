@@ -543,3 +543,77 @@ func (c *ExecClient) SetOption(ctx context.Context, tmuxID, key, value string) e
 	_, err := c.runner.Run(ctx, "set-option", "-t", formatTarget(tmuxID), "--", key, value)
 	return err
 }
+
+// IsNoServerRunning reports whether err says that no tmux server runs on the socket
+// at all: "no server running on <socket>" (stale socket file, e.g. after
+// kill-server or a crash) or "error connecting to <socket> (No such file or
+// directory)" (socket never created, e.g. after a reboot). Unlike isNoServerError it
+// does not match "no sessions" / "can't find session", and timeouts, permission
+// errors or a server dying mid-command never match: only this explicit answer may
+// mark archived sessions as lost (R2-F-01).
+func IsNoServerRunning(err error) bool {
+	if err == nil || IsTimeout(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "no server running") {
+		return true
+	}
+	return strings.Contains(msg, "error connecting to") && strings.Contains(msg, "no such file or directory")
+}
+
+// SessionIdentity identifies one tmux session generation.
+type SessionIdentity struct {
+	ID        string
+	CreatedAt int64
+}
+
+// ServerProbe is a fresh, authoritative answer to "is the tmux server running, and
+// which sessions does it have?".
+type ServerProbe struct {
+	Running  bool
+	Sessions []SessionIdentity
+}
+
+// Has reports whether the probe saw the session generation (id, createdAt).
+func (p ServerProbe) Has(id string, createdAt int64) bool {
+	for _, s := range p.Sessions {
+		if s.ID == id && s.CreatedAt == createdAt {
+			return true
+		}
+	}
+	return false
+}
+
+// ServerProber is implemented by clients that can probe the tmux server.
+type ServerProber interface {
+	ProbeServer(ctx context.Context) (ServerProbe, error)
+}
+
+// ProbeServer lists the sessions of the tmux server. Running is false only when tmux
+// explicitly reports that no server runs (IsNoServerRunning); every other failure,
+// including timeouts, is returned as an error so callers can retry later.
+func (c *ExecClient) ProbeServer(ctx context.Context) (ServerProbe, error) {
+	out, err := c.runner.Run(ctx, "list-sessions", "-F", "#{session_id}\t#{session_created}")
+	if err != nil {
+		if IsNoServerRunning(err) {
+			return ServerProbe{Running: false}, nil
+		}
+		if isNoServerError(err) {
+			// "no sessions": the server answered but has no sessions.
+			return ServerProbe{Running: true}, nil
+		}
+		return ServerProbe{}, err
+	}
+	probe := ServerProbe{Running: true}
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		id, createdRaw, _ := strings.Cut(line, "\t")
+		created, _ := strconv.ParseInt(strings.TrimSpace(createdRaw), 10, 64)
+		probe.Sessions = append(probe.Sessions, SessionIdentity{ID: strings.TrimSpace(id), CreatedAt: created})
+	}
+	return probe, nil
+}

@@ -1,0 +1,601 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Session archive statuses (R2-F-01). A row is "active" while its tmux session is
+// live; when the session disappears the row is kept and only its status changes.
+const (
+	// ArchiveActive: the tmux session is (as far as AgentMux knows) still running.
+	ArchiveActive = "active"
+	// ArchiveLost: the whole tmux server went away (explicit "no server running").
+	// Lost sessions are offered for restore.
+	ArchiveLost = "lost"
+	// ArchiveExited: the session ended while the tmux server kept running (the agent
+	// exited or the user closed it). Not offered for restore.
+	ArchiveExited = "exited"
+	// ArchiveKilled: the session was destroyed from the AgentMux UI. Never restored.
+	ArchiveKilled = "killed"
+	// ArchiveRestored: a lost session that was restored into a new tmux session.
+	ArchiveRestored = "restored"
+	// ArchiveDismissed: a lost session the user chose not to restore.
+	ArchiveDismissed = "dismissed"
+)
+
+// Launch sources recorded in session_archive.launch_source.
+const (
+	LaunchSourceDerive   = "derive"
+	LaunchSourceNew      = "new"
+	LaunchSourceRevive   = "revive"
+	LaunchSourceRestore  = "restore"
+	LaunchSourceExternal = "external"
+)
+
+// archiveTimeLayout matches strftime('%Y-%m-%dT%H:%M:%fZ') used by the other tables,
+// so timestamps sort and compare as strings.
+const archiveTimeLayout = "2006-01-02T15:04:05.000Z"
+
+// maxArchiveCommandLen bounds the stored launch command (reference only).
+const maxArchiveCommandLen = 8 << 10
+
+// FormatArchiveTime formats t like every other session_archive timestamp.
+func FormatArchiveTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(archiveTimeLayout)
+}
+
+// SessionArchive is one tmux session generation, identified by
+// (TmuxSessionID, TmuxCreatedAt), with everything needed to restore it after the
+// tmux server itself went away.
+type SessionArchive struct {
+	ID            int64  `json:"id"`
+	TmuxSessionID string `json:"tmux_session_id"`
+	TmuxCreatedAt int64  `json:"tmux_created_at"`
+	SessionName   string `json:"session_name"`
+	// NameOrigin is the raw @agentmux_name_origin value ("manual:<n>" / "auto:<n>" / "").
+	NameOrigin string `json:"name_origin"`
+	// CCProject is the explicit @cc_project override ("" = inferred); Project is the
+	// effective project shown in the UI.
+	CCProject   string `json:"cc_project"`
+	Project     string `json:"project"`
+	CWD         string `json:"cwd"`
+	AgentType   string `json:"agent_type"`
+	ProfileID   string `json:"profile_id"`
+	AVSessionID string `json:"av_session_id"`
+	RawCID      string `json:"raw_cid"`
+	// LaunchCommand is the command the session was started with (the launch plan for
+	// sessions AgentMux created, /proc/<pane_pid>/cmdline for external ones). It is
+	// shown for reference only and never re-executed by a restore.
+	LaunchCommand     string `json:"launch_command"`
+	LaunchMode        string `json:"launch_mode"`
+	LaunchSource      string `json:"launch_source"`
+	Hidden            bool   `json:"hidden"`
+	ParentAVSessionID string `json:"parent_av_session_id"`
+	FirstSeenAt       string `json:"first_seen_at"`
+	LastSeenAt        string `json:"last_seen_at"`
+	Status            string `json:"status"`
+	EndedAt           string `json:"ended_at,omitempty"`
+	EndReason         string `json:"end_reason,omitempty"`
+	// RestoredTmuxSessionID / RestoredTmuxCreatedAt identify the session a restored
+	// row was restored into.
+	RestoredTmuxSessionID string `json:"restored_tmux_session_id,omitempty"`
+	RestoredTmuxCreatedAt int64  `json:"restored_tmux_created_at,omitempty"`
+	UpdatedAt             string `json:"updated_at"`
+}
+
+// Identity returns the (tmux session id, created) pair identifying the row.
+func (a SessionArchive) Identity() TmuxIdentity {
+	return TmuxIdentity{TmuxSessionID: a.TmuxSessionID, TmuxCreatedAt: a.TmuxCreatedAt}
+}
+
+func (s *Store) migrateSessionArchive(ctx context.Context) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS session_archive (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    tmux_session_id          TEXT NOT NULL,
+    tmux_created_at          INTEGER NOT NULL,
+    session_name             TEXT NOT NULL DEFAULT '',
+    name_origin              TEXT NOT NULL DEFAULT '',
+    cc_project               TEXT NOT NULL DEFAULT '',
+    project                  TEXT NOT NULL DEFAULT '',
+    cwd                      TEXT NOT NULL DEFAULT '',
+    agent_type               TEXT NOT NULL DEFAULT 'other',
+    profile_id               TEXT NOT NULL DEFAULT '',
+    av_session_id            TEXT NOT NULL DEFAULT '',
+    raw_cid                  TEXT NOT NULL DEFAULT '',
+    launch_command           TEXT NOT NULL DEFAULT '',
+    launch_mode              TEXT NOT NULL DEFAULT '',
+    launch_source            TEXT NOT NULL DEFAULT '',
+    hidden                   INTEGER NOT NULL DEFAULT 0,
+    parent_av_session_id     TEXT NOT NULL DEFAULT '',
+    first_seen_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    last_seen_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    status                   TEXT NOT NULL DEFAULT 'active',
+    ended_at                 TEXT NOT NULL DEFAULT '',
+    end_reason               TEXT NOT NULL DEFAULT '',
+    restored_tmux_session_id TEXT NOT NULL DEFAULT '',
+    restored_tmux_created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at               TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (tmux_session_id, tmux_created_at)
+);
+CREATE INDEX IF NOT EXISTS idx_session_archive_status ON session_archive(status);
+`
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("migrate session_archive: %w", err)
+	}
+	return nil
+}
+
+func truncateArchiveCommand(cmd string) string {
+	cmd = strings.ToValidUTF8(cmd, "")
+	if len(cmd) <= maxArchiveCommandLen {
+		return cmd
+	}
+	cut := maxArchiveCommandLen
+	for cut > 0 && (cmd[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return cmd[:cut]
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func archiveNow(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return FormatArchiveTime(now)
+}
+
+// RecordSessionLaunch archives a session AgentMux just created (derive / new /
+// revive / restore), including its launch command. If the poller already archived
+// the session, the launch details and the fields known at launch time are merged
+// into that row; its status is left alone (a lost row becomes active again).
+func (s *Store) RecordSessionLaunch(ctx context.Context, a SessionArchive, now time.Time) error {
+	if strings.TrimSpace(a.TmuxSessionID) == "" {
+		return errors.New("record session launch: empty tmux session id")
+	}
+	if a.AgentType == "" {
+		a.AgentType = "other"
+	}
+	ts := archiveNow(now)
+	const q = `
+INSERT INTO session_archive (
+    tmux_session_id, tmux_created_at, session_name, name_origin, cc_project, project, cwd,
+    agent_type, profile_id, av_session_id, raw_cid,
+    launch_command, launch_mode, launch_source, hidden, parent_av_session_id,
+    first_seen_at, last_seen_at, status, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
+    session_name = CASE WHEN excluded.session_name <> '' THEN excluded.session_name ELSE session_archive.session_name END,
+    name_origin = CASE WHEN excluded.name_origin <> '' THEN excluded.name_origin ELSE session_archive.name_origin END,
+    cc_project = CASE WHEN excluded.cc_project <> '' THEN excluded.cc_project ELSE session_archive.cc_project END,
+    project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE session_archive.project END,
+    cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE session_archive.cwd END,
+    agent_type = CASE WHEN session_archive.agent_type IN ('agy','claude') THEN session_archive.agent_type ELSE excluded.agent_type END,
+    profile_id = CASE WHEN session_archive.profile_id <> '' THEN session_archive.profile_id ELSE excluded.profile_id END,
+    av_session_id = CASE WHEN session_archive.av_session_id <> '' THEN session_archive.av_session_id ELSE excluded.av_session_id END,
+    raw_cid = CASE WHEN session_archive.raw_cid <> '' THEN session_archive.raw_cid ELSE excluded.raw_cid END,
+    launch_command = excluded.launch_command,
+    launch_mode = excluded.launch_mode,
+    launch_source = excluded.launch_source,
+    hidden = CASE WHEN excluded.hidden <> 0 THEN 1 ELSE session_archive.hidden END,
+    parent_av_session_id = CASE WHEN excluded.parent_av_session_id <> '' THEN excluded.parent_av_session_id ELSE session_archive.parent_av_session_id END,
+    last_seen_at = excluded.last_seen_at,
+    status = CASE WHEN session_archive.status = 'lost' THEN 'active' ELSE session_archive.status END,
+    ended_at = CASE WHEN session_archive.status = 'lost' THEN '' ELSE session_archive.ended_at END,
+    end_reason = CASE WHEN session_archive.status = 'lost' THEN '' ELSE session_archive.end_reason END,
+    updated_at = excluded.updated_at;`
+	if _, err := s.db.ExecContext(ctx, q,
+		a.TmuxSessionID, a.TmuxCreatedAt, a.SessionName, a.NameOrigin, a.CCProject, a.Project, a.CWD,
+		a.AgentType, a.ProfileID, a.AVSessionID, a.RawCID,
+		truncateArchiveCommand(a.LaunchCommand), a.LaunchMode, a.LaunchSource, boolInt(a.Hidden), a.ParentAVSessionID,
+		ts, ts, ts,
+	); err != nil {
+		return fmt.Errorf("record session launch: %w", err)
+	}
+	return nil
+}
+
+// ObserveArchiveSession records what the poller sees for one live session. New
+// sessions are inserted (launch_source "external" unless a.LaunchSource says
+// otherwise); for known ones the mutable fields (name, name origin, project, cwd,
+// agent / profile / conversation ID, hidden flag) are refreshed. The launch command
+// is only filled in when none is recorded yet. Rows that already ended as exited,
+// killed, restored or dismissed are never touched; a lost row seen alive again
+// (e.g. its tmux socket was re-created) becomes active.
+//
+// An empty agent conversation ID never clears a recorded one: detection misses are
+// transient, and an agent that is still starting up (or the shell wrapper around
+// it) keeps the ID recorded at launch. Only a switch to the other agent kind
+// (agy <-> claude) drops the old profile and conversation ID.
+func (s *Store) ObserveArchiveSession(ctx context.Context, a SessionArchive, now time.Time) error {
+	if strings.TrimSpace(a.TmuxSessionID) == "" {
+		return errors.New("observe archive session: empty tmux session id")
+	}
+	if a.AgentType == "" {
+		a.AgentType = "other"
+	}
+	if a.LaunchSource == "" {
+		a.LaunchSource = LaunchSourceExternal
+	}
+	ts := archiveNow(now)
+	const q = `
+INSERT INTO session_archive (
+    tmux_session_id, tmux_created_at, session_name, name_origin, cc_project, project, cwd,
+    agent_type, profile_id, av_session_id, raw_cid,
+    launch_command, launch_mode, launch_source, hidden,
+    first_seen_at, last_seen_at, status, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', ?)
+ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
+    session_name = CASE WHEN excluded.session_name <> '' THEN excluded.session_name ELSE session_archive.session_name END,
+    name_origin = excluded.name_origin,
+    cc_project = excluded.cc_project,
+    project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE session_archive.project END,
+    cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE session_archive.cwd END,
+    profile_id = CASE
+        WHEN excluded.profile_id <> '' THEN excluded.profile_id
+        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        ELSE session_archive.profile_id END,
+    av_session_id = CASE
+        WHEN excluded.av_session_id <> '' THEN excluded.av_session_id
+        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        ELSE session_archive.av_session_id END,
+    raw_cid = CASE
+        WHEN excluded.av_session_id <> '' THEN excluded.raw_cid
+        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        ELSE session_archive.raw_cid END,
+    agent_type = excluded.agent_type,
+    launch_command = CASE WHEN session_archive.launch_command = '' THEN excluded.launch_command ELSE session_archive.launch_command END,
+    hidden = excluded.hidden,
+    last_seen_at = excluded.last_seen_at,
+    status = 'active',
+    ended_at = '',
+    end_reason = '',
+    updated_at = excluded.updated_at
+WHERE session_archive.status IN ('active','lost');`
+	if _, err := s.db.ExecContext(ctx, q,
+		a.TmuxSessionID, a.TmuxCreatedAt, a.SessionName, a.NameOrigin, a.CCProject, a.Project, a.CWD,
+		a.AgentType, a.ProfileID, a.AVSessionID, a.RawCID,
+		truncateArchiveCommand(a.LaunchCommand), a.LaunchSource, boolInt(a.Hidden),
+		ts, ts, ts,
+	); err != nil {
+		return fmt.Errorf("observe archive session: %w", err)
+	}
+	return nil
+}
+
+const archiveSelectColumns = `id, tmux_session_id, tmux_created_at, session_name, name_origin, cc_project, project, cwd,
+       agent_type, profile_id, av_session_id, raw_cid, launch_command, launch_mode, launch_source,
+       hidden, parent_av_session_id, first_seen_at, last_seen_at, status, ended_at, end_reason,
+       restored_tmux_session_id, restored_tmux_created_at, updated_at`
+
+type archiveScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSessionArchive(sc archiveScanner) (SessionArchive, error) {
+	var a SessionArchive
+	var hidden int
+	err := sc.Scan(
+		&a.ID, &a.TmuxSessionID, &a.TmuxCreatedAt, &a.SessionName, &a.NameOrigin, &a.CCProject, &a.Project, &a.CWD,
+		&a.AgentType, &a.ProfileID, &a.AVSessionID, &a.RawCID, &a.LaunchCommand, &a.LaunchMode, &a.LaunchSource,
+		&hidden, &a.ParentAVSessionID, &a.FirstSeenAt, &a.LastSeenAt, &a.Status, &a.EndedAt, &a.EndReason,
+		&a.RestoredTmuxSessionID, &a.RestoredTmuxCreatedAt, &a.UpdatedAt,
+	)
+	a.Hidden = hidden != 0
+	return a, err
+}
+
+// ListSessionArchive lists archive rows, optionally limited to the given statuses,
+// oldest tmux session first.
+func (s *Store) ListSessionArchive(ctx context.Context, statuses ...string) ([]SessionArchive, error) {
+	var sb strings.Builder
+	var args []any
+	sb.WriteString(`SELECT ` + archiveSelectColumns + ` FROM session_archive`)
+	if len(statuses) > 0 {
+		sb.WriteString(` WHERE status IN (`)
+		for i, st := range statuses {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("?")
+			args = append(args, st)
+		}
+		sb.WriteString(")")
+	}
+	sb.WriteString(` ORDER BY tmux_created_at ASC, id ASC`)
+	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list session_archive: %w", err)
+	}
+	defer rows.Close()
+	var out []SessionArchive
+	for rows.Next() {
+		a, err := scanSessionArchive(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan session_archive: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetSessionArchive returns the row with id, or ErrNotFound.
+func (s *Store) GetSessionArchive(ctx context.Context, id int64) (SessionArchive, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+archiveSelectColumns+` FROM session_archive WHERE id = ?`, id)
+	a, err := scanSessionArchive(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SessionArchive{}, ErrNotFound
+	}
+	if err != nil {
+		return SessionArchive{}, fmt.Errorf("get session_archive %d: %w", id, err)
+	}
+	return a, nil
+}
+
+// GetSessionArchiveByIdentity returns the row for one tmux session generation, or ErrNotFound.
+func (s *Store) GetSessionArchiveByIdentity(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64) (SessionArchive, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+archiveSelectColumns+` FROM session_archive WHERE tmux_session_id = ? AND tmux_created_at = ?`, tmuxSessionID, tmuxCreatedAt)
+	a, err := scanSessionArchive(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SessionArchive{}, ErrNotFound
+	}
+	if err != nil {
+		return SessionArchive{}, fmt.Errorf("get session_archive (%s,%d): %w", tmuxSessionID, tmuxCreatedAt, err)
+	}
+	return a, nil
+}
+
+// MarkSessionArchiveEnded moves an active row to an end status (lost / exited).
+// It is a compare-and-set on status = 'active': a row a concurrent request already
+// marked killed (or the poller already ended) is left alone. It reports whether the
+// row changed.
+func (s *Store) MarkSessionArchiveEnded(ctx context.Context, id int64, status, reason string, now time.Time) (bool, error) {
+	switch status {
+	case ArchiveLost, ArchiveExited:
+	default:
+		return false, fmt.Errorf("invalid end status %q", status)
+	}
+	ts := archiveNow(now)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE session_archive
+SET status = ?, ended_at = ?, end_reason = ?, updated_at = ?
+WHERE id = ? AND status = 'active'`, status, ts, reason, ts, id)
+	if err != nil {
+		return false, fmt.Errorf("mark session_archive %d %s: %w", id, status, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// MarkSessionArchiveKilled records that the user destroyed a session from the UI.
+// With tmuxCreatedAt > 0 it overrides active / lost / exited (the poller may have
+// noticed the disappearance first; killing the last session also stops the tmux
+// server). Without a creation time only an active row with that tmux ID is marked,
+// so a lost row of an earlier server generation that reused the ID is never hit.
+func (s *Store) MarkSessionArchiveKilled(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, now time.Time) (bool, error) {
+	if strings.TrimSpace(tmuxSessionID) == "" {
+		return false, nil
+	}
+	ts := archiveNow(now)
+	var (
+		res sql.Result
+		err error
+	)
+	if tmuxCreatedAt > 0 {
+		res, err = s.db.ExecContext(ctx, `
+UPDATE session_archive
+SET status = 'killed', ended_at = ?, end_reason = 'killed from AgentMux', updated_at = ?
+WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('active','lost','exited')`,
+			ts, ts, tmuxSessionID, tmuxCreatedAt)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+UPDATE session_archive
+SET status = 'killed', ended_at = ?, end_reason = 'killed from AgentMux', updated_at = ?
+WHERE tmux_session_id = ? AND status = 'active'`,
+			ts, ts, tmuxSessionID)
+	}
+	if err != nil {
+		return false, fmt.Errorf("mark session_archive killed %s: %w", tmuxSessionID, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// MarkSessionArchiveRestored marks a lost row as restored into the given tmux
+// session (compare-and-set on status = 'lost').
+func (s *Store) MarkSessionArchiveRestored(ctx context.Context, id int64, newTmuxSessionID string, newTmuxCreatedAt int64, now time.Time) (bool, error) {
+	ts := archiveNow(now)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE session_archive
+SET status = 'restored', end_reason = ?, restored_tmux_session_id = ?, restored_tmux_created_at = ?, updated_at = ?
+WHERE id = ? AND status = 'lost'`,
+		fmt.Sprintf("restored as %s", newTmuxSessionID), newTmuxSessionID, newTmuxCreatedAt, ts, id)
+	if err != nil {
+		return false, fmt.Errorf("mark session_archive %d restored: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// DismissSessionArchive removes lost rows from the recoverable list without
+// restoring them. It returns how many rows changed.
+func (s *Store) DismissSessionArchive(ctx context.Context, ids []int64, now time.Time) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	ts := archiveNow(now)
+	var total int64
+	for _, id := range ids {
+		res, err := s.db.ExecContext(ctx, `
+UPDATE session_archive
+SET status = 'dismissed', end_reason = 'dismissed by user', updated_at = ?
+WHERE id = ? AND status = 'lost'`, ts, id)
+		if err != nil {
+			return total, fmt.Errorf("dismiss session_archive %d: %w", id, err)
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
+// SetSessionArchiveHidden mirrors a collapse / un-collapse into the archive right
+// away (the poller would otherwise pick it up on its next tick). tmuxCreatedAt <= 0
+// targets the active row with that tmux ID.
+func (s *Store) SetSessionArchiveHidden(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, hidden bool, now time.Time) error {
+	ts := archiveNow(now)
+	var err error
+	if tmuxCreatedAt > 0 {
+		_, err = s.db.ExecContext(ctx, `
+UPDATE session_archive SET hidden = ?, updated_at = ?
+WHERE tmux_session_id = ? AND tmux_created_at = ? AND status = 'active'`, boolInt(hidden), ts, tmuxSessionID, tmuxCreatedAt)
+	} else {
+		_, err = s.db.ExecContext(ctx, `
+UPDATE session_archive SET hidden = ?, updated_at = ?
+WHERE tmux_session_id = ? AND status = 'active'`, boolInt(hidden), ts, tmuxSessionID)
+	}
+	if err != nil {
+		return fmt.Errorf("set session_archive hidden %s: %w", tmuxSessionID, err)
+	}
+	return nil
+}
+
+// PruneSessionArchive deletes rows that ended (any status but active) before cutoff.
+func (s *Store) PruneSessionArchive(ctx context.Context, cutoff time.Time) (int64, error) {
+	ts := FormatArchiveTime(cutoff)
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM session_archive
+WHERE status <> 'active' AND (
+    (ended_at <> '' AND ended_at < ?) OR
+    (ended_at = '' AND updated_at < ?)
+)`, ts, ts)
+	if err != nil {
+		return 0, fmt.Errorf("prune session_archive: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// RebindWorkspaceMembers moves every workspace membership of tmux session generation
+// from onto generation to (after a restore). Memberships keyed by the old
+// "tmux:<id>:<created>" node key get the new key; "av:<id>" keys are kept. It
+// returns how many memberships moved.
+func (s *Store) RebindWorkspaceMembers(ctx context.Context, from, to TmuxIdentity) (int64, error) {
+	if from.TmuxSessionID == "" || to.TmuxSessionID == "" {
+		return 0, nil
+	}
+	oldKey := fmt.Sprintf("tmux:%s:%d", from.TmuxSessionID, from.TmuxCreatedAt)
+	newKey := fmt.Sprintf("tmux:%s:%d", to.TmuxSessionID, to.TmuxCreatedAt)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin rebind workspace members tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT workspace_id, member_key, av_session_id
+FROM workspace_members
+WHERE (tmux_session_id = ? AND tmux_created_at = ?) OR member_key = ?`,
+		from.TmuxSessionID, from.TmuxCreatedAt, oldKey)
+	if err != nil {
+		return 0, fmt.Errorf("list workspace members to rebind: %w", err)
+	}
+	type member struct{ wsID, key, avID string }
+	var found []member
+	for rows.Next() {
+		var m member
+		if err := rows.Scan(&m.wsID, &m.key, &m.avID); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan workspace member to rebind: %w", err)
+		}
+		found = append(found, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	var moved int64
+	for _, m := range found {
+		key := m.key
+		if strings.HasPrefix(key, "tmux:") {
+			key = newKey
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND member_key = ?`, m.wsID, m.key); err != nil {
+			return 0, fmt.Errorf("drop old workspace member %s/%s: %w", m.wsID, m.key, err)
+		}
+		if err := upsertWorkspaceMemberTx(ctx, tx, m.wsID, WorkspaceMember{
+			MemberKey:     key,
+			AVSessionID:   m.avID,
+			TmuxSessionID: to.TmuxSessionID,
+			TmuxCreatedAt: to.TmuxCreatedAt,
+		}); err != nil {
+			return 0, err
+		}
+		moved++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit rebind workspace members: %w", err)
+	}
+	return moved, nil
+}
+
+// MovePendingContinuation re-targets an unsynced pending / failed continuation of
+// tmux session generation from onto the restored session to, so the relation to the
+// parent is still pushed once the child's conversation is known. A stale row left
+// for the new tmux ID (from an earlier server generation) is replaced. It reports
+// whether a row moved.
+func (s *Store) MovePendingContinuation(ctx context.Context, from, to TmuxIdentity, newName string) (bool, error) {
+	if from.TmuxSessionID == "" || to.TmuxSessionID == "" {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin move pending continuation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var id int64
+	err = tx.QueryRowContext(ctx, `
+SELECT id FROM pending_continuations
+WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('pending','failed')`,
+		from.TmuxSessionID, from.TmuxCreatedAt).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find pending continuation to move: %w", err)
+	}
+	if to.TmuxSessionID != from.TmuxSessionID {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND id <> ?`, to.TmuxSessionID, id); err != nil {
+			return false, fmt.Errorf("drop stale pending continuation for %s: %w", to.TmuxSessionID, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE pending_continuations
+SET tmux_session_id = ?, tmux_created_at = ?, tmux_session_name = ?, status = 'pending', error_message = '',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?`, to.TmuxSessionID, to.TmuxCreatedAt, newName, id); err != nil {
+		return false, fmt.Errorf("move pending continuation %d: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit move pending continuation: %w", err)
+	}
+	return true, nil
+}

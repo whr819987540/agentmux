@@ -82,6 +82,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/mark-unread", s.handleMarkUnreadSession)
 	s.mux.HandleFunc("DELETE /api/sessions/{tmuxID}", s.handleKillSession)
 
+	s.mux.HandleFunc("GET /api/session-archive", s.handleListSessionArchive)
+	s.mux.HandleFunc("GET /api/session-archive/recoverable", s.handleListRecoverableSessions)
+	s.mux.HandleFunc("POST /api/session-archive/restore", s.handleRestoreArchivedSessions)
+	s.mux.HandleFunc("POST /api/session-archive/dismiss", s.handleDismissArchivedSessions)
+
 	s.mux.HandleFunc("PUT /api/continuations/{childKey}", s.handlePutContinuation)
 	s.mux.HandleFunc("DELETE /api/continuations/{avID}", s.handleDeleteContinuation)
 

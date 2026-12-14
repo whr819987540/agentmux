@@ -85,6 +85,9 @@ type Preferences struct {
 	AutoCheckUpdates      bool              `json:"auto_check_updates"`
 	SkippedUpdateVersion  string            `json:"skipped_update_version"`
 	Shortcuts             map[string]string `json:"shortcuts"`
+	// AutoRestoreSessions restores every recoverable (lost) archived session when
+	// AgentMux starts (R2-F-01). Off by default.
+	AutoRestoreSessions bool `json:"auto_restore_sessions"`
 }
 
 var shortcutActionOrder = []string{
@@ -136,6 +139,7 @@ func DefaultPreferences() Preferences {
 		AutoCheckUpdates:      true,
 		SkippedUpdateVersion:  "",
 		Shortcuts:             DefaultShortcuts(),
+		AutoRestoreSessions:   false,
 	}
 }
 
@@ -271,6 +275,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateRuntimeStatesColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateSessionArchive(ctx); err != nil {
 		return err
 	}
 	return nil
@@ -808,7 +815,7 @@ func isAllowedPreferenceKey(k string) bool {
 		"inject_parent_context", "context_prompt_template",
 		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients", "auto_check_updates", "skipped_update_version",
-		"shortcuts":
+		"shortcuts", "auto_restore_sessions":
 		return true
 	default:
 		return false
@@ -1065,6 +1072,12 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 			return fmt.Errorf("invalid skipped_update_version: %w", err)
 		}
 		p.SkippedUpdateVersion = strings.TrimSpace(v)
+	case "auto_restore_sessions":
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid auto_restore_sessions: %w", err)
+		}
+		p.AutoRestoreSessions = v
 	case "shortcuts":
 		var incoming map[string]string
 		if err := json.Unmarshal(raw, &incoming); err != nil {
@@ -1138,6 +1151,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.AutoCheckUpdates)
 	case "skipped_update_version":
 		return json.Marshal(p.SkippedUpdateVersion)
+	case "auto_restore_sessions":
+		return json.Marshal(p.AutoRestoreSessions)
 	case "shortcuts":
 		return json.Marshal(p.Shortcuts)
 	default:
