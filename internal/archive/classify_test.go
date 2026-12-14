@@ -287,3 +287,15 @@ func TestObserveAfterRestartDoesNotUpsertKnownSessions(t *testing.T) {
 		t.Fatalf("restart re-upserted known sessions:\nbefore %+v\nafter  %+v", base, got)
 	}
 }
+
+// R3-L-08: the archiver measures its flush / prune intervals with the monotonic
+// clock; only stored timestamps are converted to UTC.
+func TestArchiverClockKeepsMonotonicReading(t *testing.T) {
+	a := New(Options{})
+	if s := a.now().String(); !strings.Contains(s, " m=") {
+		t.Fatalf("Archiver.now() = %s, lost the monotonic clock reading", s)
+	}
+	if got := store.FormatArchiveTime(time.Date(2026, 12, 14, 17, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))); got != "2026-12-14T09:00:00.000Z" {
+		t.Fatalf("FormatArchiveTime = %q, want UTC", got)
+	}
+}

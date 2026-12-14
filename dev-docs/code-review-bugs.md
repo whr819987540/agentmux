@@ -161,7 +161,7 @@
   - 自动恢复的 goroutine 纳入 `bgWG`。
 - **置信度**：取消路径 confirmed（两个视角均用测试复现：第一次返回 `OK:true $201` 但行仍为 lost，第二次得到 `$202 xxx-2`，两条 `new-session` 都 `--resume` 同一个 CID）；“已在运行”路径为 plausible。
 
-### - [ ] `R3-M-02` [Batch A] [Go] 无 Hook 的 claude/other 会话一旦进入 `waiting_input`，Layer 3 永远不会让它离开
+### - [x] `R3-M-02` [Batch A] [Go] 无 Hook 的 claude/other 会话一旦进入 `waiting_input`，Layer 3 永远不会让它离开 — PR #72
 - **位置**：
   - `internal/state/machine.go:2151`：Layer 3 只允许 idle / other / done 转为 working
   - `:1747-1765`：`HandlePTYInput` 只在判定为 Enter 时清除
@@ -174,7 +174,7 @@
 - **修复方向**：Layer 3 在 activity 与 capture 同时变化时，允许 `waiting_input` 转为 working（保留 unread）。或者对 layer3Eligible 的会话，任何非粘贴输入都清除 `waiting_input`。
 - **置信度**：confirmed（测试序列 working → BEL → `HandlePTYInput("1")` → 5 拍输出 → 10 拍静止，最终状态为 `waiting_input`）
 
-### - [ ] `R3-M-03` [Batch A] [Go] 无 Hook 会话的 Layer 2 审批检测被 Layer 3 抢先，永远不会生效
+### - [x] `R3-M-03` [Batch A] [Go] 无 Hook 会话的 Layer 2 审批检测被 Layer 3 抢先，永远不会生效 — PR #72
 - **位置**：`internal/state/machine.go:2130`（Layer 2 要求处于 working 且静默 ≥8 s）、`:2158-2166`（Layer 3 在静默 5 s 时已把 working 转为 done 或 idle，且 notify=false）
 - **影响**：无 Hook 的 Claude 停在 “Do you want to proceed? ❯ 1. Yes” 这类菜单上、且终端没有响铃时，只显示为被动的绿色 done：不变橙，也不弹 Toast。这违背了 `dev-docs/v1-spec.md:123` 中第 2 层检测的设计。
 - **修复方向**：Layer 3 在把 working 转为 done 之前，先跑一次 `matchApprovalPrompt`，命中则转为 `waiting_input`；或者对符合 Layer 3 条件的会话，把 Layer 2 阈值降到 5 s 以下，并放在 Layer 3 之前判断。
@@ -206,11 +206,11 @@
   - 现象：旧 server 崩溃后，只要 agentmux 下一次 poll 之前已经有新 server 在跑（用户或脚本 2 s 内重开、tmux-resurrect、开机自启，或 agentmux 停机期间 tmux 重启过），旧会话就一律被判为 exited，无法恢复，自动恢复也不会处理。
   - 修复方向：持久化 server 的 `#{pid}` / `#{start_time}`，在不同代 server 上消失的会话按 lost 处理。
   - 置信度：plausible
-- [ ] **`R3-L-08` [Batch A] [Go] 计时使用 `time.Now().UTC()`，丢失了单调时钟**
+- [x] **`R3-L-08` [Batch A] [Go] 计时使用 `time.Now().UTC()`，丢失了单调时钟** — PR #71（archive）、PR #72（state）
   - 位置：`internal/state/machine.go:407` 的 `now()`、`internal/archive/archive.go` 的 `now()`
   - 现象：`.UTC()` 会剥掉 monotonic reading，`Sub` 退化为墙钟差。NTP 大步校时或休眠唤醒导致时钟回拨时，working 卡住不转 done；焦点租约（90 s）不过期，后续 Stop 直接转为 idle、不再提醒。时钟前跳时，状态会过早切换。受影响的还有 Layer 2/3 阈值、avMiss 宽限、`restoredWorkingQuietAfter`，以及归档的 5 min 刷新和每小时清理。
   - 修复方向：计时用 `time.Now()`，只在序列化或持久化时转成 UTC。测试注入的 `nowFn` 需要同步调整。
-  - 部分完成（PR #71）：已做 `internal/archive` 的 `now()`；未做 `internal/state` 部分，原因：随状态机 PR 一起改。
+  - 已完成：PR #71 改了 `internal/archive` 的 `now()`，PR #72 改了 `internal/state` 的 `now()`，对外时间戳统一显式 `.UTC()`。
 
 ---
 
