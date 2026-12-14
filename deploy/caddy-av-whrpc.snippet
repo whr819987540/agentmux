@@ -32,16 +32,20 @@ https://av.whrpc {
 	}
 	bind 0.0.0.0
 	@blocked not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
-	respond @blocked "Forbidden" 403
 	# Legacy /term links (bookmarks, ?token= URLs) move to the dedicated origin;
 	# AgentMux is no longer proxied same-origin with AgentsView.
 	@termWithQuery expression `{path} == "/term" && {query} != ""`
-	redir @termWithQuery https://agentmux.whrpc/?{query}
-	redir /term https://agentmux.whrpc/
-	handle_path /term/* {
-		redir https://agentmux.whrpc{uri}
-	}
-	handle {
+	# `route` keeps this literal order. Without it Caddy's directive sort puts
+	# `respond` after `redir` and the catch-all `handle`, so the Tailscale-only
+	# check above never ran and LAN/docker clients reached AgentsView. Check the
+	# order with `caddy adapt` after editing: the remote_ip match must come first.
+	route {
+		respond @blocked "Forbidden" 403
+		redir @termWithQuery https://agentmux.whrpc/?{query}
+		redir /term https://agentmux.whrpc/
+		handle_path /term/* {
+			redir https://agentmux.whrpc{uri}
+		}
 		reverse_proxy 127.0.0.1:22000
 	}
 }
