@@ -67,7 +67,10 @@ type claudeJSONLTitles struct {
 type claudeTitleCacheEntry struct {
 	size      int64
 	mtimeNano int64
-	titles    claudeJSONLTitles
+	// offset is where the next scan of an appended file starts: just past the last
+	// complete line scanned (R3-L-25).
+	offset int64
+	titles claudeJSONLTitles
 }
 
 type ClaudeProvider struct {
@@ -155,6 +158,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 
 	var (
 		matchedCID       string
+		matchedPID       int
 		matchedConfigDir string
 		matchedCWD       string
 		matchedSessFile  *claudeSessionFile
@@ -198,6 +202,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		for _, cand := range candidates {
 			if parsedSF, ok := readValidClaudeSessionFile(p.procRoot, cand.configDir, cand.pid); ok {
 				matchedCID = parsedSF.sessionID
+				matchedPID = cand.pid
 				matchedConfigDir = cand.configDir
 				matchedCWD = cand.procCWD
 				if matchedCWD == "" && parsedSF.cwd != "" {
@@ -213,6 +218,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 			for _, cand := range candidates {
 				if cid := inspectProcClaudeFD(p.procRoot, cand.pid); cid != "" {
 					matchedCID = cid
+					matchedPID = cand.pid
 					matchedConfigDir = cand.configDir
 					matchedCWD = cand.procCWD
 					break
@@ -225,6 +231,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 			for _, cand := range candidates {
 				if cid := extractClaudeCmdlineCID(v.Cmdline(cand.pid)); cid != "" {
 					matchedCID = cid
+					matchedPID = cand.pid
 					matchedConfigDir = cand.configDir
 					matchedCWD = cand.procCWD
 					break
@@ -237,6 +244,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 			for _, cand := range candidates {
 				if cid := p.resolveClaudeCIDFromProjectDir(cand.pid, cand.configDir, cand.procCWD, paneTitle); cid != "" {
 					matchedCID = cid
+					matchedPID = cand.pid
 					matchedConfigDir = cand.configDir
 					matchedCWD = cand.procCWD
 					break
@@ -245,14 +253,24 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		}
 	}
 
-	var titles claudeJSONLTitles
+	jsonlPath := ""
 	if matchedCID != "" {
 		det.RawCID = matchedCID
 		det.AVSessionID = matchedCID
 		if matchedConfigDir != "" && matchedCWD != "" {
-			jsonlPath := filepath.Join(matchedConfigDir, "projects", encodeClaudeCWD(matchedCWD), matchedCID+".jsonl")
-			titles = p.readJSONLTitles(jsonlPath)
+			jsonlPath = filepath.Join(matchedConfigDir, "projects", encodeClaudeCWD(matchedCWD), matchedCID+".jsonl")
 		}
+		// R3-M-23: the process (pid + start time) and its sessions/<pid>.json, which
+		// Claude rewrites when the conversation changes (/clear, /resume), validate a
+		// cached detection of this pane.
+		fp := &detectionFingerprint{procRoot: p.procRoot, pid: matchedPID}
+		if st, ok := readProcStatStartTime(p.procRoot, matchedPID); ok {
+			fp.startTime = st
+		}
+		if matchedConfigDir != "" && matchedPID > 0 {
+			fp.files = append(fp.files, stampFile(filepath.Join(matchedConfigDir, "sessions", strconv.Itoa(matchedPID)+".json")))
+		}
+		det.fp = fp
 	}
 
 	cleanedPaneTitle := cleanClaudePaneTitle(paneTitle)
@@ -263,13 +281,20 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		sessFileName = strings.TrimSpace(matchedSessFile.name)
 	}
 
-	det.Title = firstNonEmpty(
-		titles.customTitle,
-		titles.aiTitle,
-		cleanedPaneTitle,
-		titles.summary,
-		sessFileName,
-	)
+	det.retitle = func() string {
+		var titles claudeJSONLTitles
+		if jsonlPath != "" {
+			titles = p.readJSONLTitles(jsonlPath)
+		}
+		return firstNonEmpty(
+			titles.customTitle,
+			titles.aiTitle,
+			cleanedPaneTitle,
+			titles.summary,
+			sessFileName,
+		)
+	}
+	det.Title = det.retitle()
 	return det, nil
 }
 
@@ -986,6 +1011,14 @@ func (p *ClaudeProvider) resolveClaudeCIDFromProjectDir(pid int, configDir, proc
 	return ""
 }
 
+// readJSONLTitles returns the titles recorded in a Claude transcript.
+//
+// R3-L-25: a working session appends to its transcript all the time, so the old
+// (size, mtime) cache missed on almost every poll and the last 64 KiB were read and
+// split again each time. A transcript is append-only: when it has grown, only the
+// bytes after the last complete line already scanned are read, and titles found
+// there override the known ones (later records win, as in a full scan). A file that
+// shrank or changed without growing is scanned again from its last 64 KiB.
 func (p *ClaudeProvider) readJSONLTitles(path string) claudeJSONLTitles {
 	if path == "" {
 		return claudeJSONLTitles{}
@@ -998,13 +1031,21 @@ func (p *ClaudeProvider) readJSONLTitles(path string) claudeJSONLTitles {
 	mtimeNano := st.ModTime().UnixNano()
 
 	p.titleCacheMu.RLock()
-	if entry, ok := p.titleCache[path]; ok && entry.size == size && entry.mtimeNano == mtimeNano {
-		p.titleCacheMu.RUnlock()
+	entry, cached := p.titleCache[path]
+	p.titleCacheMu.RUnlock()
+	if cached && entry.size == size && entry.mtimeNano == mtimeNano {
 		return entry.titles
 	}
-	p.titleCacheMu.RUnlock()
 
-	titles := scanClaudeJSONLTailTitles(path)
+	var titles claudeJSONLTitles
+	var offset int64
+	if cached && size > entry.size {
+		var appended claudeJSONLTitles
+		appended, offset = scanClaudeJSONLTitlesFrom(path, entry.offset)
+		titles = entry.titles.merge(appended)
+	} else {
+		titles, offset = scanClaudeJSONLTitlesFrom(path, 0)
+	}
 
 	p.titleCacheMu.Lock()
 	if p.titleCache == nil {
@@ -1016,6 +1057,7 @@ func (p *ClaudeProvider) readJSONLTitles(path string) claudeJSONLTitles {
 	p.titleCache[path] = claudeTitleCacheEntry{
 		size:      size,
 		mtimeNano: mtimeNano,
+		offset:    offset,
 		titles:    titles,
 	}
 	p.titleCacheMu.Unlock()
@@ -1023,36 +1065,62 @@ func (p *ClaudeProvider) readJSONLTitles(path string) claudeJSONLTitles {
 	return titles
 }
 
-func scanClaudeJSONLTailTitles(path string) claudeJSONLTitles {
+// merge returns t with every title found in later overriding it.
+func (t claudeJSONLTitles) merge(later claudeJSONLTitles) claudeJSONLTitles {
+	if later.customTitle != "" {
+		t.customTitle = later.customTitle
+	}
+	if later.aiTitle != "" {
+		t.aiTitle = later.aiTitle
+	}
+	if later.summary != "" {
+		t.summary = later.summary
+	}
+	return t
+}
+
+// scanClaudeJSONLTitlesFrom scans the transcript from byte offset from (at most its
+// last claudeJSONLTailBytes; a cut first line is skipped) and returns the titles found
+// and the offset just past the last complete line, where the next scan continues. A
+// trailing line without its newline is still parsed (a complete record parses, a
+// half-written one does not) and is scanned again next time.
+func scanClaudeJSONLTitlesFrom(path string, from int64) (claudeJSONLTitles, int64) {
 	f, err := os.Open(path)
 	if err != nil {
-		return claudeJSONLTitles{}
+		return claudeJSONLTitles{}, from
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
-	if err != nil || st.IsDir() || st.Size() == 0 {
-		return claudeJSONLTitles{}
+	if err != nil || st.IsDir() || st.Size() <= from {
+		return claudeJSONLTitles{}, from
 	}
 
+	start := from
 	truncated := false
-	if st.Size() > claudeJSONLTailBytes {
-		if _, err := f.Seek(st.Size()-claudeJSONLTailBytes, io.SeekStart); err != nil {
-			return claudeJSONLTitles{}
-		}
+	if st.Size()-start > claudeJSONLTailBytes {
+		start = st.Size() - claudeJSONLTailBytes
 		truncated = true
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return claudeJSONLTitles{}, from
 	}
 
 	buf, err := io.ReadAll(io.LimitReader(f, claudeJSONLTailBytes))
 	if err != nil || len(buf) == 0 {
-		return claudeJSONLTitles{}
+		return claudeJSONLTitles{}, from
 	}
 	if truncated {
 		nl := bytes.IndexByte(buf, '\n')
 		if nl < 0 || nl+1 >= len(buf) {
-			return claudeJSONLTitles{}
+			return claudeJSONLTitles{}, start + int64(len(buf))
 		}
 		buf = buf[nl+1:]
+		start += int64(nl + 1)
+	}
+	next := start
+	if nl := bytes.LastIndexByte(buf, '\n'); nl >= 0 {
+		next = start + int64(nl+1)
 	}
 
 	var out claudeJSONLTitles
@@ -1090,7 +1158,7 @@ func scanClaudeJSONLTailTitles(path string) claudeJSONLTitles {
 			}
 		}
 	}
-	return out
+	return out, next
 }
 
 func isClaudeSpinnerGlyph(r rune) bool {

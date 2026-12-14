@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/whr-pc/agentmux/internal/tmux"
 )
@@ -24,6 +25,12 @@ type DetectedSession struct {
 	RawCID      string   // e.g. UUID from presence/<cid>.lock
 	AVSessionID string   // e.g. "antigravity-cli:<cid>"
 	Title       string   // Agent-derived title (pbtxt / summaries db)
+
+	// fp and retitle serve Registry.InspectPaneCached (R3-M-23): the checks a cached
+	// detection must still pass, and how to re-resolve its title from the agent's
+	// own title sources without inspecting the pane again.
+	fp      *detectionFingerprint
+	retitle func() string
 }
 
 type LaunchRequest struct {
@@ -87,6 +94,12 @@ type Registry struct {
 	mu        sync.RWMutex
 	providers []AgentProvider
 	byType    map[string]AgentProvider
+
+	// Pane detection cache of InspectPaneCached (R3-M-23).
+	paneMu      sync.Mutex
+	paneCache   map[string]paneCacheEntry
+	paneSweptAt time.Time
+	nowFn       func() time.Time
 }
 
 func NewRegistry(providers ...AgentProvider) *Registry {
@@ -116,6 +129,7 @@ func (r *Registry) Register(p AgentProvider) {
 		}
 	}
 	r.byType[p.Type()] = p
+	r.invalidatePaneCache()
 }
 
 func (r *Registry) Get(agentType string) (AgentProvider, bool) {

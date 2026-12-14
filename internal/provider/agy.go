@@ -299,9 +299,12 @@ func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, pa
 			}
 
 			if rawCID == "" {
-				cid, lockProfileDir := p.inspectProcPresenceFD(pid)
+				cid, lockProfileDir, lock := p.inspectProcPresenceFD(pid)
 				if cid != "" {
 					rawCID = cid
+					// R3-M-23: the descriptor still pointing at this lock validates a
+					// cached detection (one readlink instead of the whole fd table).
+					det.fp = &detectionFingerprint{procRoot: p.procRoot, pid: pid, links: []linkStamp{lock}}
 				}
 				if lockProfileDir != "" {
 					if prof := p.profileByDataDir(lockProfileDir); prof != nil {
@@ -327,7 +330,9 @@ func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, pa
 		det.RawCID = rawCID
 		det.AVSessionID = "antigravity-cli:" + rawCID
 		if matchedProfile != nil {
-			det.Title = p.resolveTitleCached(matchedProfile.DataDir, rawCID)
+			profileDir := matchedProfile.DataDir
+			det.retitle = func() string { return p.resolveTitleCached(profileDir, rawCID) }
+			det.Title = det.retitle()
 		}
 	}
 
@@ -578,14 +583,15 @@ func (p *AGYProvider) resolveAppDataDir(val string) string {
 	return filepath.Clean(filepath.Join(base, val))
 }
 
-func (p *AGYProvider) inspectProcPresenceFD(pid int) (cid string, profileDir string) {
+func (p *AGYProvider) inspectProcPresenceFD(pid int) (cid string, profileDir string, lock linkStamp) {
 	fdDir := filepath.Join(p.procRoot, strconv.Itoa(pid), "fd")
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return "", ""
+		return "", "", linkStamp{}
 	}
 	for _, entry := range entries {
-		target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		fdPath := filepath.Join(fdDir, entry.Name())
+		target, err := os.Readlink(fdPath)
 		if err != nil {
 			continue
 		}
@@ -594,10 +600,10 @@ func (p *AGYProvider) inspectProcPresenceFD(pid int) (cid string, profileDir str
 			cid = m[1]
 			// <profileDir>/presence/<cid>.lock -> Go up 2 dirs
 			profileDir = filepath.Clean(filepath.Dir(filepath.Dir(target)))
-			return cid, profileDir
+			return cid, profileDir, linkStamp{path: fdPath, target: target}
 		}
 	}
-	return "", ""
+	return "", "", linkStamp{}
 }
 
 func extractAppDataDir(args []string) string {
