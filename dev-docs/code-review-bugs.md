@@ -170,7 +170,7 @@
 - **触发与影响**：在 Derive、Rename、Workspace、Settings、Reparent、Revive、RelationDrop 等弹窗中输入时，如果 WS 恰好重连（网络抖动、服务端重启、休眠唤醒，或重新登录后 `authGeneration` 变化，见 `:508-534`），焦点会被拉到背后的 xterm，后续字符写入当前 Agent。在 DeriveModal 中按 Enter 更严重：`\r` 发给 PTY，同时弹窗也判定为提交。
 - **修复方向**：仅在 `!appStore.hasBlockingModalOpen`，且 `document.activeElement` 为 body 或位于终端容器内时才 focus。
 
-### - [x] `R2-M-11` [Batch 2] [Go] Layer 3 以 `#{session_activity}` 作为活动门控：无人经 tmux 客户端按键时 Agent 开始输出，永远不会被标为 working — PR #NNN
+### - [x] `R2-M-11` [Batch 2] [Go] Layer 3 以 `#{session_activity}` 作为活动门控：无人经 tmux 客户端按键时 Agent 开始输出，永远不会被标为 working — PR #48
 - **位置**：
   - `internal/tree/projection.go:993`：`LiveSessionInfo.ActivityAt` 取自 `list-sessions` 的 `#{session_activity}`（`internal/tmux/client.go:343`）
   - `internal/state/machine.go:2009`：`needCapture` 只在 working 或 `ActivityAt` 变化时才 `capture-pane`
