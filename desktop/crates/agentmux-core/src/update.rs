@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
 
 pub const DEFAULT_UPDATE_REPO: &str = "whr819987540/agentmux";
@@ -595,11 +595,101 @@ if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {{
     )
 }
 
+/// How to launch a verified installer package so that updating needs no clicks and no
+/// manual uninstall of the previous version. Mirrors what `tauri-plugin-updater` does in
+/// its default `passive` install mode (the program is meant for `ShellExecuteW("open")`,
+/// so an installer that needs elevation still gets its UAC prompt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerLaunch {
+    pub program: PathBuf,
+    pub parameters: String,
+}
+
+/// Builds the passive-update launch for an installer package (`None` for portable builds,
+/// which swap the exe in place instead):
+///
+/// - NSIS: `<setup.exe> /P /UPDATE /R`. `/P` (passive) only shows a progress bar and skips
+///   every page, including the "uninstall the existing version first?" reinstall page;
+///   `/UPDATE` installs over the existing copy without running its uninstaller (shortcuts
+///   and settings stay); `/R` relaunches the app once installation succeeds.
+/// - MSI: `msiexec.exe /i "<pkg.msi>" /passive /promptrestart AUTOLAUNCHAPP=True`. The
+///   package's `MajorUpgrade` removes the old version; `AUTOLAUNCHAPP` relaunches the app.
+///
+/// `system_root` is `%SYSTEMROOT%`, used to run the real `msiexec.exe` instead of
+/// whatever `msiexec.exe` comes first on the search path.
+pub fn installer_launch(
+    kind: InstallKind,
+    package: &Path,
+    system_root: Option<&str>,
+) -> Option<InstallerLaunch> {
+    match kind {
+        InstallKind::Portable => None,
+        InstallKind::Nsis => Some(InstallerLaunch {
+            program: package.to_path_buf(),
+            parameters: "/P /UPDATE /R".to_string(),
+        }),
+        InstallKind::Msi => {
+            let program = match system_root.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(root) => PathBuf::from(format!(
+                    "{}\\System32\\msiexec.exe",
+                    root.trim_end_matches(['\\', '/'])
+                )),
+                None => PathBuf::from("msiexec.exe"),
+            };
+            Some(InstallerLaunch {
+                program,
+                // Windows paths cannot contain `"`, so quoting is enough for spaces.
+                parameters: format!(
+                    "/i \"{}\" /passive /promptrestart AUTOLAUNCHAPP=True",
+                    package.display()
+                ),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn nsis_update_runs_passive_over_existing_install_and_relaunches() {
+        let pkg = Path::new(r"C:\Users\me\AppData\Local\Temp\agentmux-update\AgentMux_0.6.3_x64-setup.exe");
+        let launch = installer_launch(InstallKind::Nsis, pkg, Some(r"C:\Windows")).unwrap();
+        assert_eq!(launch.program, pkg);
+        assert_eq!(launch.parameters, "/P /UPDATE /R");
+    }
+
+    #[test]
+    fn msi_update_uses_system_msiexec_passive_with_relaunch() {
+        let pkg = Path::new(r"C:\Users\Jane Doe\AppData\Local\Temp\agentmux-update\AgentMux_0.6.3_x64_en-US.msi");
+        let launch = installer_launch(InstallKind::Msi, pkg, Some("C:\\Windows\\")).unwrap();
+        assert_eq!(
+            launch.program,
+            PathBuf::from(r"C:\Windows\System32\msiexec.exe")
+        );
+        assert_eq!(
+            launch.parameters,
+            format!(
+                "/i \"{}\" /passive /promptrestart AUTOLAUNCHAPP=True",
+                pkg.display()
+            )
+        );
+
+        for missing in [None, Some(""), Some("  ")] {
+            let fallback = installer_launch(InstallKind::Msi, pkg, missing).unwrap();
+            assert_eq!(fallback.program, PathBuf::from("msiexec.exe"));
+        }
+    }
+
+    #[test]
+    fn portable_has_no_installer_launch() {
+        assert_eq!(
+            installer_launch(InstallKind::Portable, Path::new("AgentMux.exe.new"), None),
+            None
+        );
+    }
 
     #[test]
     fn semver_ordering_and_validation() {

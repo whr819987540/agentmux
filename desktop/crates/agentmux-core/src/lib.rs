@@ -15,9 +15,10 @@ pub use notify::{
 };
 pub use sse::{parse_state_changed, ReconnectBackoff, SseFrame, SseParser, StateChangedEvent};
 pub use update::{
-    build_portable_replace_ps1, detect_install_kind, evaluate_release, is_allowed_download_url,
-    is_allowed_release_page_url, is_newer_version, normalize_tag, parse_semver, parse_sha256_sums,
-    select_windows_assets, sha256_file_hex, sha256_hex, should_prompt_user, EvaluatedRelease,
-    GitHubAsset, GitHubRelease, InstallKind, SelectedWindowsAssets, SemVer, UpdatePhase,
-    UpdateStatusSnapshot, DEFAULT_GITHUB_API_BASE, DEFAULT_UPDATE_REPO,
+    build_portable_replace_ps1, detect_install_kind, evaluate_release, installer_launch,
+    is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
+    parse_semver, parse_sha256_sums, select_windows_assets, sha256_file_hex, sha256_hex,
+    should_prompt_user, EvaluatedRelease, GitHubAsset, GitHubRelease, InstallKind,
+    InstallerLaunch, SelectedWindowsAssets, SemVer, UpdatePhase, UpdateStatusSnapshot,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_UPDATE_REPO,
 };
