@@ -153,3 +153,26 @@ func TestR3M25_EntriesAboutToExpireRideAlong(t *testing.T) {
 		t.Fatalf("requests after the next expiry = %v, want one", reqs)
 	}
 }
+
+// R3-L-24: a continuation write forgets only what it changes; every other cached
+// session stays.
+func TestR3L24_ContinuationWriteInvalidatesOnlyItsSessions(t *testing.T) {
+	c, f, _ := newFakeAVClient(t, "x", "y", "z")
+	ctx := context.Background()
+	_, _ = c.GetSessionsByIDs(ctx, []string{"x", "y", "z"})
+	f.take()
+	if err := c.PutContinuation(ctx, "x", "y"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.GetSessionsByIDs(ctx, []string{"x", "y", "z"})
+	if reqs := f.take(); len(reqs) != 1 || !slices.Equal(reqs[0], []string{"x", "y"}) {
+		t.Fatalf("requests after PutContinuation = %v, want one for [x y]", reqs)
+	}
+	if err := c.DeleteContinuation(ctx, "z"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.GetSessionsByIDs(ctx, []string{"x", "y", "z"})
+	if reqs := f.take(); len(reqs) != 1 || !slices.Equal(reqs[0], []string{"z"}) {
+		t.Fatalf("requests after DeleteContinuation = %v, want one for [z]", reqs)
+	}
+}

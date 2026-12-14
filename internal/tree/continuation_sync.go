@@ -2,9 +2,12 @@ package tree
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/archive"
 	"github.com/whr-pc/agentmux/internal/provider"
 	"github.com/whr-pc/agentmux/internal/store"
 	"github.com/whr-pc/agentmux/internal/tmux"
@@ -14,6 +17,24 @@ const (
 	defaultSyncInterval   = 3 * time.Second
 	defaultSyncTimeout    = 10 * time.Minute
 	defaultNoChildTimeout = 30 * time.Minute
+
+	// R3-L-24: a push AgentsView rejects with 404 (the child is not ingested yet) or
+	// an error is retried after pushRetryBase, doubling up to pushRetryMax, instead of
+	// on every cycle. SyncOnce (a Trigger: something changed) retries at once.
+	pushRetryBase = 3 * time.Second
+	pushRetryMax  = time.Minute
+
+	// snapshotRowMargin: a row written less than this before a poll listed tmux is
+	// left to the next cycle, so a session created just before its row cannot be
+	// missing from the listing (SQLite stores milliseconds; clocks are the same).
+	snapshotRowMargin = time.Second
+
+	// R3-L-26: settled rows nothing reads any more are dropped once an hour. Synced
+	// rows after a day; failed rows when the archive drops their session, since a
+	// restore moves a lost session's failed row onto the restored one.
+	pendingPruneInterval = time.Hour
+	syncedRowRetention   = 24 * time.Hour
+	failedRowRetention   = archive.DefaultRetention
 )
 
 // syncTmuxCallTimeout bounds each tmux call made by SyncOnce, so a hung tmux server
@@ -31,6 +52,35 @@ type ContinuationSyncer struct {
 	noChildTimeout time.Duration
 	nowFn          func() time.Time
 	triggerCh      chan struct{}
+
+	// R3-L-24: the poller hands every poll's tmux listing over (OfferSnapshot), so a
+	// cycle needs no tmux calls of its own; the newest one replaces an unread one.
+	snapshotCh chan syncSnapshot
+	// lastOffer is when the poller last offered a snapshot (UnixNano); while it
+	// does, the interval timer only prunes.
+	lastOffer atomic.Int64
+	// mayHavePending is cleared by a cycle that found no pending row and set by
+	// Trigger, which every writer of a pending row calls: an idle poll then costs
+	// no query at all.
+	mayHavePending atomic.Bool
+
+	mu        sync.Mutex // one cycle at a time; guards backoff and lastPrune
+	backoff   map[int64]pushBackoff
+	lastPrune time.Time
+}
+
+// syncSnapshot is one poll's tmux listing.
+type syncSnapshot struct {
+	takenAt  time.Time // wall clock just before tmux was listed
+	sessions []tmux.Session
+	panes    []tmux.Pane
+}
+
+// pushBackoff delays the next push of one row's child/parent pair after failures.
+type pushBackoff struct {
+	child, parent string
+	failures      int
+	next          time.Time
 }
 
 func NewContinuationSyncer(
@@ -40,7 +90,7 @@ func NewContinuationSyncer(
 	reg *provider.Registry,
 	onUpdate func(reason string),
 ) *ContinuationSyncer {
-	return &ContinuationSyncer{
+	s := &ContinuationSyncer{
 		store:          st,
 		av:             avClient,
 		tmux:           tmuxClient,
@@ -51,7 +101,11 @@ func NewContinuationSyncer(
 		noChildTimeout: defaultNoChildTimeout,
 		nowFn:          time.Now,
 		triggerCh:      make(chan struct{}, 1),
+		snapshotCh:     make(chan syncSnapshot, 1),
+		backoff:        make(map[int64]pushBackoff),
 	}
+	s.mayHavePending.Store(true) // rows may be left from before a restart
+	return s
 }
 
 func (s *ContinuationSyncer) SetNowFunc(fn func() time.Time) {
@@ -60,13 +114,49 @@ func (s *ContinuationSyncer) SetNowFunc(fn func() time.Time) {
 	}
 }
 
+// Trigger runs a cycle now (SyncOnce). Every writer of a pending row calls it.
 func (s *ContinuationSyncer) Trigger() {
+	s.mayHavePending.Store(true)
 	select {
 	case s.triggerCh <- struct{}{}:
 	default:
 	}
 }
 
+// OfferSnapshot hands the syncer the tmux listing of a poll that started at
+// takenAt (R3-L-24). It does not block; the slices must not be modified afterwards.
+// Without pending rows it only notes that the poller is running.
+func (s *ContinuationSyncer) OfferSnapshot(takenAt time.Time, sessions []tmux.Session, panes []tmux.Pane) {
+	if s == nil {
+		return
+	}
+	s.lastOffer.Store(time.Now().UnixNano())
+	if !s.mayHavePending.Load() {
+		return
+	}
+	snap := syncSnapshot{takenAt: takenAt, sessions: sessions, panes: panes}
+	for i := 0; i < 2; i++ {
+		select {
+		case s.snapshotCh <- snap:
+			return
+		default:
+		}
+		select { // drop the unread older one
+		case <-s.snapshotCh:
+		default:
+		}
+	}
+}
+
+// pollerFeeding reports whether the poller offered a snapshot recently.
+func (s *ContinuationSyncer) pollerFeeding() bool {
+	last := s.lastOffer.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) < 3*s.interval
+}
+
+// Start runs cycles until ctx ends: on every poll snapshot while rows are pending,
+// at once on Trigger, and on its own interval (listing tmux itself) only when no
+// poller feeds it.
 func (s *ContinuationSyncer) Start(ctx context.Context) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
@@ -74,32 +164,67 @@ func (s *ContinuationSyncer) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case snap := <-s.snapshotCh:
+			_ = s.syncCycle(ctx, &snap, true)
 		case <-ticker.C:
-			_ = s.SyncOnce(ctx)
+			s.maybePrune(ctx)
+			if !s.pollerFeeding() && s.mayHavePending.Load() {
+				_ = s.syncCycle(ctx, nil, true)
+			}
 		case <-s.triggerCh:
 			_ = s.SyncOnce(ctx)
 		}
 	}
 }
 
+// SyncOnce runs one cycle now: it lists tmux itself and pushes every pending row,
+// ignoring the retry backoff.
 func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
+	return s.syncCycle(ctx, nil, false)
+}
+
+// syncCycle processes the pending rows against snap (a poll's tmux listing) or, when
+// snap is nil, a listing of its own. honorBackoff skips pushes still backing off.
+func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, honorBackoff bool) error {
 	if s.store == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mayHavePending.Store(false) // before listing: a Trigger from now on sets it again
 	pending, err := s.store.ListPendingContinuations(ctx, "pending")
 	if err != nil {
+		s.mayHavePending.Store(true)
 		return err
 	}
+	s.dropStaleBackoffLocked(pending)
 	if len(pending) == 0 {
 		return nil
 	}
+	s.mayHavePending.Store(true)
 
-	listCtx, listCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
-	sessions, err := s.tmux.ListSessions(listCtx)
-	listCancel()
-	if err != nil {
-		tmux.LogIfTimeout("continuation sync", err)
-		return err
+	var (
+		sessions []tmux.Session
+		panes    []tmux.Pane
+		panesOK  bool
+	)
+	if snap != nil {
+		sessions, panes, panesOK = snap.sessions, snap.panes, true
+	} else {
+		listCtx, listCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
+		sessions, err = s.tmux.ListSessions(listCtx)
+		listCancel()
+		if err != nil {
+			tmux.LogIfTimeout("continuation sync", err)
+			return err
+		}
+		if s.registry != nil {
+			panesCtx, panesCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
+			panes, err = s.tmux.ListPanes(panesCtx)
+			panesCancel()
+			tmux.LogIfTimeout("continuation sync", err)
+			panesOK = err == nil
+		}
 	}
 	liveByID := make(map[string]tmux.Session, len(sessions))
 	for _, ts := range sessions {
@@ -107,16 +232,10 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 	}
 
 	var panesBySess map[string][]tmux.Pane
-	if s.registry != nil {
-		panesCtx, panesCancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
-		panes, err := s.tmux.ListPanes(panesCtx)
-		panesCancel()
-		tmux.LogIfTimeout("continuation sync", err)
-		if err == nil {
-			panesBySess = make(map[string][]tmux.Pane)
-			for _, p := range panes {
-				panesBySess[p.SessionID] = append(panesBySess[p.SessionID], p)
-			}
+	if s.registry != nil && panesOK {
+		panesBySess = make(map[string][]tmux.Pane)
+		for _, p := range panes {
+			panesBySess[p.SessionID] = append(panesBySess[p.SessionID], p)
 		}
 	}
 
@@ -125,6 +244,12 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 	reason := ""
 
 	for _, row := range pending {
+		if snap != nil && rowWrittenSince(row, snap.takenAt.Add(-snapshotRowMargin)) {
+			// Written after (or just before) the poll listed tmux: a derive or restore
+			// may have created its session after the listing, which would then read as
+			// closed. The Trigger that came with the write, or the next poll, handles it.
+			continue
+		}
 		ts, alive := liveByID[row.TmuxSessionID]
 		tmuxAlive := alive && (row.TmuxCreatedAt == 0 || ts.CreatedAt == row.TmuxCreatedAt)
 		if !tmuxAlive {
@@ -186,7 +311,15 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 				reason = why
 			}
 		}
+		if honorBackoff && !s.pushDueLocked(row.ID, pushedChild, pushedParent, now) {
+			continue
+		}
 		err := s.av.PutContinuation(ctx, pushedChild, pushedParent)
+		if err == nil || agentsview.IsBadRequest(err) {
+			delete(s.backoff, row.ID)
+		} else {
+			s.pushFailedLocked(row.ID, pushedChild, pushedParent, now)
+		}
 		switch {
 		case err == nil:
 			if ok, markErr := s.store.MarkPendingContinuationSynced(ctx, row.ID, pushedChild, pushedParent); markErr == nil && ok {
@@ -210,6 +343,79 @@ func (s *ContinuationSyncer) SyncOnce(ctx context.Context) error {
 		s.onUpdate(reason)
 	}
 	return nil
+}
+
+// pushDueLocked reports whether row id's pair may be pushed at now: no failure is
+// recorded for exactly this pair, or its retry time has come.
+func (s *ContinuationSyncer) pushDueLocked(id int64, child, parent string, now time.Time) bool {
+	b, ok := s.backoff[id]
+	if !ok || b.child != child || b.parent != parent {
+		return true
+	}
+	return !now.Before(b.next)
+}
+
+// pushFailedLocked records a failed push of row id's pair and schedules the retry.
+func (s *ContinuationSyncer) pushFailedLocked(id int64, child, parent string, now time.Time) {
+	b := s.backoff[id]
+	if b.child != child || b.parent != parent {
+		b = pushBackoff{child: child, parent: parent}
+	}
+	b.failures++
+	delay := pushRetryMax
+	if b.failures <= 6 {
+		delay = min(pushRetryBase<<(b.failures-1), pushRetryMax)
+	}
+	b.next = now.Add(delay)
+	s.backoff[id] = b
+}
+
+// dropStaleBackoffLocked forgets the backoff of rows that are no longer pending.
+func (s *ContinuationSyncer) dropStaleBackoffLocked(pending []store.PendingContinuation) {
+	if len(s.backoff) == 0 {
+		return
+	}
+	keep := make(map[int64]bool, len(pending))
+	for _, row := range pending {
+		keep[row.ID] = true
+	}
+	for id := range s.backoff {
+		if !keep[id] {
+			delete(s.backoff, id)
+		}
+	}
+}
+
+// maybePrune drops settled rows at most once per pendingPruneInterval (R3-L-26).
+func (s *ContinuationSyncer) maybePrune(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	s.mu.Lock()
+	now := s.nowFn()
+	if !s.lastPrune.IsZero() && now.Sub(s.lastPrune) < pendingPruneInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastPrune = now
+	s.mu.Unlock()
+	n, err := s.store.PruneSettledPendingContinuations(ctx, now.Add(-syncedRowRetention), now.Add(-failedRowRetention))
+	if err == nil && n > 0 && s.onUpdate != nil {
+		s.onUpdate("pending_pruned")
+	}
+}
+
+// rowWrittenSince reports whether row was created or last updated at or after t.
+func rowWrittenSince(row store.PendingContinuation, t time.Time) bool {
+	for _, raw := range []string{row.UpdatedAt, row.CreatedAt} {
+		if raw == "" {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil && !ts.Before(t) {
+			return true
+		}
+	}
+	return false
 }
 
 func detectLiveChildSession(reg *provider.Registry, sessPanes []tmux.Pane) *provider.DetectedSession {
