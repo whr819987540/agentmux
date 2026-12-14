@@ -114,6 +114,7 @@ var shortcutActionOrder = []string{
 	"nav_list_next",
 	"new_project_terminal",
 	"jump_urgent",
+	"quick_switch",
 }
 
 // DefaultShortcuts are the Web UI's default key bindings (kept in step with
@@ -132,6 +133,8 @@ func DefaultShortcuts() map[string]string {
 		"nav_list_next":        "Alt+Shift+ArrowRight",
 		"new_project_terminal": "Ctrl+Shift+ArrowDown",
 		"jump_urgent":          "Ctrl+Shift+G",
+		// R3-M-13: the quick switcher (Ctrl+K is the shell's kill-line).
+		"quick_switch": "Ctrl+Shift+K",
 	}
 }
 
@@ -1374,6 +1377,22 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 				continue
 			}
 			merged[action] = norm
+		}
+		if !strict {
+			// R3-M-13: an action added after the map was stored (quick_switch) gives way to a key
+			// the user already chose for something else: it starts unbound instead of a duplicate
+			// that would make the next save fail.
+			taken := make(map[string]bool, len(incoming))
+			for action := range incoming {
+				if isAllowedShortcutAction(action) && merged[action] != "" {
+					taken[merged[action]] = true
+				}
+			}
+			for _, action := range shortcutActionOrder {
+				if _, stored := incoming[action]; !stored && taken[merged[action]] {
+					merged[action] = ""
+				}
+			}
 		}
 		if strict {
 			seen := make(map[string]string, len(merged))
