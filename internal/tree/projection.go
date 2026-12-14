@@ -81,7 +81,14 @@ type Builder struct {
 	// tmux session, to bridge transient detection misses (see bridgeTransientAVMiss).
 	avMemoMu sync.Mutex
 	avMemo   map[store.TmuxIdentity]avDetectionMemo
-	nowFn    func() time.Time
+
+	// lastLiveAV caches the most recently fetched AgentsView metadata for live
+	// sessions so PollLiveSessions does not flap titles on transient AV errors
+	// and ScanLiveSessions can reuse known AV display names without network I/O.
+	liveAVMu   sync.RWMutex
+	lastLiveAV map[string]agentsview.Session
+
+	nowFn func() time.Time
 }
 
 // transientAVMissGrace is how long a tmux session whose agent is still detected but
@@ -119,6 +126,7 @@ func NewBuilder(
 		projects:     proj,
 		stateMachine: sm,
 		avMemo:       make(map[store.TmuxIdentity]avDetectionMemo),
+		lastLiveAV:   make(map[string]agentsview.Session),
 		nowFn:        time.Now,
 	}
 }
@@ -205,22 +213,25 @@ type inspectedLive struct {
 	nodeKey      string
 }
 
+const pollAVFetchTimeout = 2 * time.Second
+
 // ScanLiveSessions inspects live tmux sessions & panes without calling AgentsView.
 // To apply the result with state.Machine.SyncLiveSessionsAt, reserve the snapshot
 // ticket with BeginLiveSnapshot before calling it.
 func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
-	return b.scanLiveSessions(ctx, false)
+	return b.scanLiveSessions(ctx, false, false)
 }
 
-// PollLiveSessions is ScanLiveSessions for the background poller: after a
-// successful scan it also records the live sessions in the session archive, which
-// re-checks and classifies archived sessions that disappeared. A failed scan
-// (timeout or any tmux error) records nothing.
+// PollLiveSessions is ScanLiveSessions for the background poller: it also refreshes
+// AgentsView metadata for live sessions (bounded by pollAVFetchTimeout and backed by
+// the AV client's short cache) so AgentsView display_name changes propagate to live
+// titles and trigger tree_updated, and records the live sessions in the session
+// archive. A failed tmux scan (timeout or any tmux error) records nothing.
 func (b *Builder) PollLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
-	return b.scanLiveSessions(ctx, true)
+	return b.scanLiveSessions(ctx, true, true)
 }
 
-func (b *Builder) scanLiveSessions(ctx context.Context, record bool) ([]state.LiveSessionInfo, error) {
+func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV bool) ([]state.LiveSessionInfo, error) {
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -245,7 +256,98 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool) ([]state.Li
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
-	return toStateLiveSessions(inspected), nil
+	var avSessions map[string]agentsview.Session
+	if fetchAV {
+		avSessions = b.fetchLiveAVSessions(ctx, inspected)
+	} else {
+		avSessions = b.cachedLiveAVSnapshot(inspected)
+	}
+	return toStateLiveSessions(inspected, avSessions), nil
+}
+
+func (b *Builder) fetchLiveAVSessions(ctx context.Context, inspected []inspectedLive) map[string]agentsview.Session {
+	if b.av == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(inspected))
+	ids := make([]string, 0, len(inspected))
+	for i := range inspected {
+		if inspected[i].detected == nil {
+			continue
+		}
+		id := strings.TrimSpace(inspected[i].detected.AVSessionID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		b.replaceLiveAVCache(inspected, nil)
+		return nil
+	}
+	avCtx, cancel := context.WithTimeout(ctx, pollAVFetchTimeout)
+	defer cancel()
+	fetched, err := b.av.GetSessionsByIDs(avCtx, ids)
+	if err != nil {
+		return b.cachedLiveAVSnapshot(inspected)
+	}
+	out := make(map[string]agentsview.Session, len(fetched))
+	for _, s := range fetched {
+		if s.ID == "" || s.DeletedAt != "" {
+			continue
+		}
+		out[s.ID] = s
+	}
+	b.replaceLiveAVCache(inspected, out)
+	return out
+}
+
+func (b *Builder) replaceLiveAVCache(inspected []inspectedLive, avSessions map[string]agentsview.Session) {
+	next := make(map[string]agentsview.Session, len(inspected))
+	for i := range inspected {
+		if inspected[i].detected == nil {
+			continue
+		}
+		id := strings.TrimSpace(inspected[i].detected.AVSessionID)
+		if id == "" {
+			continue
+		}
+		if s, ok := avSessions[id]; ok {
+			next[id] = s
+		}
+	}
+	b.liveAVMu.Lock()
+	b.lastLiveAV = next
+	b.liveAVMu.Unlock()
+}
+
+func (b *Builder) cachedLiveAVSnapshot(inspected []inspectedLive) map[string]agentsview.Session {
+	b.liveAVMu.RLock()
+	defer b.liveAVMu.RUnlock()
+	if len(b.lastLiveAV) == 0 {
+		return nil
+	}
+	var out map[string]agentsview.Session
+	for i := range inspected {
+		if inspected[i].detected == nil {
+			continue
+		}
+		id := strings.TrimSpace(inspected[i].detected.AVSessionID)
+		if id == "" {
+			continue
+		}
+		if s, ok := b.lastLiveAV[id]; ok {
+			if out == nil {
+				out = make(map[string]agentsview.Session)
+			}
+			out[id] = s
+		}
+	}
+	return out
 }
 
 // toArchiveObservations converts inspected live sessions into session archive observations.
@@ -430,6 +532,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
+		avFetchFailed := false
 		const maxDepth = 64
 		for depth := 0; depth < maxDepth && len(frontier) > 0; depth++ {
 			batch := frontier
@@ -449,6 +552,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 
 			fetched, err := b.av.GetSessionsByIDs(ctx, toFetch)
 			if err != nil {
+				avFetchFailed = true
 				break
 			}
 			for _, s := range fetched {
@@ -469,12 +573,45 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				}
 			}
 		}
+
+		// Fetch metadata for any collapsed live sessions not already visited by the
+		// active ancestor BFS (without walking their parents, so dead collapsed
+		// branches stay pruned).
+		if !avFetchFailed {
+			var extraCollapsed []string
+			for _, it := range collapsedLive {
+				if it.detected == nil || it.detected.AVSessionID == "" {
+					continue
+				}
+				id := it.detected.AVSessionID
+				if _, done := fetchedIDs[id]; done {
+					continue
+				}
+				fetchedIDs[id] = struct{}{}
+				extraCollapsed = append(extraCollapsed, id)
+			}
+			if len(extraCollapsed) > 0 {
+				if fetched, err := b.av.GetSessionsByIDs(ctx, extraCollapsed); err == nil {
+					for _, s := range fetched {
+						if s.ID == "" || s.DeletedAt != "" {
+							continue
+						}
+						avSessions[s.ID] = s
+					}
+				} else {
+					avFetchFailed = true
+				}
+			}
+		}
+		if !avFetchFailed {
+			b.replaceLiveAVCache(inspected, avSessions)
+		}
 	}
 
 	// Sync live sessions into state.Machine before reading node states. A stale
 	// snapshot is rejected; node states are then read from the newer one applied.
 	// Topology changes are broadcast by the poller, which this sync never pre-empts.
-	liveStateInfos := toStateLiveSessions(inspected)
+	liveStateInfos := toStateLiveSessions(inspected, avSessions)
 	if b.stateMachine != nil {
 		b.stateMachine.SyncLiveSessionsAt(snapshotSeq, liveStateInfos)
 	}
@@ -642,14 +779,20 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 		title := avID
 		if isCollapsedAncestor && isManualTmuxSessionName(collapsedItem.tmuxSess, proj, cwd, agentType, profileID) {
 			title = strings.TrimSpace(collapsedItem.tmuxSess.Name)
-		} else if hasAV {
-			title = resolveGhostTitle(s, avID)
 		} else if isCollapsedAncestor {
 			pbTitle := ""
 			if collapsedItem.detected != nil {
 				pbTitle = collapsedItem.detected.Title
 			}
-			title = resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, nil)
+			var avPtr *agentsview.Session
+			if hasAV {
+				avPtr = &s
+			}
+			if resolved := resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, avPtr); resolved != "" {
+				title = resolved
+			}
+		} else if hasAV {
+			title = resolveGhostTitle(s, avID)
 		}
 
 		return &TreeNode{
@@ -1022,7 +1165,7 @@ func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.De
 	return cands[0].pane, cands[0].detected
 }
 
-func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
+func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session) []state.LiveSessionInfo {
 	out := make([]state.LiveSessionInfo, 0, len(inspected))
 	for _, it := range inspected {
 		agentType := "other"
@@ -1039,8 +1182,28 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 				profileID = it.detected.Profile.ID
 			}
 		}
-		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, it.project, it.selectedPane.CWD, agentType, profileID)
-		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, nil)
+		var avSess *agentsview.Session
+		if avID != "" && avSessions != nil {
+			if s, ok := avSessions[avID]; ok {
+				avSess = &s
+			}
+		}
+		project := it.project
+		cwd := it.selectedPane.CWD
+		if avSess != nil {
+			if cwd == "" {
+				cwd = avSess.CWD
+			}
+			if project == "" && avSess.Project != "" {
+				project = avSess.Project
+			}
+		}
+		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
+		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, avSess)
+		avDisplayName := ""
+		if !manualTmuxName && avSess != nil {
+			avDisplayName = strings.TrimSpace(avSess.DisplayName)
+		}
 		out = append(out, state.LiveSessionInfo{
 			NodeKey:         it.nodeKey,
 			TmuxSessionID:   it.tmuxSess.ID,
@@ -1054,9 +1217,10 @@ func toStateLiveSessions(inspected []inspectedLive) []state.LiveSessionInfo {
 			AgentType:       agentType,
 			ProfileID:       profileID,
 			AVSessionID:     avID,
+			AVDisplayName:   avDisplayName,
 			RawCID:          rawCID,
 			Title:           title,
-			Project:         it.project,
+			Project:         project,
 			Hidden:          it.hidden,
 		})
 	}
@@ -1077,20 +1241,23 @@ func agentPaneActivityAt(it inspectedLive) int64 {
 
 // resolveLiveTitle resolves the display title of a live session in priority order:
 // 1. Manually provided / user-renamed tmux session name
-// 2. Agent-detected live title (AGY pbtxt/summaries db, Claude pane title)
-// 3. AgentsView metadata (DisplayName, then truncated FirstMessage)
-// 4. Auto-incremented default tmux session name
+// 2. AgentsView DisplayName
+// 3. Agent-detected live title (AGY pbtxt/summaries db, Claude JSONL/pane title)
+// 4. AgentsView truncated FirstMessage
+// 5. Auto-incremented default tmux session name
 func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle string, avSess *agentsview.Session) string {
 	if manualTmuxName && strings.TrimSpace(tmuxName) != "" {
 		return strings.TrimSpace(tmuxName)
+	}
+	if avSess != nil {
+		if dn := strings.TrimSpace(avSess.DisplayName); dn != "" {
+			return dn
+		}
 	}
 	if strings.TrimSpace(pbTitle) != "" {
 		return strings.TrimSpace(pbTitle)
 	}
 	if avSess != nil {
-		if strings.TrimSpace(avSess.DisplayName) != "" {
-			return strings.TrimSpace(avSess.DisplayName)
-		}
 		if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
 			return truncateRunes(fm, 60)
 		}

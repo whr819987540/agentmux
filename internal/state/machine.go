@@ -57,14 +57,15 @@ type LiveSessionInfo struct {
 	// seconds; #{session_activity} only when that is unknown). It moves with that window's
 	// pane output, whether or not anyone typed through a tmux client (R2-M-11), and gates the
 	// poller's capture-pane: a capture is taken only while working or after it changed.
-	ActivityAt  int64
-	AgentType   string
-	ProfileID   string
-	AVSessionID string
-	RawCID      string
-	Title       string
-	Project     string
-	Hidden      bool
+	ActivityAt    int64
+	AgentType     string
+	ProfileID     string
+	AVSessionID   string
+	AVDisplayName string
+	RawCID        string
+	Title         string
+	Project       string
+	Hidden        bool
 }
 
 type SessionState struct {
@@ -335,6 +336,7 @@ type liveTopologyEntry struct {
 	agentType       string
 	profileID       string
 	avSessionID     string
+	avDisplayName   string
 	agyTitle        string
 	project         string
 	hidden          bool
@@ -994,6 +996,7 @@ func buildLiveTopology(sessions []LiveSessionInfo) map[string]liveTopologyEntry 
 			agentType:       info.AgentType,
 			profileID:       info.ProfileID,
 			avSessionID:     info.AVSessionID,
+			avDisplayName:   info.AVDisplayName,
 			agyTitle:        agyTitle,
 			project:         info.Project,
 			hidden:          info.Hidden,
