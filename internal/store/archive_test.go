@@ -307,8 +307,8 @@ func TestRebindWorkspaceMembersAndMovePendingContinuation(t *testing.T) {
 		t.Fatalf("other generation touched: %+v", got.Members)
 	}
 
-	// Pending continuation of the lost child follows it; a stale row of an earlier
-	// server generation that used the new tmux ID is replaced.
+	// Pending continuation of the lost child follows it; a row of another server
+	// generation that used the new tmux ID is a different session and stays (R3-M-04).
 	if _, err := st.UpsertPendingContinuation(ctx, PendingContinuation{
 		TmuxSessionID: "$7", TmuxSessionName: "child", TmuxCreatedAt: 700, AgentType: "agy",
 		ChildAVSessionID: "antigravity-cli:child", ParentAVSessionID: "antigravity-cli:parent",
@@ -324,8 +324,9 @@ func TestRebindWorkspaceMembersAndMovePendingContinuation(t *testing.T) {
 	if err != nil || !moved {
 		t.Fatalf("MovePendingContinuation() = %v, %v", moved, err)
 	}
-	rows, _ := st.ListPendingContinuations(ctx)
-	if len(rows) != 1 || rows[0].TmuxSessionID != "$1" || rows[0].TmuxCreatedAt != 1000 || rows[0].ParentAVSessionID != "antigravity-cli:parent" || rows[0].Status != "pending" {
+	rows := pendingByIdentity(t, st)
+	if m := rows[to]; len(rows) != 2 || m.ParentAVSessionID != "antigravity-cli:parent" || m.Status != "pending" ||
+		rows[TmuxIdentity{TmuxSessionID: "$1", TmuxCreatedAt: 5}].ParentAVSessionID != "antigravity-cli:x" {
 		t.Fatalf("pending continuations after move = %+v", rows)
 	}
 	if moved, _ := st.MovePendingContinuation(ctx, from, to, "child"); moved {

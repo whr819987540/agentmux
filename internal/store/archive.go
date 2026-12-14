@@ -22,7 +22,13 @@ const (
 	ArchiveExited = "exited"
 	// ArchiveKilled: the session was destroyed from the AgentMux UI. Never restored.
 	ArchiveKilled = "killed"
-	// ArchiveRestored: a lost session that was restored into a new tmux session.
+	// ArchiveRestoring: a restore claimed the lost row and is creating its tmux
+	// session (R3-M-01). It is not offered for restore. If AgentMux dies in that
+	// window the row stays restoring until it is pruned: offering it again could
+	// resume a conversation that already runs.
+	ArchiveRestoring = "restoring"
+	// ArchiveRestored: a lost session that was restored into a new tmux session (or
+	// whose conversation already ran in one).
 	ArchiveRestored = "restored"
 	// ArchiveDismissed: a lost session the user chose not to restore.
 	ArchiveDismissed = "dismissed"
@@ -516,15 +522,51 @@ WHERE tmux_session_id = ? AND status = 'active'`,
 	return n > 0, nil
 }
 
-// MarkSessionArchiveRestored marks a lost row as restored into the given tmux
-// session (compare-and-set on status = 'lost').
+// ClaimSessionArchiveRestore moves a lost row to restoring before its tmux session
+// is created (compare-and-set on status = 'lost'), so no second restore can start
+// for it, even if the first one's bookkeeping never completes (R3-M-01).
+func (s *Store) ClaimSessionArchiveRestore(ctx context.Context, id int64, now time.Time) (bool, error) {
+	ts := archiveNow(now)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE session_archive SET status = 'restoring', updated_at = ?
+WHERE id = ? AND status = 'lost'`, ts, id)
+	if err != nil {
+		return false, fmt.Errorf("claim session_archive %d for restore: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ReleaseSessionArchiveRestore hands a claimed row back (restoring -> lost) when its
+// restore failed before a tmux session was created.
+func (s *Store) ReleaseSessionArchiveRestore(ctx context.Context, id int64, now time.Time) (bool, error) {
+	ts := archiveNow(now)
+	res, err := s.db.ExecContext(ctx, `
+UPDATE session_archive SET status = 'lost', updated_at = ?
+WHERE id = ? AND status = 'restoring'`, ts, id)
+	if err != nil {
+		return false, fmt.Errorf("release session_archive %d: %w", id, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// MarkSessionArchiveRestored marks a lost (or claimed) row as restored into the
+// given tmux session (compare-and-set on status lost / restoring).
 func (s *Store) MarkSessionArchiveRestored(ctx context.Context, id int64, newTmuxSessionID string, newTmuxCreatedAt int64, now time.Time) (bool, error) {
+	return s.MarkSessionArchiveRestoredAs(ctx, id, TmuxIdentity{TmuxSessionID: newTmuxSessionID, TmuxCreatedAt: newTmuxCreatedAt},
+		fmt.Sprintf("restored as %s", newTmuxSessionID), now)
+}
+
+// MarkSessionArchiveRestoredAs is MarkSessionArchiveRestored with an explicit end
+// reason (e.g. the conversation already ran in that session).
+func (s *Store) MarkSessionArchiveRestoredAs(ctx context.Context, id int64, to TmuxIdentity, reason string, now time.Time) (bool, error) {
 	ts := archiveNow(now)
 	res, err := s.db.ExecContext(ctx, `
 UPDATE session_archive
 SET status = 'restored', end_reason = ?, restored_tmux_session_id = ?, restored_tmux_created_at = ?, updated_at = ?
-WHERE id = ? AND status = 'lost'`,
-		fmt.Sprintf("restored as %s", newTmuxSessionID), newTmuxSessionID, newTmuxCreatedAt, ts, id)
+WHERE id = ? AND status IN ('lost','restoring')`,
+		reason, to.TmuxSessionID, to.TmuxCreatedAt, ts, id)
 	if err != nil {
 		return false, fmt.Errorf("mark session_archive %d restored: %w", id, err)
 	}
@@ -658,8 +700,10 @@ WHERE (tmux_session_id = ? AND tmux_created_at = ?) OR member_key = ?`,
 
 // MovePendingContinuation re-targets an unsynced pending / failed continuation of
 // tmux session generation from onto the restored session to, so the relation to the
-// parent is still pushed once the child's conversation is known. A stale row left
-// for the new tmux ID (from an earlier server generation) is replaced. It reports
+// parent is still pushed once the child's conversation is known. Rows are keyed by
+// generation (R3-M-04): rows of other generations that share the new tmux ID (a
+// lost session of the old server waiting for its own restore) are left alone; only
+// a row already recorded for exactly the new generation is replaced. It reports
 // whether a row moved.
 func (s *Store) MovePendingContinuation(ctx context.Context, from, to TmuxIdentity, newName string) (bool, error) {
 	if from.TmuxSessionID == "" || to.TmuxSessionID == "" {
@@ -682,10 +726,9 @@ WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('pending','fail
 	if err != nil {
 		return false, fmt.Errorf("find pending continuation to move: %w", err)
 	}
-	if to.TmuxSessionID != from.TmuxSessionID {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND id <> ?`, to.TmuxSessionID, id); err != nil {
-			return false, fmt.Errorf("drop stale pending continuation for %s: %w", to.TmuxSessionID, err)
-		}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND tmux_created_at = ? AND id <> ?`,
+		to.TmuxSessionID, to.TmuxCreatedAt, id); err != nil {
+		return false, fmt.Errorf("drop stale pending continuation for %s: %w", to.TmuxSessionID, err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE pending_continuations
