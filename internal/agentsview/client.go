@@ -18,6 +18,12 @@ import (
 const (
 	sessionsBatchChunkSize = 25
 	sessionsBatchLimit     = 250
+
+	// defaultCacheTTL is how long sessions (and IDs AgentsView does not know) are
+	// reused. The poller asks for every live session every 2 s; AgentsView-side
+	// changes (a rename in AgentsView, a newly ingested session) show up within this
+	// time, and AgentMux's own writes invalidate the entries they touch (R3-M-25).
+	defaultCacheTTL = 15 * time.Second
 )
 
 type Session struct {
@@ -95,6 +101,9 @@ type HTTPClient struct {
 	cacheTTL           time.Duration
 	sessionsCache      map[string]cachedSession
 	continuationsCache *cachedContinuations
+	// unknownCache holds requested IDs AgentsView did not return, until their expiry
+	// (R3-M-25: without it each unknown ID was requested again on every poll).
+	unknownCache map[string]time.Time
 }
 
 type cachedSession struct {
@@ -115,8 +124,9 @@ func NewClient(baseURL, token string) *HTTPClient {
 			Timeout: 10 * time.Second,
 		},
 		nowFn:         time.Now,
-		cacheTTL:      5 * time.Second,
+		cacheTTL:      defaultCacheTTL,
 		sessionsCache: make(map[string]cachedSession),
+		unknownCache:  make(map[string]time.Time),
 	}
 }
 
@@ -133,6 +143,11 @@ func (c *HTTPClient) evictExpiredSessionsLocked(now time.Time) {
 			delete(c.sessionsCache, id)
 		}
 	}
+	for id, exp := range c.unknownCache {
+		if !now.Before(exp) {
+			delete(c.unknownCache, id)
+		}
+	}
 }
 
 func (c *HTTPClient) SetCacheTTL(d time.Duration) {
@@ -141,6 +156,7 @@ func (c *HTTPClient) SetCacheTTL(d time.Duration) {
 	c.cacheTTL = d
 	if d <= 0 {
 		c.sessionsCache = make(map[string]cachedSession)
+		c.unknownCache = make(map[string]time.Time)
 		c.continuationsCache = nil
 	}
 }
@@ -149,6 +165,7 @@ func (c *HTTPClient) InvalidateCache() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sessionsCache = make(map[string]cachedSession)
+	c.unknownCache = make(map[string]time.Time)
 	c.continuationsCache = nil
 }
 
@@ -234,6 +251,11 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 	c.mu.RLock()
 	ttl := c.cacheTTL
 	if ttl > 0 {
+		// Entries that expire soon ride along when a request is made anyway, so the
+		// entries of one poll stay in step and expire together instead of each
+		// costing a request of its own later.
+		refreshAhead := ttl / 3
+		var soon []string
 		for _, id := range uniqueIDs {
 			if cached, ok := c.sessionsCache[id]; ok {
 				if now.Before(cached.expiresAt) {
@@ -241,11 +263,28 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 						seenResult[cached.sess.ID] = struct{}{}
 						result = append(result, cached.sess)
 					}
+					if cached.expiresAt.Sub(now) <= refreshAhead {
+						soon = append(soon, id)
+					}
+					continue
+				}
+				hasExpired = true
+			} else if exp, ok := c.unknownCache[id]; ok {
+				// R3-M-25: AgentsView did not know this ID a moment ago.
+				if now.Before(exp) {
+					if exp.Sub(now) <= refreshAhead {
+						soon = append(soon, id)
+					}
 					continue
 				}
 				hasExpired = true
 			}
 			missing = append(missing, id)
+		}
+		if len(missing) > 0 && len(soon) > 0 {
+			// Only as many as fit in the last request.
+			room := (sessionsBatchChunkSize - len(missing)%sessionsBatchChunkSize) % sessionsBatchChunkSize
+			missing = append(missing, soon[:min(room, len(soon))]...)
 		}
 	} else {
 		missing = uniqueIDs
@@ -268,6 +307,10 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 		q := url.Values{}
 		q.Set("ids", strings.Join(chunk, ","))
 		q.Set("limit", strconv.Itoa(sessionsBatchLimit))
+		// include_children stays (R3-M-25): current AgentsView (d7560c384) returns
+		// exactly the requested rows for ids= and ignores it, but older versions
+		// filter sessions with a sidebar child relationship (continuations,
+		// subagents) out of the result without it, even when their ID was asked for.
 		q.Set("include_children", "true")
 		reqURL := c.baseURL + "/api/v1/sessions?" + q.Encode()
 
@@ -292,8 +335,17 @@ func (c *HTTPClient) GetSessionsByIDs(ctx context.Context, ids []string) ([]Sess
 			c.evictExpiredSessionsLocked(writeNow)
 			if c.cacheTTL > 0 {
 				exp := writeNow.Add(c.cacheTTL)
+				returned := make(map[string]struct{}, len(payload.Sessions))
 				for _, s := range payload.Sessions {
 					c.sessionsCache[s.ID] = cachedSession{sess: s, expiresAt: exp}
+					delete(c.unknownCache, s.ID)
+					returned[s.ID] = struct{}{}
+				}
+				for _, id := range chunk {
+					if _, ok := returned[id]; !ok {
+						delete(c.sessionsCache, id)
+						c.unknownCache[id] = exp
+					}
 				}
 			}
 			c.mu.Unlock()

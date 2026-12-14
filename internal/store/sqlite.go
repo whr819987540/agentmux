@@ -163,6 +163,13 @@ func DefaultPreferences() Preferences {
 }
 
 func Open(dbPath string) (*Store, error) {
+	return OpenWithDriver(dbPath, "sqlite")
+}
+
+// OpenWithDriver is Open through the database/sql driver registered as driverName,
+// which must speak modernc's "sqlite" DSN (tests wrap that driver to count the
+// statements a poll runs, R3-L-23).
+func OpenWithDriver(dbPath, driverName string) (*Store, error) {
 	if dbPath == "" {
 		return nil, errors.New("empty db path")
 	}
@@ -189,7 +196,7 @@ func Open(dbPath string) (*Store, error) {
 	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(1048576)" +
 		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}

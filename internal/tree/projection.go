@@ -88,7 +88,25 @@ type Builder struct {
 	liveAVMu   sync.RWMutex
 	lastLiveAV map[string]agentsview.Session
 
+	// buildMu guards lastBuild, the newest Build (running or finished) that Build
+	// callers may share (R3-M-28).
+	buildMu   sync.Mutex
+	lastBuild *sharedBuild
+
 	nowFn func() time.Time
+}
+
+// sharedBuildTTL is how long a finished Build result is handed to further callers
+// while nothing has been broadcast since it started (R3-M-28). A var for tests.
+var sharedBuildTTL = time.Second
+
+// sharedBuild is one Build run that concurrent and closely following callers share.
+type sharedBuild struct {
+	seq      uint64 // state machine broadcast sequence when the build started
+	done     chan struct{}
+	res      *BuildResult
+	err      error
+	finished time.Time
 }
 
 // transientAVMissGrace is how long a tmux session whose agent is still detected but
@@ -243,16 +261,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
 	assignLiveNodeKeys(inspected)
 
-	// Backfill discovered av_session_id into workspace_members so transient tmux-only
-	// workspace anchors remain stable once the session upgrades to av:<id>.
-	if b.store != nil {
-		for i := range inspected {
-			it := &inspected[i]
-			if it.detected != nil && it.detected.AVSessionID != "" {
-				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
-			}
-		}
-	}
+	b.backfillWorkspaceAVIDs(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
@@ -379,7 +388,65 @@ func toArchiveObservations(inspected []inspectedLive) []archive.Observation {
 }
 
 // Build constructs the active projection tree and updates state.Machine's live session registry.
+//
+// R3-M-28: every tree request and every SSE (re)connect ran a whole build: tmux list,
+// /proc inspection of every pane, AgentsView requests, SQL. A tree_updated event makes
+// every open client refetch at about the same time. Callers now share builds: one
+// that is running, or one that finished within sharedBuildTTL, is handed out as long
+// as the state machine has broadcast nothing since it started (no state change, no
+// tree_updated a client could have seen and expect reflected). refresh always builds.
+// The result is shared: callers must not modify it.
 func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error) {
+	if b.stateMachine == nil || refresh {
+		return b.runSharedBuild(ctx, refresh, nil)
+	}
+	seq := b.stateMachine.BroadcastSeq()
+	b.buildMu.Lock()
+	if f := b.lastBuild; f != nil && f.seq == seq {
+		select {
+		case <-f.done:
+			if f.err == nil && b.now().Sub(f.finished) < sharedBuildTTL {
+				b.buildMu.Unlock()
+				return f.res, nil
+			}
+		default:
+			b.buildMu.Unlock()
+			select {
+			case <-f.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if f.err == nil {
+				return f.res, nil
+			}
+			// The run failed, perhaps only because its caller went away: build anew.
+			return b.runSharedBuild(ctx, false, nil)
+		}
+	}
+	f := &sharedBuild{seq: seq, done: make(chan struct{})}
+	b.lastBuild = f
+	b.buildMu.Unlock()
+	return b.runSharedBuild(ctx, false, f)
+}
+
+// runSharedBuild runs one build and, when f is given (or for refresh), publishes it for
+// later callers.
+func (b *Builder) runSharedBuild(ctx context.Context, refresh bool, f *sharedBuild) (*BuildResult, error) {
+	if f == nil && refresh && b.stateMachine != nil {
+		f = &sharedBuild{seq: b.stateMachine.BroadcastSeq(), done: make(chan struct{})}
+		b.buildMu.Lock()
+		b.lastBuild = f
+		b.buildMu.Unlock()
+	}
+	res, err := b.build(ctx, refresh)
+	if f != nil {
+		f.res, f.err, f.finished = res, err, b.now()
+		close(f.done)
+	}
+	return res, err
+}
+
+func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error) {
 	if refresh && b.av != nil {
 		b.av.InvalidateCache()
 	}
@@ -403,16 +470,7 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
 	primaryByAV, hiddenByAV := assignLiveNodeKeys(inspected)
 
-	// Backfill discovered av_session_id into workspace_members so transient tmux-only
-	// workspace anchors remain stable once the session upgrades to av:<id>.
-	if b.store != nil {
-		for i := range inspected {
-			it := &inspected[i]
-			if it.detected != nil && it.detected.AVSessionID != "" {
-				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
-			}
-		}
-	}
+	b.backfillWorkspaceAVIDs(ctx, inspected)
 
 	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
 	var activeLive []*inspectedLive
@@ -924,6 +982,10 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 	if b.archiver != nil {
 		recoverable = b.archiver.Recoverable(ctx)
 	}
+	if roots == nil {
+		// Serialized as [] (callers used to patch this in the shared result).
+		roots = []*TreeNode{}
+	}
 
 	return &BuildResult{
 		Tree: &TreeResponse{
@@ -959,23 +1021,69 @@ func listTmuxSnapshot(ctx context.Context, c tmux.Client) ([]tmux.Session, []tmu
 	return sessions, panes, nil
 }
 
+// backfillWorkspaceAVIDs writes discovered av_session_ids into workspace_members, so
+// transient tmux-only workspace anchors remain stable once the session upgrades to
+// av:<id>. R3-L-23: one query finds the members still waiting for an ID (usually
+// none); only those are updated, instead of one UPDATE per live agent every poll.
+func (b *Builder) backfillWorkspaceAVIDs(ctx context.Context, inspected []inspectedLive) {
+	if b.store == nil {
+		return
+	}
+	awaiting, err := b.store.WorkspaceMembersAwaitingAVID(ctx)
+	if err != nil || len(awaiting) == 0 {
+		return
+	}
+	created := make(map[string][]int64, len(awaiting))
+	for _, id := range awaiting {
+		created[id.TmuxSessionID] = append(created[id.TmuxSessionID], id.TmuxCreatedAt)
+	}
+	for i := range inspected {
+		it := &inspected[i]
+		if it.detected == nil || it.detected.AVSessionID == "" {
+			continue
+		}
+		for _, c := range created[it.tmuxSess.ID] {
+			if c == it.tmuxSess.CreatedAt || c == 0 {
+				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
+				break
+			}
+		}
+	}
+}
+
+// loadAndGCHidden returns the hidden live sessions and drops hidden_sessions rows of
+// sessions that no longer exist. R3-L-23: one SELECT per call; the GC (which lists
+// again) runs only when a row is stale.
 func (b *Builder) loadAndGCHidden(ctx context.Context, sessions []tmux.Session) (map[store.TmuxIdentity]bool, error) {
 	hiddenSet := make(map[store.TmuxIdentity]bool)
 	if b.store == nil {
 		return hiddenSet, nil
 	}
-	liveIDs := make([]store.TmuxIdentity, 0, len(sessions))
-	for _, s := range sessions {
-		liveIDs = append(liveIDs, store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt})
-	}
-	_, _ = b.store.GCStaleHiddenSessions(ctx, liveIDs)
-
 	rows, err := b.store.ListHiddenSessions(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if len(rows) == 0 {
+		return hiddenSet, nil
+	}
+	live := make(map[store.TmuxIdentity]bool, len(sessions))
+	liveIDs := make([]store.TmuxIdentity, 0, len(sessions))
+	for _, s := range sessions {
+		id := store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}
+		live[id] = true
+		liveIDs = append(liveIDs, id)
+	}
+	stale := false
 	for _, r := range rows {
-		hiddenSet[store.TmuxIdentity{TmuxSessionID: r.TmuxSessionID, TmuxCreatedAt: r.TmuxCreatedAt}] = true
+		id := store.TmuxIdentity{TmuxSessionID: r.TmuxSessionID, TmuxCreatedAt: r.TmuxCreatedAt}
+		if live[id] {
+			hiddenSet[id] = true
+		} else {
+			stale = true
+		}
+	}
+	if stale {
+		_, _ = b.store.GCStaleHiddenSessions(ctx, liveIDs)
 	}
 	return hiddenSet, nil
 }

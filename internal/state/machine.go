@@ -428,6 +428,11 @@ type Machine struct {
 	nextSubID   uint64
 	subscribers map[uint64]chan SSEEvent
 
+	// broadcastSeq counts Broadcast calls: anything a client may have been told about
+	// (state changes, tree_updated) bumps it, so a tree built at an older value may
+	// be out of date for it (R3-M-28).
+	broadcastSeq atomic.Uint64
+
 	wg sync.WaitGroup
 }
 
@@ -2455,7 +2460,13 @@ func (m *Machine) Subscribe() (uint64, <-chan SSEEvent, func()) {
 	return id, ch, cancel
 }
 
+// BroadcastSeq returns the number of events broadcast so far.
+func (m *Machine) BroadcastSeq() uint64 {
+	return m.broadcastSeq.Load()
+}
+
 func (m *Machine) Broadcast(evt SSEEvent) {
+	m.broadcastSeq.Add(1)
 	var overflowed []uint64
 	m.subMu.RLock()
 	for id, ch := range m.subscribers {

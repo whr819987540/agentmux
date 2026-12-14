@@ -361,7 +361,10 @@ func TestDeriveReviveAndKillMaintainArchive(t *testing.T) {
 func TestPollerArchiveFeedsTreeRecoverableList(t *testing.T) {
 	env := setupTestEnv(t)
 	prober := &stubProber{probe: tmux.ServerProbe{Running: true, Sessions: []tmux.SessionIdentity{{ID: "$10", CreatedAt: 1700000010}}}}
-	a := archive.New(archive.Options{Store: env.st, Prober: prober, Registry: env.srv.deps.Registry})
+	// Wired as in cmd/agentmux: a loss is broadcast as tree_updated, which is also what
+	// tells Build that its shared result is out of date (R3-M-28).
+	a := archive.New(archive.Options{Store: env.st, Prober: prober, Registry: env.srv.deps.Registry,
+		OnChange: func(reason string) { env.srv.deps.StateMachine.BroadcastTreeUpdated(reason) }})
 	a.SetCmdlineReader(func(int) string { return "" })
 	env.srv.deps.Builder.SetArchiver(a)
 	ctx := context.Background()

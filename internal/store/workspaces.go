@@ -456,6 +456,32 @@ func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, 
 	return updated, nil
 }
 
+// WorkspaceMembersAwaitingAVID returns the tmux identities of workspace members still
+// without an AgentsView session ID, the only ones BackfillWorkspaceMemberAVID can
+// change (R3-L-23: the poller used to send one UPDATE per live agent every tick,
+// almost always matching nothing). A created-at of 0 matches any generation.
+func (s *Store) WorkspaceMembersAwaitingAVID(ctx context.Context) ([]TmuxIdentity, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT tmux_session_id, tmux_created_at FROM workspace_members
+WHERE av_session_id = '' AND tmux_session_id <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace members awaiting av id: %w", err)
+	}
+	defer rows.Close()
+	var out []TmuxIdentity
+	for rows.Next() {
+		var id TmuxIdentity
+		if err := rows.Scan(&id.TmuxSessionID, &id.TmuxCreatedAt); err != nil {
+			return nil, fmt.Errorf("scan workspace member awaiting av id: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // BackfillWorkspaceMemberAVID enriches transient tmux-only workspace memberships
 // with their discovered av_session_id so membership persists across node_key upgrades.
 func (s *Store) BackfillWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) error {

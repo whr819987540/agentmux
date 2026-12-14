@@ -32,10 +32,7 @@ func (s *Server) handleGetTree(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if res.Tree != nil && res.Tree.Roots == nil {
-		res.Tree.Roots = []*tree.TreeNode{}
-	}
-	writeJSON(w, http.StatusOK, res.Tree)
+	writeJSON(w, http.StatusOK, res.Tree) // shared with other callers: read-only (R3-M-28)
 }
 
 type deriveRequest struct {
