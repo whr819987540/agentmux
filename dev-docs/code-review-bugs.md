@@ -1,448 +1,879 @@
-# AgentMux 全量代码审查与隐藏 Bug 清单（第二轮）
+# AgentMux 第三轮软件评测与修复清单（UX · 资源消耗 · 系统 Bug）
 
-- **审查基线**：`main` @ `7265396`（`v0.5.1`，含 PR #36）
-- **审查日期**：2026-12-13
-- **审查范围**：
-  - Go 服务端（`cmd/`、`internal/`）
-  - Web 前端（`web/src/`）
-  - Rust/Tauri 桌面端（`desktop/src-tauri/`、`desktop/crates/agentmux-core/`）
-  - 运维与 CI（`deploy/`、`scripts/`、`.github/workflows/`）
-- **上一轮清单**：基线 `8d87e14`，共 44 项（`H-01`…`L-19`），已在 PR #24、#25、#29–#32 中全部修复并勾选。原文见 `git show 7265396:dev-docs/code-review-bugs.md`。本轮复核了其中多项修复的正确性，结论见文末「五」。
-- **基线测试状态**：
-  - Go：`go vet ./...` 无告警；`go test -race ./...` 通过。其中 `TestBridgeWebSocket_M02_*` 在 `-race` 下偶发失败一次，单独重跑 5 次均通过，见 `R2-L-05`。
-  - Web：`svelte-check` 0 errors / 0 warnings；Vitest 176/176 通过。
-  - Rust：`cargo test -p agentmux-core` 42/42 通过；`cargo check -p agentmux-desktop --target x86_64-pc-windows-msvc` 通过。
+- **审查基线**：`main` @ `89f582a`（`v0.6.3`）
+- **审查日期**：2026-12-14
+- **审查方法**：从软件评测角度切 6 个视角并行审查，全程只读：
+  - UX：Web 前端
+  - UX：桌面端与运维
+  - 资源：Go 服务端（含对线上进程的只读实测）
+  - 资源：Web 前端 / 桌面端（含 jsdom 实测）
+  - Bug：Go 核心
+  - Bug：服务端边界层、Web store、桌面端
 
-> **编号说明**：为避免与上一轮编号（已出现在 PR 标题中）混淆，本轮统一使用 `R2-` 前缀：`R2-H-*` / `R2-M-*` / `R2-L-*` 为缺陷，`R2-F-*` 为新需求。
+  主会话抽检了每一条 High 与关键 Medium 的代码。其中 3 组问题由两个视角各自独立发现，并都用真实 tmux 或测试复现过。
+- **基线之后已合入**：`#61`–`#66`（`v0.6.4`），涉及侧栏导航、文件拖放与上传、桌面端拖放等。部分行号可能已经偏移。
+  - **修复前必须在最新的 `origin/main` 上复核每一条**。
+  - 已被后续 PR 解决或不再适用的条目，直接勾选，并注明“已由 #xx 解决 / 不再适用”及理由。
+- **上一轮清单**：
+  - 第二轮（`R2-*`，全部已修复，含“复核结论与已排除项”）：`git show 89f582a:dev-docs/code-review-bugs.md`
+  - 第一轮：`git show 7265396:dev-docs/code-review-bugs.md`
+  - 两轮中已修复、已排除的项本轮不再重复。
+
+> **编号说明**：
+> - 本轮统一使用 `R3-` 前缀：`R3-H-*` / `R3-M-*` / `R3-L-*`。
+> - 批次用字母 `A`–`G` 标记，以免与第二轮的 Batch 1–5 混淆。
+> - 跨批次的条目拆成多个子复选框（例如 `R3-M-04（服务端）` 在 Batch A，`R3-M-04（Web）` 在 Batch C）。
 >
-> **使用说明（串行修复跟踪）**：本文档按模块与 CI 边界聚合为 5 个串行批次。每个修复 PR 合并前，把本批次已完成项的复选框改为 `- [x]` 并注明 PR 号，便于下一会话核对进度（参见 `dev-docs/multi-session-orchestration-paradigm.md`）。
+> **使用说明**：
+> - 每个修复 PR 合并前，把本批次已完成项的复选框改为 `- [x]`，并在行尾注明 PR 号。
+> - 只完成了一部分的项保持 `- [ ]`，并补一行“部分完成（PR #xx）：已做…；未做…，原因…”。
+> - 跨会话交接方式见 `dev-docs/multi-session-orchestration-paradigm.md`。
 >
-> **严重度统计**：High 1 项，Medium 11 项，Low 26 项，新需求 1 项。
+> **严重度统计**：High 6 项，Medium 29 项，Low 26 项，共 61 项。分类为：系统 Bug / 安全 13 项、UX 29 项、资源 19 项；部分条目兼具两类，按主类计数。
+
+---
+
+## 〇、线上实测基线
+
+测量对象为 whrpc 上运行中的 agentmux 进程：45 个会话、55 个 pane，测于 2026-12-14 07:59–08:30 UTC。
+
+| 指标 | 数值 | 结论 |
+|---|---|---|
+| CPU（进程自身） | 稳态 1.74%；有 pending continuation 时 2.8% | 已经很轻（v0.6.1 时为 6.6%） |
+| RSS / 线程 / fd | 21–26 MB / 20 / 16–18，全程平稳 | 无泄漏迹象 |
+| fork | 2.4–2.5 次/s | 可减半（`R3-M-24`） |
+| `/proc` 读系统调用 | 922 次/s，与活跃度无关 | 没有跨 tick 缓存（`R3-M-23`） |
+| 写入 | 平均 3.9–5.0 KB/s（约 345 MB/天）；每 5 min 一次约 684 KB、持续 2–3 s 的突发 | **主要问题**（`R3-H-05`） |
+| SQLite | DB 128 KB，WAL 长期约 4 MB | 见 `R3-M-22` |
+| AgentsView 请求 | 40 次/min，设计值为 20 次/min | 缺负缓存（`R3-M-25`） |
+| `GET /api/tree` | 33 KB（gzip 后 5.5 KB），19–43 ms，每次约 27 ms CPU | 未压缩，也不复用 poller 快照 |
+| 日志 | 6 行/h | 很安静，但也说明错误被吞掉了（`R3-M-20`） |
+| 前端单个 SSE 事件耗时（jsdom 实测） | 45 会话 2.6 ms，200 会话 39.5 ms | 改用 `$state.raw` 后为 0.59 / 1.7 ms（`R3-H-06`） |
+
+**总体判断**：
+- 服务端资源占用已经很低，剩下的大头是落在 HDD 上的同步写和 fsync。
+- 前端的主要开销在响应式层，会随会话数超线性增长。
+- UX 上最大的短板是提醒链路是否可信：断线、迁移、恢复等非理想路径会悄悄失效，而“不漏掉需要处理的会话”恰恰是产品的核心承诺。
 
 ---
 
 ## 修复批次总览
 
-| 批次 | 主题范围 | 包含条目 | 涉及主要目录 |
-|---|---|---|---|
-| **Batch 1** | 运维部署、Go 服务端边缘（SSE 首帧、鉴权、Hook、更新器、PTY）、CI 与脚本 | `R2-H-01`, `R2-M-01`, `R2-M-02`, `R2-L-01` – `R2-L-09` | `deploy/`, `internal/server/`, `internal/pty/`, `internal/updater/`, `internal/tmux/client.go`（环境变量）, `.github/workflows/`, `scripts/wt.sh` |
-| **Batch 2** | Go 核心：状态机、投影树、持久化一致性、Claude Hook 映射 | `R2-M-03` – `R2-M-07`, `R2-M-11`, `R2-L-10` – `R2-L-14` | `internal/state/`, `internal/tree/`, `internal/store/`, `internal/tmux/`（超时）, `internal/provider/claude.go` |
-| **Batch 3** | 桌面端：单实例启动竞态、外部拖放导航、配置保存与 SSE 重连、权限回收 | `R2-M-08`, `R2-M-09`, `R2-L-15` – `R2-L-18`（以及 `R2-M-01` 的客户端部分，可选） | `desktop/src-tauri/`, `desktop/crates/agentmux-core/` |
-| **Batch 4** | Web 前端：终端焦点、键盘与输入法、粘贴、更新轮询、通知跳转、新弹窗 | `R2-M-10`, `R2-L-19` – `R2-L-26` | `web/src/` |
-| **Batch 5** | 新需求：tmux 会话档案与崩溃恢复 | `R2-F-01` | `internal/store/`, `internal/state/`, `internal/tree/`, `internal/server/`, `internal/tmux/`, `web/src/` |
+批次按目录和 CI 触发范围划分为 3 条**并行通道**，同一通道内**串行**：
 
-> **依赖**：`R2-F-01` 依赖 Batch 1 的 `R2-H-01`（避免 agentmux 重启时连带杀掉 tmux），以及 Batch 2 的 `R2-M-04`（持久化 `tmux_created_at`）和 `R2-L-12`（tmux 调用超时），应最后实施。
+- 不同通道的目录基本不重叠，可以同时推进。
+- 同一通道内的后一批必须等前一批 squash-merge 进 `origin/main`、CI 转绿后，再从最新的 `origin/main` 拉起。
+- Web 通道的每个 PR 都会重新生成 `internal/webui/dist/`，因此 Web 批次之间必须串行。
 
----
+| 通道 | 批次 | 主题 | 包含条目 | 主要目录 |
+|---|---|---|---|---|
+| Go | **A** | 归档 / 恢复 / 状态机 / 存储的正确性，以及归档写放大 | `R3-H-01`, `R3-H-05`, `R3-M-01`, `R3-M-02`, `R3-M-03`, `R3-M-04`（服务端）, `R3-M-22`, `R3-L-07`, `R3-L-08` | `internal/archive`, `internal/state`, `internal/store`, `internal/server`（archive / pty / tree handlers）, `cmd/agentmux` |
+| Go | **B** | 服务端开销：`/proc`、fork、AgentsView、Build、压缩、零碎 SQL | `R3-M-23`, `R3-M-24`, `R3-M-25`, `R3-M-28`（服务端 + Caddy）, `R3-L-23`, `R3-L-24`, `R3-L-25`, `R3-L-26` | `internal/provider`, `internal/tree`, `internal/tmux`, `internal/agentsview`, `internal/state`, `internal/server`, `deploy/` |
+| Go | **F** | 运维体验与会话鉴权的服务端部分 | `R3-M-19`, `R3-M-20`（服务端）, `R3-M-21`, `R3-L-03`（服务端）, `R3-L-04`（服务端）, `R3-L-16`, `R3-L-17` | `internal/updater`, `cmd/agentmux`, `internal/config`, `internal/server`（health / session）, `deploy/` |
+| Web | **C** | Web 可靠性与性能 | `R3-H-03`, `R3-H-06`, `R3-M-04`（Web）, `R3-M-05`（Web）, `R3-M-26`, `R3-M-28`（Web）, `R3-M-29`, `R3-L-01`, `R3-L-04`（Web）, `R3-L-05`, `R3-L-18`, `R3-L-19`, `R3-L-21` | `web/src/lib/stores`, `TerminalPane`, `AuthGate`, `WorkspaceRail`, `TreeSidebar`, `App.svelte` |
+| Web | **D** | Web 交互 | `R3-H-04`（Web）, `R3-M-06`–`R3-M-11`, `R3-M-13`, `R3-M-20`（Web）, `R3-L-09`–`R3-L-14`, `R3-L-22` | `web/src/` |
+| Web | **G** | 窄屏与触屏 | `R3-M-12` | `web/src/` |
+| Desktop | **E** | 桌面端：默认地址、通知链路、托盘、窗口、更新、ACL | `R3-H-02`, `R3-H-04`（桌面）, `R3-M-05`（桌面）, `R3-M-14`–`R3-M-18`, `R3-M-27`, `R3-L-02`, `R3-L-03`（桌面）, `R3-L-06`, `R3-L-15`, `R3-L-20` | `desktop/` |
 
-## 一、High 严重度（1 项）
-
-### - [x] `R2-H-01` [Batch 1] [Ops + Go] systemd 服务未设置 `KillMode`：agentmux 一重启，就会杀掉它拉起的 tmux server 及全部 Agent 会话 — PR #42
-- **位置**：
-  - `deploy/agentmux.service:5-9`：未设置 `KillMode`，默认 `control-group`
-  - `internal/tmux/client.go:166`：`exec.CommandContext` 执行 `tmux new-session -d`
-  - `cmd/agentmux/main.go:316-322`：在 systemd 下，自更新后正常退出，由 `Restart=always` 重新拉起
-- **根因**：tmux server 尚未运行时，Web UI 的派生/复活/新建会由 agentmux 自己 fork 出 tmux server。该进程留在 `agentmux.service` 的 cgroup 中。主进程一退出，systemd 按 `control-group` 模式杀掉整个 cgroup。
-- **触发与影响**：
-  - 开机后由 user service 自启，用户在 Web 上新建第一个会话之后，以下任意一种情况都会把 tmux server 和全部 Agent 会话一起杀掉：
-    - 自更新重启（H-11 修复后，每次自更新都会走到这条路径）
-    - 崩溃后 `Restart=always` 拉起
-    - `systemctl --user restart agentmux`
-  - 已在临时 unit 中实验确认：`control-group` 下 tmux server 随 unit 退出；改为 `KillMode=process` 后存活。
-- **附带问题**：tmux server 会继承 agentmux 的环境变量（`INVOCATION_ID`、`JOURNAL_STREAM`，以及通过环境变量配置的 `AGENTMUX_AUTH_TOKEN` / `AGENTMUX_AV_TOKEN`），所有 pane 都可见。若在这些 pane 中手动运行 agentmux，它会误以为自己跑在 systemd 下，自更新后直接退出、不再回来。
-- **修复方向**：
-  - service 增加 `KillMode=process`（或 `mixed`）；也可以通过 `systemd-run --user --scope` 或独立的 tmux unit 启动 tmux server。
-  - spawn tmux 时清除上述环境变量。
-  - tmux server 本身意外退出（崩溃、OOM、主机重启）的场景，由 `R2-F-01` 兜底。
-- **修复说明（PR #42）**：仓库内的 `deploy/agentmux.service` 已加 `KillMode=process`；agentmux 启动的所有 tmux 进程都会清除 systemd 上下文变量和 `AGENTMUX_AUTH_TOKEN` / `AGENTMUX_AV_TOKEN`。自更新只替换二进制，**已安装的 unit 需手动更新一次**（见 README）。
+**依赖与约定**：
+- 跨通道的接口改动一律做成**向后兼容的可选字段或参数**，两侧谁先合并都不出错：
+  - `R3-M-04`：`/ws/pty` 的可选 `created_at` 参数。
+  - `R3-M-20`：`TreeResponse.agentsview_ok` 字段。
+  - `R3-H-04`：桌面端通知状态事件。
+- `R3-H-05` 与 `R3-M-22` 建议放在同一个 PR。
+- `R3-H-06` 是改动最小、收益最大的一项，可以作为 Batch C 的第一个 PR 单独先合。
+- 本轮各批次**不**升级版本号，也**不**打 tag。发版由用户另行指定版本号。
 
 ---
 
-## 二、Medium 严重度（11 项）
+## Batch A：Go 正确性（归档 / 恢复 / 状态机 / 存储）
 
-### - [x] `R2-M-01` [Batch 1] [Go + Desktop] SSE 先完整 `Build` 才写首帧；与桌面端 20s 响应头超时冲突，AgentsView 卡顿时桌面端无限重连并丢失全部通知 — PR #42
+### - [ ] `R3-H-01` [Batch A] [Go] tmux 最后一个会话正常结束后被判为 lost；开启自动恢复时，下次启动会把已结束的对话 `--resume` 拉起来
 - **位置**：
-  - 服务端：`internal/server/handlers_hooks.go:217-238`，依次 `Subscribe` → `Builder.Build(r.Context())` → 写出首帧，在此之前没有任何 flush
-  - 桌面端：`desktop/src-tauri/src/sse_client.rs:17, 251-279`，`SSE_RESPONSE_HEADER_TIMEOUT = 20s`
-- **根因**：Go 在第一次 Write/Flush 之前不会发出响应头。`Build` 内部串行调用 `GetContinuations` 与 `GetSessionsByIDs`（单次超时 10s，`internal/agentsview/client.go:112`）。L-18 修复把批大小从 100 降到 25，祖先 BFS（`internal/tree/projection.go:298`，最多 64 层）的串行请求数随之增至约 4 倍。
-- **触发与影响**：AgentsView 慢但没有直接拒绝连接时，桌面端每次都在收到响应头之前超时；而每次重连又触发一次完整 `Build`，形成死循环。期间与 AgentsView 无关的 `state_changed` 通知（Toast、任务栏闪烁）全部丢失。
-- **修复方向**：
-  - 服务端：先 `WriteHeader` + flush（或先写一行 `: ok` 注释，或先发只含 states 的 snapshot），再 `Build` 并补发 tree；同时给 `Build` 加总超时。
-  - 桌面端（Batch 3，可选）：放宽响应头超时，交给首包 / 心跳 watchdog 处理。
-- **修复说明（PR #42）**：服务端已修复：先写响应头和 `: connected` 注释行并 flush，`Build` 最多 10s，超时或失败时退化为只含 states 的 snapshot。桌面端放宽超时仍是 Batch 3 的可选项。
-- **桌面端补充（PR #41）**：`SSE_RESPONSE_HEADER_TIMEOUT` 与 `SSE_FIRST_CHUNK_TIMEOUT` 已从 20s 放宽到 60s（兼容未升级的旧服务端），死连接仍由连接超时、TCP/HTTP2 keepalive 与 45s 心跳 watchdog 兜底。
-
-### - [x] `R2-M-02` [Batch 1] [Ops + Go + Web] AgentMux 与 AgentsView 同源部署，且 token 存在 `localStorage`、WS 不校验 Origin：AgentsView 的任何 XSS 都可升级为交互式 shell — PR #42, PR #49
-- **位置**：
-  - `deploy/caddy-av-whrpc.snippet`：`handle_path /term/*` 与 AgentsView 共用 `https://av.whrpc`
-  - `web/src/lib/api.ts`：token 读写 `localStorage`
-  - `internal/server/handlers_pty.go:53`：`InsecureSkipVerify: true`
-- **根因**：AgentsView 会渲染不可信的 Agent 对话内容。一旦出现 XSS，同源脚本就能读到 `agentmux_token`，再通过 `/ws/pty/{id}?token=` 拿到交互式 shell。
-- **触发与影响**：前提是 AgentsView 存在 XSS；一旦成立，即为主机级 RCE。
-- **修复方向**：AgentMux 改用独立子域名；WS 改用一次性短期 ticket 或 HttpOnly + SameSite cookie；`websocket.Accept` 开启 Origin 白名单校验。
-- **进展（PR #42 + PR #49，代码侧已全部完成；剩余仅为用户自己的部署步骤）**：
-  - PR #42：服务端校验 WS Origin（同源 Host / X-Forwarded-Host、`ws_allowed_origins` 白名单、loopback 开发代理）。`deploy/caddy-av-whrpc.snippet`、README 和 `verify-e2e.sh` 已改为独立子域名 `https://agentmux.whrpc`，旧的 `/term/*` 会跳转过去。
-  - PR #49：Web 端不再保存长期 token，URL 里也不再带 token。
-    - 登录改为用 token 换 Cookie：`POST /api/auth/session`（只认 `Authorization: Bearer`）签发 `HttpOnly`、`SameSite=Strict`、`Path=/` 的会话 Cookie（经 HTTPS 访问时带 `Secure`），有效期 30 天，`GET /api/auth/check` 时滑动续期。Cookie 内容是无状态的 `v1.<过期时间>.<HMAC>`，密钥由 `auth_token` 派生，不含 token 本身；服务重启（自更新）后仍有效，轮换 `auth_token` 会让所有会话立即失效。设置页「退出登录」调用 `DELETE /api/auth/session`。
-    - fetch、SSE（`/api/events`）、PTY WS（`/ws/pty/{id}`）都靠浏览器自动携带的 Cookie 鉴权，URL 中不再出现 token。没有另做一次性 ticket：页面脚本本来就拿不到 Cookie，能换 ticket 的脚本照样能直接带 Cookie 连 WS，ticket 只会多出服务端状态和 SSE 重连的复杂度。
-    - CSRF / 同站跨源防护：Cookie 鉴权的请求要求 `Sec-Fetch-Site: same-origin`（GET 额外允许 `none`）；浏览器不发 Fetch Metadata 时，非 GET 请求必须带通过 Origin 校验的 `Origin`。`same-site` / `cross-site` 一律 403。这样即使 AgentsView 与 AgentMux 同站（不同子域名），它的 XSS 也用不了这个 Cookie。WS 仍保留 PR #42 的 Origin 校验。
-    - 兼容：`Authorization: Bearer` 不变（脚本、桌面端自身的 SSE）。`?token=` 仍在原来的三个 GET 端点（`/api/events`、`/ws/pty/*`、`/api/auth/check`）上接受，但已标为弃用，新 Web UI 不再发送，只为升级前已打开的旧页面和脚本保留。`verify-e2e.sh` 已改用 Header，并新增 Cookie 登录与跨源 POST 被拒的检查。
-    - 桌面端：init 脚本不再写 `localStorage`，只在配置的 origin 上定义一次性的 `window.__agentmuxTakeDesktopToken()`，Web UI 启动时取走 token 换成 Cookie，函数随即清空 token 并删除自身。v0.5.3 及更早的桌面端仍会在每次加载时写入 `localStorage['agentmux_token']`：新 Web UI 读到后会用它换 Cookie（已有有效 Cookie 时直接丢弃），并在结果确定后删除（服务端不可达时暂时保留，下次再试）。
-    - 已知限制：新桌面端如果连的是尚未升级的旧服务端（旧 Web UI），首次需要手动输入一次 token。请先升级服务端，再升级桌面端。
-  - 剩余的用户部署步骤（均不涉及代码改动）：
-    1. 升级服务端到包含 PR #49 的版本（自更新或替换二进制），并重启 `agentmux.service`。
-    2. 若尚未完成 PR #42 的迁移：为 `agentmux.whrpc` 创建 DNS 记录，把 `deploy/caddy-av-whrpc.snippet` 合并进 `~/.agentsview/caddy/Caddyfile`，`caddy validate` 后重载 `agentsview-caddy.service`。
-    3. 把桌面端的服务地址改为 `https://agentmux.whrpc/`。
-    4. 轮换 `auth_token`（旧 token 曾存放在 AgentsView 源的 `localStorage` 中）：删除 `~/.config/agentmux/config.toml` 里的 `auth_token`，执行 `agentmux --init-token`，重启服务，再在桌面端设置和浏览器登录页填入新 token。
-    5. 新桌面端发布后，在 Windows 上安装，从此不再向 `localStorage` 写入 token。
-    6. 运行 `./deploy/verify-e2e.sh` 验证。
-
-### - [x] `R2-M-03` [Batch 2] [Go] `Build()` 吞掉拓扑变化：其他客户端收不到 `tree_updated`，旧快照还可能覆盖新状态 — PR #47
-- **位置**：
-  - `internal/tree/projection.go:325` 调用 `SyncLiveSessions`
-  - `internal/state/machine.go:506-508` 丢弃 `syncLiveSessions` 返回的 `topologyChanged`
-  - `internal/state/machine.go:803-806` 照样覆盖 `m.liveTopology`
-  - 相同调用方式：`internal/server/handlers_hooks.go:129`（`handleMarkUnreadSession`）
+  - `internal/archive/archive.go:292-293`（`case !probe.Running → ArchiveLost`）
+  - `internal/tmux/client.go:326-331`（`isNoServerError` 让 `ListSessions` 返回 `nil, nil`）、`:596-606`（`ProbeServer`）
+  - `internal/server/handlers_archive.go:187-214`（`AutoRestoreOnStartup`）
+  - `cmd/agentmux/main.go:154`
 - **根因**：
-  1. `Build` 已经更新了 `liveTopology`，下一次 Poller 比较时得到“未变化”，于是不再广播。
-  2. `Build` 在 `projection.go:140` 抓取 tmux 快照，随后要经过 AgentsView 网络调用（`projection.go:246-320`，可能耗时数秒）才同步到状态机。这期间若 Poller 已应用更新的快照，`Build` 会用旧快照把新出现的会话剪掉、把 Hook 写入的 done/unread 丢掉，并删除其持久化行。
-- **触发与影响**：外部 tmux new/rename/kill，或标题、AV ID 发生变化后 2s 内，任一客户端 GET `/api/tree` 或新建 SSE 连接，其余标签页和桌面端的树就会停留在旧状态，直到下一次拓扑变化。已用复现测试确认。
-- **修复方向**：`Build` 不再写状态机的拓扑（只读）；或者沿用返回值，在变化时由它自己广播。同步时携带快照时间戳，拒绝比已应用快照更旧的数据。
+  - tmux 默认 `exit-empty on`：最后一个会话结束后，server 会自行退出。tmux 3.7b 实测如此，本机 `~/.tmux.conf` 也没有改这个选项。
+  - 因此“最后一个会话正常收尾”与“server 崩溃”的探测结果完全一样。
+  - 全仓没有设置 `exit-empty off`。`dev-docs`（R2-F-01）默认“no server running 意味着所有会话同时消失”，漏掉了只剩一个会话的情况。
+  - 现有测试 `TestObserveClassifiesSingleSessionExitAsExited` 只覆盖“server 里还有其他会话”。
+- **触发**：只剩一个会话时，出现以下任一情况：
+  - Agent 正常退出（`WrapResilientShell` 在退出码为 0 时关闭 pane）；
+  - 用户执行 `exit`；
+  - 在外部执行 `tmux kill-session`。
 
-### - [x] `R2-M-04` [Batch 2] [Go] 重启后不恢复 `tmuxCreatedAt`：复用的 tmux ID 继承上一代会话的 done / waiting_input / 未读 — PR #47
+  此外，通过 UI 销毁最后一个会话时，如果 `createdAt` 为 0，且 poller 先把这一行标成了 lost，它会一直停留在 lost。
+- **影响**：
+  - “可恢复会话”横幅会列出用户自己结束的会话，并广播 `sessions_lost`。
+  - 如果开启了 `auto_restore_sessions`，在记录保留的 30 天内，每次 agentmux 启动（包括每次自更新）都会把这些会话自动 `--resume`。
+- **修复方向**（任选，或组合）：
+  - 在受管 server 上执行 `set -s exit-empty off`：启动时执行一次，每次 `new-session` 后也执行一次。
+  - 注册 `session-closed` hook，记录“正常关闭”标记。
+  - 如果上一轮只剩这一个会话、本轮 server 不在，判为 exited。
+
+  同时补充“唯一会话正常退出”的测试。
+- **置信度**：confirmed。两个视角各自用真实 tmux（独立 `-L` socket、`-f /dev/null`）复现：`becameLost=true status=lost`。
+
+### - [ ] `R3-H-05` [Batch A] [Go] 归档每 5 分钟同步重写全部未变化的行，每行一次 fsync，期间整个 DB 被卡住
 - **位置**：
-  - `internal/state/machine.go:324-335`：`loadInitialStates` 未填 `tmuxCreatedAt`
-  - `internal/store/sqlite.go:218-228`：`runtime_states` 表没有该列
-  - `internal/state/machine.go:963`：回收检测要求 `rec.tmuxCreatedAt != 0`，因此被跳过
-  - 放大因素：`internal/state/machine.go:1724-1729`（#33 MarkUnread）会把 shell/other/无 CID 会话持久化为 done + unread
-- **根因**：重启后创建时间为 0，“同一 ID 已被新会话复用”的判断失效；`tmux:` 前缀的记录又没有 AV ID 可供比对。
-- **触发与影响**：主机重启后 tmux-resurrect 先恢复会话、agentmux 后启动，或 tmux server 重启后再重启 agentmux。全新会话会显示陈旧的未读标记，`JumpNext` 指向它，`waiting_input` 无法通过聚焦清除。已用复现测试确认（新会话 done、`unread=1`）。
-- **修复方向**：`runtime_states` 增加 `tmux_created_at` 列（`migrate()` 需补 `ALTER TABLE` 步骤，参照 `child_detected_at` 的迁移写法），或从 `tmux:$id:<created>` 形式的 key 中解析。可与 `R2-F-01` 的会话档案共用。
-
-### - [x] `R2-M-05` [Batch 2] [Go] Batch 5 的“瞬时空 AV 轮询保护”实际失效：一次空轮询就清掉 done / waiting / unread，nodeKey 来回翻转 — PR #47
-- **位置**：
-  - `internal/state/machine.go:983-989`：`preserveHookAV` 要求 `rec.avBoundByHook`
-  - `internal/state/machine.go:1061-1063`：轮询只要探测到一次 AV 就把 `avBoundByHook` 置为 `false`
-  - `internal/state/machine.go:994-1004`：重置分支
-- **根因**：H-04 修复后，AV ID 绝大多数由轮询探测得到，`avBoundByHook` 长期为 `false`，保护条件永不成立。
-- **触发与影响**：以下任一情况会让某次轮询返回空 AV：
-  - Claude 状态变化时重写 `sessions/<pid>.json`，读到写了一半的文件，导致 P1 失败
-  - 同一 cwd 下有多个会话，P4 判为歧义
-  - AGY 的 presence lock 抖动
-
-  随后走入重置分支，清空 done/waiting/unread/`hasHooks`；`nodeKey` 在 `av:` → `tmux:` → `av:` 之间翻转，触发 `enqueueDelete`，前端选中的 key 也跟着变化。复现测试确认 done 经一次空轮询变为 idle。
-- **修复方向**：只要 agentType 不变，就要求连续 N 次（或持续 T 秒）空 AV 才重置，不再依赖 Hook 绑定标志。
-
-### - [x] `R2-M-06` [Batch 2] [Go] Claude 的 `idle_prompt` 被映射为 `waiting_input` 并通知（H-04 修复后已真实可达） — PR #47
-- **位置**：
-  - `internal/provider/claude.go:386`：`""` / `permission_prompt` / `elicitation_dialog` / `idle_prompt` 一律映射为 `pre_tool` + `WaitingHint`
-  - `internal/state/machine.go:1426-1430`：处理时不考虑焦点
-- **根因**：Claude Code 在回合结束约 60s 后发出的 `idle_prompt` 只是“空闲提醒”，不是待输入。
-- **触发与影响**：用户正盯着终端时，Stop 之后已是 idle，约 60s 后被翻成 `waiting_input` 并弹通知（复现测试 `ShouldNotify=true`）。未聚焦时，则在 done 通知之后再弹第二次。
-- **修复方向**：忽略 `idle_prompt`；类型为空的 Notification 仅在消息内容明确属于权限请求时才视为待输入。
-
-### - [x] `R2-M-07` [Batch 2] [Go] PTY 桥把 tmux 客户端的重绘字节当成 Agent 活动：后台会话被周期性误标为 working → done + 未读 — PR #45
-- **位置**：
-  - `internal/pty/manager.go:369`：每个 chunk 都交给 `HandlePTYOutput`
-  - `internal/state/machine.go:1528-1551`：Layer 3 burst 判定
-  - `internal/state/machine.go:2044`：`countNonControlBytes` 把转义序列中的可打印字节也计入
-- **根因**：attach 客户端的输出流包含 tmux 自己的状态栏、边框和整屏重绘，这些不是 Agent 输出，却会超过 32 字节阈值。
-- **触发与影响**：打开终端时的首屏重绘、状态栏时钟每分钟重绘（实测约 82 个可打印字节），都会让无 Hook 的 claude/other 会话从 idle/done 翻成 working，5s 后变为 done 并标未读，未读计数、JumpNext 和角标随之误报。浏览器或桌面端失焦后 WS 不断开，所以会持续发生。
-- **修复方向**：活动检测只用 `capture-pane` 内容 diff；或者先剥离转义序列，并忽略 attach / resize 之后一段时间内的重绘。
-
-### - [x] `R2-M-08` [Batch 3] [Desktop] `start_watcher` 早于 `app.manage` 和初始建窗：二次启动唤醒会导致 task panic 丢失激活，或出现重复 / 孤儿窗口 — PR #41
-- **位置**：
-  - `desktop/src-tauri/src/lib.rs:1074-1083`：先启动 watcher，回调用 `tauri::async_runtime::spawn`
-  - `desktop/src-tauri/src/lib.rs:1085`：之后才 `app.manage(AppState)`
-  - `desktop/src-tauri/src/lib.rs:1118-1124`：最后才初始建窗
-  - `desktop/src-tauri/src/lib.rs:658`：`open_settings_window_async` 中的 `app.state::<AppState>()`
-- **根因**：激活事件是 auto-reset。如果第二个实例在 `acquire_single_instance`（`lib.rs:1030`）与 `start_watcher` 之间发出信号，事件会一直保持 signaled，watcher 一启动就立即触发，并与 setup 并发执行。setup 中的初始建窗不经过 `main_window_lock` 或 window gate。
-- **触发与影响**：快速双击启动两次，或开机自启时又手动点了一次。
-  - AppState 尚未 manage：`try_state` 返回 None，会走 `open_settings_window_async`，然后在 `lib.rs:658` panic，该 task 死掉，激活信号丢失。
-  - 已 manage 但初始窗口未建好：可能同时出现 main 与 settings，或出现重复 / 孤儿 `main` 窗口。孤儿窗口日后销毁时，会把仍然存活的 `"main"` 条目从注册表中移除。
-- **修复方向**：先 `manage` 并建好初始窗口，再 `start_watcher`；或者在回调中等待 ready 标志；初始建窗也走同一把锁。AppState 不存在时直接 return。
-
-### - [x] `R2-M-09` [Batch 3] [Desktop + Web] #36 关闭原生拖放后，把外部链接拖进 main 窗口会跳转到外站，并把 auth token 写入外站的 localStorage — PR #41
-- **位置**：
-  - `desktop/src-tauri/src/lib.rs:509`：`.disable_drag_drop_handler()`
-  - `web/src/App.svelte:58-63`：`blockStrayFileDrop` 只拦截 `Files`
-  - `desktop/crates/agentmux-core/src/config.rs:398-405`：`build_init_script` 不校验 origin，无条件写入 `localStorage['agentmux_token']`
-- **根因**：禁用 Tauri drop handler 后，WebView2 恢复默认行为（`AllowExternalDrop = true`），拖入 `text/uri-list` 会执行顶层导航。main 窗口没有 `on_navigation` 白名单；初始化脚本在每次页面加载时运行，包括外站页面。
-- **触发与影响**：用户把浏览器里的链接拖进桌面端窗口后，main 停留在外站且无返回入口；token 被写入该站点的 localStorage，可被其脚本读取，结合 `R2-M-02` 即可获得 shell 权限。可信度：plausible（行为基于 WebView2 默认值推断）。
+  - `internal/archive/archive.go:42`（`refreshInterval = 5m`）、`:213-226`（逐行自动提交）
+  - `internal/store/archive.go:236-275`（upsert 里 SET 了 `status`，每次 upsert 都消耗一个 AUTOINCREMENT 值）、`:102`
+- **根因**：
+  - 启动时缓存中所有会话的 `writtenAt` 相同，于是之后每 5 分钟，同一个 tick 会执行 N 个独立的自动提交 UPSERT，每个都 fsync。
+  - 每个事务要写表叶子页、status 索引页和 `sqlite_sequence` 页。
+  - Observe 在 poller 中同步执行，而连接池是 `MaxOpenConns(1)`，所以 poller 和所有用到 DB 的请求都会一起阻塞。
+- **实测**：
+  - 每次突发写 684 KB、持续 2–3 s，约合 197 MB/天、540 次 fsync/h。
+  - 突发期间 `GET /api/preferences` 从约 1 ms 升到 12–78 ms。
+  - 5 分钟内 sqlite_sequence 从 2372 涨到 2418，而 `max(id)` 一直停在 2324。
+- **影响**：
+  - N=45 时，每 5 分钟卡 3–5 s。
+  - N=200 时，单次突发 10–15 s，可能撞上 `pollScanTimeout`（10 s）（plausible）。
 - **修复方向**：
-  - 在 `configure_webview2` 中调用 `ICoreWebView2Controller4::SetAllowExternalDrop(false)`，页面内部的 HTML5 拖放不受影响。
-  - main builder 增加 `.on_navigation` 同源校验。
-  - 初始化脚本只在 `location.origin` 属于允许列表时写 token。
-  - `blockStrayFileDrop` 同时拦截 `text/uri-list`。
+  - 一次 Observe 的所有写入放进同一个事务，N 次 fsync 降为 1 次。
+  - 未变化的行不按定时器重写：`last_seen_at` 只留在内存里，在 ended 或关机时落盘；或者把间隔拉长到 30–60 min 并加随机抖动。
+  - 已知行改用 `UPDATE … WHERE id=?`，并且不 SET `status`。
+- **收益**：归档写入和 fsync 减少 95% 以上，周期性卡顿消除。
+- **置信度**：confirmed（实测）
 
-### - [x] `R2-M-10` [Batch 4] [Web] 终端 WS 每次连上都抢焦点：弹窗中输入的字符被送进背后的 Agent 会话 — PR #40
+### - [ ] `R3-M-01` [Batch A] [Go] 恢复流程的后续记账绑在 `r.Context()` 上：请求被取消后，记录仍是 lost，再恢复一次就会出现两个进程 `--resume` 同一个对话；恢复前也不检查这个对话是否已在运行
 - **位置**：
-  - `web/src/lib/components/TerminalPane.svelte:251`：`onopen` 中无条件 `term?.focus()`
-  - `web/src/lib/components/TerminalPane.svelte:124`：图片上传 `finally` 中同样抢焦点
-- **根因**：弹窗打开时只禁用了终端快捷键，普通按键仍由 xterm 发往 PTY。
-- **触发与影响**：在 Derive、Rename、Workspace、Settings、Reparent、Revive、RelationDrop 等弹窗中输入时，如果 WS 恰好重连（网络抖动、服务端重启、休眠唤醒，或重新登录后 `authGeneration` 变化，见 `:508-534`），焦点会被拉到背后的 xterm，后续字符写入当前 Agent。在 DeriveModal 中按 Enter 更严重：`\r` 发给 PTY，同时弹窗也判定为提交。
-- **修复方向**：仅在 `!appStore.hasBlockingModalOpen`，且 `document.activeElement` 为 body 或位于终端容器内时才 focus。
-
-### - [x] `R2-M-11` [Batch 2] [Go] Layer 3 以 `#{session_activity}` 作为活动门控：无人经 tmux 客户端按键时 Agent 开始输出，永远不会被标为 working — PR #48
-- **位置**：
-  - `internal/tree/projection.go:993`：`LiveSessionInfo.ActivityAt` 取自 `list-sessions` 的 `#{session_activity}`（`internal/tmux/client.go:343`）
-  - `internal/state/machine.go:2009`：`needCapture` 只在 working 或 `ActivityAt` 变化时才 `capture-pane`
-  - `internal/state/machine.go:2054, 2108`：Layer 3 的 idle/other/done → working 要求 `activityChanged && captureChanged`
-- **根因**：tmux 只在客户端按键和 attach 时更新 `session_activity`（`server-client.c` 的 `session_update_activity`）；窗格输出只更新所在窗口的 `window_activity`（`input.c` 的 `window_update_activity`）。用独立 socket 实测（tmux 3.7b）：窗格周期输出、无客户端时，`session_activity` 始终停在会话创建时刻，`window_activity` 随输出前进；`send-keys` 不更新 `session_activity`；attach 只更新 `session_activity`；状态栏刷新和单纯 resize 两者都不更新。该门控自 `52ddb23` 起就存在，PR #45 之前被 PTY 桥的字节 burst（`HandlePTYOutput`）掩盖。#45 删除 `HandlePTYOutput` 后，Layer 3 成了无 Hook 的 claude/other 会话进入 working 的唯一途径。
-- **触发与影响**：Agent 在没有客户端按键的情况下开始工作，`session_activity` 不变，既不 capture，也不进入 working，结束时也不会出现 done + 未读，即漏检。典型场景：
-  - `claude '<提示词>'` 带初始提示词启动（包括续聊派生的新会话）；
-  - 通过 `tmux send-keys` 注入输入；
-  - Agent 自行恢复或在后台继续工作。
+  - `internal/server/handlers_archive.go:127`（传入 `r.Context()`）
+  - `:282-351`：`NewSession` 之后依次执行 `RecordSessionLaunch` → `MarkSessionArchiveRestored`（失败只打日志）→ `Rebind` → `MovePendingContinuation`，并且照样返回 `OK:true`
+  - 同类问题：`handlers_tree.go:74,166,206,209`（派生）、`:713`（销毁时的 `MarkSessionArchiveKilled`）
+  - `internal/archive/archive.go:248`：自动恢复用 `go startupFn()` 启动，没有纳入 `main.go` 的 `bgWG`，shutdown 时可能先关库
+  - `archive.go:460-510`（`PlanRestore`）：不比对当前 live 会话中有没有相同的 CID，同一 CID 的多代 lost 行也会全部恢复
+- **触发**：
+  - 点击“恢复”或“全部恢复”后，在 `NewSession` 已完成、标记 restored 之前，关闭或刷新页面、断网，或者进程收到 SIGTERM。
+  - 先在树上手动 revive 了某个对话，再执行全部恢复或自动恢复。
+- **影响**：
+  - 记录仍是 lost，横幅继续显示。
+  - 再次恢复会建出 `xxx-2`，对同一个 CID 第二次执行 `--resume`，两个 Agent 并发写同一份 transcript。
+  - 工作区归属和父子续接关系不会迁移。
 - **修复方向**：
-  - `list-panes` 增加 `#{window_activity}`（`tmux.Pane.WindowActivity`）。仍是同一次调用，没有额外的 tmux 开销。
-  - `LiveSessionInfo.ActivityAt` 改为 Agent 窗格所在窗口的 `window_activity`，取不到时回退到 `session_activity`，`needCapture` 和 Layer 3 门控都用它。
-  - 保留 #45 的 resize 重绘宽限（`paneResizedAt` / `paneResizeRedrawGrace`），attach 到不同尺寸客户端引起的重绘仍不算活动。
-  - `window_activity` 按窗口区分，因此 Agent 窗格切换时重置 capture 基线；收起期间丢弃基线，恢复后重新取基线；capture 期间若 Agent 窗格被并发切换，丢弃这次结果。三者都是为了避免把另一窗格或旧内容误当成新活动。
-  - 行为变化：`other`（如普通 shell）会话中无人按键的后台输出，现在同样会触发 working，安静 5s 后变为 done + 未读。这与 `v1-spec.md` 中「PTY 活跃度兜底」的设计一致。
+  - 会话建出来之后的所有记账改用 `context.WithoutCancel(ctx)` 加超时，与 `handleCheckUpdate` 的写法一致。
+  - 在 `NewSession` 之前先把记录 CAS 为 `restoring`。
+  - 按 live CID 去重，同一 CID 只恢复最新一代。
+  - 记账失败要计入返回结果。
+  - 自动恢复的 goroutine 纳入 `bgWG`。
+- **置信度**：取消路径 confirmed（两个视角均用测试复现：第一次返回 `OK:true $201` 但行仍为 lost，第二次得到 `$202 xxx-2`，两条 `new-session` 都 `--resume` 同一个 CID）；“已在运行”路径为 plausible。
+
+### - [ ] `R3-M-02` [Batch A] [Go] 无 Hook 的 claude/other 会话一旦进入 `waiting_input`，Layer 3 永远不会让它离开
+- **位置**：
+  - `internal/state/machine.go:2151`：Layer 3 只允许 idle / other / done 转为 working
+  - `:1747-1765`：`HandlePTYInput` 只在判定为 Enter 时清除
+  - `:1788`：SetFocus 不清除
+- **根因**：无 Hook 会话通过 BEL / OSC、bell flag 或 Layer 2 正则进入 `waiting_input` 后，只有三条退出路径：Web PTY 中按 Enter、ClearPending、对话切换。
+- **触发**：用单键 `1` 或 Esc 回答 Claude 的权限菜单，或在原生 tmux / SSH 客户端里作答，之后 Agent 继续工作直到这一轮结束。
+- **影响**：
+  - 节点一直显示橙色，待处理计数虚高，“跳到下一个”总会跳到它。
+  - 这一轮结束时的 done 不会上报。
+- **修复方向**：Layer 3 在 activity 与 capture 同时变化时，允许 `waiting_input` 转为 working（保留 unread）。或者对 layer3Eligible 的会话，任何非粘贴输入都清除 `waiting_input`。
+- **置信度**：confirmed（测试序列 working → BEL → `HandlePTYInput("1")` → 5 拍输出 → 10 拍静止，最终状态为 `waiting_input`）
+
+### - [ ] `R3-M-03` [Batch A] [Go] 无 Hook 会话的 Layer 2 审批检测被 Layer 3 抢先，永远不会生效
+- **位置**：`internal/state/machine.go:2130`（Layer 2 要求处于 working 且静默 ≥8 s）、`:2158-2166`（Layer 3 在静默 5 s 时已把 working 转为 done 或 idle，且 notify=false）
+- **影响**：无 Hook 的 Claude 停在 “Do you want to proceed? ❯ 1. Yes” 这类菜单上、且终端没有响铃时，只显示为被动的绿色 done：不变橙，也不弹 Toast。这违背了 `dev-docs/v1-spec.md:123` 中第 2 层检测的设计。
+- **修复方向**：Layer 3 在把 working 转为 done 之前，先跑一次 `matchApprovalPrompt`，命中则转为 `waiting_input`；或者对符合 Layer 3 条件的会话，把 Layer 2 阈值降到 5 s 以下，并放在 Layer 3 之前判断。
+- **置信度**：confirmed（审批画面静止 12 s 后为 `state=done unread=true`）
+
+### - [ ] `R3-M-04`（服务端）[Batch A] [Go] tmux `$N` 被当作稳定身份：server 重启或恢复后 ID 被复用，续接关系被误删，PTY 没有会话代次校验
+- **问题描述（Web 部分见 Batch C）**：
+  - 新 tmux server 从 `$0` 重新编号。R2-F-01 恢复出的会话保留 `av:` 键，但拿到的是新的 `$N`。
+  - Web 端把 `$N` 当成稳定身份，选中项、导航历史、PTY 重连都可能落到另一个会话上。
+  - 服务端有两处问题：
+    - `internal/store/archive.go:586` 的 `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND id <> ?`，再加上 `internal/store/sqlite.go:211` 的 `UNIQUE(tmux_session_id)`：新会话一旦撞上另一个尚未恢复的 lost 会话的旧 ID，就会删掉后者的续接关系。新 server 里的派生（`handlers_tree.go:166/800` 的 `UpsertPendingContinuation ON CONFLICT(tmux_session_id)`）也会覆盖它。
+    - `internal/server/handlers_pty.go:37-85`：`/ws/pty/{tmuxID}` 不做任何会话代次校验。
+- **影响**：父子续接关系永久丢失；PTY 可能 attach 到错误的会话，按键送进错误的 Agent。
+- **修复方向**：
+  - `pending_continuations` 的唯一键改为 `(tmux_session_id, tmux_created_at)`；或者迁移时，遇到同一 ID、不同 `created_at` 的行，先挂起而不是删除。
+  - `/ws/pty` 增加**可选**参数 `created_at`：服务端用 `ListSessions` 校验，不一致时拒绝（返回可区分的关闭码或 `session_ended`）。不带参数时保持现有行为，以兼容旧客户端。
+- **置信度**：续接被删已用 store 测试 confirmed。
+
+### - [ ] `R3-M-22` [Batch A] [Go] SQLite 使用默认的 `synchronous=FULL`，每次提交都 fsync；WAL 长期 4 MB 不截断，checkpoint 在调用方路径中同步执行
+- **位置**：`internal/store/sqlite.go` 的 DSN（基线 `:174`，只有 `journal_mode(WAL)`、`busy_timeout(5000)`、`foreign_keys(1)`）。modernc 的 `SQLITE_DEFAULT_SYNCHRONOUS` 和 `SQLITE_DEFAULT_WAL_SYNCHRONOUS` 都是 2（FULL）。
+- **影响**：
+  - runtime_states 状态迁移、归档、pending 等每次提交都 fsync，合计约 750 次/h。
+  - 只有一个连接，fsync 延迟会直接变成 poller、hook 持久化和 HTTP 的延迟。
+- **修复方向**：DSN 增加 `_pragma=synchronous(NORMAL)`。WAL 模式下这是安全的，断电时最多丢掉最后几个事务，对“tmux 挂掉后恢复”的场景可以接受。可选再加 `journal_size_limit`。
+- **置信度**：配置 confirmed；fsync 次数为估算。
+
+- [ ] **`R3-L-07` [Batch A] [Go] lost 判定识别不出 tmux server 换代**
+  - 位置：`internal/archive/archive.go:292-297`（只看 `probe.Running`，再用 `probe.Has(id, createdAt)` 判断）
+  - 现象：旧 server 崩溃后，只要 agentmux 下一次 poll 之前已经有新 server 在跑（用户或脚本 2 s 内重开、tmux-resurrect、开机自启，或 agentmux 停机期间 tmux 重启过），旧会话就一律被判为 exited，无法恢复，自动恢复也不会处理。
+  - 修复方向：持久化 server 的 `#{pid}` / `#{start_time}`，在不同代 server 上消失的会话按 lost 处理。
+  - 置信度：plausible
+- [ ] **`R3-L-08` [Batch A] [Go] 计时使用 `time.Now().UTC()`，丢失了单调时钟**
+  - 位置：`internal/state/machine.go:407` 的 `now()`、`internal/archive/archive.go` 的 `now()`
+  - 现象：`.UTC()` 会剥掉 monotonic reading，`Sub` 退化为墙钟差。NTP 大步校时或休眠唤醒导致时钟回拨时，working 卡住不转 done；焦点租约（90 s）不过期，后续 Stop 直接转为 idle、不再提醒。时钟前跳时，状态会过早切换。受影响的还有 Layer 2/3 阈值、avMiss 宽限、`restoredWorkingQuietAfter`，以及归档的 5 min 刷新和每小时清理。
+  - 修复方向：计时用 `time.Now()`，只在序列化或持久化时转成 UTC。测试注入的 `nowFn` 需要同步调整。
 
 ---
 
-## 三、Low / 边界隐患（26 项）
+## Batch B：Go 服务端开销
 
-### Batch 1：运维、服务端边缘、CI 与脚本
-- [x] **`R2-L-01` [Batch 1] [Go] 手动检查更新无超时，请求取消会污染全局状态；卡住期间无法安装** — PR #42
-  - `internal/updater/updater.go:334`：`http.Client` 未设 `Timeout` / `ResponseHeaderTimeout`。
-  - `internal/server/handlers_update.go:43`：直接使用 `r.Context()`，用户关页面会向所有客户端广播 `error: context canceled`。
-  - M-09 引入的 `checking` 标志使检查卡住期间 `StartApply` 一律返回 409，定时检查也被静默跳过，直到客户端断开。
-  - 修复：给 client 加超时，改用 `context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)`。
-- [x] **`R2-L-02` [Batch 1] [Go] `/api/hooks/*` 可被本机浏览器跨站简单请求伪造，新增的提示参数使其可精确指定目标会话** — PR #42
-  - `internal/server/server.go:143-150` 只校验 loopback。
-  - `internal/server/handlers_hooks.go:168-187` 新增的 `?tmux_session_id=` / `?tmux_pane=` 提示参数，让 `text/plain` 简单 POST（无需预检）就能对指定会话伪造 waiting/done 事件。
-  - 修复：要求 `Content-Type: application/json`，拒绝带 `Origin` 头的请求，或为 Hook 单独配置本地 secret。
-- [x] **`R2-L-03` [Batch 1] [Go] 鉴权中间件与 ServeMux 使用不同的路径表示（加固项）** — PR #42
-  - `internal/server/server.go:137-150` 用解码后再 `path.Clean` 的 `r.URL.Path` 判断是否属于 `/api/hooks/`，而 ServeMux 按转义路径逐段匹配。
-  - 例如 `DELETE /api/continuations/x%2F..%2F..%2Fhooks%2Fy` 会被当作 Hook 放行（只查 loopback、不查 token），然后路由到 `handleDeleteContinuation`。
-  - 现有 handler 匹配不到真实资源，暂不可利用；但以后若新增会规范化 ID 的通配路由，就会变成真正的鉴权绕过。
-  - 修复：改用 `r.URL.EscapedPath()` 判断，或直接拒绝含 `%2F` 或非规范形式的路径。
-- [x] **`R2-L-04` [Batch 1] [Go] tmux `detach-on-destroy` 非 `on` 时，会话结束后 Web 终端静默切到另一个会话** — PR #42
-  - `internal/pty/manager.go:206-240, 372-392`：默认使用用户自己的 tmux server 和配置。若 `detach-on-destroy` 为 off / previous / next / no-detached，会话结束时 attach 客户端不会退出，而是切到其他会话。
-  - 此时节点 A 的终端显示的是会话 B，输入也进入 B，`closed` 事件永远不会发出。已用独立 socket 实验确认；用户当前配置未设此项。
-  - 修复：bridge 开始前执行 `set-option -t <id> detach-on-destroy on`，或定期核对 `#{client_session}`。
-- [x] **`R2-L-05` [Batch 1] [Go / Test] `TestBridgeWebSocket_M02_HookedSessionIgnoresOSC9SubcommandsAndOversizedOSC` 在 `-race` 下偶发失败** — PR #42
-  - 单独重跑 5 次均通过，属于测试时序问题。需要消除对固定等待时间的依赖，避免 CI 随机变红。
-- [x] **`R2-L-06` [Batch 1] [CI] Linux release Go 缓存预热的探测永不命中** — PR #42
-  - `.github/workflows/ci.yml:130-137`：探测 path（`/tmp/linux-release-go-cache-probe`）与实际保存的 path 不同，而 actions/cache 的版本号由 path 计算，所以 lookup 必然 miss。
-  - 结果是每次 main push 都会重新交叉编译，保存时报 `Unable to reserve cache`（见 run 49125347740）。
-  - 修复：探测使用与保存相同的 path。
-  - PR #42 只有在合并后 main 的 push CI 中才能验证；首次运行写入缓存后，后续 run 的探测应当命中。
-- [x] **`R2-L-07` [Batch 1] [CI] `release.yml` 用 `workflow_dispatch` 指定尚不存在的 tag 时 checkout 失败** — PR #42
-  - `.github/workflows/release.yml:97, 200, 293` 写死 `ref: <tag>`，与 `:374` 的 `target_commitish: github.sha`（意图是在当前 sha 上新建 tag）相互矛盾。
-  - 修复：tag 不存在时回退到 `github.sha`；或者明确要求 tag 已存在，并删除 `target_commitish`。
-- [x] **`R2-L-08` [Batch 1] [CI] docs-only 判定忽略重命名的原路径，可能跳过必需检查** — PR #42
-  - `.github/workflows/ci.yml:61, 81` 只取 `filename`，不看 `previous_filename`。
-  - 把代码 `git mv` 进 `dev-docs/` 或改名为 `.md` 时，三个必需检查都会被跳过，但代码实际已被删除，main 可能直接构建失败。
-  - 修复：同时检查 `previous_filename`。
-- [x] **`R2-L-09` [Batch 1] [Scripts] `wt.sh pr` / `wt.sh merge` 在分支名复用时命中已合并的旧 PR** — PR #42
-  - `scripts/wt.sh:79-80` 与 `:116` 使用 `gh pr view "${branch}"`：没有 open PR 时会返回已 merged/closed 的旧 PR，于是不建新 PR，转而 watch 旧 PR 的 checks（merge 未传 PR 号时同理）。
-  - 修复：改用 `gh pr list --head "$branch" --state open`。
+### - [ ] `R3-M-23` [Batch B] [Go] 每个 tick 都对所有 pane 完整重扫 `/proc`，没有跨 tick 缓存
+- **位置**：
+  - `internal/provider/provider.go:216-240`：procView 只在单次调用内有效
+  - `internal/provider/agy.go:581-601`：逐个 readlink fd 找 presence lock
+  - `internal/provider/agy.go:660-676`：逐线程读 children
+  - `internal/provider/claude.go:619-664, 753-794`：每 tick 读 environ、cwd、exe、stat、`sessions/<pid>.json`
+  - `internal/tree/projection.go:1105-1115`：折叠的会话也照扫
+- **实测**：每 tick 约 2,300 次文件操作：约 1,040 次 `task/*/children`、约 840 次 fd readlink、约 230 次 comm/cmdline。syscr 恒定 922 次/s。用 stdlib 复刻完整扫描约 7.3 ms CPU/tick，约占进程自身 CPU 的三成。N=200 时约占 1.6–2.5% 的核。
+- **修复方向**：
+  - 按 `(pane_id, pane_pid, pane_current_command[, title])` 缓存检测结果，TTL 10–15 s，各 pane 的刷新时间错开。
+  - 按 `(pid, starttime)` 缓存 environ / `CLAUDE_CONFIG_DIR`、exe，以及 agy lock 的 fd 号（每 tick 只用 1 次 readlink 校验）。
+  - 随 N 增长后，可考虑一次全局扫描 `/proc/*/stat` 建 ppid 表。
+- **收益**：`/proc` 系统调用减少 70–85%。
+- **置信度**：confirmed
 
-### Batch 2：Go 核心
-- [x] **`R2-L-10` [Batch 2] [Go] 重启后原样恢复 `working`，且 `hasHooks` 不持久化** — PR #47
-  - `internal/state/machine.go:330`：停机窗口内丢失 Stop Hook 后，AGY 没有 Layer 3 兜底，会永久卡在 working，done 通知永久丢失。
-  - Claude 重启后 `hasHooks` 为 false，Layer 3（`machine.go:1907-1925`）在首个 tick 就可能误判为 done + unread。
-  - 修复：加载时把 `working` 降级为 Agent 默认状态，或对有 Hook 的会话增加基于 `capture-pane` 静默检测的复核；同时持久化 `hasHooks`。
-- [x] **`R2-L-11` [Batch 2] [Go] SSE 慢订阅者被静默丢事件，且无任何重同步** — PR #47
-  - `internal/state/machine.go:1995-2023`：订阅缓冲 64，广播非阻塞，满即丢。
-  - `internal/server/handlers_hooks.go:217-226` 先订阅、后做耗时的 `Build`，`Build` 期间的事件更容易溢出。
-  - 更新下载期间约每 150ms 推一条 `update_status`，最终的 `restarting` / `error` 或 `state_changed` 可能永久丢失。
-  - 修复：丢事件时关闭该订阅，让客户端重连并拿到新 snapshot；或使用 `ResponseController.SetWriteDeadline`。
-- [x] **`R2-L-12` [Batch 2] [Go] Poller 与 ContinuationSyncer 调用 tmux 无超时** — PR #47
-  - `internal/tmux/client.go:155-166` 的 `exec.CommandContext` 没有默认超时。
-  - `cmd/agentmux/main.go:155-160` 传入的是根 ctx，`internal/state/machine.go:495, 1839` 和 `internal/tree/continuation_sync.go:93, 104` 都直接使用它。
-  - 一次 tmux 挂起，就会让 Layer 2/3 检测、拓扑广播和续接同步永久静默停止。
-  - 修复：每次调用包一层 2–5s 的 `context.WithTimeout`。
-- [x] **`R2-L-13` [Batch 2] [Go] `SyncOnce` 用过期快照写回 AgentsView，并只按 id 标记 synced** — PR #47
-  - `internal/tree/continuation_sync.go:168-174` 与 `internal/store/sqlite.go:434-446`（`WHERE id=?`）：若用户在推送期间改父或删除关联，或 `Build`（`internal/tree/projection.go:197-209`）并发改写了同一行的 child，新值会被标为 synced 却从未推送到 AgentsView。
-  - 修复：UPDATE 附带 `AND parent_av_session_id=? AND child_av_session_id=?`，做比较再更新。
-- [x] **`R2-L-14` [Batch 2] [Go] #33 的“标记未读”会被 Layer 3 输出冲掉** — PR #47
-  - `internal/state/machine.go:1547-1549, 1908-1910` 的两处 Layer 3 转换仍传 `unread=false`（Hook 的 pre/post_tool 已改为保留 `unreadDone`）。
-  - 对持续输出的 other 终端（日志、htop、构建）标记未读后，下一次输出即变为 working，未读数减一，JumpNext 跳过它。
-  - 修复：这两处改为传 `rec.unreadDone`。
+### - [ ] `R3-M-24` [Batch B] [Go] tmux fork 可以减半：`list-sessions` 多余，安静的 working 会话也每 tick 都 capture
+- **位置**：`internal/tree/projection.go:941-951`、`internal/tmux/client.go:348-395`、`internal/state/machine.go:2039, 2061-2076`
+- **实测**：
+  - fork 2.4–2.5 次/s。30 s 内：`list-sessions` 12–22 次、`list-panes` 11–24 次、capture 22–46 次。
+  - tmux 3.7b 已验证：`list-panes -a` 可以输出所有 `session_*` 字段，以及 `@cc_project`、`@agentmux_name_origin`。
+- **修复方向**：
+  - 只跑一次 `list-panes -a`，同时消除两次 list 之间状态不一致的窗口。
+  - working 会话只在 `window_activity` 变化、或首次跨过 5 s / 8 s 静默阈值时才 capture。
+  - 多个 capture 用 `\;` 合并成一次 tmux 调用。
+  - 长期方案：常驻 control-mode 客户端。
+- **收益**：fork 从 2.4 次/s 降到约 0.6–1 次/s。
+- **注意**：capture 门控必须与 Batch A 修复后的 Layer 2/3 判定保持一致（`R3-M-02`、`R3-M-03`）。
+- **置信度**：confirmed
 
-### Batch 3：桌面端
-- [x] **`R2-L-15` [Batch 3] [Desktop] `save_desktop_config` 已落盘并广播后才重建主窗口，重建失败时整体返回 Err** — PR #41
-  - `desktop/src-tauri/src/lib.rs:756-758`：例如等待旧窗口销毁超过 5s，UI 显示“保存失败”，但配置已保存、SSE 已重连，旧 main 已销毁，新 main 却没有建出来。
-  - 再点一次“保存并打开”可以自愈。
-  - 修复：重建失败不传播为保存失败，单独返回 warning，并在后台补建 main。
-- [x] **`R2-L-16` [Batch 3] [Desktop] 任何配置写入都会中断并重建 SSE 连接** — PR #41
-  - `desktop/src-tauri/src/sse_client.rs:114-127` 对 `config_rx.changed()` 无条件取消当前连接；`lib.rs:749, 924` 每次保存（包括只改通知开关）和“跳过此版本”都会 `config_tx.send`。
-  - 断开期间的 `state_changed` 会丢失（服务端不重放），每次重连还会触发一次服务端完整 `Build`，与 `R2-M-01` 叠加。
-  - 修复：只在 `remote_url` / `auth_token` / `ca_cert_path` 变化时重连；通知开关在每个事件发生时实时读取。
-- [x] **`R2-L-17` [Batch 3] [Desktop] 动态授予的 remote origin 权限永不回收，main 窗口无导航白名单** — PR #41
-  - `desktop/src-tauri/src/lib.rs:284-310` 只增不减：`remote_url` 从 A 改为 B 后，A 在进程生命周期内仍对 main 保留 `start_desktop_update`、`open_external_url` 等权限。
-  - main builder（`lib.rs:497-511`）没有 `on_navigation`。
-  - 与 `R2-M-09` 一并修复：按标识移除旧 capability，或改 URL 后重启生效。
-  - 实现说明：Tauri 2.13 的 `RuntimeAuthority` 只有 `add_capability`，无法在运行时移除；改为由 main 的 `on_navigation` 白名单（当前 remote origin + 静态可信 origin）保证旧 origin 无法再载入 main，旧授权因此不可达，进程重启后彻底消失。
-- [x] **`R2-L-18` [Batch 3] [Desktop / Repo] `desktop/src-tauri/gen/schemas` 自 M4 提交后从未更新** — PR #41
-  - 构建后 `acl-manifests.json`、`capabilities.json`、`desktop-schema.json`、`windows-schema.json` 4 个文件出现修改。已提交的 `capabilities.json` 仍是旧版 `default` 能力（main + remote URL + 全量权限），与实际 `capabilities/*.json` 不一致，容易误导审阅者。
-  - 修复：提交重新生成的文件，或将该目录加入 `.gitignore`。
+### - [ ] `R3-M-25` [Batch B] [Go] AgentsView 客户端不对查不到的 ID 做负缓存，这些 ID 每个 tick 都单独请求一次
+- **位置**：`internal/agentsview/client.go:115`（TTL 5 s）、`:203-283`（只缓存返回的会话）、`internal/tree/projection.go:268-307`
+- **实测**：41 个在线 AV ID 中有 1 个 AV 不认识（某个 claude 会话），导致请求量为 40 次/min，按设计应为 20 次/min。
+- **修复方向**：
+  - 查不到的 ID 也缓存，TTL 30 s 或与正常 TTL 一致。
+  - 轮询路径的 TTL 提高到 15–30 s。
+  - 去掉不需要的 `include_children=true`。
+- **置信度**：confirmed
 
-### Batch 4：Web 前端
-- [x] **`R2-L-19` [Batch 4] [Web] 树节点行的 Enter/Space 处理吞掉了行内按钮与菜单项的键盘激活** — PR #40
-  - `web/src/lib/components/TreeNodeItem.svelte:192-197`：菜单 DOM（`:317`）、“设为未读”快捷按钮（`:280-291`）等都是行的后代。在这些按钮上按 Enter 不会激活按钮，只会选中节点。
-  - 修复：处理函数开头加 `if (e.target !== e.currentTarget) return;`。
-- [x] **`R2-L-20` [Batch 4] [Web] 粘贴时图片优先于文本** — PR #40
-  - `web/src/lib/utils/terminalKeys.ts:232-251` 先找 `image/*` 再找文本。从 Word、Excel、飞书等复制文本时（剪贴板同时带有位图），会变成上传 PNG 并插入路径。
-  - 修复：`text/plain` 非空时优先文本，只有没有文本时才走图片上传。
-- [x] **`R2-L-21` [Batch 4] [Web] 更新下载期间一次状态轮询失败，12s 后即强制刷新页面** — PR #40
-  - `web/src/lib/stores/app.svelte.ts:1640-1650` 一次失败就进入 `beginRestartWait`；健康检查正常但版本未变时，在 `:1686-1691` 执行 `location.reload()`，所有终端断开。
-  - 修复：要求连续 N 次失败或健康检查确认离线才进入重启等待；重启等待期间收到 `downloading` 时回退到进度轮询。
-- [x] **`R2-L-22` [Batch 4] [Web] 4 个弹窗的 Esc 处理未检查输入法组字状态** — PR #40
-  - `RenameModal.svelte:42`、`ReparentModal.svelte:132`、`WorkspaceModal.svelte:208`、`SettingsModal.svelte:447` 缺少 `isComposing` / `keyCode === 229` 判断。
-  - 用中文输入法按 Esc 取消候选词会直接关闭弹窗、丢失内容。ReparentModal 现在主打中文标题搜索，触发概率更高。
-  - 修复：参照 `deriveModalKeys.ts` 的防护方式。
-- [x] **`R2-L-23` [Batch 4] [Web] 通知点击定位与待聚焦目标残留** — PR #40
-  - (a) `web/src/lib/stores/app.svelte.ts:2421` 的 `focusNodeByKey` 只传 node_key，没有 tmux 回退，节点 key 从 `tmux:` 升级为 `av:` 后无法跳转。
-  - (b) `pendingFocusTarget`（`:2177` 写入，`:1885-1897` 只有命中时清除）永不过期，且存的是会被 tmux server 重启复用的 `$N`；之后出现同 id 的新会话会被自动选中，并切换工作区、把筛选重置为 all。
-  - (c) `authGate.ts:52-60` 不清理 `#focus=` hash，每次 reload 都会重新跳到旧目标。
-  - 修复：传入 tmux 回退参数；`pendingFocusTarget` 加 TTL；跳转后清理 hash。
-- [x] **`R2-L-24` [Batch 4] [Web] ReparentModal 空查询时按 Enter 直接提交第一个候选** — PR #40
-  - `web/src/lib/components/ReparentModal.svelte:74-86`：`activeIndex` 默认为 0，`!selectedItem && item` 成立即选中并提交；同时不检查 `submitting` 和 `e.repeat`。
-  - 打开弹窗后误按 Enter，会把节点挂到树中第一个、通常毫不相关的会话下（旧版在空查询时会提示用户选择）。
-  - 修复：要求显式点选或用方向键移动过才提交，并补上 `submitting` / `repeat` 判断。
-- [x] **`R2-L-25` [Batch 4] [Web] ReviveModal 提交中可被关闭，失败被静默吞掉** — PR #40
-  - `web/src/lib/components/ReviveModal.svelte:113-117`：Esc 在提交中仍返回 `close`；`:132` 点击背景也可关闭。弹窗关闭后，`executeRevive` 的错误只写进已卸载组件的 `errorText`，用户看不到任何提示。
-  - 修复：提交中禁止关闭（参照 RelationDropModal），或在 store 层调用 `reportActionError`。
-- [x] **`R2-L-26` [Batch 4] [Web] URL 中的 token 无效时不回退到本地已存的有效 token** — PR #40
-  - `web/src/lib/components/AuthGate.svelte:187`：`candidate = urlToken || stored`，URL token 校验失败后不会再尝试本地 token。打开带过期 token 的旧链接会卡在登录页，输入框还预填了坏 token。
-  - 修复：URL token 校验失败时，再用本地存储的 token 校验一次。
+### - [ ] `R3-M-28`（服务端）[Batch B] [Go + Ops] Build 每次都完整重扫，不复用 poller 快照，也不合并并发请求；全链路不压缩
+- **位置**：
+  - `internal/server/handlers_tree.go:22-39`
+  - `internal/tree/projection.go:382-939`
+  - `internal/server/handlers_hooks.go:245-262`（SSE snapshot）
+  - `internal/state/machine.go:333-343`（拓扑比较包含 agyTitle / avDisplayName，标题一变就广播）
+  - `deploy/caddy-av-whrpc.snippet:11-23`（没有 `encode`）
+  - `coder/websocket` 默认不压缩
+- **实测**：
+  - 每次 Build 约 27 ms CPU、19–43 ms，另有 2 次 fork 和一次完整 `/proc` 扫描。
+  - tree 33 KB（gzip 后 5.5 KB），snapshot 47.7 KB。
+  - JS 约 740 KB（gzip 后 206 KB），每个版本都要重新下载。
+- **修复方向**：
+  - Build 直接使用 poller 最近一次（≤2 s）的 inspected 结果。
+  - 加 singleflight 和 1 s 结果缓存，可选 ETag / 304。
+  - Caddy 加 `encode zstd gzip`，用 matcher 排除 `/api/events` 和 `/ws/*`，避免 SSE 被缓冲。
+  - 可选：Go 端对静态资源按 `Accept-Encoding` 返回预压缩文件。
+- **注意**：`deploy/` 片段改动后，线上 Caddyfile 需要用户自己合并，在 PR 描述中说明。
+- **置信度**：confirmed
+
+- [ ] **`R3-L-23` [Batch B] [Go] 每 tick 执行 O(N) 条无效 SQL**
+  - 位置：
+    - `internal/tree/projection.go:248-254`：每个会话一条 `BackfillWorkspaceMemberAVID` 空 UPDATE，Build 中 `:408-415` 也有
+    - `:953-972`：`hidden_sessions` 每 tick 查两遍
+    - `internal/archive/archive.go:257`：每 tick 读出全部 active 行的 25 列
+  - 修复方向：
+    - backfill 只在 tmux → AV 映射首次出现或变化时执行；
+    - 两次 hidden 查询合并为一次；
+    - reconcile 使用内存中的 active 集合，或只 SELECT 标识列。
+- [ ] **`R3-L-24` [Batch B] [Go] continuation syncer 用独立的 3 s 定时器，重复 list 和 inspect**
+  - 位置：`internal/tree/continuation_sync.go:14-16, 69-112, 185-207`
+  - 现象：
+    - 有 pending 行时，每 3 s 多出 2 次 fork 和一次 inspect，最长持续 30 min；
+    - AV 返回 404 期间，每 3 s PUT 一次，最长 10 min；
+    - PUT 成功后 `InvalidateCache` 会清空整个 AV 缓存。
+  - 修复方向：在 poll tick 末尾用 poller 的快照执行 SyncOnce；PUT 失败用指数退避；只让相关 ID 的缓存失效。
+- [ ] **`R3-L-25` [Batch B] [Go] working 的 Claude 会话每 tick 都重读 JSONL 末尾 64 KB**
+  - 位置：`internal/provider/claude.go:24, 989-1020`
+  - 修复方向：记住上次读到的 offset，只扫描新增字节，并保留已找到的标题。
+  - 置信度：plausible
+- [ ] **`R3-L-26` [Batch B] [Go] 零碎项**
+  - SSE 为每个订阅者重复编码 JSON（`internal/server/handlers_hooks.go:316-324`）：改为在 Broadcast 中只编码一次。
+  - PTY 泵每次读都分配新缓冲、每帧新建 context（`internal/pty/manager.go:362, 381-386`）：writeFrame 是同步的，可以直接复用读缓冲。
+  - `pending_continuations` 中 synced / failed 的行从不清理，Build 每次都会读取 failed 行：按时间清理。
+  - 没有 pprof，进程自身约 0.6–0.8 个百分点的 CPU 无法拆分：可选增加一个只监听回环、需要鉴权的 pprof 端点。
 
 ---
 
-## 四、新需求
+## Batch F：运维体验与会话鉴权（服务端）
 
-### - [x] `R2-F-01` [Batch 5] [Go + Web] tmux 会话档案与崩溃恢复：持久化每个 tmux 会话的名称、启动命令和 Agent 会话 ID，tmux server 意外退出后可一键恢复 — PR #50, PR #51
+### - [ ] `R3-M-19` [Batch F] [Go] 服务端自更新没有回滚，也不检查 systemd 的 KillMode
+- **位置**：`internal/updater/updater.go:673`（直接 rename 覆盖，不留备份）、`cmd/agentmux/main.go:329-341`（在 systemd 下以 exit 0 退出，依赖 `Restart=always` 拉起）
+- **触发**：
+  - 新版本启动即崩溃：systemd 每 3 s 重启一次，Web 不可达，旧二进制已经不在，只能 SSH 上去手动恢复。
+  - #42 之前安装、没有补 drop-in 的主机：点击“更新”会连带杀掉 tmux 和全部 Agent（R2-H-01 的存量风险）。
+  - 自写的 unit 使用 `Restart=on-failure` 时：exit 0 不会被拉起。
+- **修复方向**：
+  - 替换前保留 `agentmux.prev`，新版本健康运行一段时间后再删除，并提供 `--rollback`。
+  - 启动时检测到 `INVOCATION_ID` 后，从 `/proc/self/cgroup` 取 unit 名，查询 `systemctl --user show -p KillMode,Restart`。不满足要求时，在日志和 `/api/update/status` 中把自更新标为不可用，并给出修复命令。
+  - 可选：systemd 下改用非 0 退出码，配合 `RestartForceExitStatus`。
+- **置信度**：confirmed
 
-**背景**：`R2-H-01` 解决的是“agentmux 重启时连带杀掉 tmux”。但 tmux server 本身也可能因崩溃、OOM 或主机重启而退出，此时现有实现几乎留不下任何可用于恢复的信息。
+### - [ ] `R3-M-20`（服务端）[Batch F] [Go] 可观测性不足：健康检查太浅，后台错误被静默吞掉，用户无从自助诊断
+- **位置**：
+  - `internal/server/server.go:121-132`：`/api/health` 只返回 ok 和版本号
+  - `internal/state/machine.go:621-626`：poller 的非超时错误直接 continue
+  - `internal/tree/projection.go:293-296`：AgentsView 失败时静默使用缓存
+  - `internal/config/config.go:124-131`：找不到 AV 配置时静默以无 token 状态运行
+  - `internal/tmux/client.go:172-186`：只有超时会写日志
+  - 整个 `internal/` 只有 14 处 `log.Printf`
+- **影响**：tmux、AgentsView 或 Hook 任一配置出错，表现都只是“树变扁、标题不对、不提醒”，用户无法判断是哪一层出了问题。
+- **修复方向**：
+  - poller、AV、tmux 错误加限频日志，恢复时打印一条“已恢复”。
+  - `TreeResponse` 增加**可选**字段 `agentsview_ok`（以及降级原因），供 Web 端提示（见 Batch D）。
+  - 新增需要鉴权的 `/api/diagnostics` 或 `agentmux doctor` 子命令，内容包括：tmux 是否可达及其版本、AV 是否可达及鉴权是否通过、各 provider 最近一次收到 Hook 的时间、has_hooks 的比例、KillMode、数据目录、监听地址。
+- **置信度**：confirmed
 
-**现状（基于 `7265396` 核实）**：
+### - [ ] `R3-M-21` [Batch F] [Ops] Hook 接入全靠手工：没有 hooks.json 模板，没有 Claude 转发器或配置片段；转发器写死端口，失败时静默丢弃
+- **位置**：
+  - `README.md:64`
+  - `deploy/`：只有 `agy_hook_agentmux.py`，第 15-16 行写死 `HOOK_URL` 为 22180 端口，第 46-47 行 0.15 s 失败后直接丢弃、不留日志
+  - `internal/server/handlers_hooks.go:182-200`：服务端已支持 `X-Tmux-Pane` / `X-Tmux-Session-Id`，但转发器没有发送
+  - `internal/provider/claude.go:319-347`
+- **修复方向**：
+  - 在 `deploy/` 下提供 AGY 的 hooks.json 片段（覆盖全部 6 类事件）和 Claude Code 的 `settings.json` hooks 片段。
+  - 转发器增加 `--agent claude|agy` 和可覆盖的 URL（环境变量，或读取 `listen_addr`），附带 `X-Tmux-Pane`，失败时写一行本地日志。
+  - 可选（较大改动）：`agentmux hooks install agy|claude`，幂等合并配置。
+- **置信度**：confirmed
 
-| 信息 | 当前存储位置 | tmux server 退出后 |
-|---|---|---|
-| 会话名 | 只在 tmux 内存中 | 丢失 |
-| 项目名、命名来源 | tmux 会话选项 `@cc_project` / `@agentmux_name_origin`（`internal/tmux/client.go:18-19, 346-354`） | 丢失 |
-| 工作目录 | 每次从 tmux pane 实时读取 | 丢失（AGY/Claude 可从 AgentsView 查回） |
-| 启动命令 | `BuildLaunchPlan` 的结果直接交给 `NewSession`，不落盘（`internal/server/handlers_tree.go:125/148` 派生、`:305/329` 复活） | 丢失 |
-| Agent 会话 ID | SQLite `runtime_states` | 会话消失后的下一轮同步即被删除（`internal/state/machine.go:739-765`，`prunedKeys` → `enqueueDeleteLocked`） |
-| 已收起状态 | SQLite `hidden_sessions` | 被 GC 删除（`internal/tree/projection.go:659` → `internal/store/sqlite.go:525`） |
-| 工作区成员 | SQLite `workspace_members`，按 `(tmux_session_id, tmux_created_at)` 关联 | 行还在，但永远对不上新会话，成为孤儿 |
-| 恢复入口 | Ghost 节点只作为在线节点的祖先生成（`buildGhostNode`，`internal/tree/projection.go:420`，仅由 `ensureAncestorChain` 调用） | 没有在线节点时，界面上没有任何复活入口 |
-
-**设计要点**：
-1. **新增会话档案表（如 `session_archive`）**：每个 tmux 会话一行，按 `(tmux_session_id, tmux_created_at)` 唯一标识。字段包括：
-   - 会话名、命名来源、项目名、工作目录
-   - agent 类型、账号（profile）、`av_session_id` / `raw_cid`
-   - 启动命令与启动模式、是否已收起、父会话 `parent_av_session_id`
-   - 首次 / 最后一次见到的时间、状态、结束时间与原因
-2. **写入时机**：
-   - 通过 AgentMux 派生、复活、新建时立即写入，包括原始启动命令。
-   - Poller 每轮更新会变化的字段：改名、工作目录、后来才识别出的会话 ID、收起状态。
-   - 用户在外部手动 `tmux new` 创建的会话，同样由 Poller 记录。这类会话的启动命令未知，可从 `/proc/<pid>/cmdline` 补录作参考。
-3. **会话消失时不删行，只改状态**：
-   - tmux server 整体不在（明确的 `no server running`，所有会话同时消失）：标为 `lost`，可恢复。
-   - server 仍在、只有单个会话消失（Agent 正常退出或用户手动关闭）：标为 `exited`。
-   - 用户在界面上销毁：标为 `killed`，不参与恢复。
-   - 已结束的记录按保留期（如 30 天）清理。
-   - `runtime_states`、`hidden_sessions`、`workspace_members` 的清理逻辑需要相应调整：恢复前保留、恢复后迁移到新的 tmux 身份。
-4. **恢复规则**：
-   - **AGY / Claude 不重放原始命令**：原始命令可能带初始提示词，重放会把任务重新执行一遍。应使用记录的账号执行 `--resume <raw_cid>`（复用 `BuildLaunchPlan` 的 `ResumeCID` 分支及 #34 的账号识别与复活确认逻辑）。Claude 的会话 ID 识别已在 PR #32（H-04）中实现。
-   - **shell / other 只在原工作目录开新 shell**：原命令仅作参考展示，不自动执行，避免重复执行有副作用的命令。
-   - 同时恢复会话名、项目名、命名来源、收起状态，并把工作区成员关系重新绑定到新的 `(tmux_session_id, tmux_created_at)`。AGY/Claude 会话的节点键为 `av:<会话ID>`，恢复后保持不变，状态与父子关系可自然衔接。
-   - 名称冲突（同名会话已存在）时自动追加后缀。
-5. **界面**：
-   - 存在 `lost` 记录时，显示“可恢复会话”面板或提示条，支持全部恢复与勾选恢复。
-   - 启动时自动恢复做成偏好设置，默认关闭。
-
-**约束与依赖**：
-- 一个 tmux 会话有多个窗口或 pane 时，只恢复 Agent 所在 pane，其余布局与内容不保存，需在界面上说明。
-- 必须先完成 `R2-H-01`（`KillMode`），否则 agentmux 自身重启就会频繁制造 `lost` 记录。
-- 与 `R2-M-04` 共用 `tmux_created_at` 持久化；与 `R2-L-12` 配合。只有明确的 `no server running` 才判定为 `lost`，临时连接错误、超时不得触发（参考 `internal/tmux/client.go:209` `isNoServerError` 的现有分类）。
-- 新表通过 `CREATE TABLE IF NOT EXISTS` 引入；若改动已有表，需补 `ALTER TABLE` 迁移（参照 `child_detected_at`）。
-
-**验收标准**：
-- 手动 `tmux kill-server` 后，界面出现可恢复列表；一键恢复后，会话名、项目、工作区归属、收起状态、父子关系完整，AGY/Claude 对话通过 `--resume` 接续。
-- 用户在界面上销毁的会话不出现在可恢复列表中。
-- agentmux 进程重启（包括自更新）不丢失档案，也不产生误判的 `lost` 记录。
-- 补充单元测试：档案写入与更新、三种结束状态的判定、恢复命令的生成（不重放初始提示词）、工作区与收起状态的迁移。
-
-- **实现说明（PR #50 后端，PR #51 界面）**：
-  - **档案**：新表 `session_archive`，以 `(tmux_session_id, tmux_created_at)` 唯一。派生、复活、新建时立即写入（含启动命令）；Poller 有变化才更新；外部创建的会话从 `/proc/<pid>/cmdline` 补录参考命令。
-  - **结束判定**：会话从列表中消失后，用新的 `tmux list-sessions` 复查。tmux 明确报告 no server running 才标 `lost`；server 还在则标 `exited`；界面销毁标 `killed`（覆盖前两者，永不恢复）。超时和其他错误一律不改状态，所以 agentmux 重启 / 自更新、tmux 卡死都不会误判。结束记录保留 30 天。
-  - **恢复**：AGY / Claude 用选定、磁盘识别或记录的账号执行 `--resume <raw_cid>`，不重放原命令；没有会话 ID 时不带提示词直接启动。shell / other 在原目录（不存在时退回项目目录或家目录）开新 shell。名称、`@cc_project`、命名来源、收起状态一并恢复，同名冲突时手动名追加 `-2`、自动名取下一个编号。工作区成员和未同步的 pending continuation 迁移到新身份，`av:` 键不变。
-  - **界面**：提示条、侧边栏"可恢复"入口、恢复对话框（全部恢复 / 勾选恢复 / 忽略，AGY 账号可改），并说明只恢复 Agent 所在 pane。设置页提供"启动时自动恢复"（默认关闭）。
-  - **未做**：`runtime_states` 没有迁移，恢复后的 Agent 从 idle 开始，由 hook / poller 重新识别状态。
+- [ ] **`R3-L-03`（服务端）[Batch F] [Go] [安全] 登出不会吊销会话**
+  - 位置：
+    - `internal/server/session.go:115-161`：HMAC 无状态 cookie，在 `auth_token` 轮换前一直有效
+    - `:267-275`：`handleDeleteSession` 只清除当前浏览器的 cookie
+    - `server.go:183-197`、`internal/pty/manager.go:325-489`：只在握手时鉴权
+  - 现象：在 A 标签页点退出登录，B 标签页已打开的终端仍可交互；复制出去的 cookie 最长 30 天内有效。
+  - 修复方向：
+    - 在 MAC 中加入可递增的 `session_epoch`，存放在偏好中；
+    - 提供“登出所有会话”；
+    - 服务端按会话跟踪 WS / SSE 连接，登出时一并关闭。
+  - 桌面端部分见 Batch E。
+- [ ] **`R3-L-04`（服务端）[Batch F] [Go] cookie 只在 `/api/auth/check` 时滑动续期**
+  - 位置：`internal/server/session.go:277-285`，中间件 `server.go:182-197` 不续期
+  - 现象：页面或桌面窗口连续开 30 天，期间没有出过 SSE 错误，之后会被锁在外面。
+  - 修复方向：对 cookie 鉴权的请求，在中间件中按天节流续期。
+  - Web 端部分见 Batch C。
+- [ ] **`R3-L-16` [Batch F] [Go] 配置与 CLI 的易用性**
+  - 位置：
+    - `internal/config/config.go:116`：丢弃了 `toml.MetaData`，未检查 `Undecoded()`
+    - `:136-176`：13 个 `AGENTMUX_*` 环境变量没有文档
+    - `cmd/agentmux/main.go:34-40`：只有 4 个 flag，没有自定义 Usage
+    - README 中令牌轮换需要 4 个手工步骤
+  - 修复方向：
+    - 遇到未知键打印警告，并给出最接近的正确键名；
+    - 自定义 `flag.Usage`，列出配置路径、环境变量和常见操作；
+    - 新增 `--rotate-token`；
+    - 说明配置不支持热加载。
+- [ ] **`R3-L-17` [Batch F] [Ops] `deploy/verify-e2e.sh` 依赖本机路径，没有预检，也不检查最常出错的项**
+  - 位置：`deploy/verify-e2e.sh:6-18`（写死 tmux / caddy / Caddyfile / CA 路径）、`:36-48`（没有依赖预检；tomllib 需要 Python ≥3.11）、`:142`
+  - 修复方向：
+    - 开头用 `command -v` 做预检，失败时回退到 PATH，并打印实际使用的路径；
+    - 增加实际生效的 KillMode 断言，以及 hooks.json 是否注册了 agentmux 转发器的断言；
+    - 增加 `--help`，列出可覆盖的环境变量。
 
 ---
 
-## 五、复核结论与已排除项
+## Batch C：Web 可靠性与性能
 
-### 上一轮修复的复核（确认正确，未发现回退）
-- **H-06**：Desktop `notify.rs:73-90` 两边 tmux id 都非空时严格按 tmux 比较；Web 与 Go 侧同步修复有效。
-- **H-03**：WS 读上限 4 MiB，前端按 16 KiB 分块发送。
-- **H-11**：重启顺序改为 stop → Shutdown → wait → 关库。
-- **M-02、M-09、L-12、L-16、L-18**：逻辑正确。
-  - L-12：上传清理按 mtime 淘汰，会保留本次上传的文件；缓存淘汰无竞态。
-- **H-08**：用 `untrack` 修复，有效。
-- **M-11**：`onclose` 增加 `ws !== socket` 判断，有效。
-- **L-10**：resize 控制器完整清理监听与光标。
-- **认证锁屏**：TerminalPane 会暂停并恢复 WS，各弹窗 Esc 先检查 `authLocked`，锁屏遮罩位于所有弹窗之上。
-- **Go 持久化与识别**：
-  - `child_detected_at` 迁移对已有库幂等，有回填。
-  - `assignLiveNodeKeys` 的 key 分配正确。
-  - Claude P1 文件读取的 `procStart` 校验已对照真机 `/proc` 核实。
-  - AGY 按磁盘识别 profile 无共享可变状态。
-  - `RemoveWorkspaceMembers` 的 created_at 限定、`SetNowFunc` 竞态修复正确。
-  - `NaturalLess` 与 `compareTreeNodes` 满足严格弱序。
-- **#33 标记未读**：标记后挂起心跳与焦点同步，节点回到非待处理状态后自动解除，逻辑自洽（Layer 3 冲掉标记的问题见 `R2-L-14`）。
-- **#36 拖拽建立关系**：
-  - 防环：拖到自身由 `canDropOn` 拒绝；拖到子孙或同 av 副本由 `collectExcludedReparentSets` 在完整树上拦截。
-  - 事件：dragover/drop 不会冒泡到父行；dragstart 时插入提示条导致行下移，headless Chrome 实验表明拖拽不会因此被取消。
-- **桌面端接口一致性**：
-  - 命令参数 camelCase 写法、事件名（focus-node、window-focus、update-status、notification-status、settings-reload）一致。
-  - `build.rs`、`generate_handler!`、capabilities 三方命令列表一致。
-- **桌面端锁**：未发现 std 锁跨 `.await`；`main_window_lock` 为 tokio Mutex；updater 加锁顺序全局一致；`WindowOpenGuard` / `RecreateGuard` / `OpGuard` 均在 Drop 时复位。
+### - [ ] `R3-H-03` [Batch C] [Web] 实时通道会“假在线”：SSE 没有看门狗，WS 不检查 pong，断线期间的按键被静默丢弃
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:2540-2543`：heartbeat 只把 `sseConnected` 置为 true
+  - `:2557-2568`：只靠 `onerror` 发现断线
+  - `web/src/lib/components/TerminalPane.svelte:79-86`：WS 不是 OPEN 时 `sendBinaryText` 直接 return
+  - `:280-320`：每 25 s 发 ping，但从不处理 pong（服务端 `internal/pty/manager.go:473` 会回 pong，SSE 每 15 s 发一次 heartbeat）
+  - `web/src/lib/components/TopStatusBar.svelte:133-143`：SSE 状态只出现在 tooltip 里
+- **触发**：睡眠唤醒、Tailscale 漫游、代理静默断流导致 TCP 半开。树状态冻结，顶栏仍显示绿色“已连接”。WS 重连期间敲下的 y / Enter / 1 全部丢失，终端上也没有遮罩提示。全仓没有 `online` / `offline` 监听。
+- **影响**：直接破坏“不漏掉等待输入”的核心承诺：用户以为审批已经发出，实际没有。
+- **修复方向**：
+  - SSE 超过约 40 s 没收到任何帧，就主动 close、重连并 `refreshTree`。
+  - WS 连续 2 个周期没有收到 pong，判定为已断开并重连。
+  - 断线或重连期间，在终端上叠加“连接中断，输入不会发送”的提示，顶栏常显 SSE 断开状态。
+  - 监听 `online` 和 `visibilitychange`，触发时立即探活。
+  - 与 `R3-L-18` 的退避一起实现。
+- **置信度**：机制 confirmed；半开连接的实际发生频率为 plausible。
 
-### 已排除或降级的疑似项
-- **“跳过此版本”后设置页仍显示可更新**：设计如此，不列入。`evaluate_release`（`update.rs:364`）本来就不把 skip 计入 `update_available`，skip 只抑制自动弹窗（`should_prompt_user`）。唯一的副作用是设置页“自动更新”按钮仍会直接安装已跳过的版本，可在 Batch 3 顺带确认是否符合预期。
-- **服务端其余安全检查无问题**：
-  - token 比较使用 `subtle.ConstantTimeCompare`；服务端不记录 query token。
-  - 上传文件名由服务端生成，并有大小限制。
-  - 自更新只从 tar 中提取单个 `agentmux` 文件，无 zip-slip；先校验 SHA256 再原子替换。
-  - 下载 URL 有 host 白名单，重定向也会校验。
-  - WS 写操作有互斥锁；`config.Save` 为原子写。
-- **`/api/fs/dirs` 可浏览任意目录**：需要鉴权，属于设计如此。
+### - [ ] `R3-H-06` [Batch C] [Web] 深层 `$state` 代理加上 WorkspaceRail 的 O(N×R) 计算，导致每个 SSE 事件都全量重算
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:1111`（`tree = $state<TreeResponse>`）、`:1124`（`workspaces = $state<Workspace[]>`）、`:572-596`、`:694-701`
+  - `web/src/lib/components/WorkspaceRail.svelte:84-88`：每个工作区用 3 个 `@const`，各调用一次 `filterRootsByWorkspace` 等全树扫描
+  - `web/src/lib/components/TreeSidebar.svelte:29-35`：每个事件都新建 `activePathKeys`，所有 TreeNodeItem 重新求值
+- **实测**（jsdom，挂载真实组件）：
+  - `state_changed`：45 会话 2.6 ms，200 会话 39.5 ms，其中 WorkspaceRail 独占 36.5 ms。
+  - `tree_updated`：45 会话 7.6 ms，200 会话 83 ms。
+  - 200 会话、每秒 3–10 个事件时，约占主线程 12–40%，并且每个事件都是 >16 ms 的长任务，会拖慢终端回显。
+  - 6000 个事件后，堆稳定在约 34 MiB，没有泄漏。
+- **修复方向**：
+  - `tree` 和 `workspaces` 改为 `$state.raw`。代码已经是不可变更新，未发现原地修改，但改之前要逐一确认。实测 45 会话快 4.5 倍，200 会话快 23 倍。
+  - 在 store 中加一个单遍 `$derived`，用按成员键建立的 Map，一次遍历得出各工作区的 unread、waiting、treeCount，复杂度降到 O(N+M)。
+  - `activePathKeys` 内容不变时复用旧引用。
+- **置信度**：confirmed（实测）
 
-### 上一轮（基于 `687da9d`）25 项发现的去向
+### - [ ] `R3-M-04`（Web）[Batch C] [Web] 选中项、导航历史、终端 key 只按 `$N` 解析，server 重启或恢复后可能落到别的会话
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:736-752`：`resolveSelectedNode` 优先按 tmux ID 匹配，不校验 `node_key` 或 `created_at`
+  - `:2064-2080`
+  - `:203-221`、`:1501-1528`：导航历史
+  - `web/src/App.svelte:190`：`{#key selectedTmuxSessionID}`
+  - `web/src/lib/components/TerminalPane.svelte:254,352`：重连 URL 里只有 `$N`
+- **触发**：
+  1. 选中 X（`$3`）。
+  2. 主机重启并自动恢复后，X 变为 `$4`，`$3` 被会话 Z 占用。
+  3. 新快照到来时，选中项按 `$3` 解析成了 Z。终端 key 不变，所以不会重建；如果旧 WS 断开时没收到 `closed`，会自动重连 attach 到 Z。
+- **影响**：按键进入错误的 Agent，例如替别的会话批准了权限请求；焦点心跳把 Z 的 done 和未读清掉。
+- **修复方向**：
+  - 选中项和导航历史一起保存 `tmux_created_at`。`$N` 只有在创建时间也一致时才算命中，否则回退到 `node_key` 匹配，再不行就清空。
+  - 终端 key 改为 `$N:created_at`。
+  - 如果服务端已支持（Batch A），重连时带上 `created_at`。
+- **置信度**：解析逻辑 confirmed（在 vite-node 中加载真实 store：`resolveSelectedNode($3, av:agy:X) -> av:agy:Z`）；WS 重连那一段为 plausible。
 
-| 旧编号 | 本轮状态 | 新编号 |
-|---|---|---|
-| #1 KillMode | 仍存在 | `R2-H-01` |
-| #2 Build 吞拓扑 | 仍存在 | `R2-M-03` |
-| #3 tmuxCreatedAt | 仍存在，被 #33 放大 | `R2-M-04` |
-| #4 PTY 重绘误判 | 仍存在 | `R2-M-07` |
-| #5 working 卡住 | 仍存在 | `R2-L-10` |
-| #6 SSE 丢事件 | 仍存在 | `R2-L-11` |
-| #7 检查更新无超时 | 部分存在，新增 409 阻塞 | `R2-L-01` |
-| #8 tmux 无超时 | 仍存在 | `R2-L-12` |
-| #9 SyncOnce 过期写回 | 仍存在，新增并发路径 | `R2-L-13` |
-| #10 Claude idle_prompt | 已真实可达，升级为 Medium | `R2-M-06` |
-| #11 桌面 watcher 竞态 | 仍存在（描述已修正） | `R2-M-08` |
-| #12 SSE 首帧超时 | 仍存在，被 L-18 放大 | `R2-M-01` |
-| #13 保存配置报错 | 仍存在 | `R2-L-15` |
-| #14 跳过版本不刷新 | 设计如此，不列入 | — |
-| #15 终端抢焦点 | 仍存在，影响面扩大 | `R2-M-10` |
-| #16 行 keydown 吞按钮 | 仍存在 | `R2-L-19` |
-| #17 粘贴图片优先 | 仍存在 | `R2-L-20` |
-| #18 单次轮询失败刷新 | 仍存在 | `R2-L-21` |
-| #19 输入法 Esc | 部分存在（4 个弹窗） | `R2-L-22` |
-| #20 通知跳转残留 | 仍存在 | `R2-L-23` |
-| #21 同源 XSS → shell | 仍存在 | `R2-M-02` |
-| #22 Hook 跨站伪造 | 仍存在，更易利用 | `R2-L-02` |
-| #23 origin 权限不回收 | 仍存在，与 `R2-M-09` 叠加 | `R2-L-17` |
-| #24 wt.sh 命中旧 PR | 仍存在 | `R2-L-09` |
-| #25 gen/schemas 过期 | 仍存在 | `R2-L-18` |
+### - [ ] `R3-M-05`（Web）[Batch C] [Web] SSE 重连后的重同步不完整：R2-L-11 / R2-M-01 的修复在 Web 端没有闭环
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:2487-2499`：`snapshot` 只处理 `payload.tree`，忽略 `states` 和 `unread_count`，也不回退到 `/api/tree`
+  - `:2471-2569`：重连路径不调用 `loadWorkspaces`，也不重新拉取更新状态
+  - 服务端 `internal/server/handlers_hooks.go:256-276`：`Build` 失败或超过 10 s 时，只发出只含 states 的快照
+  - `internal/state/machine.go:2269-2290`：R2-L-11 会主动断开慢订阅者，前提是“客户端靠新快照重同步”
+- **影响**：节点一直停在 working，done 和未读丢失，未读计数错误，工作区筛选过期。要等到下一次拓扑变化才会纠正。
+- **修复方向**：快照没有 tree 时，把 `states` 合并进当前树，或者直接 `refreshTree(false)`。非首次连接的快照之后，补调 `loadWorkspaces()` 和更新状态查询。
+- **置信度**：confirmed（vite-node 复现：发送 `snapshot {states:{X:done}}` 后，状态仍为 working，也没有发出任何 fetch）
+- 桌面端部分见 Batch E。
+
+### - [ ] `R3-M-26` [Batch C] [Web] 常驻的无限脉冲动画让合成器持续出帧；状态冻结时，blur 遮罩会进一步放大开销
+- **位置**：
+  - `web/src/lib/components/TreeNodeItem.svelte:768-794`：working / waiting 的 `::after` 使用 `infinite`
+  - `:874-879`：`pending-badge` 无限旋转
+  - `web/src/lib/components/AuthGate.svelte:306,323,384-387`：鉴权失效后应用仍挂载，上面盖一层 `backdrop-filter: blur(10px)`
+  - `web/src/App.svelte:599-608` 及各 Modal 的 `blur(8px)`
+- **现状**：PR #55 已经只用合成器属性，但只要还有一个 working 点，合成器就会按刷新率持续出帧。SSE 断开或鉴权锁定时状态停在 working，点一直脉冲；再叠加 blur 遮罩，每帧都要重新模糊整个窗口。
+- **修复方向**：
+  - 窗口失焦、`!sseConnected` 或鉴权锁定时，在根元素上加类，使用 `animation-play-state: paused`。
+  - 动画只用于 `waiting_input`，或者限定为进入该状态时脉冲 3 次。
+  - 遮罩改为纯色。
+- **置信度**：代码 confirmed；功耗影响为 plausible。
+
+### - [ ] `R3-M-28`（Web）[Batch C] [Web] `tree_updated` 没有防抖或 single-flight，启动时会做两次 Build，workspaces 没变也会整体替换
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:2525-2538`：每个 `tree_updated` 都立即 `refreshTree` 并 `loadWorkspaces`
+  - `:1567-1570` + `:2487-2493`：bootstrap 时 refreshTree 和 SSE snapshot 各做一次 Build
+  - `:1878-1881`：`workspaces` 内容不变也整体替换
+  - `:2918` 等处：操作之后重复刷新（例如 killNode 会自己 refreshTree，之后还会收到 `session_killed` 和一次拓扑变化）
+- **修复方向**：
+  - `tree_updated` 加 250–500 ms 尾防抖，并做 single-flight：请求进行中只标记为脏，结束后再补拉一次。
+  - `workspaces` 先比较内容，有变化才赋值。
+  - bootstrap 只依赖 snapshot。
+  - 去掉操作后的冗余刷新。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-29` [Batch C] [Web] 清除 / 标记类辅助函数复制整棵树，没有结构共享
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:959-995`（`clearPendingOnNodeInTree`）、`:997-1035`（`markUnreadOnNodeInTree`）、`:1037-1068`（`clearDoneOnNodeInTree`）：`children = node.children?.length ? clearList(...) : []` 总是生成新数组
+  - 正确的参照写法：`applyStateChangedToTree`（`:904-951`）
+- **实测**：选中一个 done 节点，45 会话 5.4 ms、200 会话 50.5 ms，代价等同于一次整树刷新。
+- **修复方向**：未变化的节点保留原引用。
+- **置信度**：confirmed
+
+- [ ] **`R3-L-01` [Batch C] [Web] 进行中的 `/api/tree` 响应会覆盖更新的 SSE `state_changed`**
+  - 位置：`web/src/lib/stores/app.svelte.ts:2019-2046`（`treeRefreshSeq` 只给 REST 请求之间排序，`applyTreeSnapshot` 无条件赋值）、`:2504-2506`
+  - 现象：节点卡在 working。done 往往是该会话的最后一个事件，被覆盖后不会再有新事件来纠正。
+  - 修复方向：刷新期间缓存 SSE 事件，响应落地后重放；或者服务端提供单调递增的状态版本号（需要服务端配合，可作为后续项）。
+  - 置信度：客户端行为 confirmed（复现：`after SSE: done → after stale /api/tree: working`）。
+- [ ] **`R3-L-04`（Web）[Batch C] [Web] 桌面端的一次性 token 在启动时就被取走并丢弃**
+  - 位置：`web/src/lib/components/AuthGate.svelte:225`：即使 cookie 有效，也先 `takeDesktopToken()`
+  - 现象：cookie 过期后无法自动恢复。
+  - 修复方向：只在 `checkSession()` 失败后才调用 `takeDesktopToken()`。
+- [ ] **`R3-L-05` [Batch C] [Web] 服务短暂不可达时，AuthGate 直接显示空的令牌表单，且不重试**
+  - 场景：自更新重启、502、Tailscale 未就绪。两个视角分别发现了这个问题。
+  - 位置：`web/src/lib/components/AuthGate.svelte:229-282`、`:100-106`；`web/src/lib/api.ts:138-162`（fetch 没有超时）
+  - 修复方向：
+    - 网络错误或 5xx 时显示“正在连接…”，并按退避重试 `checkSession`；只有 401 才显示令牌表单。
+    - 校验请求加超时。
+- [ ] **`R3-L-18` [Batch C] [Web] SSE / WS 重连没有指数退避，也不感知 online 和可见性**
+  - 位置：`web/src/lib/stores/app.svelte.ts:2440-2469`（固定 3 s，每次都先 `checkSession`）、`web/src/lib/components/TerminalPane.svelte:349`（上限 8 s，不限次数）
+  - 量化：断网 1 小时约有 1,200 次 SSE 重连、1,200 次会话探测、450 次 WS 握手。
+  - 修复方向：1 → 30/60 s 指数退避加抖动；离线或页面不可见时暂停；收到 `online` 或 `visibilitychange` 时立即重试。
+- [ ] **`R3-L-19` [Batch C] [Web] 每次切换都重建 Terminal 和 WebGL 上下文，旧上下文要等 GC 才释放；上下文丢失后永久退回 DOM 渲染器**
+  - 位置：`web/src/lib/components/TerminalPane.svelte:368-412`、`:604-609`（dispose 时没有 `loseContext`）、`:399-406`（上下文丢失后不重建）
+  - 修复方向：
+    - dispose 前调用 `WEBGL_lose_context.loseContext()`；
+    - 上下文丢失后，延时重建 WebglAddon；
+    - 可选：复用同一个 Terminal 实例。
+- [ ] **`R3-L-21` [Batch C] [Web] 包体积：所有 Modal 和 xterm 都同步加载**
+  - 位置：`web/src/App.svelte:3-18`（11 个 Modal 静态导入）、`web/src/lib/components/TerminalPane.svelte:3-7`
+  - 量化：主包约 740 KB，其中 xterm 核心 289 KB、webgl addon 101 KB、各 Modal 共 102 KB；登录页也要加载 xterm。
+  - 修复方向：Modal 和 TerminalPane 改为 `import()` 懒加载。
+
+---
+
+## Batch D：Web 交互
+
+### - [ ] `R3-M-06` [Batch D] [Web] 默认快捷键截走终端按键，快捷键本身也几乎无法被发现
+- **位置**：
+  - `web/src/lib/utils/shortcuts.ts:108-117`：默认 `Ctrl+B`、`Ctrl+P`、`Alt+←/→`、`Alt+↓`、`Alt+N`
+  - `:568-575`：代码里已经把 Ctrl+B / Ctrl+P 标成“与终端冲突”
+  - `:682-705` 和 `web/src/lib/components/TerminalPane.svelte:435-445`：快捷键在 PTY 之前处理，命中后按键不会再进终端
+  - `web/src/App.svelte:252-279`：快捷键提示只出现在“未选中会话”的空态里，而这个空态几乎被自动选中（`R3-M-08`）挡掉
+  - 注意 #61 新增的 `Alt+Shift+Left/Right`
+- **影响**：本机 tmux 前缀是默认的 `C-b`。Web 终端里整套 prefix 操作、readline 光标左移、Claude 的 Ctrl+B（转后台）、shell 的 Ctrl+P（上一条历史）、Alt+←/→（按词移动）都用不了。
+- **修复方向**：
+  - 默认绑定改为终端很少用的组合，例如 Ctrl+Shift+B/P、Alt+Shift+N 或 F 键。已存储了旧默认值的用户需要迁移，并提示一次。
+  - 设置里标出“会吞掉终端按键”的绑定。
+  - 加一个 `?` 或命令面板形式的快捷键速查入口。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-07` [Batch D] [Web] 折叠的子树把“待处理”藏起来；跳转后不展开、不滚动；折叠状态不持久化；跳转会静默改掉筛选条件
+- **位置**：
+  - `web/src/lib/components/TreeSidebar.svelte:27,41-49`：`collapsedNodeKeys` 只在内存中
+  - `web/src/lib/components/TreeNodeItem.svelte:270-283,555`
+  - `web/src/lib/stores/app.svelte.ts:2109-2134, 2366-2410`
+  - 先确认 #61 / #62 是否已部分覆盖
+- **修复方向**：
+  - 折叠的节点显示子树中 waiting / done 的数量。
+  - `selectNode` 时自动展开祖先，并 `scrollIntoView({block:'nearest'})`。
+  - 折叠状态存入 localStorage。
+  - 跳转导致切换工作区或重置筛选时，用 toast 说明。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-08` [Batch D] [Web] 每次加载或重载都自动选中第一个 live 节点，并顺手清掉它的未读；也不记得上次选中的会话
+- **位置**：
+  - `web/src/lib/stores/app.svelte.ts:2095-2106`：`hasAutoSelectedInitial`
+  - `:2305-2327`：`selectNode` 会 `clearDoneOnNodeInTree` 并 `postFocus`
+  - `:2240-2282`
+  - `:1687-1693`：服务端每次自更新后，所有客户端会自动 reload
+- **影响**：已完成的结果在用户没看到的情况下被标为已读；每次重载都要重新找回上下文。
+- **修复方向**：
+  - 持久化选中的节点，加载时优先恢复。
+  - 没有记录时，优先选中 `waiting_input` 的会话。
+  - 自动选中不触发清除未读，只有用户显式选择后才清除。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-09` [Batch D] [Web] “待处理”一词指两件事：顶栏计数把 waiting 和 done 加在一起，只要有已完成就常亮审批橙色
+- **位置**：
+  - `web/src/lib/components/TopStatusBar.svelte:158-171`、`:486-491`（`has-unread` 使用 `--signal-waiting` 橙色）、`:213-232`
+  - `web/src/lib/stores/app.svelte.ts:676-682`
+  - `web/src/lib/components/TreeNodeItem.svelte:119-138, 318-346`：行标签“待处理”指 waiting，“未读”指 done；按钮却叫“手动清除待处理”
+  - WorkspaceRail 区分了橙色和绿色，与顶栏不一致
+- **修复方向**：
+  - 顶栏拆为“等待 N｜完成 M”，只有 waiting > 0 时才用橙色。
+  - 统一术语，例如“等待输入 / 已完成未读 / 清除提醒”。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-10` [Batch D] [Web] 弹窗关闭规则不一致
+- **问题**：
+  - 创建类弹窗在提交中可以被关掉，失败信息写进已卸载的组件，用户看不到。
+  - 点击背景会丢失已输入的内容。
+  - ProjectModal 的 Esc 没有输入法组字防护。
+  - UpdateModal 在下载期间完全关不掉。
+- **位置**：
+  - `web/src/lib/components/DeriveModal.svelte:323,339-345,670-676`、`:272-295`
+  - `web/src/lib/utils/deriveModalKeys.ts:57-59`
+  - `web/src/lib/components/RenameModal.svelte:40-50`
+  - `web/src/lib/components/ProjectModal.svelte:54-62`：`:57` 是裸 `e.key === 'Escape'`，属于 R2-L-22 的同类问题，#39 引入，晚于 R2-L-22 的修复
+  - `web/src/lib/components/UpdateModal.svelte:81-93,114`
+  - 对照：只有 Revive 做了 R2-L-25 的防护（`app.svelte.ts:2716-2721`）
+- **修复方向**：
+  - Derive / Rename / Project 在提交中禁止关闭，或者关闭时把错误转为全局 `actionError`。
+  - 有未保存的输入时，点击背景不关闭，或先确认。
+  - Esc 一律走 `isModalEscapeKey`。
+  - 更新下载改为可以收起到顶栏的进度胶囊。
+  - 最好抽出统一的 Modal 外壳，同时解决 `R3-L-12`。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-11` [Batch D] [Web] 恢复列表的“忽略所选”默认全选、立即生效且不可撤销（#51）
+- **位置**：
+  - `web/src/lib/components/RecoveryModal.svelte:19-20`：`selectedIds` 初始为全部
+  - `:94-104, 253-261`：“忽略所选”不需要确认
+  - `internal/store/archive.go:437-455`：改为 dismissed，没有恢复用的 API
+  - 同类问题：
+    - 解除父子关系（`TreeNodeItem.svelte:490-499`、`app.svelte.ts:3094-3106`）一键写回 AV；
+    - 收起会话（`TopStatusBar.svelte:234-242`）的 toast 不带撤销。
+- **修复方向**：
+  - 默认不勾选。
+  - “忽略”增加二次确认，并显示将要忽略的数量。
+  - 解除父子关系时给出撤销 toast。
+  - 后端 undismiss API 不在本批强制范围内，可以作为后续项。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-13` [Batch D] [Web] 会话多到几十个时，没有按名字查找或快速切换的入口
+- **位置**：`web/src/lib/components/TreeSidebar.svelte:247-307`（只有项目下拉和类型按钮）、`web/src/lib/utils/shortcuts.ts:41-96`。`web/src/lib/utils/reparentSearch.ts` 已有现成的搜索与键盘选择逻辑，#61 的 `listNavigation.ts` 也可以复用。
+- **修复方向**：
+  - 侧栏加文本过滤，匹配标题、会话名、项目和 tmux ID，并保留祖先链。
+  - 加一个 Ctrl+K 式的快速切换面板，waiting 的会话排在前面。
+- **置信度**：confirmed（功能缺失）
+
+### - [ ] `R3-H-04`（Web）[Batch D] [Web] 桌面端通知通道离线时，Web 顶栏没有任何提示
+- **说明**：主问题见 Batch E 的 `R3-H-04`。远端主窗口已获准 listen 桌面事件。
+- **修复方向**：在桌面端（存在 Tauri 桥接时），Web 监听桌面端的通知状态事件（`agentmux://notification-status`，事件名以 Batch E 的实现为准），通道异常时在顶栏常显“桌面通知离线”。纯浏览器环境下不显示。
+- **依赖**：必须做成可选，在事件不存在或桌面端为旧版本时静默无效果。
+
+### - [ ] `R3-M-20`（Web）[Batch D] [Web] AgentsView 不可用时，树静默变平
+- **修复方向**：`TreeResponse.agentsview_ok === false` 时（字段由 Batch F 添加；作为可选字段处理，缺失时视为正常），在侧栏顶部提示“AgentsView 不可用，父子关系暂不完整”。
+
+- [ ] **`R3-L-09` [Batch D] [Web] 深树或窄侧栏时，行内按钮和 ⋯ 菜单被挤出可视区；底部行的菜单溢出；Esc 关不掉菜单（#56）**
+  - 位置：
+    - `web/src/lib/utils/treeLayout.ts:221`：画布最小宽度 = 状态点偏移 + 180 px
+    - `web/src/lib/components/TreeNodeItem.svelte:333,944-954, 994-1008`：菜单绝对定位
+    - `web/src/lib/components/TreeSidebar.svelte:97-103, 767-771`
+    - `web/src/App.svelte:33-44`
+  - 修复方向：
+    - 菜单改为 fixed 定位，挂到 body 层，并在视口边缘自动翻转；
+    - 行内操作使用 `position: sticky; right: 0`；
+    - Esc 关闭菜单；
+    - 工作区归属收进子菜单。
+- [ ] **`R3-L-10` [Batch D] [Web] 浏览器端的注意力提示偏弱**
+  - 位置：
+    - `web/index.html:6`：静态标题，没有 favicon
+    - `web/src/lib/components/SettingsModal.svelte:726-736`：权限状态直接显示英文原值，被拒绝时没有指引
+    - `web/src/lib/stores/app.svelte.ts:177-178`：通知默认开启，但从不主动申请权限
+    - `:2581-2605`：窗口在前台时也弹系统通知
+  - 修复方向：
+    - 标题加计数，并提供动态 favicon 角标；
+    - 第一次出现 waiting 时，在应用内横幅引导用户授权；
+    - 窗口在前台时只用应用内 toast；
+    - 权限状态文案中文化。
+- [ ] **`R3-L-11` [Batch D] [Web] 加载中、出错、降级时显示成“空”或原始报错**
+  - 位置：`web/src/lib/components/TreeSidebar.svelte:317-352`（加载中也显示“没有匹配的活跃会话”）、`web/src/App.svelte:176-212`、`web/src/lib/stores/app.svelte.ts:2033-2036`（直接显示 `err.message` 原文）
+  - 修复方向：
+    - 首屏使用骨架屏；
+    - “加载失败 + 重试”与“确实为空”分开显示；
+    - 错误文案按网络错误、401、5xx 分类映射。
+- [ ] **`R3-L-12` [Batch D] [Web] 焦点管理问题**
+  - 弹窗不困住焦点，关闭后焦点不还给终端。
+  - 销毁确认框打开时没有聚焦，也不能用 Enter 确认（`web/src/App.svelte:326-366`）。
+  - DeriveModal 的初始焦点落在卡片上，而不是输入框（`web/src/lib/components/DeriveModal.svelte:148-151`）。
+  - 修复方向：
+    - 打开弹窗时记下当前焦点，关闭时还原；如果原焦点在终端，调用 `term.focus()`；
+    - 焦点在弹窗内循环，或给背景加 `inert`；
+    - 确认框默认聚焦“取消”。
+- [ ] **`R3-L-13` [Batch D] [Web] 切换终端时先闪“已断开”，终端空白期间没有提示，过早按下的键会丢**
+  - 位置：`web/src/App.svelte:189-192`、`web/src/lib/components/TerminalPane.svelte:255, 261-278`、`web/src/lib/components/TopStatusBar.svelte:46-56`
+  - 修复方向：
+    - 增加 `'connecting'` 状态，显示“连接中…”；
+    - 终端上加一层轻量的加载提示；
+    - WS 连上之前缓冲少量输入，连上后补发。
+- [ ] **`R3-L-14` [Batch D] [Web] 可访问性**
+  - 树的 ARIA 不完整：没有 `aria-expanded` / `aria-level`，子节点的 `role=group` 不在 treeitem 内部（`web/src/lib/components/TreeNodeItem.svelte:259-261, 564`）。
+  - 每一行都是一个 Tab 停靠点。
+  - 菜单项没有使用 `menuitem`（`:385`）。
+  - “运行中”与“空闲”只靠颜色区分（`:286-289`）。
+  - 对比度不足（`web/src/app.css:30,104`）：
+    - `--ink-muted` 为 3.3–3.7:1；
+    - 浅色主题的橙色约 2.9:1；
+    - 深色主题主按钮约 3.0:1。
+  - 修复方向：
+    - 调深相关颜色，达到 WCAG AA；
+    - 树改为单一 Tab 停靠点加方向键导航（可复用 #61 的 `listNavigation.ts`），并补全 ARIA；
+    - 状态点附加只给读屏软件的隐藏文字。
+- [ ] **`R3-L-22` [Batch D] [Web] 每一行都渲染隐藏的操作按钮，DOM 偏重**
+  - 位置：`web/src/lib/components/TreeNodeItem.svelte:333-381, 944-954`
+  - 量化：200 行时约 5,555 个元素，平均每行 27 个。
+  - 修复方向：只为悬停、聚焦或选中的行渲染 `row-actions`，或改为一个浮动操作条。
+
+---
+
+## Batch G：Web 窄屏与触屏
+
+### - [ ] `R3-M-12` [Batch G] [Web] 窄屏、手机和平板上基本不可用
+- **位置**：
+  - `web/src/App.svelte:374-389`：固定横向 flex，没有任何断点
+  - `web/src/lib/components/WorkspaceRail.svelte:156-158`：常驻 52 px
+  - `web/src/App.svelte:25` 和 `web/src/lib/utils/modalsTreeHelpers.ts:401`：侧栏默认 320 px、最小 230 px，宽度和折叠状态都不持久化
+  - `web/src/lib/components/TreeNodeItem.svelte:944-954`：行内操作只在 hover 时出现
+  - `:250-258`：依赖 HTML5 拖拽和右键菜单
+  - `web/src/lib/components/TopStatusBar.svelte:626-631`
+- **影响**：
+  - 390 px 宽的屏幕上，终端只剩十几列。
+  - 触屏没有 hover，行内操作没法用；iOS 上没有 contextmenu。
+  - 软键盘上没有 Esc、方向键、Tab、Ctrl+C，而 Agent 的审批操作需要这些键。
+- **修复方向**：
+  - 宽度 < 768 px 时，侧栏改为覆盖式抽屉，选中会话后自动收起。
+  - 在 `(hover: none)` 设备上常显 ⋯ 按钮。
+  - 终端上方加按键条：Esc、Tab、↑、↓、Ctrl+C、Enter。
+  - 顶栏的次要按钮收进溢出菜单。
+  - 持久化侧栏宽度和折叠状态。
+- **置信度**：布局 confirmed；触屏细节为 plausible。
+
+---
+
+## Batch E：桌面端
+
+### - [ ] `R3-H-02` [Batch E] [Desktop] [安全] 默认地址和静态可信源仍是 `https://av.whrpc/term/`：新装或未迁移的客户端直接不可用，报错还指向错误的原因；未迁移时 token 会交给 AgentsView 的源
+- **位置**：
+  - `desktop/crates/agentmux-core/src/config.rs:11`（`DEFAULT_REMOTE_URL`）
+  - `config.rs:17-21`（`STATIC_TRUSTED_ORIGINS` 含 `https://av.whrpc`，不含 `agentmux.whrpc`）
+  - `config.rs:400-445`（`decide_main_navigation`）
+  - `desktop/src-tauri/capabilities/remote-main.json:9`
+  - `desktop/src-tauri/ui/settings.html:341-342, 595`（占位符、提示文案、回填值）
+  - `desktop/src-tauri/src/lib.rs:650-690`（token 交接的源、导航守卫）
+  - `desktop/src-tauri/src/sse_client.rs:282-318`（reqwest 默认重定向策略；401 时提示“请检查访问令牌”）
+  - `deploy/caddy-av-whrpc.snippet:44-47`（`/term/*` 302 到 `agentmux.whrpc`）
+- **现象**：
+  - **主窗口**：302 到 `agentmux.whrpc` 后，导航守卫判定为外站，转到系统浏览器打开。主窗口留白，每次建窗还会弹一次浏览器。
+  - **后台 SSE**：reqwest 跨主机跟随重定向时会去掉 `Authorization`，于是 401，界面让用户反复去换令牌。
+- **影响**：
+  - 首次使用和迁移路径完全走不通。
+  - 未迁移的用户，一次性 token 和桌面 IPC 能力都授予了会渲染不可信 transcript 的 AgentsView 源（R2-M-02 要防范的正是这个源）。
+- **修复方向**：
+  - 默认地址改为 `https://agentmux.whrpc/`，加载配置时把旧的默认值迁移到新地址。
+  - 从静态白名单和 `remote-main.json` 中移除 `av.whrpc`。注意它们与 `STATIC_TRUSTED_ORIGINS` 的一致性测试。
+  - SSE 使用 `redirect::Policy::none()`，收到 3xx 时提示“服务已迁移到 X，是否更新远端地址”。
+  - 主窗口遇到从配置的源跳到其他源的重定向时，提示用户迁移，而不是静默改用外部浏览器打开。
+- **置信度**：代码层 confirmed；WebView2 对重定向会触发 NavigationStarting，这一点按文档推断，未在实机验证。
+
+### - [ ] `R3-H-04`（桌面）[Batch E] [Desktop] 通知通道（后台 SSE）出故障时，用户完全看不出来
+- **位置**：
+  - `desktop/src-tauri/src/sse_client.rs:313-324, 466-469`：错误只写入 `notif_status`，然后最长 30 s 退避、无限重试
+  - `desktop/src-tauri/ui/settings.html:382-395`：唯一展示错误的地方
+  - `desktop/src-tauri/src/lib.rs:1250`：托盘 tooltip 固定为 “AgentMux”
+  - `web/src/lib/components/AuthGate.svelte:221-236`：cookie 有效时，桌面端 token 从不被验证
+  - `desktop/src-tauri/src/lib.rs:39-51`：远端主窗口没有 `save_desktop_config` 权限
+- **触发**：
+  - 轮换令牌后，用户在 Web 登录页填了新令牌，但 `desktop.toml` 仍是旧值，后台 SSE 一直 401。
+  - 或者 `desktop.toml` 中的令牌写错了，但 30 天的 cookie 仍有效。
+
+  这两种情况下工作台都正常，Toast 却永远静默。
+- **修复方向**：
+  - 连续出现 401 或证书错误时，弹一次 Toast，并把托盘图标和 tooltip 改为“通知已断开”。
+  - 向主窗口发出通知状态事件，供 Web 顶栏显示（Batch D）。
+  - 可选：遇到 401 时自动打开设置页并定位到令牌栏。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-05`（桌面）[Batch E] [Desktop] 断线、休眠或服务端重启期间进入 `waiting_input` 的会话，重连后不会补报
+- **位置**：
+  - `desktop/src-tauri/src/sse_client.rs:360-361`：只处理 `state_changed`
+  - `desktop/crates/agentmux-core/src/sse.rs:38-44`：丢弃其他帧
+  - 服务端每次连接都会推送带完整 `states` 和 `unread_count` 的 `snapshot`（`internal/server/handlers_hooks.go:256-283`）
+- **关联**：R2-L-16 已经指出“断开期间的 state_changed 会丢失”，当时的修复只减少了重连次数。
+- **修复方向**：
+  - 解析 `snapshot.states`，与断线前最后已知的状态做比对。
+  - 把新出现的 `waiting_input` 和未读 done 合并成一条汇总 Toast，例如“离线期间 3 个会话待处理”。
+  - 进程启动后的首个连接只发汇总，或者不发。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-14` [Batch E] [Desktop] 隐藏到托盘后，没有任何持续可见的“待处理”提示
+- **位置**：
+  - `desktop/src-tauri/src/lib.rs:1435-1441`：关闭窗口即隐藏，`close_to_tray` 默认 true（`config.rs:60`）
+  - `sse_client.rs:389-393`、`win32.rs:437-449`：对已隐藏的窗口调用 FlashWindowEx，不会有任何效果
+  - `lib.rs:1240-1251`：托盘图标和菜单都是静态的
+  - `agentmux-core/src/sse.rs:30-31`：事件里的 `unread_count` 没有被使用
+- **修复方向**：
+  - 根据 `unread_count` 更新托盘 tooltip 和角标图标。
+  - waiting 类 Toast 使用 `scenario="reminder"` 或 `duration="long"`。
+  - 首次隐藏时提示一次“仍在后台运行”。
+  - 托盘菜单显示连接状态。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-15` [Batch E] [Desktop] Toast 没有 tag/group，不合并、不撤回，也不能静音；SSE 读循环会逐个同步 await Toast
+- **位置**：
+  - `desktop/crates/agentmux-core/src/notify.rs:175-181`：去重键里包含每个事件都不同的时间戳，实际上不起去重作用
+  - `notify.rs:47-54`：Toast XML 没有 tag、group，也没有 audio 设置
+  - `desktop/src-tauri/src/win32.rs:53, 452-530`：只保留最近 32 个 Toast 对象
+  - `win32.rs:592-594`、`sse_client.rs:394-433`：每个 Toast 最多同步等待 5 s
+  - 全仓没有调用 `ToastNotificationHistory`
+- **修复方向**：
+  - 设置 `tag=node_key`、`group=agentmux`，同一会话的新通知替换旧通知。
+  - 会话被聚焦或离开 waiting 状态时，从历史中移除对应通知。
+  - 1–2 s 内的突发合并成一条摘要。
+  - Toast 改为通过 channel 异步派发。
+  - 托盘提供“暂停通知 30/60 分钟”。
+- **置信度**：通知堆积 confirmed；超过 32 条后点击失效为 plausible。
+
+### - [ ] `R3-M-16` [Batch E] [Desktop] 主窗口首次加载失败后，没有任何重新加载的入口
+- **位置**：
+  - `desktop/src-tauri/src/lib.rs:796-805`：窗口已存在且配置未变时，只做 show 和 focus
+  - `:1252-1258`：托盘“打开”
+  - `desktop/src-tauri/src/win32.rs:427-432`：`SetAreBrowserAcceleratorKeysEnabled(false)` 连带禁用了 F5 和 Ctrl+R
+  - `lib.rs:659-679`：没有加载失败处理
+- **触发**：开机时 Tailscale 尚未就绪，或服务端正在重启。后台 SSE 会自行恢复，主窗口则一直停在错误页。
+- **修复方向**：
+  - 托盘加“重新加载工作台”。
+  - 加载失败时显示本地离线页，提供重试和打开设置的入口。
+  - SSE 恢复连接后，自动重新加载停在错误页的主窗口。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-17` [Batch E] [Desktop] 不支持开机自启
+- **位置**：`desktop/src-tauri/Cargo.toml` 没有 autostart 插件，`tauri.conf.json` 的打包配置没有启动项，设置页也没有这个选项。
+- **影响**：Windows 重启后，后台通知就中断了，与 `v1-spec` §3.5 中“常驻入口”的定位不符。
+- **修复方向**：
+  - 设置页增加“开机启动（最小化到托盘）”，通过 tauri-plugin-autostart 或写 HKCU Run 键实现。
+  - 以 `--minimized` 启动时不弹出主窗口。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-18` [Batch E] [Desktop] 设置页的三个问题：没有“测试连接”；自定义 CA 只对 SSE 生效；配置损坏时被静默重置
+- **位置**：
+  - `desktop/src-tauri/ui/settings.html:336-360, 399-405`、`lib.rs:1312-1330`：没有测试连接的命令
+  - `desktop/src-tauri/src/sse_client.rs:182-201`：`ca_cert_path` 唯一的使用处，WebView2 仍然只认系统根证书
+  - `settings.html:354-357`：提示文案与实际行为不符
+  - `lib.rs:1308`：`config::load().unwrap_or_default()`，解析失败时把整份配置静默替换为默认值，保存时覆盖原文件
+- **修复方向**：
+  - 增加“测试连接”，用 `/api/health` 和 `/api/auth/check` 分步区分 DNS、TLS、重定向、401 四类问题。
+  - 修正证书提示文案。
+  - 配置解析失败时，先备份原文件，再在设置页显示错误。
+- **置信度**：confirmed
+
+### - [ ] `R3-M-27` [Batch E] [Desktop] 主窗口隐藏到托盘或最小化后，没有把 WebView2 设为不可见，整页仍全速运行
+- **位置**：
+  - `desktop/src-tauri/src/lib.rs:1435-1441`：HideToTray 只调用 `window.hide()`
+  - `:1408-1462`：没有处理最小化和恢复事件
+  - `desktop/src-tauri/src/win32.rs:416-435`：从未调用 `SetIsVisible`
+- **影响**：页面不会进入 hidden 状态，CSS 动画、xterm 渲染、定时器都不节流。当前选中会话的 WS 会持续挂着一个 `tmux attach`。
+- **修复方向**：
+  - 在 hide / show / 最小化 / 恢复时，通过 `with_webview` 调用 `controller.SetIsVisible(false/true)`。
+  - 隐藏超过 N 分钟后调用 `TrySuspend`。原生通知由 Rust 侧的 SSE 负责，不受影响。
+- **置信度**：代码路径 confirmed；运行时效果需在 Windows 上验证。
+
+- [ ] **`R3-L-02` [Batch E] [Desktop] [安全加固] 远程主窗口被授予 `core:default`**
+  - 位置：`desktop/src-tauri/capabilities/remote-main.json:15`、`desktop/src-tauri/src/lib.rs:39-40`（`REMOTE_MAIN_PERMISSIONS`）
+  - 问题：在 Tauri 2.13 中，这组权限包含 `core:image:default`（`allow-from-path`，没有路径范围限制，且项目启用了 `image-png`）、`core:tray:default`（`remove-by-id`）和 `core:event:default`（`emit_to`）。可信源一旦能执行脚本，就能读取 Windows 上任意 PNG、移除托盘图标、伪造事件。
+  - 修复方向：换成实际用到的最小集合，例如 `core:event:allow-listen` / `allow-unlisten`。测试中加入对 `plugin:image|from_path` 等命令的拒绝断言。
+- [ ] **`R3-L-03`（桌面）[Batch E] [Desktop] 桌面端点击登出后立即自动重新登录**
+  - 位置：`desktop/crates/agentmux-core/src/config.rs:488-511`：init 脚本在每次文档加载（包括 reload）时都会重新注入一次性 token
+  - 修复方向：登出改为经 IPC 处理，并抑制下一次 token 交接。
+- [ ] **`R3-L-06` [Batch E] [Desktop] 更新失败时应用直接消失；更新窗口会抢焦点**
+  - 位置：
+    - `desktop/src-tauri/src/win32.rs:639-682`：MSI `/passive` 由普通权限启动，拒绝 UAC 时 `ShellExecuteW` 已经返回成功，#60 的注释与实际行为不符
+    - `desktop/crates/agentmux-core/src/update.rs:557-589, 620-650`：便携版替换失败回滚后不重启
+    - `desktop/src-tauri/src/updater.rs:351-377, 846-849, 881-882`
+    - `desktop/src-tauri/src/lib.rs:708-720`：更新窗口默认获得焦点，正在输入的按键会被抢走
+  - 修复方向：
+    - 用辅助进程等待安装程序或 msiexec 退出，失败时重新启动旧版本；
+    - 替换脚本无论成功与否都启动目标 exe，并写下结果标记，下次启动时展示；
+    - 自动检查发现新版本时用 `.focused(false)` 建窗，或改为 Toast 提示。
+  - 置信度：plausible（未在 Windows 实测）
+- [ ] **`R3-L-15` [Batch E] [Desktop] 不记住窗口尺寸、位置和最大化状态；固定尺寸在 150% 缩放下可能超出屏幕**
+  - 位置：`desktop/src-tauri/src/lib.rs:659-665`（主窗口 1360×860）、`:695-699`、`:334-342`
+  - 修复方向：使用 window-state 插件；初始尺寸按显示器工作区等比计算，并限制在工作区内。
+- [ ] **`R3-L-20` [Batch E] [Desktop] 设置窗口关闭后只是隐藏，WebView 常驻，每个事件还会收到一次 IPC**
+  - 位置：`desktop/src-tauri/src/lib.rs:194-212, 1113-1144`、`desktop/src-tauri/ui/settings.html:746-752`
+  - 修复方向：主窗口存在时，设置窗口正常关闭并销毁，需要时再重建。
+
+---
+
+## 已核查、未发现问题（避免重复排查）
+
+- **鉴权与 Origin**：
+  - `Sec-Fetch-Site` 先 trim 再转小写比较；`same-site` / `cross-site` 一律拒绝；`none` 只放行安全方法；没有 Fetch Metadata 的写请求必须带合法 Origin。
+  - 显式给出的 Bearer 错误时不回退到 cookie；`?token=` 只在 3 个 GET 端点生效。
+  - `routingPath`（R2-L-03）和 Hook 的 loopback + JSON 限制（R2-L-02）修复完整。
+  - 按 PSL 默认规则，`av.whrpc` 与 `agentmux.whrpc` 属于不同站点，Strict cookie 不会跨站携带。
+- **SSE**：先订阅、再写首帧；溢出时关闭订阅；`defer cancel` 不泄漏；写超时不会残留到 keep-alive 复用的连接上（已测试）。
+- **PTY / WS**：
+  - 关闭顺序 Terminate → CloseNow → `wg.Wait`，没有死锁。
+  - OSC 扫描器跨分片保持状态，超长 OSC 被丢弃，UTF-8 不受影响。
+  - 在 cgroup 中实测，始终只有 1 个 attach 进程，没有泄漏。
+- **tmux 注入**：rename / set-option 带 `--`；启动命令都经过 `ShellQuote`；会话名中的 `#(...)` 只做格式展开，不会被执行（已在独立 socket 实测）。
+- **服务端自更新**：先校验 SHA256 再原子 rename；有 host 白名单；SemVer 比较正确。唯一的缺口是无法回滚，见 `R3-M-19`。
+- **R2 修复复核**：
+  - 正确：R2-M-03、M-04、M-05、M-06、M-08、M-09，R2-L-10、L-14、L-15、L-16。
+  - #52、#53、#55（procView 与标题缓存）、#59（capture 门控）未发现问题。
+- **长期运行**：
+  - 服务端内存结构都有界；RSS 和 fd 平稳；日志量可以忽略。
+  - Web store 的各集合有上限，监听器和 Observer 在销毁时清理；6000 个事件后堆稳定。
+  - 桌面端 Rust 的 SSE 有 1→30 s 退避，去重表有上限。
+- **低于报告阈值的候选**：
+  - 恢复与 `GCStaleHiddenSessions` 之间存在极小的竞态窗口。
+  - 恢复时如果 AGY profile 已删除，会静默回退到默认账号，但仍报告 OK。
+  - `profileMatchesAgent` 使用启动时的静态 profile 列表。
+  - AGY 标题缓存在一次解析失败后，会一直缓存空串，直到文件指纹变化。
