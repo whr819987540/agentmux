@@ -219,3 +219,52 @@ func TestR3M30_Layer3FullscreenPermissionDialogBecomesWaitingInput(t *testing.T)
 		t.Fatalf("status line refresh under the dialog left %+v, want waiting_input", got)
 	}
 }
+
+func TestCodexApprovalPromptsAndLayer3(t *testing.T) {
+	codexExecDialog := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"  Reason: Run database migration",
+		"",
+		"  $ make migrate",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. Yes, and don't ask again for commands that start with `make migrate` (p)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"",
+		"  Press enter to confirm or esc to cancel",
+		"  gpt-5.4 · 92% left · ~/proj",
+	}, "\n") + "\n"
+
+	codexPatchDialog := strings.Join([]string{
+		"Would you like to make the following edits?",
+		"",
+		"• Edited internal/server/handlers_tree.go (+5 -1)",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. Yes, and don't ask again for these files (a)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"",
+		"  Press enter to confirm or esc to cancel",
+		"  gpt-5.4 · 88% left · ~/proj",
+	}, "\n") + "\n"
+
+	if got := matchApprovalPrompt(codexExecDialog); got != "Would you like to run the following command?" {
+		t.Fatalf("codex exec dialog = %q", got)
+	}
+	if got := matchApprovalPrompt(codexPatchDialog); got != "Would you like to make the following edits?" {
+		t.Fatalf("codex patch dialog = %q", got)
+	}
+
+	// Hookless Codex session is Layer 3 eligible and transitions to waiting_input on approval dialog.
+	f := newLayer3Fixture(t, "codex", "› ")
+	f.startWorking()
+	f.tick(codexExecDialog, true)
+	for i := 0; i < 4; i++ {
+		f.tick(codexExecDialog, false)
+	}
+	got := f.state()
+	if got.State != StateWaitingInput || got.Detail != "Would you like to run the following command?" {
+		t.Fatalf("codex Layer 3 dialog left %+v, want waiting_input", got)
+	}
+}

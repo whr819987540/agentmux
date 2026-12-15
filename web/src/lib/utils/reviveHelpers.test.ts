@@ -86,7 +86,7 @@ describe('reviveHelpers', () => {
     expect(sel.matchedFromDisk).toBe(true);
 
     const options = buildReviveProfileOptions(ghost, AGY_PROFILES);
-    expect(options.map((p) => p.id)).toEqual(['agy', 'agy2', 'agy4', 'agy5', 'claude']);
+    expect(options.map((p) => p.id)).toEqual(['agy', 'agy2', 'agy4', 'agy5', 'claude', 'codex']);
   });
 
   it('selects claude for claude ghost nodes', () => {
@@ -103,6 +103,25 @@ describe('reviveHelpers', () => {
       profileId: 'claude',
       matchedFromDisk: false,
       defaultCommand: 'claude --resume 5941ad82-393c-4e23-929d-515d71da108e',
+    });
+  });
+
+  it('selects codex with positional resume command and strips revert-page rollout suffix', () => {
+    const threadId = '019d0000-0000-7000-8000-000000000001';
+    const rolloutId = '019d0000-0000-7000-8000-000000000099';
+    const ghost = makeGhost({
+      agent_type: 'codex',
+      profile_id: 'codex',
+      av_session_id: `codex:${threadId}_${rolloutId}`,
+      raw_cid: `${threadId}_${rolloutId}`,
+      profile_detected: false,
+    });
+    const sel = resolveInitialReviveSelection(ghost, { default_profile: 'agy4' }, AGY_PROFILES);
+    expect(sel).toEqual({
+      agentType: 'codex',
+      profileId: 'codex',
+      matchedFromDisk: false,
+      defaultCommand: `codex resume ${threadId}`,
     });
   });
 

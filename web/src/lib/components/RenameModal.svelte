@@ -94,6 +94,7 @@
 
   function agentLabel(a: SessionAgent): string {
     if (a.agent_type === 'claude') return 'Claude';
+    if (a.agent_type === 'codex') return 'Codex';
     if (a.agent_type === 'agy') return (a.profile_id || 'agy').toUpperCase();
     return a.agent_type;
   }

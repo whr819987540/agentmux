@@ -191,7 +191,7 @@ ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
     cc_project = CASE WHEN excluded.cc_project <> '' THEN excluded.cc_project ELSE session_archive.cc_project END,
     project = CASE WHEN excluded.project <> '' THEN excluded.project ELSE session_archive.project END,
     cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE session_archive.cwd END,
-    agent_type = CASE WHEN session_archive.agent_type IN ('agy','claude') THEN session_archive.agent_type ELSE excluded.agent_type END,
+    agent_type = CASE WHEN session_archive.agent_type IN ('agy','claude','codex') THEN session_archive.agent_type ELSE excluded.agent_type END,
     profile_id = CASE WHEN session_archive.profile_id <> '' THEN session_archive.profile_id ELSE excluded.profile_id END,
     av_session_id = CASE WHEN session_archive.av_session_id <> '' THEN session_archive.av_session_id ELSE excluded.av_session_id END,
     raw_cid = CASE WHEN session_archive.raw_cid <> '' THEN session_archive.raw_cid ELSE excluded.raw_cid END,
@@ -226,8 +226,8 @@ ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
 //
 // An empty agent conversation ID never clears a recorded one: detection misses are
 // transient, and an agent that is still starting up (or the shell wrapper around
-// it) keeps the ID recorded at launch. Only a switch to the other agent kind
-// (agy <-> claude) drops the old profile and conversation ID.
+// it) keeps the ID recorded at launch. Only a switch to another agent kind
+// (agy / claude / codex) drops the old profile and conversation ID.
 func (s *Store) ObserveArchiveSession(ctx context.Context, a SessionArchive, now time.Time) error {
 	return s.RecordArchiveObservations(ctx, []SessionArchive{a}, nil, now)
 }
@@ -243,15 +243,15 @@ const archiveObserveSet = `
     cwd = CASE WHEN excluded.cwd <> '' THEN excluded.cwd ELSE session_archive.cwd END,
     profile_id = CASE
         WHEN excluded.profile_id <> '' THEN excluded.profile_id
-        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        WHEN excluded.agent_type IN ('agy','claude','codex') AND session_archive.agent_type IN ('agy','claude','codex') AND excluded.agent_type <> session_archive.agent_type THEN ''
         ELSE session_archive.profile_id END,
     av_session_id = CASE
         WHEN excluded.av_session_id <> '' THEN excluded.av_session_id
-        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        WHEN excluded.agent_type IN ('agy','claude','codex') AND session_archive.agent_type IN ('agy','claude','codex') AND excluded.agent_type <> session_archive.agent_type THEN ''
         ELSE session_archive.av_session_id END,
     raw_cid = CASE
         WHEN excluded.av_session_id <> '' THEN excluded.raw_cid
-        WHEN excluded.agent_type IN ('agy','claude') AND session_archive.agent_type IN ('agy','claude') AND excluded.agent_type <> session_archive.agent_type THEN ''
+        WHEN excluded.agent_type IN ('agy','claude','codex') AND session_archive.agent_type IN ('agy','claude','codex') AND excluded.agent_type <> session_archive.agent_type THEN ''
         ELSE session_archive.raw_cid END,
     agent_type = excluded.agent_type,
     launch_command = CASE WHEN session_archive.launch_command = '' THEN excluded.launch_command ELSE session_archive.launch_command END,

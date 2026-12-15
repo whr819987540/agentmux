@@ -91,6 +91,8 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		profileID = "agy"
 	} else if profileID == "" && agentType == "claude" {
 		profileID = "claude"
+	} else if profileID == "" && agentType == "codex" {
+		profileID = "codex"
 	}
 
 	project := strings.TrimSpace(req.Project)
@@ -164,7 +166,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 	var pendingID int64
 
 	parentAV := normalizeLegacyClaudeAVID(normalizeAVID(req.ParentAVSessionID))
-	if parentAV != "" && (agentType == "agy" || agentType == "claude") && s.deps.Store != nil {
+	if parentAV != "" && isContinuationAgentType(agentType) && s.deps.Store != nil {
 		id, err := s.deps.Store.UpsertPendingContinuation(ctx, store.PendingContinuation{
 			TmuxSessionID:     sess.ID,
 			TmuxSessionName:   sess.Name,
@@ -202,7 +204,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 		LaunchSource:      launchSource,
 		ParentAVSessionID: parentAV,
 	}
-	if agentType == "agy" || agentType == "claude" {
+	if isContinuationAgentType(agentType) {
 		archived.ProfileID = profileID
 	}
 	s.recordSessionLaunch(ctx, archived)
@@ -297,11 +299,23 @@ func (s *Server) handleReviveSession(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "raw_cid or av_session_id is required")
 			return
 		}
+	} else if agentType == "codex" {
+		rawCID = provider.NormalizeCodexCID(rawCID)
+		if rawCID == "" {
+			writeJSONError(w, http.StatusBadRequest, "raw_cid or av_session_id is required")
+			return
+		}
+		if avID != "" && !strings.HasPrefix(avID, "codex:") {
+			avID = "codex:" + provider.NormalizeCodexCID(avID)
+		}
 	}
 	if profileID == "" {
-		if agentType == "claude" {
+		switch agentType {
+		case "claude":
 			profileID = "claude"
-		} else {
+		case "codex":
+			profileID = "codex"
+		default:
 			if s.deps.Registry != nil {
 				if prof, ok := s.deps.Registry.ResolveProfileByCID("agy", rawCID); ok && prof != nil && prof.ID != "" {
 					profileID = prof.ID
@@ -795,7 +809,7 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 
 	if resolved.hasLiveTmux {
 		if !isContinuationAgentType(resolved.agentType) {
-			writeJSONError(w, http.StatusBadRequest, "continuations are only supported for agent sessions (agy/claude)")
+			writeJSONError(w, http.StatusBadRequest, "continuations are only supported for agent sessions (agy/claude/codex)")
 			return
 		}
 		if s.deps.Store != nil {
@@ -942,7 +956,7 @@ type childTargetInfo struct {
 }
 
 func isContinuationAgentType(agentType string) bool {
-	return agentType == "agy" || agentType == "claude"
+	return agentType == "agy" || agentType == "claude" || agentType == "codex"
 }
 
 func (s *Server) resolveChildTarget(ctx context.Context, key string) childTargetInfo {
@@ -1230,11 +1244,16 @@ func (s *Server) resolveReviveAgentType(ctx context.Context, explicitAgentType, 
 		return "claude"
 	case "agy", "antigravity-cli":
 		return "agy"
+	case "codex", "codex-cli":
+		return "codex"
 	}
 
 	if profileID != "" {
 		if strings.EqualFold(profileID, "claude") {
 			return "claude"
+		}
+		if strings.EqualFold(profileID, "codex") {
+			return "codex"
 		}
 		if s.deps.Registry != nil {
 			if prof, ok := s.deps.Registry.FindProfile(profileID); ok && prof != nil {
@@ -1243,6 +1262,8 @@ func (s *Server) resolveReviveAgentType(ctx context.Context, explicitAgentType, 
 					return "claude"
 				case "agy", "antigravity-cli":
 					return "agy"
+				case "codex", "codex-cli":
+					return "codex"
 				}
 			}
 		}
@@ -1254,6 +1275,9 @@ func (s *Server) resolveReviveAgentType(ctx context.Context, explicitAgentType, 
 	if strings.HasPrefix(avID, "antigravity-cli:") {
 		return "agy"
 	}
+	if strings.HasPrefix(avID, "codex:") {
+		return "codex"
+	}
 
 	if avID != "" && s.deps.AV != nil {
 		if sess, err := s.deps.AV.GetSession(ctx, avID); err == nil && sess != nil {
@@ -1262,6 +1286,8 @@ func (s *Server) resolveReviveAgentType(ctx context.Context, explicitAgentType, 
 				return "claude"
 			case "agy", "antigravity-cli":
 				return "agy"
+			case "codex", "codex-cli":
+				return "codex"
 			}
 		}
 	}

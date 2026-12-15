@@ -2,6 +2,8 @@ package agentsview
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -55,21 +57,46 @@ var toolHeaderNames = map[string]bool{
 	"Exiting Plan Mode": true, "exec_command": true, "shell_command": true,
 	"write_stdin": true, "apply_patch": true, "ApplyPatch": true, "shell": true,
 	"parallel": true, "view_image": true, "request_user_input": true, "update_plan": true,
+	"spawn_agent": true, "spawn_subagent": true, "wait": true, "wait_agent": true,
+	"send_input": true, "close_agent": true, "list_files": true, "web_search": true,
+	"web_search_call": true, "image_generation": true, "image_generation_call": true,
+	"Subagent": true,
 }
 
 const (
 	thinkingOpen  = "[Thinking]"
 	thinkingClose = "[/Thinking]"
+	skillClose    = "[/Skill]"
 )
+
+var codexGoalSourceAttrRe = regexp.MustCompile(`\bsource\s*=\s*(?:"goal"|'goal')`)
 
 // BuildTranscript turns one page of AgentsView messages into what the
 // transcript view shows. System rows (hook output, compaction notices) and
-// messages left without content are dropped. The input order is kept.
+// messages left without content are dropped. Codex-specific special rows
+// (orphan subagent notifications marked as role=user/source_subtype=tool_result,
+// raw Codex harness envelopes like <environment_context>/<turn_aborted>/
+// <subagent_notification>/<goal_context>) are folded or stripped so they never
+// appear as user-authored prompts. The input order is kept.
 func BuildTranscript(msgs []Message) []TranscriptMessage {
 	out := make([]TranscriptMessage, 0, len(msgs))
 	for _, m := range msgs {
-		if m.IsSystem || m.Role == "system" {
+		if m.IsSystem || m.Role == "system" || m.IsCompactBoundary {
 			continue
+		}
+		if m.Role == "user" && m.SourceSubtype == "tool_result" {
+			if tm, ok := buildSubagentOrToolResultMessage(m); ok {
+				out = append(out, tm)
+			}
+			continue
+		}
+		if m.Role == "user" {
+			if tm, handled := handleSpecialCodexUserMessage(m); handled {
+				if len(tm.Segments) > 0 {
+					out = append(out, tm)
+				}
+				continue
+			}
 		}
 		segs := SplitContent(m)
 		if len(segs) == 0 {
@@ -83,6 +110,249 @@ func BuildTranscript(msgs []Message) []TranscriptMessage {
 		})
 	}
 	return out
+}
+
+func buildSubagentOrToolResultMessage(m Message) (TranscriptMessage, bool) {
+	body := strings.TrimSpace(strings.ReplaceAll(m.Content, "\r\n", "\n"))
+	if body == "" {
+		return TranscriptMessage{}, false
+	}
+	tool := "Tool"
+	label := "result"
+	if seg, ok := parseCodexSubagentNotificationSegment(body); ok {
+		return TranscriptMessage{
+			Ordinal:   m.Ordinal,
+			Role:      "assistant",
+			Timestamp: m.Timestamp,
+			Segments:  []TranscriptSegment{capToolSegment(seg)},
+		}, true
+	}
+	// AgentsView inserts orphan Codex subagent notifications as plain body text
+	// with role="user" and source_subtype="tool_result". Fold them as activity
+	// rather than displaying them as user bubbles.
+	return TranscriptMessage{
+		Ordinal:   m.Ordinal,
+		Role:      "assistant",
+		Timestamp: m.Timestamp,
+		Segments: []TranscriptSegment{capToolSegment(TranscriptSegment{
+			Kind:  SegmentTool,
+			Tool:  tool,
+			Label: label,
+			Text:  body,
+		})},
+	}, true
+}
+
+func handleSpecialCodexUserMessage(m Message) (TranscriptMessage, bool) {
+	content := strings.ReplaceAll(m.Content, "\r\n", "\n")
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return TranscriptMessage{}, true
+	}
+
+	// Raw <subagent_notification>...</subagent_notification> envelope on a user row.
+	if seg, ok := parseCodexSubagentNotificationSegment(trimmed); ok {
+		return TranscriptMessage{
+			Ordinal:   m.Ordinal,
+			Role:      "assistant",
+			Timestamp: m.Timestamp,
+			Segments:  []TranscriptSegment{capToolSegment(seg)},
+		}, true
+	}
+
+	// Raw <skill>...</skill> envelope on a user row -> folded Skill segment.
+	if seg, ok := parseCodexSkillEnvelopeSegment(trimmed); ok {
+		return TranscriptMessage{
+			Ordinal:   m.Ordinal,
+			Role:      "assistant",
+			Timestamp: m.Timestamp,
+			Segments:  []TranscriptSegment{capToolSegment(seg)},
+		}, true
+	}
+
+	// Leading synthetic Codex context envelopes (# AGENTS.md / <INSTRUCTIONS>,
+	// <environment_context>, <recommended_plugins>) may precede a genuine user prompt.
+	cleaned := stripCodexUserEnvelopes(content)
+	if cleaned == content {
+		// Check standalone harness envelopes with no trailing user text.
+		if isStandaloneCodexEnvelope(trimmed) {
+			return TranscriptMessage{}, true
+		}
+		return TranscriptMessage{}, false
+	}
+	cleanedTrimmed := strings.TrimSpace(cleaned)
+	if cleanedTrimmed == "" || isStandaloneCodexEnvelope(cleanedTrimmed) {
+		return TranscriptMessage{}, true
+	}
+	m.Content = cleaned
+	segs := SplitContent(m)
+	return TranscriptMessage{
+		Ordinal:   m.Ordinal,
+		Role:      m.Role,
+		Timestamp: m.Timestamp,
+		Segments:  segs,
+	}, true
+}
+
+func stripCodexUserEnvelopes(content string) string {
+	// Strip a leading <recommended_plugins>...</recommended_plugins> envelope if present.
+	if trimmed := strings.TrimLeft(content, " \t\r\n"); strings.HasPrefix(trimmed, "<recommended_plugins>") {
+		if _, after, ok := strings.Cut(trimmed, "</recommended_plugins>"); ok {
+			content = strings.TrimLeft(after, "\r\n")
+		}
+	}
+	for {
+		trimmed := strings.TrimLeft(content, " \t\r\n")
+		var closeTag string
+		switch {
+		case strings.HasPrefix(trimmed, "# AGENTS.md"):
+			closeTag = "</INSTRUCTIONS>"
+		case strings.HasPrefix(trimmed, "<environment_context>"):
+			closeTag = "</environment_context>"
+		case strings.HasPrefix(trimmed, "<INSTRUCTIONS>"):
+			closeTag = "</INSTRUCTIONS>"
+		default:
+			return content
+		}
+		_, after, ok := strings.Cut(trimmed, closeTag)
+		if !ok {
+			return content
+		}
+		content = strings.TrimLeft(after, "\r\n")
+	}
+}
+
+func isStandaloneCodexEnvelope(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "# AGENTS.md") ||
+		strings.HasPrefix(trimmed, "<environment_context>") ||
+		strings.HasPrefix(trimmed, "<INSTRUCTIONS>") ||
+		strings.HasPrefix(trimmed, "<turn_aborted>") ||
+		strings.HasPrefix(trimmed, "<goal_context>") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "<codex_internal_context") {
+		openTag, _, ok := strings.Cut(trimmed, ">")
+		return ok && codexGoalSourceAttrRe.MatchString(openTag)
+	}
+	return false
+}
+
+func parseCodexSubagentNotificationSegment(trimmed string) (TranscriptSegment, bool) {
+	const (
+		openTag  = "<subagent_notification>"
+		closeTag = "</subagent_notification>"
+	)
+	if !strings.HasPrefix(trimmed, openTag) {
+		return TranscriptSegment{}, false
+	}
+	inner := strings.TrimPrefix(trimmed, openTag)
+	if before, _, ok := strings.Cut(inner, closeTag); ok {
+		inner = before
+	}
+	inner = strings.TrimSpace(inner)
+	label := "notification"
+	body := inner
+
+	var payload struct {
+		AgentID   string          `json:"agent_id"`
+		AgentPath string          `json:"agent_path"`
+		Status    json.RawMessage `json:"status"`
+	}
+	if json.Unmarshal([]byte(inner), &payload) == nil && (payload.AgentID != "" || len(payload.Status) > 0) {
+		name := strings.TrimSpace(payload.AgentPath)
+		if name != "" {
+			if idx := strings.LastIndex(strings.Trim(name, "/"), "/"); idx >= 0 {
+				name = strings.Trim(name, "/")[idx+1:]
+			} else {
+				name = strings.Trim(name, "/")
+			}
+		}
+		if name == "" {
+			name = strings.TrimSpace(payload.AgentID)
+		}
+		statusName, statusText := decodeCodexSubagentStatus(payload.Status)
+		if name != "" && statusName != "" {
+			label = name + " (" + statusName + ")"
+		} else if name != "" {
+			label = name
+		} else if statusName != "" {
+			label = statusName
+		}
+		if statusText != "" {
+			body = statusText
+		}
+	}
+	return TranscriptSegment{
+		Kind:  SegmentTool,
+		Tool:  "Subagent",
+		Label: label,
+		Text:  body,
+	}, true
+}
+
+func decodeCodexSubagentStatus(raw json.RawMessage) (string, string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s), ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return "", ""
+	}
+	for _, key := range []string{"completed", "errored", "failed", "interrupted"} {
+		v, ok := obj[key]
+		if !ok {
+			continue
+		}
+		var text string
+		if json.Unmarshal(v, &text) == nil {
+			return key, strings.TrimSpace(text)
+		}
+		return key, strings.TrimSpace(string(v))
+	}
+	return "", ""
+}
+
+func parseCodexSkillEnvelopeSegment(trimmed string) (TranscriptSegment, bool) {
+	const (
+		openTag  = "<skill>"
+		closeTag = "</skill>"
+	)
+	if !strings.HasPrefix(trimmed, openTag) {
+		return TranscriptSegment{}, false
+	}
+	inner := strings.TrimPrefix(trimmed, openTag)
+	if before, _, ok := strings.Cut(inner, closeTag); ok {
+		inner = before
+	}
+	label := ""
+	if i := strings.Index(inner, "<name>"); i >= 0 {
+		rest := inner[i+len("<name>"):]
+		if name, _, ok := strings.Cut(rest, "</name>"); ok {
+			label = strings.TrimSpace(name)
+		}
+	}
+	body := strings.TrimSpace(inner)
+	if body == "" && label == "" {
+		return TranscriptSegment{}, false
+	}
+	return TranscriptSegment{
+		Kind:  SegmentTool,
+		Tool:  "Skill",
+		Label: label,
+		Text:  body,
+	}, true
+}
+
+func capToolSegment(seg TranscriptSegment) TranscriptSegment {
+	seg = capSegment(seg, maxToolRunes)
+	if label, cut := truncateRunes(seg.Label, maxToolLabelRune); cut {
+		seg.Label = label
+	}
+	return seg
 }
 
 // SplitContent splits a message's content into text, thinking and tool
@@ -139,6 +409,18 @@ func SplitContent(m Message) []TranscriptSegment {
 
 		if name, label, rest, ok := parseToolHeader(line, toolNames); ok {
 			flushText()
+			if name == "Skill" {
+				if body, next, closed := readClosedBlock(lines, i, rest, skillClose); closed {
+					segs = append(segs, TranscriptSegment{
+						Kind:  SegmentTool,
+						Tool:  name,
+						Label: label,
+						Text:  body,
+					})
+					i = next
+					continue
+				}
+			}
 			body := []string{}
 			if rest != "" {
 				body = append(body, rest)
@@ -208,6 +490,15 @@ func attachToolCalls(segs []TranscriptSegment, calls []ToolCall) []TranscriptSeg
 		}
 		tc := calls[next]
 		next++
+		// AgentsView expands a single Codex apply_patch touching N files into N
+		// ToolCall rows sharing identical ToolName/InputJSON while rendering one
+		// "[Edit: file (+N more)]" header. Consume duplicate siblings together so
+		// later tool segments stay aligned with their ToolCall.
+		if tc.ToolName == "apply_patch" && tc.InputJSON != "" {
+			for next < len(calls) && calls[next].ToolName == "apply_patch" && calls[next].InputJSON == tc.InputJSON {
+				next++
+			}
+		}
 		cmd := shellCommand(tc)
 		if !strings.Contains(cmd, "\n") {
 			out = append(out, seg)
@@ -253,8 +544,17 @@ func attachToolCalls(segs []TranscriptSegment, calls []ToolCall) []TranscriptSeg
 }
 
 // shellCommand returns the command of a shell tool call, or "".
+// Handles both string inputs (Claude Bash `command`, Codex `exec_command`/`shell_command`
+// `cmd`) and string-array inputs (legacy Codex `shell` `["bash", "-lc", "..."]`).
 func shellCommand(tc ToolCall) string {
-	if tc.Category != "Bash" || tc.InputJSON == "" {
+	if tc.InputJSON == "" {
+		return ""
+	}
+	isBash := tc.Category == "Bash" ||
+		tc.ToolName == "exec_command" ||
+		tc.ToolName == "shell_command" ||
+		tc.ToolName == "shell"
+	if !isBash {
 		return ""
 	}
 	var in struct {
@@ -265,12 +565,59 @@ func shellCommand(tc ToolCall) string {
 		return ""
 	}
 	for _, raw := range []json.RawMessage{in.Command, in.Cmd} {
+		if len(raw) == 0 {
+			continue
+		}
 		var s string
-		if len(raw) > 0 && json.Unmarshal(raw, &s) == nil && s != "" {
+		if json.Unmarshal(raw, &s) == nil && s != "" {
 			return s
+		}
+		var arr []string
+		if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
+			if cmd := unwrapShellCommandArray(arr); cmd != "" {
+				return cmd
+			}
 		}
 	}
 	return ""
+}
+
+func unwrapShellCommandArray(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) >= 3 {
+		sh := strings.ToLower(filepath.Base(strings.TrimSpace(parts[0])))
+		if (sh == "bash" || sh == "sh" || sh == "zsh" || sh == "dash" || sh == "fish") &&
+			(parts[1] == "-c" || parts[1] == "-lc" || parts[1] == "-cl") {
+			if parts[2] != "" {
+				return parts[2]
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+// readClosedBlock reads a delimited block like "[Skill: foo]\n...\n[/Skill]"
+// when the close marker appears on lines[start:] (even across blank lines).
+func readClosedBlock(lines []string, start int, firstRest, closeMarker string) (string, int, bool) {
+	if k := strings.Index(firstRest, closeMarker); k >= 0 {
+		return strings.Trim(firstRest[:k], "\n "), start + 1, true
+	}
+	for j := start + 1; j < len(lines); j++ {
+		if k := strings.Index(lines[j], closeMarker); k >= 0 {
+			var body []string
+			if firstRest != "" {
+				body = append(body, firstRest)
+			}
+			body = append(body, lines[start+1:j]...)
+			if before := lines[j][:k]; before != "" {
+				body = append(body, before)
+			}
+			return strings.Trim(strings.Join(body, "\n"), "\n "), j + 1, true
+		}
+	}
+	return "", start, false
 }
 
 // readThinking reads the thinking block whose open marker is on lines[start].

@@ -9,7 +9,7 @@ export type NodeState =
   | 'other'
   | 'ghost';
 
-export type AgentTypeFilter = 'all' | 'agy' | 'claude' | 'other';
+export type AgentTypeFilter = 'all' | 'agy' | 'claude' | 'codex' | 'other';
 
 export interface TreeNode {
   node_key: string;

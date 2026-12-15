@@ -120,15 +120,18 @@ type MessageQuery struct {
 // it. Content carries AgentsView's inline renderings: "[Thinking]…[/Thinking]"
 // blocks and one "[Tool: label]" block per tool call (see transcript.go).
 type Message struct {
-	Ordinal      int        `json:"ordinal"`
-	Role         string     `json:"role"`
-	Content      string     `json:"content"`
-	ThinkingText string     `json:"thinking_text,omitempty"`
-	Timestamp    string     `json:"timestamp,omitempty"`
-	HasThinking  bool       `json:"has_thinking"`
-	HasToolUse   bool       `json:"has_tool_use"`
-	IsSystem     bool       `json:"is_system"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
+	Ordinal           int        `json:"ordinal"`
+	Role              string     `json:"role"`
+	Content           string     `json:"content"`
+	ThinkingText      string     `json:"thinking_text,omitempty"`
+	Timestamp         string     `json:"timestamp,omitempty"`
+	HasThinking       bool       `json:"has_thinking"`
+	HasToolUse        bool       `json:"has_tool_use"`
+	IsSystem          bool       `json:"is_system"`
+	SourceType        string     `json:"source_type,omitempty"`
+	SourceSubtype     string     `json:"source_subtype,omitempty"`
+	IsCompactBoundary bool       `json:"is_compact_boundary,omitempty"`
+	ToolCalls         []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // ToolCall is the part of AgentsView's structured tool call AgentMux reads.

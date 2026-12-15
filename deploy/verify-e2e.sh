@@ -27,6 +27,8 @@ Environment overrides (defaults in brackets):
                                            [~/.gemini/antigravity-cli/hooks/hooks.json]
   CLAUDE_SETTINGS   Claude Code settings (reported, not required)
                                            [$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json]
+  CODEX_HOOKS_JSON  Codex CLI hooks (reported, not required)
+                                           [$CODEX_HOME/hooks.json or ~/.codex/hooks.json]
   ALLOW_NO_AGY_HOOKS=1   do not fail when AGY hooks are not registered
   AM_BASE           AgentMux origin        [https://agentmux.whrpc]
                     (legacy same-origin layout: https://av.whrpc/term)
@@ -57,6 +59,11 @@ if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
   CLAUDE_SETTINGS="${CLAUDE_SETTINGS:-$CLAUDE_CONFIG_DIR/settings.json}"
 else
   CLAUDE_SETTINGS="${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
+fi
+if [[ -n "${CODEX_HOME:-}" ]]; then
+  CODEX_HOOKS_JSON="${CODEX_HOOKS_JSON:-$CODEX_HOME/hooks.json}"
+else
+  CODEX_HOOKS_JSON="${CODEX_HOOKS_JSON:-$HOME/.codex/hooks.json}"
 fi
 AV_BASE="${AV_BASE:-https://av.whrpc}"
 # AgentMux is served on its own origin (see deploy/caddy-av-whrpc.snippet).
@@ -205,6 +212,11 @@ if [[ -f "$CLAUDE_SETTINGS" ]] && grep -q 'agentmux_hook.py' "$CLAUDE_SETTINGS";
   log "   Claude Code settings register the forwarder ($CLAUDE_SETTINGS)"
 else
   log "   note: Claude Code settings ($CLAUDE_SETTINGS) do not register agentmux_hook.py; Claude sessions use screen heuristics (agentmux hooks install claude)"
+fi
+if [[ -f "$CODEX_HOOKS_JSON" ]] && grep -q 'agentmux_hook.py' "$CODEX_HOOKS_JSON"; then
+  log "   Codex CLI hooks register the forwarder ($CODEX_HOOKS_JSON)"
+elif [[ -d "$(dirname "$CODEX_HOOKS_JSON")" ]]; then
+  log "   note: Codex CLI hooks ($CODEX_HOOKS_JSON) do not register agentmux_hook.py; Codex sessions use screen heuristics (agentmux hooks install codex)"
 fi
 
 # 4. Health, static UI, AgentsView root, and Tailscale non-exposure

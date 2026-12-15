@@ -157,7 +157,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 
 	if s.deps.StateMachine != nil {
 		for agent, st := range s.deps.StateMachine.HookStatsByAgent() {
-			if agent != "claude" && agent != "agy" {
+			if agent != "claude" && agent != "agy" && agent != "codex" {
 				continue
 			}
 			resp.Hooks[agent] = diagHookProvider{LiveSessions: st.LiveSessions, SessionsWithHooks: st.SessionsWithHooks}
@@ -168,7 +168,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		p.LastHookAt = at.UTC().Format(time.RFC3339)
 		resp.Hooks[agent] = p
 	}
-	for _, agent := range []string{"claude", "agy"} {
+	for _, agent := range []string{"claude", "agy", "codex"} {
 		if _, ok := resp.Hooks[agent]; !ok {
 			resp.Hooks[agent] = diagHookProvider{}
 		}

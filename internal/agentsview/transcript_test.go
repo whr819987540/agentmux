@@ -293,3 +293,92 @@ func TestHTTPClient_GetMessagesTooLarge(t *testing.T) {
 		t.Fatalf("err = %v, want ErrResponseTooLarge", err)
 	}
 }
+
+func TestBuildTranscript_CodexSpecialFormats(t *testing.T) {
+	patchBody := "*** Begin Patch\n*** Update File: a.go\n*** Update File: b.go\n*** End Patch"
+	msgs := []Message{
+		// Synthetic AGENTS.md-only user row -> dropped.
+		{Ordinal: 0, Role: "user", Content: "# AGENTS.md\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},
+		// Synthetic environment_context followed by real prompt -> envelope stripped, prompt kept.
+		{Ordinal: 1, Role: "user", Content: "<recommended_plugins>\np\n</recommended_plugins>\n<environment_context>\n<cwd>/repo</cwd>\n</environment_context>\nAdd Codex support"},
+		// Codex turn_aborted and goal_context envelopes -> dropped.
+		{Ordinal: 2, Role: "user", Content: "<turn_aborted>\nuser interrupted\n</turn_aborted>"},
+		{Ordinal: 3, Role: "user", Content: `<codex_internal_context source="goal">Keep going</codex_internal_context>`},
+		// Compaction boundary -> dropped.
+		{Ordinal: 4, Role: "assistant", Content: "Compacted summary", IsCompactBoundary: true},
+		// Orphan Codex subagent notification marked as role=user + source_subtype=tool_result -> folded assistant tool segment (NOT a user bubble).
+		{Ordinal: 5, Role: "user", SourceSubtype: "tool_result", Content: "All unit tests passed in subagent."},
+		// Raw <subagent_notification> XML/JSON on user row -> parsed & folded.
+		{Ordinal: 6, Role: "user", Content: `<subagent_notification>{"agent_id":"a1","agent_path":"/root/reviewer","status":{"completed":"LGTM"}}</subagent_notification>`},
+		// Legacy Codex `shell` tool using []string command array with multiline script.
+		{
+			Ordinal:    7,
+			Role:       "assistant",
+			HasToolUse: true,
+			Content:    "[Bash]\n$ set -e",
+			ToolCalls: []ToolCall{{
+				ToolName:  "shell",
+				Category:  "Bash",
+				InputJSON: `{"command":["bash","-lc","set -e\ngo test ./..."]}`,
+			}},
+		},
+		// Multi-file apply_patch emits N ToolCalls for 1 "[Edit: ...]" header; subsequent Bash call stays aligned.
+		{
+			Ordinal:    8,
+			Role:       "assistant",
+			HasToolUse: true,
+			Content:    "[Edit: a.go (+1 more)]\na.go\nb.go\n[Bash: verify]\n$ echo 1",
+			ToolCalls: []ToolCall{
+				{ToolName: "apply_patch", Category: "Edit", InputJSON: patchBody},
+				{ToolName: "apply_patch", Category: "Edit", InputJSON: patchBody},
+				{ToolName: "exec_command", Category: "Bash", InputJSON: `{"cmd":"echo 1\necho 2"}`},
+			},
+		},
+		// [Skill: name]...[/Skill] block spanning blank lines.
+		{
+			Ordinal:    9,
+			Role:       "assistant",
+			HasToolUse: true,
+			Content:    "[Skill: review]\nStep 1\n\nStep 2\n[/Skill]\n\nFinished.",
+			ToolCalls:  []ToolCall{{ToolName: "Skill", Category: "Skill"}},
+		},
+	}
+
+	got := BuildTranscript(msgs)
+	if len(got) != 6 {
+		t.Fatalf("got %d messages, want 6: %#v", len(got), got)
+	}
+
+	// 1. User prompt stripped of Codex envelopes.
+	if got[0].Ordinal != 1 || got[0].Role != "user" || !reflect.DeepEqual(got[0].Segments, []TranscriptSegment{seg(SegmentText, "Add Codex support")}) {
+		t.Fatalf("msg[0] = %#v", got[0])
+	}
+	// 2. Orphan subagent notification folded as assistant tool, NOT user.
+	if got[1].Ordinal != 5 || got[1].Role != "assistant" || got[1].Segments[0].Kind != SegmentTool || got[1].Segments[0].Text != "All unit tests passed in subagent." {
+		t.Fatalf("msg[1] = %#v", got[1])
+	}
+	// 3. Raw <subagent_notification> parsed cleanly.
+	if got[2].Ordinal != 6 || got[2].Role != "assistant" || got[2].Segments[0] != toolSeg("Subagent", "reviewer (completed)", "LGTM") {
+		t.Fatalf("msg[2] = %#v", got[2])
+	}
+	// 4. Legacy Codex shell array command restored in full.
+	if got[3].Ordinal != 7 || !reflect.DeepEqual(got[3].Segments, []TranscriptSegment{toolSeg("Bash", "", "$ set -e\ngo test ./...")}) {
+		t.Fatalf("msg[3] = %#v", got[3])
+	}
+	// 5. Multi-file apply_patch didn't misalign the subsequent exec_command ToolCall.
+	want5 := []TranscriptSegment{
+		toolSeg("Edit", "a.go (+1 more)", "a.go\nb.go"),
+		toolSeg("Bash", "verify", "$ echo 1\necho 2"),
+	}
+	if got[4].Ordinal != 8 || !reflect.DeepEqual(got[4].Segments, want5) {
+		t.Fatalf("msg[4] = %#v, want %#v", got[4].Segments, want5)
+	}
+	// 6. Skill block across blank lines + trailing text.
+	want6 := []TranscriptSegment{
+		toolSeg("Skill", "review", "Step 1\n\nStep 2"),
+		seg(SegmentText, "Finished."),
+	}
+	if got[5].Ordinal != 9 || !reflect.DeepEqual(got[5].Segments, want6) {
+		t.Fatalf("msg[5] = %#v, want %#v", got[5].Segments, want6)
+	}
+}

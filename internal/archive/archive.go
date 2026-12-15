@@ -596,7 +596,7 @@ type RestorePlan struct {
 
 // IsAgentType reports whether agentType is an agent AgentMux can resume.
 func IsAgentType(agentType string) bool {
-	return agentType == "agy" || agentType == "claude"
+	return agentType == "agy" || agentType == "claude" || agentType == "codex"
 }
 
 // ResumeCID returns the raw conversation ID to resume for row ("" if unknown).
@@ -611,6 +611,8 @@ func ResumeCID(row store.SessionArchive) string {
 	}
 	if row.AgentType == "claude" {
 		cid = strings.TrimPrefix(cid, "claude-code:")
+	} else if row.AgentType == "codex" {
+		cid = provider.NormalizeCodexResumeCID(cid)
 	}
 	return cid
 }
@@ -620,7 +622,14 @@ func profileMatchesAgent(reg *provider.Registry, profileID, agentType string) bo
 		return false
 	}
 	if reg == nil {
-		return (agentType == "claude") == (profileID == "claude")
+		switch agentType {
+		case "claude":
+			return profileID == "claude"
+		case "codex":
+			return profileID == "codex"
+		default:
+			return profileID != "claude" && profileID != "codex"
+		}
 	}
 	prof, ok := reg.FindProfile(profileID)
 	if !ok || prof == nil {
@@ -668,7 +677,11 @@ func PlanRestore(row store.SessionArchive, reg *provider.Registry, opts PlanOpti
 	if plan.ResumeCID != "" {
 		plan.Kind = RestoreResume
 		req.ResumeCID = plan.ResumeCID
-		plan.Display = displayBinary(agentType, plan.ProfileID) + " --resume " + tmux.ShellQuote(plan.ResumeCID)
+		if agentType == "codex" {
+			plan.Display = displayBinary(agentType, plan.ProfileID) + " resume " + tmux.ShellQuote(plan.ResumeCID)
+		} else {
+			plan.Display = displayBinary(agentType, plan.ProfileID) + " --resume " + tmux.ShellQuote(plan.ResumeCID)
+		}
 	} else {
 		plan.Kind = RestoreFreshAgent
 		plan.Display = displayBinary(agentType, plan.ProfileID)
@@ -692,6 +705,9 @@ func PlanRestore(row store.SessionArchive, reg *provider.Registry, opts PlanOpti
 func displayBinary(agentType, profileID string) string {
 	if agentType == "claude" {
 		return "claude"
+	}
+	if agentType == "codex" {
+		return "codex"
 	}
 	if profileID != "" {
 		return profileID

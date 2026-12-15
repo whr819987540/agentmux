@@ -358,6 +358,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	reg := provider.NewRegistry(
 		provider.NewAGYProvider(provider.AGYOptions{MainDir: tmpDir, ProfilesDir: tmpDir, BinDir: tmpDir, ProcRoot: tmpDir}),
 		provider.NewClaudeProvider(tmpDir),
+		provider.NewCodexProviderWithOptions(provider.CodexOptions{ProcRoot: tmpDir, CodexHome: tmpDir}),
 	)
 	proj := &config.ProjectRegistry{
 		Projects: []config.ProjectInfo{

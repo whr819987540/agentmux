@@ -428,9 +428,9 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     const optionTexts = Array.from(select.options).map((o) => o.textContent?.trim());
     const optionValues = Array.from(select.options).map((o) => o.value);
 
-    expect(optionTexts).toEqual(['agy (AGY)', 'agy2 (AGY)', 'claude', '仅 Shell']);
-    expect(optionValues).toEqual(['agy', 'agy2', 'claude', 'shell']);
-    expect(optionTexts.some((t) => t === 'claude (AGY)')).toBe(false);
+    expect(optionTexts).toEqual(['agy (AGY)', 'agy2 (AGY)', 'claude', 'codex', '仅 Shell']);
+    expect(optionValues).toEqual(['agy', 'agy2', 'claude', 'codex', 'shell']);
+    expect(optionTexts.some((t) => t === 'claude (AGY)' || t === 'codex (AGY)')).toBe(false);
 
     // Switch to claude and submit
     select.value = 'claude';
@@ -449,6 +449,20 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
       expect.objectContaining({ agentType: 'claude', profileId: 'claude' }),
     );
 
+    // Switch to codex and submit
+    select.value = 'codex';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    flushSync();
+    await vi.waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledTimes(2);
+      expect(submitBtn.disabled).toBe(false);
+    });
+    expect(submitSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ agentType: 'codex', profileId: 'codex' }),
+    );
+
     // Switch to shell and submit
     select.value = 'shell';
     select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -456,7 +470,7 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     flushSync();
     await vi.waitFor(() => {
-      expect(submitSpy).toHaveBeenCalledTimes(2);
+      expect(submitSpy).toHaveBeenCalledTimes(3);
       expect(submitBtn.disabled).toBe(false);
     });
     expect(submitSpy).toHaveBeenLastCalledWith(
@@ -470,7 +484,7 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     flushSync();
     await vi.waitFor(() => {
-      expect(submitSpy).toHaveBeenCalledTimes(3);
+      expect(submitSpy).toHaveBeenCalledTimes(4);
       expect(submitBtn.disabled).toBe(false);
     });
     expect(submitSpy).toHaveBeenLastCalledWith(

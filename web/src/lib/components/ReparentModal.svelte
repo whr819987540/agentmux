@@ -227,7 +227,7 @@
           {#if search.items.length === 0}
             <div class="results-empty">
               {query.trim()
-                ? '没有匹配的节点。可输入完整 AV Session ID（如 antigravity-cli:<uuid>）'
+                ? '没有匹配的节点。可输入完整 AV Session ID（如 antigravity-cli:<uuid> 或 codex:<uuid>）'
                 : '当前树中没有可作为父节点的会话'}
             </div>
           {:else}

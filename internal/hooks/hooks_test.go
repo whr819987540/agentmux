@@ -18,6 +18,7 @@ func TestR3M21_ShippedSnippetsMatchGenerator(t *testing.T) {
 	for _, tc := range []struct{ agent, script, file string }{
 		{AgentClaude, "$HOME/.local/share/agentmux/hooks/agentmux_hook.py", "claude-settings.json"},
 		{AgentAGY, "$HOME/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py", "agy-hooks.json"},
+		{AgentCodex, "$HOME/.local/share/agentmux/hooks/agentmux_hook.py", "codex-hooks.json"},
 	} {
 		want, err := Snippet(tc.agent, tc.script)
 		if err != nil {
@@ -80,6 +81,41 @@ func TestR3M21_SnippetsCoverEveryEvent(t *testing.T) {
 	}
 	if !strings.Contains(string(agy), `"python3 -I '/opt/my hooks/agy_hook_agentmux.py' --agent agy"`) {
 		t.Fatalf("agy command not shell-quoted:\n%s", agy)
+	}
+
+	codex, err := Snippet(AgentCodex, "/opt/agentmux_hook.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cx struct {
+		Hooks map[string][]struct {
+			Matcher *string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Timeout int    `json:"timeout"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(codex, &cx); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range CodexEvents {
+		groups := cx.Hooks[ev.Name]
+		if len(groups) != 1 || len(groups[0].Hooks) != 1 {
+			t.Fatalf("codex %s = %+v", ev.Name, groups)
+		}
+		h := groups[0].Hooks[0]
+		if h.Type != "command" || h.Command != "python3 -I /opt/agentmux_hook.py --agent codex" || h.Timeout <= 0 {
+			t.Fatalf("codex %s hook = %+v", ev.Name, h)
+		}
+		if groups[0].Matcher != nil {
+			t.Fatalf("codex %s should omit matcher (Rust regex rejects '*'), got %q", ev.Name, *groups[0].Matcher)
+		}
+	}
+	codexSt, err := Inspect(AgentCodex, codex)
+	if err != nil || len(codexSt.Registered) != len(CodexEvents) || len(codexSt.Missing) != 0 || codexSt.Disabled {
+		t.Fatalf("codex snippet status = %+v, %v", codexSt, err)
 	}
 }
 
@@ -210,6 +246,35 @@ func TestR3M21_InstallUnderTemporaryHome(t *testing.T) {
 	}
 	if !strings.Contains(string(mustRead(t, agySettings)), `"enabled": false`) {
 		t.Fatal("install enabled a block the user disabled")
+	}
+
+	// Codex: installs shared forwarder and merges into $CODEX_HOME/hooks.json conservatively.
+	codexHome := filepath.Join(home, "custom-codex")
+	codexSettings := DefaultSettingsPath(home, AgentCodex, codexHome)
+	if codexSettings != filepath.Join(codexHome, "hooks.json") {
+		t.Fatalf("codex settings path = %q", codexSettings)
+	}
+	if err := os.MkdirAll(filepath.Dir(codexSettings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexSettings, []byte(`{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo user-hook"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = Install(InstallOptions{Agent: AgentCodex, ScriptPath: DefaultScriptPath(home, AgentCodex), SettingsPath: codexSettings, Now: now})
+	if err != nil || len(res.AddedEvents) != len(CodexEvents) {
+		t.Fatalf("codex install: %+v %v", res, err)
+	}
+	codexContent := mustRead(t, codexSettings)
+	if !strings.Contains(string(codexContent), "echo user-hook") {
+		t.Fatalf("codex install dropped existing user hook:\n%s", codexContent)
+	}
+	st, err = Inspect(AgentCodex, codexContent)
+	if err != nil || len(st.Missing) != 0 {
+		t.Fatalf("codex inspect after install = %+v, %v", st, err)
+	}
+	res, err = Install(InstallOptions{Agent: AgentCodex, ScriptPath: DefaultScriptPath(home, AgentCodex), SettingsPath: codexSettings, Now: now})
+	if err != nil || res.ScriptChanged || len(res.AddedEvents) != 0 {
+		t.Fatalf("second codex install not idempotent: %+v %v", res, err)
 	}
 }
 

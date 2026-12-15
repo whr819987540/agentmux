@@ -9,6 +9,7 @@ import type { ExcludedReparentSets } from './modalsTreeHelpers';
 export const AV_ID_PREFIXES = {
   agy: 'antigravity-cli:',
   claude: 'claude-code:',
+  codex: 'codex:',
 } as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -104,8 +105,13 @@ export function scoreReparentCandidate(node: TreeNode, query: string): number {
 }
 
 function preferredPrefixes(child: TreeNode | null | undefined): string[] {
-  if (child?.agent_type === 'claude') return [AV_ID_PREFIXES.claude, AV_ID_PREFIXES.agy];
-  return [AV_ID_PREFIXES.agy, AV_ID_PREFIXES.claude];
+  if (child?.agent_type === 'claude') {
+    return [AV_ID_PREFIXES.claude, AV_ID_PREFIXES.agy, AV_ID_PREFIXES.codex];
+  }
+  if (child?.agent_type === 'codex') {
+    return [AV_ID_PREFIXES.codex, AV_ID_PREFIXES.agy, AV_ID_PREFIXES.claude];
+  }
+  return [AV_ID_PREFIXES.agy, AV_ID_PREFIXES.claude, AV_ID_PREFIXES.codex];
 }
 
 function isExcludedAv(excluded: ExcludedReparentSets | null | undefined, avId: string): boolean {

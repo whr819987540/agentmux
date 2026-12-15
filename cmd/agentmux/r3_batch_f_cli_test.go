@@ -65,6 +65,7 @@ func TestR3F_DoctorReportsEachLayer(t *testing.T) {
 				"hooks": map[string]any{
 					"claude": map[string]any{"live_sessions": 15, "sessions_with_hooks": 0},
 					"agy":    map[string]any{"live_sessions": 2, "sessions_with_hooks": 2, "last_hook_at": "2026-12-14T10:00:00Z"},
+					"codex":  map[string]any{"live_sessions": 1, "sessions_with_hooks": 1, "last_hook_at": "2026-12-14T10:05:00Z"},
 				},
 			})
 		default:
@@ -108,6 +109,7 @@ func TestR3F_DoctorReportsEachLayer(t *testing.T) {
 		"AgentsView requests fail: timed out",
 		"[WARN] hooks/claude 0 of 15 live session(s) send hooks",
 		"[OK  ] hooks/agy    2 of 2 live session(s) send hooks",
+		"[OK  ] hooks/codex  1 of 1 live session(s) send hooks",
 		"has no AgentMux hooks (sessions rely on screen heuristics); install with: agentmux hooks install claude --settings " + claudeSettings,
 		"forwards all 6 events to AgentMux",
 		"KillMode=process Restart=always (self-update safe)",
@@ -150,7 +152,7 @@ func TestR3F_DoctorReportsEachLayer(t *testing.T) {
 func TestR3M21_HooksCommandUnderTemporaryHome(t *testing.T) {
 	home := t.TempDir()
 	var out, errOut bytes.Buffer
-	if code := runHooks([]string{"print", "claude"}, &out, &errOut, home, ""); code != 0 {
+	if code := runHooks([]string{"print", "claude"}, &out, &errOut, home, "", ""); code != 0 {
 		t.Fatalf("print: %d %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), filepath.Join(home, ".local/share/agentmux/hooks/agentmux_hook.py")+" --agent claude") {
@@ -159,30 +161,43 @@ func TestR3M21_HooksCommandUnderTemporaryHome(t *testing.T) {
 
 	settings := filepath.Join(home, "rec", "settings.json")
 	out.Reset()
-	if code := runHooks([]string{"install", "claude", "--settings", settings, "--dry-run"}, &out, &errOut, home, ""); code != 0 {
+	if code := runHooks([]string{"install", "claude", "--settings", settings, "--dry-run"}, &out, &errOut, home, "", ""); code != 0 {
 		t.Fatalf("dry run: %d %s", code, errOut.String())
 	}
 	if _, err := os.Stat(settings); !os.IsNotExist(err) {
 		t.Fatal("dry run wrote settings")
 	}
 	out.Reset()
-	if code := runHooks([]string{"install", "claude", "--settings", settings}, &out, &errOut, home, ""); code != 0 {
+	if code := runHooks([]string{"install", "claude", "--settings", settings}, &out, &errOut, home, "", ""); code != 0 {
 		t.Fatalf("install: %d %s", code, errOut.String())
 	}
 	if !strings.Contains(out.String(), "hooks added to "+settings) {
 		t.Fatalf("install output:\n%s", out.String())
 	}
 	out.Reset()
-	if code := runHooks([]string{"install", "claude", "--settings", settings}, &out, &errOut, home, ""); code != 0 || !strings.Contains(out.String(), "hooks already registered") {
+	if code := runHooks([]string{"install", "claude", "--settings", settings}, &out, &errOut, home, "", ""); code != 0 || !strings.Contains(out.String(), "hooks already registered") {
 		t.Fatalf("second install: %d\n%s", code, out.String())
 	}
 	// CLAUDE_CONFIG_DIR picks the default settings file.
 	out.Reset()
 	cdir := filepath.Join(home, "cfgdir")
-	if code := runHooks([]string{"install", "claude", "--dry-run"}, &out, &errOut, home, cdir); code != 0 || !strings.Contains(out.String(), filepath.Join(cdir, "settings.json")) {
+	if code := runHooks([]string{"install", "claude", "--dry-run"}, &out, &errOut, home, cdir, ""); code != 0 || !strings.Contains(out.String(), filepath.Join(cdir, "settings.json")) {
 		t.Fatalf("CLAUDE_CONFIG_DIR default: %d\n%s", code, out.String())
 	}
-	if code := runHooks([]string{"install", "codex"}, &out, &errOut, home, ""); code != 2 {
+	// Codex hooks print + install under CODEX_HOME.
+	out.Reset()
+	if code := runHooks([]string{"print", "codex"}, &out, &errOut, home, "", ""); code != 0 {
+		t.Fatalf("print codex: %d %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "--agent codex") || !strings.Contains(out.String(), `"Interrupt"`) {
+		t.Fatalf("codex print output:\n%s", out.String())
+	}
+	out.Reset()
+	codexHome := filepath.Join(home, "codex-home")
+	if code := runHooks([]string{"install", "codex"}, &out, &errOut, home, "", codexHome); code != 0 || !strings.Contains(out.String(), filepath.Join(codexHome, "hooks.json")) {
+		t.Fatalf("codex install: %d\n%s%s", code, out.String(), errOut.String())
+	}
+	if code := runHooks([]string{"install", "unknown-agent"}, &out, &errOut, home, "", ""); code != 2 {
 		t.Fatalf("unknown agent exit = %d, want 2", code)
 	}
 }

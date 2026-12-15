@@ -5,8 +5,8 @@ package deploy
 
 import _ "embed"
 
-// HookForwarder is agentmux_hook.py, the hook forwarder for Claude Code and
-// the Antigravity CLI.
+// HookForwarder is agentmux_hook.py, the hook forwarder for Claude Code,
+// Codex CLI and the Antigravity CLI.
 //
 //go:embed agentmux_hook.py
 var HookForwarder []byte

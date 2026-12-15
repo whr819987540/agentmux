@@ -38,6 +38,7 @@ type doctorDeps struct {
 	httpClient  *http.Client
 	home        string
 	claudeDir   string
+	codexHome   string
 }
 
 func defaultDoctorDeps(home string) doctorDeps {
@@ -63,6 +64,7 @@ func defaultDoctorDeps(home string) doctorDeps {
 		},
 		home:      home,
 		claudeDir: os.Getenv("CLAUDE_CONFIG_DIR"),
+		codexHome: os.Getenv("CODEX_HOME"),
 	}
 }
 
@@ -90,6 +92,7 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps doctorDeps) int {
 	system := fs.Bool("system", false, "the unit is a system unit (default: systemd --user)")
 	claudeSettings := fs.String("claude-settings", "", "Claude Code settings.json to check for hooks (default: $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)")
 	agyHooks := fs.String("agy-hooks", "", "Antigravity hooks.json to check (default: ~/.gemini/antigravity-cli/hooks/hooks.json)")
+	codexHooks := fs.String("codex-hooks", "", "Codex CLI hooks.json to check (default: $CODEX_HOME/hooks.json or ~/.codex/hooks.json)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -198,6 +201,11 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps doctorDeps) int {
 		agyPath = hooks.DefaultSettingsPath(deps.home, hooks.AgentAGY, "")
 	}
 	doctorHooks(r, stdout, hooks.AgentAGY, agyPath, *agyHooks != "")
+	codexPath := *codexHooks
+	if codexPath == "" {
+		codexPath = hooks.DefaultSettingsPath(deps.home, hooks.AgentCodex, deps.codexHome)
+	}
+	doctorHooks(r, stdout, hooks.AgentCodex, codexPath, *codexHooks != "")
 
 	fmt.Fprintf(stdout, "\n%d failure(s), %d warning(s).\n", r.fails, r.warns)
 	if r.fails > 0 {
@@ -291,7 +299,7 @@ func doctorServer(ctx context.Context, r *doctorReport, deps doctorDeps, cfg *co
 	if p := d.AgentsView.Probe; p.State == "failing" {
 		r.line("WARN", "poller", "the server's AgentsView requests fail: %s", p.LastError)
 	}
-	for _, agent := range []string{hooks.AgentClaude, hooks.AgentAGY} {
+	for _, agent := range []string{hooks.AgentClaude, hooks.AgentAGY, hooks.AgentCodex} {
 		h, ok := d.Hooks[agent]
 		if !ok || h.LiveSessions == 0 {
 			continue
@@ -314,9 +322,9 @@ func doctorHooks(r *doctorReport, w io.Writer, agent, path string, explicit bool
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if agent == hooks.AgentAGY && !explicit {
+			if (agent == hooks.AgentAGY || agent == hooks.AgentCodex) && !explicit {
 				if _, derr := os.Stat(filepath.Dir(path)); derr != nil {
-					return // Antigravity not installed here
+					return // agent not installed here
 				}
 			}
 			r.line("WARN", name, "%s does not exist: no %s hooks; install with: agentmux hooks install %s%s", path, agent, agent, settingsFlag(path, explicit))

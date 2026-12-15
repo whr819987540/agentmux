@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast (<150 ms) hook forwarder for AgentMux (Claude Code and Antigravity CLI).
+"""Fast (<150 ms) hook forwarder for AgentMux (Claude Code, Antigravity CLI and Codex).
 
 Reads the agent's JSON hook payload from stdin and posts it to AgentMux's
 loopback hook endpoint, POST /api/hooks/<agent>. It never blocks or fails the
@@ -7,10 +7,12 @@ agent: it always exits 0, with the stdout each agent expects.
 
     agentmux_hook.py --agent claude      # Claude Code settings.json hooks
     agentmux_hook.py --agent agy         # Antigravity CLI hooks.json
+    agentmux_hook.py --agent codex       # Codex CLI hooks.json
 
 Options / environment (the first one set wins):
-  --agent claude|agy   AGENTMUX_HOOK_AGENT; else from the file name
-                       (agy_hook_agentmux.py -> agy), else agy.
+  --agent claude|agy|codex
+                       AGENTMUX_HOOK_AGENT; else from the file name
+                       (agy_hook_agentmux.py -> agy, codex* -> codex), else agy.
   --url URL            AGENTMUX_HOOK_URL: a full hook URL (…/api/hooks/<agent>)
                        or a base URL (http://127.0.0.1:22180); else
                        http://<listen_addr>/api/hooks/<agent> with listen_addr
@@ -39,7 +41,7 @@ import urllib.request
 DEFAULT_LISTEN = "127.0.0.1:22180"
 DEFAULT_TIMEOUT = 0.15
 LOG_MAX_BYTES = 256 * 1024
-AGENTS = ("claude", "agy")
+AGENTS = ("claude", "agy", "codex")
 PANE_RE = re.compile(r"^%[0-9]+$")
 LISTEN_RE = re.compile(r'^\s*listen_addr\s*=\s*"([^"]*)"\s*(?:#.*)?$', re.MULTILINE)
 
@@ -65,9 +67,16 @@ def resolve_agent(opts: dict) -> str:
     agent = (opts.get("agent") or os.environ.get("AGENTMUX_HOOK_AGENT") or "").strip().lower()
     if not agent:
         name = os.path.basename(sys.argv[0]).lower()
-        agent = "claude" if name.startswith("claude") else "agy"
+        if name.startswith("claude"):
+            agent = "claude"
+        elif name.startswith("codex"):
+            agent = "codex"
+        else:
+            agent = "agy"
     if agent == "antigravity":
         agent = "agy"
+    if agent == "codex-cli":
+        agent = "codex"
     return agent if agent in AGENTS else "agy"
 
 
@@ -186,9 +195,9 @@ def main(argv: list[str]) -> int:
         # Antigravity expects JSON on stdout; PreToolUse needs a decision.
         sys.stdout.write('{"decision": "allow"}\n' if event == "PreToolUse" else "{}\n")
         sys.stdout.flush()
-    # Claude Code: print nothing. Its SessionStart / UserPromptSubmit stdout would
-    # be added to the conversation, and a PreToolUse / PermissionRequest answer
-    # would change the permission decision.
+    # Claude Code and Codex: print nothing. SessionStart / UserPromptSubmit stdout
+    # would be injected as prompt context, PreToolUse / PermissionRequest stdout
+    # can alter permission decisions, and Codex Interrupt rejects non-JSON stdout.
     return 0
 
 

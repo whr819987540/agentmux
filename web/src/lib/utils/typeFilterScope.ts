@@ -1,7 +1,7 @@
 import type { AgentTypeFilter } from '../types';
 
 /**
- * Agent type filters (全部 / AGY / Claude / Shell) are remembered per sidebar scope:
+ * Agent type filters (全部 / AGY / Claude / Codex / Shell) are remembered per sidebar scope:
  * each workspace keeps its own choice, and the no-workspace "全部" scope has its own too.
  */
 export const TYPE_FILTER_STORAGE_KEY = 'agentmux_type_filter_by_scope';
@@ -13,6 +13,7 @@ const VALID_FILTERS: ReadonlySet<string> = new Set<AgentTypeFilter>([
   'all',
   'agy',
   'claude',
+  'codex',
   'other',
 ]);
 

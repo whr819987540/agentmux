@@ -1,7 +1,9 @@
 import type { Preferences, Profile, ReviveRequest, TreeNode } from '../types';
 
+export type ReviveAgentType = 'agy' | 'claude' | 'codex';
+
 export interface ReviveInitialSelection {
-  agentType: 'agy' | 'claude';
+  agentType: ReviveAgentType;
   profileId: string;
   matchedFromDisk: boolean;
   defaultCommand: string;
@@ -9,7 +11,7 @@ export interface ReviveInitialSelection {
 
 export interface ReviveFormValues {
   node: TreeNode;
-  agentType: 'agy' | 'claude';
+  agentType: ReviveAgentType;
   profileId: string;
   launchMode: 'direct' | 'shell';
   command: string;
@@ -18,6 +20,9 @@ export interface ReviveFormValues {
 }
 
 const SAFE_SHELL_ARG_RE = /^[A-Za-z0-9._:/@-]+$/;
+// AgentsView stores Codex revert pages as <thread_uuid>_<rollout_uuid>; `codex resume` takes <thread_uuid>.
+const CODEX_REVERT_PAGE_ID_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function shellQuoteArg(value: string): string {
   if (!value) return "''";
@@ -37,6 +42,13 @@ export function normalizeReviveCid(agentType: string, rawCidOrAvId: string): str
       cid = cid.slice('claude-code:'.length).trim();
     }
     return cid;
+  }
+  if (agentType === 'codex') {
+    if (cid.startsWith('codex:')) {
+      cid = cid.slice('codex:'.length).trim();
+    }
+    const revertMatch = CODEX_REVERT_PAGE_ID_RE.exec(cid);
+    return revertMatch ? revertMatch[1] : cid;
   }
   if (cid.startsWith('antigravity-cli:')) {
     cid = cid.slice('antigravity-cli:'.length).trim();
@@ -60,6 +72,9 @@ export function buildDefaultReviveCommand(
 ): string {
   const cid = normalizeReviveCid(agentType, rawCid);
   if (!cid) return '';
+  if (agentType === 'codex') {
+    return `codex resume ${shellQuoteArg(cid)}`;
+  }
   const bin = agentType === 'claude' ? 'claude' : (profileId ?? '').trim() || 'agy';
   return `${bin} --resume ${shellQuoteArg(cid)}`;
 }
@@ -72,7 +87,7 @@ export function buildReviveProfileOptions(
   const seen = new Set<string>();
 
   for (const prof of agyProfiles) {
-    if (!prof.id || prof.id === 'claude' || seen.has(prof.id)) continue;
+    if (!prof.id || prof.id === 'claude' || prof.id === 'codex' || seen.has(prof.id)) continue;
     seen.add(prof.id);
     options.push({
       ...prof,
@@ -93,8 +108,10 @@ export function buildReviveProfileOptions(
   const nodeProfId = (node.profile_id ?? '').trim();
   if (
     node.agent_type !== 'claude' &&
+    node.agent_type !== 'codex' &&
     nodeProfId &&
     nodeProfId !== 'claude' &&
+    nodeProfId !== 'codex' &&
     !seen.has(nodeProfId)
   ) {
     seen.add(nodeProfId);
@@ -111,6 +128,13 @@ export function buildReviveProfileOptions(
     label: 'claude',
     color: '#D97706',
     agent_type: 'claude',
+  });
+
+  options.push({
+    id: 'codex',
+    label: 'codex',
+    color: '#10B981',
+    agent_type: 'codex',
   });
 
   return options;
@@ -134,10 +158,22 @@ export function resolveInitialReviveSelection(
     };
   }
 
-  const validAgyIds = new Set(agyProfiles.filter((p) => p.id && p.id !== 'claude').map((p) => p.id));
+  if (node.agent_type === 'codex') {
+    const cid = extractNodeReviveCid(node, 'codex');
+    return {
+      agentType: 'codex',
+      profileId: 'codex',
+      matchedFromDisk: Boolean(node.profile_detected),
+      defaultCommand: buildDefaultReviveCommand('codex', 'codex', cid),
+    };
+  }
+
+  const validAgyIds = new Set(
+    agyProfiles.filter((p) => p.id && p.id !== 'claude' && p.id !== 'codex').map((p) => p.id),
+  );
   const isKnownAgy = (id?: string): id is string => {
     const trimmed = (id ?? '').trim();
-    if (!trimmed || trimmed === 'claude') return false;
+    if (!trimmed || trimmed === 'claude' || trimmed === 'codex') return false;
     return validAgyIds.size === 0 || validAgyIds.has(trimmed);
   };
 
@@ -145,7 +181,7 @@ export function resolveInitialReviveSelection(
   let profileId = '';
   let matchedFromDisk = false;
 
-  if (node.profile_detected === true && nodeProfId && nodeProfId !== 'claude') {
+  if (node.profile_detected === true && nodeProfId && nodeProfId !== 'claude' && nodeProfId !== 'codex') {
     profileId = nodeProfId;
     matchedFromDisk = true;
   } else if (node.profile_detected === false) {
