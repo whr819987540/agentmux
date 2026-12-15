@@ -97,11 +97,13 @@ type Builder struct {
 	avMemoMu sync.Mutex
 	avMemo   map[store.TmuxIdentity]avDetectionMemo
 
-	// lastLiveAV caches the most recently fetched AgentsView metadata for live
-	// sessions so PollLiveSessions does not flap titles on transient AV errors
-	// and ScanLiveSessions can reuse known AV display names without network I/O.
-	liveAVMu   sync.RWMutex
-	lastLiveAV map[string]agentsview.Session
+	// lastLiveAV and lastLiveConts cache the most recently fetched AgentsView
+	// metadata and logical continuations for live sessions so PollLiveSessions
+	// does not flap titles or parent links on transient AV errors, and
+	// ScanLiveSessions can reuse known AV metadata without network I/O.
+	liveAVMu      sync.RWMutex
+	lastLiveAV    map[string]agentsview.Session
+	lastLiveConts map[string]string // sessionID -> previousSessionID
 
 	// buildMu guards lastBuild, the newest Build (running or finished) that Build
 	// callers may share (R3-M-28).
@@ -143,13 +145,15 @@ type sharedBuild struct {
 const transientAVMissGrace = 6 * time.Second
 
 type avDetectionMemo struct {
-	paneID    string
-	agentType string
-	profile   *provider.Profile
-	rawCID    string
-	avID      string
-	title     string
-	seenAt    time.Time
+	paneID        string
+	agentType     string
+	profile       *provider.Profile
+	rawCID        string
+	avID          string
+	title         string
+	fallbackTitle string
+	parentAVID    string
+	seenAt        time.Time
 }
 
 func NewBuilder(
@@ -161,16 +165,17 @@ func NewBuilder(
 	sm *state.Machine,
 ) *Builder {
 	return &Builder{
-		tmux:         tmuxClient,
-		av:           avClient,
-		store:        st,
-		registry:     reg,
-		projects:     proj,
-		stateMachine: sm,
-		avMemo:       make(map[store.TmuxIdentity]avDetectionMemo),
-		lastLiveAV:   make(map[string]agentsview.Session),
-		avHealth:     health.NewProbe("agentsview"),
-		nowFn:        time.Now,
+		tmux:          tmuxClient,
+		av:            avClient,
+		store:         st,
+		registry:      reg,
+		projects:      proj,
+		stateMachine:  sm,
+		avMemo:        make(map[store.TmuxIdentity]avDetectionMemo),
+		lastLiveAV:    make(map[string]agentsview.Session),
+		lastLiveConts: make(map[string]string),
+		avHealth:      health.NewProbe("agentsview"),
+		nowFn:         time.Now,
 	}
 }
 
@@ -201,13 +206,15 @@ func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, de
 	}
 	if det.AVSessionID != "" {
 		b.avMemo[id] = avDetectionMemo{
-			paneID:    paneID,
-			agentType: det.AgentType,
-			profile:   det.Profile,
-			rawCID:    det.RawCID,
-			avID:      det.AVSessionID,
-			title:     det.Title,
-			seenAt:    now,
+			paneID:        paneID,
+			agentType:     det.AgentType,
+			profile:       det.Profile,
+			rawCID:        det.RawCID,
+			avID:          det.AVSessionID,
+			title:         det.Title,
+			fallbackTitle: det.FallbackTitle,
+			parentAVID:    det.ParentAVSessionID,
+			seenAt:        now,
 		}
 		return det
 	}
@@ -231,6 +238,12 @@ func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, de
 	}
 	if strings.TrimSpace(bridged.Title) == "" {
 		bridged.Title = memo.title
+	}
+	if strings.TrimSpace(bridged.FallbackTitle) == "" {
+		bridged.FallbackTitle = memo.fallbackTitle
+	}
+	if strings.TrimSpace(bridged.ParentAVSessionID) == "" {
+		bridged.ParentAVSessionID = memo.parentAVID
 	}
 	return &bridged
 }
@@ -297,22 +310,26 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
-	var avSessions map[string]agentsview.Session
+	var (
+		avSessions    map[string]agentsview.Session
+		logicalParent map[string]string
+	)
 	if fetchAV {
-		avSessions = b.fetchLiveAVSessions(ctx, inspected)
+		avSessions, logicalParent = b.fetchLiveAVMetadata(ctx, inspected)
 	} else {
 		avSessions = b.cachedLiveAVSnapshot(inspected)
+		logicalParent = b.cachedLiveContsSnapshot()
 	}
 	if record && b.syncer != nil {
 		// Last use of sessions / panes here: the syncer reads them from now on.
 		b.syncer.OfferSnapshot(listedAt, sessions, panes)
 	}
-	return toStateLiveSessions(inspected, avSessions), nil
+	return toStateLiveSessions(inspected, avSessions, logicalParent), nil
 }
 
-func (b *Builder) fetchLiveAVSessions(ctx context.Context, inspected []inspectedLive) map[string]agentsview.Session {
+func (b *Builder) fetchLiveAVMetadata(ctx context.Context, inspected []inspectedLive) (map[string]agentsview.Session, map[string]string) {
 	if b.av == nil {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(inspected))
 	ids := make([]string, 0, len(inspected))
@@ -332,30 +349,68 @@ func (b *Builder) fetchLiveAVSessions(ctx context.Context, inspected []inspected
 	}
 	if len(ids) == 0 {
 		b.replaceLiveAVCache(inspected, nil)
-		return nil
+		return nil, nil
 	}
 	avCtx, cancel := context.WithTimeout(ctx, pollAVFetchTimeout)
 	defer cancel()
-	fetched, err := b.av.GetSessionsByIDs(avCtx, ids)
+
+	fetched, sessErr := b.av.GetSessionsByIDs(avCtx, ids)
+	conts, contErr := b.av.GetContinuations(avCtx)
+
+	firstErr := sessErr
+	if firstErr == nil {
+		firstErr = contErr
+	}
 	if ctx.Err() == nil {
-		b.avHealth.Report(agentsview.Describe(err))
+		b.avHealth.Report(agentsview.Describe(firstErr))
 	}
-	if err != nil {
-		return b.cachedLiveAVSnapshot(inspected)
-	}
-	out := make(map[string]agentsview.Session, len(fetched))
-	for _, s := range fetched {
-		if s.ID == "" || s.DeletedAt != "" {
-			continue
+
+	var avSessions map[string]agentsview.Session
+	if sessErr != nil {
+		avSessions = b.cachedLiveAVSnapshot(inspected)
+	} else {
+		out := make(map[string]agentsview.Session, len(fetched))
+		for _, s := range fetched {
+			if s.ID == "" || s.DeletedAt != "" {
+				continue
+			}
+			out[s.ID] = s
 		}
-		out[s.ID] = s
+		b.replaceLiveAVCache(inspected, out)
+		avSessions = out
 	}
-	b.replaceLiveAVCache(inspected, out)
+
+	var logicalParent map[string]string
+	if contErr != nil {
+		logicalParent = b.cachedLiveContsSnapshot()
+	} else {
+		logicalParent = continuationsToMap(conts)
+		b.replaceLiveContsCache(logicalParent)
+	}
+
+	return avSessions, logicalParent
+}
+
+func continuationsToMap(conts []agentsview.Continuation) map[string]string {
+	if len(conts) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(conts))
+	for _, c := range conts {
+		sid := strings.TrimSpace(c.SessionID)
+		prev := strings.TrimSpace(c.PreviousSessionID)
+		if sid != "" && prev != "" {
+			out[sid] = prev
+		}
+	}
 	return out
 }
 
-func (b *Builder) replaceLiveAVCache(inspected []inspectedLive, avSessions map[string]agentsview.Session) {
-	next := make(map[string]agentsview.Session, len(inspected))
+func filterLiveAVSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session) map[string]agentsview.Session {
+	if len(avSessions) == 0 {
+		return nil
+	}
+	var next map[string]agentsview.Session
 	for i := range inspected {
 		if inspected[i].detected == nil {
 			continue
@@ -365,12 +420,49 @@ func (b *Builder) replaceLiveAVCache(inspected []inspectedLive, avSessions map[s
 			continue
 		}
 		if s, ok := avSessions[id]; ok {
+			if next == nil {
+				next = make(map[string]agentsview.Session, len(inspected))
+			}
 			next[id] = s
 		}
+	}
+	return next
+}
+
+func (b *Builder) replaceLiveAVCache(inspected []inspectedLive, avSessions map[string]agentsview.Session) {
+	next := filterLiveAVSessions(inspected, avSessions)
+	if next == nil {
+		next = make(map[string]agentsview.Session)
 	}
 	b.liveAVMu.Lock()
 	b.lastLiveAV = next
 	b.liveAVMu.Unlock()
+}
+
+func (b *Builder) replaceLiveContsCache(conts map[string]string) {
+	var next map[string]string
+	if len(conts) > 0 {
+		next = make(map[string]string, len(conts))
+		for k, v := range conts {
+			next[k] = v
+		}
+	}
+	b.liveAVMu.Lock()
+	b.lastLiveConts = next
+	b.liveAVMu.Unlock()
+}
+
+func (b *Builder) cachedLiveContsSnapshot() map[string]string {
+	b.liveAVMu.RLock()
+	defer b.liveAVMu.RUnlock()
+	if len(b.lastLiveConts) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(b.lastLiveConts))
+	for k, v := range b.lastLiveConts {
+		out[k] = v
+	}
+	return out
 }
 
 func (b *Builder) cachedLiveAVSnapshot(inspected []inspectedLive) map[string]agentsview.Session {
@@ -607,6 +699,27 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 	}
 
+	// Locally detected native parent IDs (e.g. AGY parent_references) as 0ms
+	// fallback before AgentsView ingests a brand-new /fork conversation.
+	localParentByAV := make(map[string]string)
+	for avID, it := range primaryByAV {
+		if it.detected != nil {
+			if pAV := strings.TrimSpace(it.detected.ParentAVSessionID); pAV != "" && pAV != avID {
+				localParentByAV[avID] = pAV
+			}
+		}
+	}
+	for avID, it := range hiddenByAV {
+		if _, exists := localParentByAV[avID]; exists {
+			continue
+		}
+		if it.detected != nil {
+			if pAV := strings.TrimSpace(it.detected.ParentAVSessionID); pAV != "" && pAV != avID {
+				localParentByAV[avID] = pAV
+			}
+		}
+	}
+
 	// Fetch AgentsView continuations and ancestor chains (graceful degradation if AV is unavailable)
 	logicalParent := make(map[string]string)
 	avSessions := make(map[string]agentsview.Session)
@@ -614,10 +727,16 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		if pAV := pendingParentByAV[avID]; pAV != "" && pAV != avID {
 			return pAV
 		}
-		if s, ok := avSessions[avID]; ok && s.ParentSessionID != "" {
+		if s, ok := avSessions[avID]; ok && s.ParentSessionID != "" && s.ParentSessionID != avID {
 			return s.ParentSessionID
 		}
-		return logicalParent[avID]
+		if pAV := logicalParent[avID]; pAV != "" && pAV != avID {
+			return pAV
+		}
+		if pAV := localParentByAV[avID]; pAV != "" && pAV != avID {
+			return pAV
+		}
+		return ""
 	}
 
 	// R3-M-20: the first AgentsView failure of this build, reported on the tree.
@@ -629,11 +748,8 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 	}
 	if b.av != nil {
 		if conts, err := b.av.GetContinuations(ctx); err == nil {
-			for _, c := range conts {
-				if c.SessionID != "" && c.PreviousSessionID != "" {
-					logicalParent[c.SessionID] = c.PreviousSessionID
-				}
-			}
+			logicalParent = continuationsToMap(conts)
+			b.replaceLiveContsCache(logicalParent)
 		} else {
 			noteAV(err)
 		}
@@ -758,7 +874,9 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 	// Sync live sessions into state.Machine before reading node states. A stale
 	// snapshot is rejected; node states are then read from the newer one applied.
 	// Topology changes are broadcast by the poller, which this sync never pre-empts.
-	liveStateInfos := toStateLiveSessions(inspected, avSessions)
+	// Pass the live-scoped AV snapshot so Build and PollLiveSessions compute
+	// identical AVParentChain values.
+	liveStateInfos := toStateLiveSessions(inspected, filterLiveAVSessions(inspected, avSessions), logicalParent)
 	if b.stateMachine != nil {
 		b.stateMachine.SyncLiveSessionsAt(snapshotSeq, liveStateInfos)
 	}
@@ -775,11 +893,13 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		profileID := ""
 		profileColor := ""
 		pbTitle := ""
+		pbFallbackTitle := ""
 		if it.detected != nil {
 			agentType = it.detected.AgentType
 			rawCID = it.detected.RawCID
 			avID = it.detected.AVSessionID
 			pbTitle = it.detected.Title
+			pbFallbackTitle = it.detected.FallbackTitle
 			if it.detected.Profile != nil {
 				profileID = it.detected.Profile.ID
 				profileColor = it.detected.Profile.Color
@@ -810,7 +930,7 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 
 		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
-		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, avSess)
+		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, pbFallbackTitle, avSess)
 
 		nodeState := defaultFallbackState(agentType)
 		stateDetail := ""
@@ -947,14 +1067,16 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			title = strings.TrimSpace(collapsedItem.tmuxSess.Name)
 		} else if isCollapsedAncestor {
 			pbTitle := ""
+			pbFallbackTitle := ""
 			if collapsedItem.detected != nil {
 				pbTitle = collapsedItem.detected.Title
+				pbFallbackTitle = collapsedItem.detected.FallbackTitle
 			}
 			var avPtr *agentsview.Session
 			if hasAV {
 				avPtr = &s
 			}
-			if resolved := resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, avPtr); resolved != "" {
+			if resolved := resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, pbFallbackTitle, avPtr); resolved != "" {
 				title = resolved
 			}
 		} else if hasAV {
@@ -1393,7 +1515,24 @@ func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.De
 	return cands[0].pane, cands[0].detected
 }
 
-func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session) []state.LiveSessionInfo {
+func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session, logicalParent map[string]string) []state.LiveSessionInfo {
+	localParentByAV := make(map[string]string)
+	for _, it := range inspected {
+		if it.detected == nil {
+			continue
+		}
+		avID := strings.TrimSpace(it.detected.AVSessionID)
+		pAV := strings.TrimSpace(it.detected.ParentAVSessionID)
+		if avID == "" || pAV == "" || pAV == avID {
+			continue
+		}
+		if it.nodeKey == "av:"+avID {
+			localParentByAV[avID] = pAV
+		} else if _, exists := localParentByAV[avID]; !exists {
+			localParentByAV[avID] = pAV
+		}
+	}
+
 	out := make([]state.LiveSessionInfo, 0, len(inspected))
 	for _, it := range inspected {
 		agentType := "other"
@@ -1401,11 +1540,13 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 		avID := ""
 		rawCID := ""
 		pbTitle := ""
+		pbFallbackTitle := ""
 		if it.detected != nil {
 			agentType = it.detected.AgentType
 			avID = it.detected.AVSessionID
 			rawCID = it.detected.RawCID
 			pbTitle = it.detected.Title
+			pbFallbackTitle = it.detected.FallbackTitle
 			if it.detected.Profile != nil {
 				profileID = it.detected.Profile.ID
 			}
@@ -1427,11 +1568,16 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 			}
 		}
 		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
-		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, avSess)
+		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, pbFallbackTitle, avSess)
 		avDisplayName := ""
+		avFirstMessage := ""
 		if !manualTmuxName && avSess != nil {
 			avDisplayName = strings.TrimSpace(avSess.DisplayName)
+			if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
+				avFirstMessage = truncateRunes(fm, 60)
+			}
 		}
+		avParentChain := computeAVParentChain(avID, avSessions, logicalParent, localParentByAV)
 		out = append(out, state.LiveSessionInfo{
 			NodeKey:         it.nodeKey,
 			TmuxSessionID:   it.tmuxSess.ID,
@@ -1447,6 +1593,8 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 			ProfileID:       profileID,
 			AVSessionID:     avID,
 			AVDisplayName:   avDisplayName,
+			AVFirstMessage:  avFirstMessage,
+			AVParentChain:   avParentChain,
 			RawCID:          rawCID,
 			Title:           title,
 			Project:         project,
@@ -1454,6 +1602,53 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 		})
 	}
 	return out
+}
+
+func computeAVParentChain(
+	avID string,
+	avSessions map[string]agentsview.Session,
+	logicalParent map[string]string,
+	localParent map[string]string,
+) string {
+	avID = strings.TrimSpace(avID)
+	if avID == "" {
+		return ""
+	}
+	nextParent := func(id string) string {
+		if avSessions != nil {
+			if s, ok := avSessions[id]; ok {
+				if p := strings.TrimSpace(s.ParentSessionID); p != "" && p != id {
+					return p
+				}
+			}
+		}
+		if logicalParent != nil {
+			if p := strings.TrimSpace(logicalParent[id]); p != "" && p != id {
+				return p
+			}
+		}
+		if localParent != nil {
+			if p := strings.TrimSpace(localParent[id]); p != "" && p != id {
+				return p
+			}
+		}
+		return ""
+	}
+
+	const maxDepth = 64
+	visited := map[string]bool{avID: true}
+	var chain []string
+	cur := avID
+	for depth := 0; depth < maxDepth; depth++ {
+		p := nextParent(cur)
+		if p == "" || visited[p] {
+			break
+		}
+		visited[p] = true
+		chain = append(chain, p)
+		cur = p
+	}
+	return strings.Join(chain, ">")
 }
 
 // agentPaneActivityAt is the Layer 3 activity time of a live session: #{window_activity} of
@@ -1483,10 +1678,11 @@ func clientInputAt(it inspectedLive) int64 {
 // resolveLiveTitle resolves the display title of a live session in priority order:
 // 1. Manually provided / user-renamed tmux session name
 // 2. AgentsView DisplayName
-// 3. Agent-detected live title (AGY pbtxt/summaries db, Claude JSONL/pane title)
-// 4. AgentsView truncated FirstMessage
-// 5. Auto-incremented default tmux session name
-func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle string, avSess *agentsview.Session) string {
+// 3. Agent-detected explicit title (AGY pbtxt / conversation_summaries.title, Claude JSONL/pane title, Codex thread title)
+// 4. AgentsView truncated FirstMessage (already fork-trimmed by AgentsView)
+// 5. Agent-detected preview fallback (AGY conversation_summaries.preview)
+// 6. Auto-incremented default tmux session name
+func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle, pbFallbackTitle string, avSess *agentsview.Session) string {
 	if manualTmuxName && strings.TrimSpace(tmuxName) != "" {
 		return strings.TrimSpace(tmuxName)
 	}
@@ -1502,6 +1698,9 @@ func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle string, avSe
 		if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
 			return truncateRunes(fm, 60)
 		}
+	}
+	if strings.TrimSpace(pbFallbackTitle) != "" {
+		return strings.TrimSpace(pbFallbackTitle)
 	}
 	return tmuxName
 }

@@ -58,8 +58,14 @@ type AGYProvider struct {
 
 	titleMu    sync.Mutex
 	titleCache map[string]agyTitleCacheEntry
-	// titleResolver overrides ResolveAGYTitle (tests only); nil means ResolveAGYTitle.
-	titleResolver func(profileDir, cid string) string
+	// titleResolver and titlePartsResolver override title resolution (tests only).
+	titleResolver      func(profileDir, cid string) string
+	titlePartsResolver func(profileDir, cid string) (string, string)
+
+	forkMu    sync.Mutex
+	forkCache map[string]agyForkCacheEntry
+	// forkResolver overrides ResolveAGYForkParent (tests only).
+	forkResolver func(profileDir, cid string) string
 }
 
 func NewAGYProvider(opts AGYOptions) *AGYProvider {
@@ -332,8 +338,10 @@ func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, pa
 		if matchedProfile != nil {
 			profileDir := matchedProfile.DataDir
 			det.SourceDir = cleanOrEmpty(profileDir)
-			det.retitle = func() string { return p.resolveTitleCached(profileDir, rawCID) }
-			det.Title = det.retitle()
+			det.retitle = func() (string, string) { return p.resolveTitlePartsCached(profileDir, rawCID) }
+			det.Title, det.FallbackTitle = det.retitle()
+			det.resolveParent = func() string { return p.resolveForkParentCached(profileDir, rawCID) }
+			det.ParentAVSessionID = det.resolveParent()
 		}
 	}
 
@@ -708,18 +716,20 @@ func readProcCmdline(procRoot string, pid int) []string {
 	return out
 }
 
-// ResolveAGYTitle resolves a conversation title from:
-// 1. <profileDir>/annotations/<cid>.pbtxt
+// resolveAGYTitleParts separates an AGY conversation's explicit title from its
+// low-priority preview fallback:
+// 1. <profileDir>/annotations/<cid>.pbtxt -> (title, "")
 // 2. <profileDir>/conversation_summaries.db (opened read-only WITHOUT immutable=1)
-func ResolveAGYTitle(profileDir, cid string) string {
-	if profileDir == "" || cid == "" {
-		return ""
+//    -> (title, preview)
+func resolveAGYTitleParts(profileDir, cid string) (title, preview string) {
+	if profileDir == "" || cid == "" || !isSafeCIDComponent(cid) {
+		return "", ""
 	}
 	pbtxtPath := filepath.Join(profileDir, "annotations", cid+".pbtxt")
 	if data, err := os.ReadFile(pbtxtPath); err == nil {
 		if m := pbtxtTitleRe.FindSubmatch(data); len(m) == 2 {
-			if title := unescapePbtxtString(string(m[1])); title != "" {
-				return title
+			if t := unescapePbtxtString(string(m[1])); t != "" {
+				return t, ""
 			}
 		}
 	}
@@ -737,23 +747,30 @@ func ResolveAGYTitle(profileDir, cid string) string {
 			defer db.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			var title, preview string
+			var dbTitle, dbPreview sql.NullString
 			err := db.QueryRowContext(ctx,
 				`SELECT title, preview FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`,
 				cid,
-			).Scan(&title, &preview)
+			).Scan(&dbTitle, &dbPreview)
 			if err == nil {
-				if strings.TrimSpace(title) != "" {
-					return strings.TrimSpace(title)
-				}
-				if strings.TrimSpace(preview) != "" {
-					return strings.TrimSpace(preview)
-				}
+				return strings.TrimSpace(dbTitle.String), strings.TrimSpace(dbPreview.String)
 			}
 		}
 	}
 
-	return ""
+	return "", ""
+}
+
+// ResolveAGYTitle resolves a conversation title from:
+// 1. <profileDir>/annotations/<cid>.pbtxt
+// 2. <profileDir>/conversation_summaries.db (opened read-only WITHOUT immutable=1)
+// When explicit title is empty, it falls back to conversation_summaries.preview.
+func ResolveAGYTitle(profileDir, cid string) string {
+	title, preview := resolveAGYTitleParts(profileDir, cid)
+	if title != "" {
+		return title
+	}
+	return preview
 }
 
 func unescapePbtxtString(s string) string {

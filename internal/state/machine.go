@@ -66,14 +66,16 @@ type LiveSessionInfo struct {
 	// agent printing on its own. 0 = unknown, which turns that check off (it is also 0 when
 	// ActivityAt fell back to #{session_activity}, since the two cannot then be compared).
 	InputAt       int64
-	AgentType     string
-	ProfileID     string
-	AVSessionID   string
-	AVDisplayName string
-	RawCID        string
-	Title         string
-	Project       string
-	Hidden        bool
+	AgentType      string
+	ProfileID      string
+	AVSessionID    string
+	AVDisplayName  string
+	AVFirstMessage string
+	AVParentChain  string
+	RawCID         string
+	Title          string
+	Project        string
+	Hidden         bool
 }
 
 type SessionState struct {
@@ -408,6 +410,8 @@ type liveTopologyEntry struct {
 	profileID       string
 	avSessionID     string
 	avDisplayName   string
+	avFirstMessage  string
+	avParentChain   string
 	agyTitle        string
 	project         string
 	hidden          bool
@@ -1098,6 +1102,8 @@ func buildLiveTopology(sessions []LiveSessionInfo) map[string]liveTopologyEntry 
 			profileID:       info.ProfileID,
 			avSessionID:     info.AVSessionID,
 			avDisplayName:   info.AVDisplayName,
+			avFirstMessage:  info.AVFirstMessage,
+			avParentChain:   info.AVParentChain,
 			agyTitle:        agyTitle,
 			project:         info.Project,
 			hidden:          info.Hidden,

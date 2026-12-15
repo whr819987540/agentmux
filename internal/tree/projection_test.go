@@ -43,6 +43,8 @@ type mockAV struct {
 	putFn         func(sessionID, prevID string) error
 	getByIDsErr   error
 	getByIDsCalls int
+	getContsErr   error
+	getContsCalls int
 }
 
 func (m *mockAV) GetSessionsByIDs(_ context.Context, ids []string) ([]agentsview.Session, error) {
@@ -66,6 +68,10 @@ func (m *mockAV) GetSession(_ context.Context, id string) (*agentsview.Session, 
 	return &s, nil
 }
 func (m *mockAV) GetContinuations(context.Context) ([]agentsview.Continuation, error) {
+	m.getContsCalls++
+	if m.getContsErr != nil {
+		return nil, m.getContsErr
+	}
 	return m.continuations, nil
 }
 func (m *mockAV) PutContinuation(_ context.Context, sid, prev string) error {

@@ -368,13 +368,13 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 		codexHome := matchedCodexHome
 		cid := matchedCID
 		rolloutPath := matchedRolloutPath
-		resolveTitle := func() string {
+		resolveTitle := func() (string, string) {
 			if t := p.resolveCodexTitleCached(codexHome, cid, rolloutPath); t != "" {
-				return t
+				return t, ""
 			}
-			return cleanedPaneTitle
+			return cleanedPaneTitle, ""
 		}
-		det.Title = resolveTitle()
+		det.Title, det.FallbackTitle = resolveTitle()
 		det.retitle = resolveTitle
 	} else {
 		det.Title = cleanedPaneTitle
