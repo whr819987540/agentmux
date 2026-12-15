@@ -43,6 +43,10 @@ type TreeNode struct {
 	ParentNodeKey   string      `json:"parent_node_key,omitempty"`
 	PendingSync     bool        `json:"pending_sync,omitempty"`
 	PendingStatus   string      `json:"pending_status,omitempty"` // "pending" | "failed"
+	// PendingReason says why a failed relation did not sync and what fixes it;
+	// PendingDir is the directory to add in AgentsView when that is the cause.
+	PendingReason string `json:"pending_reason,omitempty"`
+	PendingDir    string `json:"pending_dir,omitempty"`
 	State           string      `json:"state"`                    // "working"|"waiting_input"|"done"|"idle"|"shell"|"other"|"ghost"
 	StateDetail     string      `json:"state_detail,omitempty"`
 	UnreadDone      bool        `json:"unread_done"`
@@ -571,6 +575,18 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 	}
+	// Explaining a failed relation may need the directories AgentsView watches.
+	var avAgentDirs map[string][]string
+	for _, row := range pendingByTmux {
+		if row.Status == "failed" && row.ChildAVSessionID != "" {
+			if r, ok := b.av.(agentsview.AgentDirsReader); ok && r != nil {
+				if dirs, err := r.GetAgentDirs(ctx); err == nil {
+					avAgentDirs = dirs
+				}
+			}
+			break
+		}
+	}
 
 	// Local pending continuation overrides by canonical AV session ID.
 	// Active primary sessions take precedence; hiddenByAV only contains AV IDs
@@ -834,6 +850,9 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok {
 			node.PendingSync = true
 			node.PendingStatus = pending.Status
+			if pending.Status == "failed" {
+				node.PendingReason, node.PendingDir = failedContinuationReason(pending, it.detected, avAgentDirs)
+			}
 		}
 		return node
 	}

@@ -123,6 +123,7 @@ import {
 } from '../utils/sidebarMemory';
 import { readLayoutMedia } from '../utils/responsiveLayout';
 import { describeLoadError } from '../utils/loadError';
+import { collectSyncFailures, syncFailureToast, takeNewSyncFailures } from '../utils/syncFailures';
 import { parseDesktopUpdateSnapshot, type DesktopChannelStatus } from '../utils/desktopBridge';
 import type { DesktopUpdateSnapshot } from '../utils/modalsTreeHelpers';
 import {
@@ -3006,6 +3007,7 @@ export class AppStore {
     this.treeLoaded = true;
     this.treeLoadError = '';
     this.syncHistoryMetadata(nextTree);
+    this.reportNewSyncFailures(nextTree);
 
     if (this.pendingFocusTarget) {
       const target = this.pendingFocusTarget;
@@ -4409,6 +4411,36 @@ export class AppStore {
     } catch (err) {
       this.reportActionError('同步父子关系失败', err);
       return '';
+    }
+  }
+
+  /** Relations already reported as failed (see reportNewSyncFailures). */
+  private seenSyncFailures = new Set<string>();
+
+  /**
+   * Toasts parent relations that newly failed to sync to AgentsView, with the reason
+   * (e.g. the session's directory is not imported in AgentsView) and a button that
+   * copies the directory to add.
+   */
+  private reportNewSyncFailures(tree: TreeResponse): void {
+    const fresh = takeNewSyncFailures(collectSyncFailures(tree.roots ?? []), this.seenSyncFailures);
+    const toast = syncFailureToast(fresh);
+    if (!toast) return;
+    const dir = toast.dir;
+    this.showToast(
+      toast.message,
+      15000,
+      dir ? { label: '复制目录', run: () => void this.copySyncFailureDir(dir) } : null,
+    );
+  }
+
+  private async copySyncFailureDir(dir: string): Promise<void> {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(dir);
+      this.showToast(`已复制目录：${dir}`);
+    } catch {
+      this.showToast(`复制失败，请手动复制：${dir}`, 10000);
     }
   }
 

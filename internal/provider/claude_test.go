@@ -276,6 +276,9 @@ func TestClaudeInspectPane_P1_ConfigDir_ProcStart_HelperPreference(t *testing.T)
 	if det.Title != "Fix Login Flow" {
 		t.Fatalf("det.Title = %q, want %q", det.Title, "Fix Login Flow")
 	}
+	if want := filepath.Join(customCfg, "projects"); det.SourceDir != want {
+		t.Fatalf("det.SourceDir = %q, want the process's CLAUDE_CONFIG_DIR projects %q", det.SourceDir, want)
+	}
 
 	// PID-reuse guard: mismatched procStart must reject sessions/<pid>.json.
 	setupFakeClaudeProc(t, procRoot, 103, fakeClaudeProcOpts{

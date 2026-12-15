@@ -426,7 +426,7 @@
         class="pending-badge"
         class:failed={node.pending_status === 'failed'}
         title={node.pending_status === 'failed'
-          ? '父子关系同步失败（后台会定期重试）；可右键「立即同步父子关系」或手动调整'
+          ? `父子关系同步失败：${node.pending_reason || '后台会定期重试'}。可右键「立即同步父子关系」或手动调整`
           : '正在等待 AgentsView 入库同步父子关系'}
       >
         {node.pending_status === 'failed' ? '!' : '↻'}

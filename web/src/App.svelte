@@ -1009,6 +1009,8 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    max-width: min(560px, calc(100vw - 36px));
+    overflow-wrap: anywhere;
   }
 
   /* R3-M-12: clear of the terminal key bar and the home indicator; full width on a phone. */

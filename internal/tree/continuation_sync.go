@@ -347,7 +347,7 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 		if row.ChildAVSessionID == "" {
 			if s.noChildTimeout > 0 {
 				if createdAt, ok := pendingCreatedAt(row); ok && now.Sub(createdAt) > s.noChildTimeout {
-					if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, "timed out waiting for child session ID"); markErr == nil {
+					if markErr := s.store.MarkPendingContinuationFailed(ctx, row.ID, errNoChildTimeout); markErr == nil {
 						changed = true
 						reason = "continuation_timeout"
 					}
@@ -389,7 +389,7 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 			markFailed(err.Error(), "continuation_failed")
 		case agentsview.IsNotFound(err):
 			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {
-				markFailed("timed out waiting for agentsview ingestion (404)", "continuation_timeout")
+				markFailed(errIngestTimeout, "continuation_timeout")
 			}
 		default:
 			if since, ok := pendingTimeoutSince(row); (!ok && !tmuxAlive) || (ok && now.Sub(since) > s.timeout) {

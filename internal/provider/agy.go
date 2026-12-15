@@ -331,6 +331,7 @@ func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, pa
 		det.AVSessionID = "antigravity-cli:" + rawCID
 		if matchedProfile != nil {
 			profileDir := matchedProfile.DataDir
+			det.SourceDir = cleanOrEmpty(profileDir)
 			det.retitle = func() string { return p.resolveTitleCached(profileDir, rawCID) }
 			det.Title = det.retitle()
 		}

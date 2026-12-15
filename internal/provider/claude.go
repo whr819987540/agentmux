@@ -257,6 +257,9 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 	if matchedCID != "" {
 		det.RawCID = matchedCID
 		det.AVSessionID = matchedCID
+		if matchedConfigDir != "" {
+			det.SourceDir = filepath.Join(matchedConfigDir, "projects")
+		}
 		if matchedConfigDir != "" && matchedCWD != "" {
 			jsonlPath = filepath.Join(matchedConfigDir, "projects", encodeClaudeCWD(matchedCWD), matchedCID+".jsonl")
 		}

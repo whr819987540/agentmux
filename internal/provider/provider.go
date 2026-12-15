@@ -25,6 +25,9 @@ type DetectedSession struct {
 	RawCID      string   // e.g. UUID from presence/<cid>.lock
 	AVSessionID string   // e.g. "antigravity-cli:<cid>"
 	Title       string   // Agent-derived title (pbtxt / summaries db)
+	// SourceDir is the directory AgentsView has to watch to ingest this session
+	// (Claude: <CLAUDE_CONFIG_DIR>/projects; AGY: the profile's data dir). "" if unknown.
+	SourceDir string
 
 	// fp and retitle serve Registry.InspectPaneCached (R3-M-23): the checks a cached
 	// detection must still pass, and how to re-resolve its title from the agent's

@@ -93,6 +93,19 @@ type Client interface {
 	InvalidateCache()
 }
 
+// AgentDirsReader is implemented by clients that can tell which directories
+// AgentsView watches per agent (GET /api/v1/settings, agent_dirs). It is optional:
+// callers type-assert for it.
+type AgentDirsReader interface {
+	// GetAgentDirs maps AgentsView's agent names ("claude", "antigravity-cli", ...)
+	// to the directories it watches for them.
+	GetAgentDirs(ctx context.Context) (map[string][]string, error)
+}
+
+// agentDirsTTL: how long GetAgentDirs reuses an answer. The directories change only
+// when the user edits AgentsView's configuration.
+const agentDirsTTL = 30 * time.Second
+
 // MessageQuery selects one page of GET /api/v1/sessions/{id}/messages, read
 // newest first (direction=desc).
 type MessageQuery struct {
@@ -138,6 +151,9 @@ type HTTPClient struct {
 	// unknownCache holds requested IDs AgentsView did not return, until their expiry
 	// (R3-M-25: without it each unknown ID was requested again on every poll).
 	unknownCache map[string]time.Time
+
+	agentDirs        map[string][]string
+	agentDirsExpires time.Time
 }
 
 type cachedSession struct {
@@ -426,6 +442,42 @@ func (c *HTTPClient) GetSession(ctx context.Context, id string) (*Session, error
 		return nil, fmt.Errorf("decode session %s: %w", id, err)
 	}
 	return &sess, nil
+}
+
+// GetAgentDirs reads the directories AgentsView watches per agent from its settings.
+// Only agent_dirs is decoded: the settings carry AgentsView's own auth token, which
+// must not travel any further.
+func (c *HTTPClient) GetAgentDirs(ctx context.Context) (map[string][]string, error) {
+	now := c.now()
+	c.mu.RLock()
+	if c.agentDirs != nil && now.Before(c.agentDirsExpires) {
+		dirs := c.agentDirs
+		c.mu.RUnlock()
+		return dirs, nil
+	}
+	c.mu.RUnlock()
+
+	body, status, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/v1/settings", nil)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, parseAPIError(status, body)
+	}
+	var payload struct {
+		AgentDirs map[string][]string `json:"agent_dirs"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode settings response: %w", err)
+	}
+	if payload.AgentDirs == nil {
+		payload.AgentDirs = map[string][]string{}
+	}
+	c.mu.Lock()
+	c.agentDirs = payload.AgentDirs
+	c.agentDirsExpires = c.now().Add(agentDirsTTL)
+	c.mu.Unlock()
+	return payload.AgentDirs, nil
 }
 
 func (c *HTTPClient) GetContinuations(ctx context.Context) ([]Continuation, error) {
