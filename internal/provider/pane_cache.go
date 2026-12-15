@@ -108,16 +108,21 @@ func cacheableDetection(det *DetectedSession) bool {
 	return det != nil && det.AVSessionID != "" && det.fp != nil
 }
 
-// detectionCopy returns a copy of d for a caller, with the title re-resolved when
-// retitle is set (a cached detection being reused).
+// detectionCopy returns a copy of d for a caller, with the title (and missing
+// local parent ID) re-resolved when retitle is set (a cached detection being reused).
 func (d *DetectedSession) detectionCopy(retitle bool) *DetectedSession {
 	cp := *d
 	if d.Profile != nil {
 		prof := *d.Profile
 		cp.Profile = &prof
 	}
-	if retitle && d.retitle != nil {
-		cp.Title = d.retitle()
+	if retitle {
+		if d.retitle != nil {
+			cp.Title, cp.FallbackTitle = d.retitle()
+		}
+		if cp.ParentAVSessionID == "" && d.resolveParent != nil {
+			cp.ParentAVSessionID = d.resolveParent()
+		}
 	}
 	return &cp
 }

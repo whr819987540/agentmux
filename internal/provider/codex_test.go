@@ -173,7 +173,7 @@ func TestCodexProviderInspectPaneTiersAndTitles(t *testing.T) {
 	if err := os.WriteFile(idxPath, []byte(fmt.Sprintf(`{"id":%q,"thread_name":"Renamed Codex Session"}`+"\n", cid1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := det.retitle(); got != "Renamed Codex Session" {
+	if got, _ := det.retitle(); got != "Renamed Codex Session" {
 		t.Fatalf("retitle after session_index update = %q", got)
 	}
 

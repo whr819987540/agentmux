@@ -20,20 +20,24 @@ type Profile struct {
 }
 
 type DetectedSession struct {
-	AgentType   string   // "agy" | "claude" | "codex" | "shell" | "other"
-	Profile     *Profile // nil if N/A
-	RawCID      string   // e.g. UUID from presence/<cid>.lock
-	AVSessionID string   // e.g. "antigravity-cli:<cid>" | "<cid>" | "codex:<cid>"
-	Title       string   // Agent-derived title (pbtxt / summaries db / rollout)
+	AgentType         string   // "agy" | "claude" | "codex" | "shell" | "other"
+	Profile           *Profile // nil if N/A
+	RawCID            string   // e.g. UUID from presence/<cid>.lock
+	AVSessionID       string   // e.g. "antigravity-cli:<cid>" | "<cid>" | "codex:<cid>"
+	Title             string   // Agent-derived explicit title (pbtxt / summaries.title / JSONL / rollout)
+	FallbackTitle     string   // Low-priority preview fallback (AGY summaries.preview), below AV FirstMessage
+	ParentAVSessionID string   // Locally detected native parent AV session ID (e.g. AGY parent_references)
 	// SourceDir is the directory AgentsView has to watch to ingest this session
 	// (Claude: <CLAUDE_CONFIG_DIR>/projects; AGY: the profile's data dir; Codex: <CODEX_HOME>/sessions). "" if unknown.
 	SourceDir string
 
-	// fp and retitle serve Registry.InspectPaneCached (R3-M-23): the checks a cached
-	// detection must still pass, and how to re-resolve its title from the agent's
-	// own title sources without inspecting the pane again.
-	fp      *detectionFingerprint
-	retitle func() string
+	// fp, retitle and resolveParent serve Registry.InspectPaneCached (R3-M-23):
+	// the checks a cached detection must still pass, how to re-resolve its title
+	// from the agent's own title sources without inspecting the pane again, and
+	// how to lazily fill a missing local parent ID if the DB appeared after launch.
+	fp            *detectionFingerprint
+	retitle       func() (title, fallbackTitle string)
+	resolveParent func() string
 }
 
 type LaunchRequest struct {

@@ -284,7 +284,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		sessFileName = strings.TrimSpace(matchedSessFile.name)
 	}
 
-	det.retitle = func() string {
+	det.retitle = func() (string, string) {
 		var titles claudeJSONLTitles
 		if jsonlPath != "" {
 			titles = p.readJSONLTitles(jsonlPath)
@@ -295,9 +295,9 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 			cleanedPaneTitle,
 			titles.summary,
 			sessFileName,
-		)
+		), ""
 	}
-	det.Title = det.retitle()
+	det.Title, det.FallbackTitle = det.retitle()
 	return det, nil
 }
 

@@ -39,10 +39,11 @@ type agyTitleFingerprint struct {
 }
 
 type agyTitleCacheEntry struct {
-	fp         agyTitleFingerprint
-	title      string
-	resolvedAt time.Time
-	usedAt     time.Time
+	fp            agyTitleFingerprint
+	title         string
+	fallbackTitle string
+	resolvedAt    time.Time
+	usedAt        time.Time
 }
 
 func statAGYFile(path string) agyFileStamp {
@@ -67,8 +68,20 @@ func (p *AGYProvider) resolveTitleCached(profileDir, cid string) string {
 }
 
 func (p *AGYProvider) resolveTitleCachedAt(profileDir, cid string, now time.Time) string {
+	title, fallback := p.resolveTitlePartsCachedAt(profileDir, cid, now)
+	if title != "" {
+		return title
+	}
+	return fallback
+}
+
+func (p *AGYProvider) resolveTitlePartsCached(profileDir, cid string) (title, fallbackTitle string) {
+	return p.resolveTitlePartsCachedAt(profileDir, cid, time.Now())
+}
+
+func (p *AGYProvider) resolveTitlePartsCachedAt(profileDir, cid string, now time.Time) (title, fallbackTitle string) {
 	if profileDir == "" || cid == "" {
-		return ""
+		return "", ""
 	}
 	key := profileDir + "\x00" + cid
 	fp := agyTitleSourcesFingerprint(profileDir, cid)
@@ -81,23 +94,32 @@ func (p *AGYProvider) resolveTitleCachedAt(profileDir, cid string, now time.Time
 			e.usedAt = now
 			p.titleCache[key] = e
 			p.titleMu.Unlock()
-			return e.title
+			return e.title, e.fallbackTitle
 		}
 	}
 	p.titleMu.Unlock()
 
-	resolve := p.titleResolver
-	if resolve == nil {
-		resolve = ResolveAGYTitle
+	switch {
+	case p.titlePartsResolver != nil:
+		title, fallbackTitle = p.titlePartsResolver(profileDir, cid)
+	case p.titleResolver != nil:
+		title = p.titleResolver(profileDir, cid)
+	default:
+		title, fallbackTitle = resolveAGYTitleParts(profileDir, cid)
 	}
-	title := resolve(profileDir, cid)
 
 	p.titleMu.Lock()
 	defer p.titleMu.Unlock()
 	if p.titleCache == nil {
 		p.titleCache = make(map[string]agyTitleCacheEntry)
 	}
-	p.titleCache[key] = agyTitleCacheEntry{fp: fp, title: title, resolvedAt: now, usedAt: now}
+	p.titleCache[key] = agyTitleCacheEntry{
+		fp:            fp,
+		title:         title,
+		fallbackTitle: fallbackTitle,
+		resolvedAt:    now,
+		usedAt:        now,
+	}
 	if len(p.titleCache) > agyTitleCachePruneLen {
 		for k, e := range p.titleCache {
 			if now.Sub(e.usedAt) > agyTitleCacheIdleTTL {
@@ -105,5 +127,5 @@ func (p *AGYProvider) resolveTitleCachedAt(profileDir, cid string, now time.Time
 			}
 		}
 	}
-	return title
+	return title, fallbackTitle
 }
