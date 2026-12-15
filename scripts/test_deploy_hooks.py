@@ -89,6 +89,18 @@ class ForwarderTest(unittest.TestCase):
         self.assertEqual(headers.get("Content-Type"), "application/json")
         self.assertEqual(json.loads(body)["session_id"], "s1")
 
+    def test_codex_posts_with_pane_and_prints_nothing(self):
+        res, _ = self.run_hook(FORWARDER, ["--agent", "codex"], {"hook_event_name": "Interrupt", "session_id": "019d0000-0000-7000-8000-000000000001"},
+                               AGENTMUX_HOOK_URL=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, b"", "Codex must receive empty stdout (Interrupt rejects non-JSON, SessionStart injects stdout)")
+        self.assertEqual(len(_Recorder.received), 1)
+        path, headers, body = _Recorder.received[0]
+        self.assertEqual(path, "/api/hooks/codex")
+        self.assertEqual(headers.get("X-Tmux-Pane"), "%42")
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        self.assertEqual(json.loads(body)["hook_event_name"], "Interrupt")
+
     def test_agy_outputs_and_listen_addr_from_config(self):
         cfg = self.home / "agentmux.toml"
         cfg.write_text(f'# comment\nauth_token = "never-read"\nlisten_addr = "0.0.0.0:{self.port}"\n', encoding="utf-8")

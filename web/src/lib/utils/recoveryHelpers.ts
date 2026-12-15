@@ -8,7 +8,7 @@ import type {
 
 /** What a restore brings back and what it does not: shown wherever restores are offered. */
 export const RECOVERY_SCOPE_NOTE =
-  '只恢复 Agent 所在的 pane：Agent 用原账号 --resume 接回对话，Shell 在原目录新开；其他窗口 / pane 和滚动历史不会恢复，原始启动命令也不会重新执行。';
+  '只恢复 Agent 所在的 pane：Agent 用原账号 resume 接回对话，Shell 在原目录新开；其他窗口 / pane 和滚动历史不会恢复，原始启动命令也不会重新执行。';
 
 /** Identifies the current set of recoverable sessions, so a dismissed banner returns when it changes. */
 export function recoverableSetKey(sessions: readonly RecoverableSession[]): string {
@@ -54,7 +54,7 @@ export function profilesForSession(
   session: Pick<RecoverableSession, 'agent_type'>,
   profiles: readonly Profile[],
 ): Profile[] {
-  if (session.agent_type !== 'agy' && session.agent_type !== 'claude') return [];
+  if (session.agent_type !== 'agy' && session.agent_type !== 'claude' && session.agent_type !== 'codex') return [];
   return profiles.filter((p) => (p.agent_type || 'agy') === session.agent_type);
 }
 

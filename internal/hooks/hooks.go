@@ -1,7 +1,7 @@
 // Package hooks generates and installs the agent hook configuration that feeds
 // AgentMux's Layer 1 state detection (R3-M-21): Claude Code's settings.json
-// "hooks" section and the Antigravity CLI's hooks.json "agentmux" block, both
-// calling the forwarder deploy/agentmux_hook.py.
+// "hooks" section, Codex CLI's hooks.json "hooks" section, and the Antigravity
+// CLI's hooks.json "agentmux" block, all calling deploy/agentmux_hook.py.
 //
 // Merging is idempotent and conservative: an event that already runs an
 // AgentMux forwarder is left alone, nothing else in the file is touched, key
@@ -23,11 +23,13 @@ import (
 const (
 	AgentClaude = "claude"
 	AgentAGY    = "agy"
+	AgentCodex  = "codex"
 
 	// AGYBlock is the name of AgentMux's block in the Antigravity hooks.json.
 	AGYBlock = "agentmux"
 
 	claudeTimeoutSeconds = 5
+	codexTimeoutSeconds  = 5
 	agyTimeoutSeconds    = 2
 )
 
@@ -66,9 +68,26 @@ var AGYEvents = []struct {
 	{"Stop", false},
 }
 
+// CodexEvents are the Codex CLI hook events AgentMux's Codex provider
+// understands (internal/provider/codex.go). Codex matches all tools/sources
+// when "matcher" is omitted (it uses Rust regex, where "*" is invalid).
+var CodexEvents = []struct {
+	Name      string
+	ToolEvent bool
+}{
+	{"SessionStart", false},
+	{"UserPromptSubmit", false},
+	{"PreToolUse", true},
+	{"PermissionRequest", true},
+	{"PostToolUse", true},
+	{"Stop", false},
+	{"Interrupt", false},
+	{"SessionEnd", false},
+}
+
 // DefaultScriptPath is where `hooks install` puts the forwarder for agent:
 // the Antigravity hooks directory (the path existing installs already use), or
-// AgentMux's data directory for Claude Code.
+// AgentMux's data directory for Claude Code and Codex.
 func DefaultScriptPath(home, agent string) string {
 	if agent == AgentAGY {
 		return filepath.Join(home, ".gemini", "antigravity-cli", "hooks", "agy_hook_agentmux.py")
@@ -77,16 +96,24 @@ func DefaultScriptPath(home, agent string) string {
 }
 
 // DefaultSettingsPath is the file `hooks install` merges into: Claude Code's
-// user settings ($CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
-// or the Antigravity CLI's hooks.json.
-func DefaultSettingsPath(home, agent, claudeConfigDir string) string {
-	if agent == AgentAGY {
+// user settings ($CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json),
+// Codex CLI's hooks ($CODEX_HOME/hooks.json or ~/.codex/hooks.json), or the
+// Antigravity CLI's hooks.json.
+func DefaultSettingsPath(home, agent, configDir string) string {
+	switch agent {
+	case AgentAGY:
 		return filepath.Join(home, ".gemini", "antigravity-cli", "hooks", "hooks.json")
+	case AgentCodex:
+		if configDir != "" {
+			return filepath.Join(configDir, "hooks.json")
+		}
+		return filepath.Join(home, ".codex", "hooks.json")
+	default:
+		if configDir != "" {
+			return filepath.Join(configDir, "settings.json")
+		}
+		return filepath.Join(home, ".claude", "settings.json")
 	}
-	if claudeConfigDir != "" {
-		return filepath.Join(claudeConfigDir, "settings.json")
-	}
-	return filepath.Join(home, ".claude", "settings.json")
 }
 
 // Command is the hook command line for agent running the forwarder at script.
@@ -126,6 +153,12 @@ func claudeGroup(cmd string, toolEvent bool) *object {
 	return g
 }
 
+func codexGroup(cmd string) *object {
+	g := newObject()
+	g.set("hooks", []any{commandHook(cmd, codexTimeoutSeconds)})
+	return g
+}
+
 func agyEntry(cmd string, toolEvent bool) *object {
 	if !toolEvent {
 		return commandHook(cmd, agyTimeoutSeconds)
@@ -159,8 +192,10 @@ func Merge(agent string, existing []byte, script string) ([]byte, bool, []string
 		added, err = mergeClaude(root, cmd)
 	case AgentAGY:
 		added, err = mergeAGY(root, cmd)
+	case AgentCodex:
+		added, err = mergeCodex(root, cmd)
 	default:
-		return nil, false, nil, fmt.Errorf("unknown agent %q (want claude or agy)", agent)
+		return nil, false, nil, fmt.Errorf("unknown agent %q (want claude, agy, or codex)", agent)
 	}
 	if err != nil {
 		return nil, false, nil, err
@@ -192,6 +227,32 @@ func mergeClaude(root *object, cmd string) ([]string, error) {
 			continue
 		}
 		hooksObj.set(ev.Name, append(list, claudeGroup(cmd, ev.ToolEvent)))
+		added = append(added, ev.Name)
+	}
+	return added, nil
+}
+
+func mergeCodex(root *object, cmd string) ([]string, error) {
+	hooksVal, ok := root.get("hooks")
+	if !ok {
+		hooksVal = newObject()
+		root.set("hooks", hooksVal)
+	}
+	hooksObj, ok := hooksVal.(*object)
+	if !ok {
+		return nil, errors.New(`"hooks" is not an object`)
+	}
+	var added []string
+	for _, ev := range CodexEvents {
+		groups, _ := hooksObj.get(ev.Name)
+		list, ok := groups.([]any)
+		if groups != nil && !ok {
+			return nil, fmt.Errorf(`"hooks.%s" is not a list`, ev.Name)
+		}
+		if runsForwarder(list) {
+			continue
+		}
+		hooksObj.set(ev.Name, append(list, codexGroup(cmd)))
 		added = append(added, ev.Name)
 	}
 	return added, nil
@@ -275,6 +336,11 @@ func Inspect(agent string, content []byte) (Status, error) {
 		if v, ok := root.get("hooks"); ok {
 			container, _ = v.(*object)
 		}
+	case AgentCodex:
+		events = CodexEvents
+		if v, ok := root.get("hooks"); ok {
+			container, _ = v.(*object)
+		}
 	case AgentAGY:
 		events = AGYEvents
 		if v, ok := root.get(AGYBlock); ok {
@@ -330,8 +396,8 @@ type InstallResult struct {
 // SettingsPath. Files that change are backed up first (<file>.bak-agentmux-<time>).
 func Install(opts InstallOptions) (InstallResult, error) {
 	res := InstallResult{ScriptPath: opts.ScriptPath, SettingsPath: opts.SettingsPath}
-	if opts.Agent != AgentClaude && opts.Agent != AgentAGY {
-		return res, fmt.Errorf("unknown agent %q (want claude or agy)", opts.Agent)
+	if opts.Agent != AgentClaude && opts.Agent != AgentAGY && opts.Agent != AgentCodex {
+		return res, fmt.Errorf("unknown agent %q (want claude, agy, or codex)", opts.Agent)
 	}
 	if opts.ScriptPath == "" || opts.SettingsPath == "" {
 		return res, errors.New("script and settings paths are required")

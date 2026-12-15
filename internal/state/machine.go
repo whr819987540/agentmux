@@ -29,7 +29,7 @@ const (
 	StateGhost        = "ghost"
 )
 
-var approvalPromptRe = regexp.MustCompile(`(?i)(\[y/n\]|\(y/n\)|allow once|always allow|approve|press enter|do you want to)`)
+var approvalPromptRe = regexp.MustCompile(`(?i)(\[y/n\]|\(y/n\)|allow once|always allow|approve|press enter|do you want to|would you like to)`)
 
 func StatePriority(st string) int {
 	switch st {
@@ -376,7 +376,7 @@ func (r *sessionRecord) captureMayBeStale(activityAt int64) bool {
 
 // layer3Eligible reports whether rec is driven by the hookless Layer 3 heuristics.
 func (r *sessionRecord) layer3Eligible() bool {
-	return !r.hasHooks && (r.agentType == "claude" || r.agentType == "other")
+	return !r.hasHooks && (r.agentType == "claude" || r.agentType == "codex" || r.agentType == "other")
 }
 
 // tmuxCreatedAtFromKey extracts <created> from a "tmux:$id:<created>" node key, the
@@ -1114,13 +1114,17 @@ func topologiesEqual(a, b map[string]liveTopologyEntry) bool {
 
 func defaultStateForAgent(agentType string) string {
 	switch agentType {
-	case "agy", "claude":
+	case "agy", "claude", "codex":
 		return StateIdle
 	case "shell":
 		return StateShell
 	default:
 		return StateOther
 	}
+}
+
+func isManagedAgentType(agentType string) bool {
+	return agentType == "agy" || agentType == "claude" || agentType == "codex"
 }
 
 func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux map[string]LiveSessionInfo) (*sessionRecord, bool) {
@@ -1261,7 +1265,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		!tmuxRecycled &&
 		oldAV != "" &&
 		info.AVSessionID == "" &&
-		(info.AgentType == "agy" || info.AgentType == "claude" || (info.AgentType == "" && (oldAgentType == "agy" || oldAgentType == "claude"))) &&
+		(isManagedAgentType(info.AgentType) || (info.AgentType == "" && isManagedAgentType(oldAgentType))) &&
 		(info.AgentType == "" || oldAgentType == "" || info.AgentType == oldAgentType) &&
 		m.byAV[oldAV] == rec
 	preserveHookAV := false
@@ -1298,7 +1302,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.restoredWorking = false
 			rec.restoreInferredDone = false
 			shouldPersist = true
-		} else if info.AgentType == "shell" && (oldAgentType == "agy" || oldAgentType == "claude") {
+		} else if info.AgentType == "shell" && isManagedAgentType(oldAgentType) {
 			rec.state = StateShell
 			rec.detail = ""
 			rec.unreadDone = false
@@ -1313,8 +1317,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		}
 	}
 
-	// If agent upgraded from shell/other to agy/claude and state was shell/other, normalize to idle
-	if (info.AgentType == "agy" || info.AgentType == "claude") && (rec.state == StateShell || rec.state == StateOther) {
+	// If agent upgraded from shell/other to agy/claude/codex and state was shell/other, normalize to idle
+	if isManagedAgentType(info.AgentType) && (rec.state == StateShell || rec.state == StateOther) {
 		rec.state = StateIdle
 	}
 
@@ -1678,6 +1682,8 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 				profileID = "agy"
 			case "claude":
 				profileID = "claude"
+			case "codex":
+				profileID = "codex"
 			}
 		}
 		rec = &sessionRecord{
@@ -1705,6 +1711,8 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			rec.profileID = "agy"
 		case "claude":
 			rec.profileID = "claude"
+		case "codex":
+			rec.profileID = "codex"
 		}
 	}
 	hooksNewlySeen := !rec.hasHooks
@@ -1820,7 +1828,7 @@ func (m *Machine) HandleBellOrOSC(tmuxID, detail string) {
 				eligible = isOSC && rec.state == StateWorking
 			} else if rec.state == StateWorking {
 				eligible = true
-			} else if rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude") {
+			} else if rec.state == StateIdle && isManagedAgentType(rec.agentType) {
 				// Never turn an idle terminal the user is actively focused on into waiting_input.
 				eligible = !m.isFocusedLocked(rec)
 			}
@@ -2232,7 +2240,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			bellDetail := lastNonEmptyLine(res.captureText)
 			if rec.state == StateWorking {
 				eligible = true
-			} else if rec.state == StateIdle && (rec.agentType == "agy" || rec.agentType == "claude") && !m.isFocusedLocked(rec) {
+			} else if rec.state == StateIdle && isManagedAgentType(rec.agentType) && !m.isFocusedLocked(rec) {
 				if matchLine := matchApprovalPrompt(res.captureText); matchLine != "" {
 					eligible = true
 					bellDetail = matchLine
@@ -2643,8 +2651,9 @@ func menuQuestionAbove(lines []string, sel int) string {
 			continue
 		case strings.HasSuffix(line, "?") || strings.HasSuffix(line, "？") || approvalPromptRe.MatchString(line):
 			return line
-		case indent > optIndent+1:
-			// An option's description or wrapped label, indented under the option text.
+		case indent > optIndent+1 || isCodexApprovalPreviewLine(line):
+			// An option's description/wrapped label or a Codex approval preview line
+			// (Reason / $ command / edited file summary) between the question and options.
 			continue
 		case isRuleLine(line):
 			// A separator inside the menu (e.g. before "Chat about this") only when
@@ -2664,6 +2673,15 @@ func menuQuestionAbove(lines []string, sel int) string {
 
 // menuLine strips a dialog's side borders ("│ ... │") and surrounding spaces from a
 // captured line and returns it with its indentation inside the border.
+func isCodexApprovalPreviewLine(line string) bool {
+	return strings.HasPrefix(line, "$ ") ||
+		strings.HasPrefix(line, "Reason:") ||
+		strings.HasPrefix(line, "• Edited ") ||
+		strings.HasPrefix(line, "• Added ") ||
+		strings.HasPrefix(line, "• Deleted ") ||
+		strings.HasPrefix(line, "• Updated ")
+}
+
 func menuLine(raw string) (string, int) {
 	s := strings.TrimRight(raw, " \t\r")
 	s = strings.TrimLeft(s, " \t")

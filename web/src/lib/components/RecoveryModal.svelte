@@ -144,6 +144,7 @@
   function agentLabel(s: RecoverableSession): string {
     if (s.agent_type === 'agy') return 'AGY';
     if (s.agent_type === 'claude') return 'Claude';
+    if (s.agent_type === 'codex') return 'Codex';
     if (s.agent_type === 'shell') return 'Shell';
     return '其他';
   }

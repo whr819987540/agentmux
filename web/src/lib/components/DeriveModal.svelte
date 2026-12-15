@@ -129,6 +129,9 @@
     if (p?.agent_type === 'claude') {
       agentType = 'claude';
       profileId = 'claude';
+    } else if (p?.agent_type === 'codex') {
+      agentType = 'codex';
+      profileId = 'codex';
     } else {
       agentType = 'agy';
       profileId = defaultAgyProfile;
@@ -618,6 +621,7 @@
               <option value={prof.id}>{prof.label} (AGY)</option>
             {/each}
             <option value="claude">claude</option>
+            <option value="codex">codex</option>
             <option value="shell">仅 Shell</option>
           </select>
         </div>

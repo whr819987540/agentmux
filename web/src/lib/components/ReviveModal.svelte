@@ -10,13 +10,14 @@
     buildReviveProfileOptions,
     extractNodeReviveCid,
     resolveInitialReviveSelection,
+    type ReviveAgentType,
   } from '../utils/reviveHelpers';
 
   let { node }: { node: TreeNode } = $props();
 
   let modalCardEl: HTMLDivElement | undefined = $state();
 
-  let agentType = $state<'agy' | 'claude'>('agy');
+  let agentType = $state<ReviveAgentType>('agy');
   let profileId = $state('agy');
   let matchedFromDisk = $state(false);
   let launchMode = $state<'direct' | 'shell'>('direct');
@@ -56,7 +57,12 @@
   });
 
   function selectProfile(prof: Profile): void {
-    const nextAgent: 'agy' | 'claude' = prof.agent_type === 'claude' || prof.id === 'claude' ? 'claude' : 'agy';
+    const nextAgent: ReviveAgentType =
+      prof.agent_type === 'claude' || prof.id === 'claude'
+        ? 'claude'
+        : prof.agent_type === 'codex' || prof.id === 'codex'
+          ? 'codex'
+          : 'agy';
     agentType = nextAgent;
     profileId = prof.id;
     const nextCid = extractNodeReviveCid(node, nextAgent);
@@ -192,7 +198,7 @@
           {/if}
         </div>
 
-        {#if node.agent_type !== 'claude'}
+        {#if node.agent_type !== 'claude' && node.agent_type !== 'codex'}
           {#if matchedFromDisk}
             <div class="detect-banner detected">
               <Icon name="check" size={13} strokeWidth={2.3} />
@@ -219,9 +225,13 @@
           {#each profileOptions as prof (prof.id)}
             {@const selected =
               (agentType === 'claude' && prof.id === 'claude') ||
+              (agentType === 'codex' && prof.id === 'codex') ||
               (agentType === 'agy' && prof.id === profileId)}
             {@const isDetectedMatch =
-              matchedFromDisk && node.agent_type !== 'claude' && prof.id === node.profile_id}
+              matchedFromDisk &&
+              node.agent_type !== 'claude' &&
+              node.agent_type !== 'codex' &&
+              prof.id === node.profile_id}
             <button
               type="button"
               class="profile-pill-btn"
@@ -261,7 +271,7 @@
           class="mono-input"
           value={command}
           oninput={(e) => handleCommandInput((e.target as HTMLInputElement).value)}
-          placeholder="例如 agy4 --resume <cid>"
+          placeholder="例如 agy4 --resume <cid> 或 codex resume <cid>"
           spellcheck="false"
         />
       </div>

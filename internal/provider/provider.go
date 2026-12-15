@@ -11,22 +11,22 @@ import (
 )
 
 type Profile struct {
-	ID        string `json:"id"`                   // "agy", "agy2", "agy3", "agy4", "claude"
+	ID        string `json:"id"`                   // "agy", "agy2", "agy3", "agy4", "claude", "codex"
 	Label     string `json:"label"`                // "agy", "agy2", ...
-	AgentType string `json:"agent_type,omitempty"` // "agy", "claude", ...
-	Color     string `json:"color"`                // "#1565C0", "#E65100", "#8E24AA", "#00838F"
+	AgentType string `json:"agent_type,omitempty"` // "agy", "claude", "codex", ...
+	Color     string `json:"color"`                // "#1565C0", "#E65100", "#8E24AA", "#00838F", "#D97706", "#10B981"
 	DataDir   string `json:"-"`
 	Binary    string `json:"-"`
 }
 
 type DetectedSession struct {
-	AgentType   string   // "agy" | "claude" | "shell" | "other"
+	AgentType   string   // "agy" | "claude" | "codex" | "shell" | "other"
 	Profile     *Profile // nil if N/A
 	RawCID      string   // e.g. UUID from presence/<cid>.lock
-	AVSessionID string   // e.g. "antigravity-cli:<cid>"
-	Title       string   // Agent-derived title (pbtxt / summaries db)
+	AVSessionID string   // e.g. "antigravity-cli:<cid>" | "<cid>" | "codex:<cid>"
+	Title       string   // Agent-derived title (pbtxt / summaries db / rollout)
 	// SourceDir is the directory AgentsView has to watch to ingest this session
-	// (Claude: <CLAUDE_CONFIG_DIR>/projects; AGY: the profile's data dir). "" if unknown.
+	// (Claude: <CLAUDE_CONFIG_DIR>/projects; AGY: the profile's data dir; Codex: <CODEX_HOME>/sessions). "" if unknown.
 	SourceDir string
 
 	// fp and retitle serve Registry.InspectPaneCached (R3-M-23): the checks a cached
@@ -219,7 +219,7 @@ func AgentPriority(agentType string) int {
 	switch agentType {
 	case "agy":
 		return 30
-	case "claude":
+	case "claude", "codex":
 		return 20
 	case "shell":
 		return 2

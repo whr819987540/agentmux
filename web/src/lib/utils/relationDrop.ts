@@ -53,7 +53,7 @@ function quote(name: string): string {
 }
 
 function nonReparentableReason(node: TreeNode): string {
-  return `${quote(relationNodeName(node))}是普通终端（非 AGY / Claude 会话），不能设置父会话`;
+  return `${quote(relationNodeName(node))}是普通终端（非 AGY / Claude / Codex 会话），不能设置父会话`;
 }
 
 /** Why `parent` cannot become the parent of `child`, or '' when it can. */

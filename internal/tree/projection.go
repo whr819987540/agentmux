@@ -24,7 +24,7 @@ import (
 type TreeNode struct {
 	NodeKey         string      `json:"node_key"`                    // "av:<av_id>" if av_id known, else "tmux:<sid>:<created>"
 	Kind            string      `json:"kind"`                        // "live" | "ghost"
-	AgentType       string      `json:"agent_type"`                  // "agy" | "claude" | "shell" | "other"
+	AgentType       string      `json:"agent_type"`                  // "agy" | "claude" | "codex" | "shell" | "other"
 	ProfileID       string      `json:"profile_id"`                  // "agy" | "agy2" | ...
 	ProfileColor    string      `json:"profile_color"`               // hex color
 	ProfileDetected bool        `json:"profile_detected,omitempty"`  // true when ghost profile was matched on local disk or live process
@@ -194,7 +194,7 @@ func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, de
 			delete(b.avMemo, key)
 		}
 	}
-	if det == nil || (det.AgentType != "agy" && det.AgentType != "claude") {
+	if det == nil || (det.AgentType != "agy" && det.AgentType != "claude" && det.AgentType != "codex") {
 		delete(b.avMemo, id)
 		return det
 	}
@@ -897,6 +897,19 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 					}
 				}
 			}
+		} else if agentType == "codex" {
+			profileID = "codex"
+			profileColor = provider.CodexColor
+			if b.registry != nil {
+				if prof, ok := b.registry.FindProfile("codex"); ok && prof != nil {
+					if prof.ID != "" {
+						profileID = prof.ID
+					}
+					if prof.Color != "" {
+						profileColor = prof.Color
+					}
+				}
+			}
 		}
 		if isCollapsedAncestor && collapsedItem.detected != nil && collapsedItem.detected.Profile != nil {
 			profileID = collapsedItem.detected.Profile.ID
@@ -1328,7 +1341,7 @@ func rankSessionPanes(reg *provider.Registry, sessPanes []tmux.Pane) []paneCandi
 			det = &provider.DetectedSession{AgentType: "other"}
 		}
 
-		isAgent := det.AgentType == "agy" || det.AgentType == "claude"
+		isAgent := det.AgentType == "agy" || det.AgentType == "claude" || det.AgentType == "codex"
 		isActive := p.WindowActive && p.PaneActive
 
 		tier := 1
@@ -1590,6 +1603,8 @@ func mapAVAgentToType(avAgent string) string {
 		return "agy"
 	case "claude-code", "claude":
 		return "claude"
+	case "codex", "codex-cli":
+		return "codex"
 	default:
 		if avAgent != "" {
 			return avAgent
@@ -1607,7 +1622,7 @@ func extractRawCIDFromAV(avID string) string {
 
 func defaultFallbackState(agentType string) string {
 	switch agentType {
-	case "agy", "claude":
+	case "agy", "claude", "codex":
 		return state.StateIdle
 	case "shell":
 		return state.StateShell

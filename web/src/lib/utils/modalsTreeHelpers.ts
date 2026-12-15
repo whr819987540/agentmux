@@ -45,23 +45,23 @@ export function collapsedItemKey(
 }
 
 /**
- * M-08 / L-19: Only agent sessions ('agy' or 'claude') can be reparented via
+ * M-08 / L-19: Only agent sessions ('agy', 'claude', or 'codex') can be reparented via
  * AgentsView continuations. Plain 'shell' / 'other' nodes must not expose the action.
  */
 export function canReparentNode(node: Pick<TreeNode, 'agent_type'> | null | undefined): boolean {
   if (!node) return false;
-  return node.agent_type === 'agy' || node.agent_type === 'claude';
+  return node.agent_type === 'agy' || node.agent_type === 'claude' || node.agent_type === 'codex';
 }
 
 export interface DeriveProfileSelection {
-  agentType: 'agy' | 'claude' | 'shell';
+  agentType: 'agy' | 'claude' | 'codex' | 'shell';
   profileId: string;
   lastAgyProfileId: string;
 }
 
 /**
  * M-14: Transitions DeriveModal's Agent/Profile selector cleanly between AGY profiles,
- * Claude, and Shell while remembering the last chosen AGY profile.
+ * Claude, Codex, and Shell while remembering the last chosen AGY profile.
  */
 export function resolveDeriveProfileSelection(
   selectedValue: string,
@@ -82,6 +82,13 @@ export function resolveDeriveProfileSelection(
       lastAgyProfileId: fallbackAgy,
     };
   }
+  if (selectedValue === 'codex') {
+    return {
+      agentType: 'codex',
+      profileId: 'codex',
+      lastAgyProfileId: fallbackAgy,
+    };
+  }
   if (selectedValue === 'shell') {
     return {
       agentType: 'shell',
@@ -99,7 +106,7 @@ export function resolveDeriveProfileSelection(
 
 /**
  * M-14: Normalizes default AGY profile for SettingsModal so stale non-AGY values
- * (such as 'claude') fall back to the first available AGY profile.
+ * (such as 'claude' or 'codex') fall back to the first available AGY profile.
  */
 export function normalizeDefaultAgyProfile(
   current: string | undefined,
@@ -107,7 +114,7 @@ export function normalizeDefaultAgyProfile(
 ): string {
   const trimmed = (current ?? '').trim();
   if (agyProfiles.length === 0) {
-    return trimmed && trimmed !== 'claude' ? trimmed : 'agy';
+    return trimmed && trimmed !== 'claude' && trimmed !== 'codex' ? trimmed : 'agy';
   }
   if (trimmed && agyProfiles.some((p) => p.id === trimmed)) {
     return trimmed;

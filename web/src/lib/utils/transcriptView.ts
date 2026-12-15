@@ -194,6 +194,7 @@ export function transcriptRoleLabel(role: string, agentType: string, profileId =
   if (role === 'user') return '你';
   if (role === 'assistant') {
     if (agentType === 'claude') return 'Claude';
+    if (agentType === 'codex') return 'Codex';
     if (agentType === 'agy') return (profileId || 'agy').toUpperCase();
     return agentType || 'Agent';
   }

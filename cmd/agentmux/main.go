@@ -44,7 +44,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-			os.Exit(runHooks(os.Args[2:], os.Stdout, os.Stderr, home, os.Getenv("CLAUDE_CONFIG_DIR")))
+			os.Exit(runHooks(os.Args[2:], os.Stdout, os.Stderr, home, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")))
 		case "help":
 			printUsage(os.Stdout, flag.CommandLine)
 			return
@@ -141,7 +141,8 @@ func main() {
 		ProfilesDir: cfg.AGYProfilesDir,
 	})
 	claudeProv := provider.NewClaudeProvider("")
-	reg := provider.NewRegistry(agyProv, claudeProv)
+	codexProv := provider.NewCodexProvider("")
+	reg := provider.NewRegistry(agyProv, claudeProv, codexProv)
 
 	sm := state.NewMachine(st)
 	builder := tree.NewBuilder(tmuxClient, avClient, st, reg, projects, sm)

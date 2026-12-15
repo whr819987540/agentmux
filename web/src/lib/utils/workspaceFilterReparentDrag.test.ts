@@ -188,11 +188,16 @@ describe('reparentSearch', () => {
     expect(agyItems.map((i) => i.avId)).toEqual([
       `antigravity-cli:${uuid}`,
       `claude-code:${uuid}`,
+      `codex:${uuid}`,
     ]);
     expect(agyItems.every((i) => i.source === 'manual')).toBe(true);
 
     const claudeItems = buildReparentSearchItems(candidates, uuid, { childNode: claudeNode }).items;
     expect(claudeItems[0].avId).toBe(`claude-code:${uuid}`);
+
+    const codexNode = { ...claudeNode, node_key: 'tmux:$99:1', agent_type: 'codex', profile_id: 'codex' };
+    const codexItems = buildReparentSearchItems(candidates, uuid, { childNode: codexNode }).items;
+    expect(codexItems[0].avId).toBe(`codex:${uuid}`);
 
     const r = resolveReparentQuery(candidates, uuid, { childNode: child15, excluded });
     expect(r.ok).toBe(false);

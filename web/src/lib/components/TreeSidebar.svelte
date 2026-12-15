@@ -205,6 +205,7 @@
     { id: 'all', label: '全部' },
     { id: 'agy', label: 'AGY' },
     { id: 'claude', label: 'Claude' },
+    { id: 'codex', label: 'Codex' },
     { id: 'other', label: 'Shell' },
   ];
 

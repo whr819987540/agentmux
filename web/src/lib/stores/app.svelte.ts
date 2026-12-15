@@ -427,13 +427,18 @@ export function buildQuickProjectDeriveValues(
     if (selectedNode.agent_type === 'claude') {
       agentType = 'claude';
       profileId = 'claude';
+    } else if (selectedNode.agent_type === 'codex') {
+      agentType = 'codex';
+      profileId = 'codex';
     } else if (selectedNode.agent_type === 'shell' || selectedNode.agent_type === 'other') {
       agentType = 'shell';
       profileId = '';
     } else {
       agentType = 'agy';
       profileId =
-        selectedNode.profile_id && selectedNode.profile_id !== 'claude'
+        selectedNode.profile_id &&
+        selectedNode.profile_id !== 'claude' &&
+        selectedNode.profile_id !== 'codex'
           ? selectedNode.profile_id
           : chooseDefaultProfile(selectedNode, prefs, availableProfiles);
     }
@@ -510,7 +515,9 @@ export const DEFAULT_PROFILES: Profile[] = [
 ];
 
 export function isAgyProfile(profile: Profile): boolean {
-  return profile.agent_type ? profile.agent_type === 'agy' : profile.id !== 'claude';
+  return profile.agent_type
+    ? profile.agent_type === 'agy'
+    : profile.id !== 'claude' && profile.id !== 'codex';
 }
 
 export function filterAgyProfiles(profiles: Profile[]): Profile[] {
@@ -520,8 +527,9 @@ export function filterAgyProfiles(profiles: Profile[]): Profile[] {
 export function matchesNodeTypeFilter(node: TreeNode, typeFilter: AgentTypeFilter): boolean {
   if (typeFilter === 'agy') return node.agent_type === 'agy';
   if (typeFilter === 'claude') return node.agent_type === 'claude';
+  if (typeFilter === 'codex') return node.agent_type === 'codex';
   if (typeFilter === 'other') {
-    return node.agent_type !== 'agy' && node.agent_type !== 'claude';
+    return node.agent_type !== 'agy' && node.agent_type !== 'claude' && node.agent_type !== 'codex';
   }
   return true;
 }
@@ -995,7 +1003,7 @@ export function chooseDefaultProfile(
   const validIds = new Set(agyProfiles.map((p) => p.id));
   const isAllowedAgyId = (id: string | undefined): id is string => {
     const trimmed = (id ?? '').trim();
-    if (!trimmed || trimmed === 'claude') return false;
+    if (!trimmed || trimmed === 'claude' || trimmed === 'codex') return false;
     return validIds.size === 0 || validIds.has(trimmed);
   };
 
@@ -1034,9 +1042,14 @@ export function buildDerivePayload(values: DeriveFormValues): DeriveRequest {
   let profileId = '';
   if (agentType === 'claude') {
     profileId = 'claude';
+  } else if (agentType === 'codex') {
+    profileId = 'codex';
   } else if (agentType === 'agy') {
     const trimmedProfile = (values.profileId ?? '').trim();
-    profileId = trimmedProfile && trimmedProfile !== 'claude' ? trimmedProfile : 'agy';
+    profileId =
+      trimmedProfile && trimmedProfile !== 'claude' && trimmedProfile !== 'codex'
+        ? trimmedProfile
+        : 'agy';
   } else {
     profileId = '';
   }
@@ -1171,7 +1184,9 @@ export function applyStateChangedToTree(
 
 function defaultClearedStateForNode(node: TreeNode): TreeNode['state'] {
   if (node.agent_type === 'shell') return 'shell';
-  if (node.agent_type === 'agy' || node.agent_type === 'claude') return 'idle';
+  if (node.agent_type === 'agy' || node.agent_type === 'claude' || node.agent_type === 'codex') {
+    return 'idle';
+  }
   return 'other';
 }
 

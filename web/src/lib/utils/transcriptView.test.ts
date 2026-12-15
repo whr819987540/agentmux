@@ -121,6 +121,7 @@ describe('transcriptRoleLabel', () => {
   it('names the user and the agent', () => {
     expect(transcriptRoleLabel('user', 'claude')).toBe('你');
     expect(transcriptRoleLabel('assistant', 'claude')).toBe('Claude');
+    expect(transcriptRoleLabel('assistant', 'codex')).toBe('Codex');
     expect(transcriptRoleLabel('assistant', 'agy', 'agy4')).toBe('AGY4');
     expect(transcriptRoleLabel('assistant', '')).toBe('Agent');
   });

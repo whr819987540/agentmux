@@ -23,8 +23,8 @@ Usage:
   agentmux [flags]                          run the server
   agentmux doctor [flags]                   check config, tmux, AgentsView, the running
                                             server, the systemd unit and agent hooks
-  agentmux hooks print claude|agy           print the hook configuration to merge
-  agentmux hooks install claude|agy         install the forwarder and merge the hooks
+  agentmux hooks print claude|agy|codex     print the hook configuration to merge
+  agentmux hooks install claude|agy|codex   install the forwarder and merge the hooks
                                             (idempotent, backs up what it changes)
 
 Flags:
@@ -58,7 +58,7 @@ Common tasks:
       holds the token: "sign out everywhere" (DELETE /api/auth/sessions) revokes
       browser session cookies only, and the desktop client signs in again by itself.
   Check the installation                      agentmux doctor
-  Send agent hooks to AgentMux                agentmux hooks install claude   (or agy)
+  Send agent hooks to AgentMux                agentmux hooks install claude   (or agy, codex)
   Undo the last self-update                   agentmux --rollback, then restart the service
   Diagnostics of the running server           curl -H "Authorization: Bearer $TOKEN" \
                                                 http://127.0.0.1:22180/api/diagnostics
@@ -85,12 +85,12 @@ Hook forwarders need no token.
 	return 0
 }
 
-// runHooks implements `agentmux hooks print|install claude|agy` (R3-M-21).
-func runHooks(args []string, stdout, stderr io.Writer, home, claudeConfigDir string) int {
+// runHooks implements `agentmux hooks print|install claude|agy|codex` (R3-M-21).
+func runHooks(args []string, stdout, stderr io.Writer, home, claudeConfigDir, codexHome string) int {
 	usage := func() int {
 		fmt.Fprint(stderr, `Usage:
-  agentmux hooks print claude|agy [--script PATH]
-  agentmux hooks install claude|agy [--script PATH] [--settings PATH] [--dry-run]
+  agentmux hooks print claude|agy|codex [--script PATH]
+  agentmux hooks install claude|agy|codex [--script PATH] [--settings PATH] [--dry-run]
 
 print    writes the configuration to merge to stdout.
 install  copies the hook forwarder (agentmux_hook.py) to --script and merges the
@@ -105,6 +105,8 @@ Defaults:
           needs --settings <that directory>/settings.json)
   agy     --script ~/.gemini/antigravity-cli/hooks/agy_hook_agentmux.py
           --settings ~/.gemini/antigravity-cli/hooks/hooks.json
+  codex   --script ~/.local/share/agentmux/hooks/agentmux_hook.py
+          --settings $CODEX_HOME/hooks.json or ~/.codex/hooks.json
 Restart running agent sessions to pick the hooks up.
 `)
 		return 2
@@ -113,14 +115,21 @@ Restart running agent sessions to pick the hooks up.
 		return usage()
 	}
 	action, agent := args[0], args[1]
-	if agent != hooks.AgentClaude && agent != hooks.AgentAGY {
+	if agent != hooks.AgentClaude && agent != hooks.AgentAGY && agent != hooks.AgentCodex {
 		fmt.Fprintf(stderr, "unknown agent %q\n", agent)
 		return usage()
+	}
+	configDir := ""
+	switch agent {
+	case hooks.AgentClaude:
+		configDir = claudeConfigDir
+	case hooks.AgentCodex:
+		configDir = codexHome
 	}
 	fs := flag.NewFlagSet("hooks "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	script := fs.String("script", hooks.DefaultScriptPath(home, agent), "where the forwarder is (installed)")
-	settings := fs.String("settings", hooks.DefaultSettingsPath(home, agent, claudeConfigDir), "settings file to merge into (install)")
+	settings := fs.String("settings", hooks.DefaultSettingsPath(home, agent, configDir), "settings file to merge into (install)")
 	dryRun := fs.Bool("dry-run", false, "show what install would write, change nothing")
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
@@ -167,6 +176,9 @@ Restart running agent sessions to pick the hooks up.
 	}
 	if agent == hooks.AgentAGY {
 		fmt.Fprintln(stdout, "If your Antigravity setup keeps a second hooks.json (e.g. ~/.gemini/config/hooks.json), run install again with --settings for it.")
+	}
+	if agent == hooks.AgentCodex {
+		fmt.Fprintln(stdout, "In Codex CLI, run /hooks inside a session to approve user hooks if prompted.")
 	}
 	if !*dryRun {
 		fmt.Fprintln(stdout, "Restart running agent sessions to pick the hooks up; `agentmux doctor` shows whether hooks arrive.")
