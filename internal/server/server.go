@@ -93,6 +93,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/restore", s.handleRestoreSession)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/clear-pending", s.handleClearPendingSession)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/mark-unread", s.handleMarkUnreadSession)
+	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/highlight", s.handleSetHighlightSession)
 	s.mux.HandleFunc("POST /api/sessions/{tmuxID}/sync-continuation", s.handleSyncSessionContinuation)
 	s.mux.HandleFunc("DELETE /api/sessions/{tmuxID}", s.handleKillSession)
 

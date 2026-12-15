@@ -2292,3 +2292,171 @@ func TestMarkUnread_IdleShellWorking_JumpFocusAndPersistence(t *testing.T) {
 		t.Fatalf("expected persisted unread state for $201 after reload, got %+v", got)
 	}
 }
+
+func TestSetHighlighted_TogglePersistenceAndOrthogonality(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	m := NewMachine(st)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	m.SetNowFunc(func() time.Time { return now })
+	m.Start(ctx)
+
+	_, ch, unsub := m.Subscribe()
+	defer unsub()
+	drainStateEvents := func() []StateChangedPayload {
+		var out []StateChangedPayload
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Event == "state_changed" {
+					if p, ok := ev.Data.(StateChangedPayload); ok {
+						out = append(out, p)
+					}
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	m.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$301:1000",
+			TmuxSessionID: "$301",
+			TmuxCreatedAt: 1000,
+			AgentType:     "shell",
+			Title:         "bg-watcher",
+			Project:       "agentmux",
+		},
+		{
+			NodeKey:       "av:antigravity-cli:hl-2",
+			TmuxSessionID: "$302",
+			TmuxCreatedAt: 1000,
+			AVSessionID:   "antigravity-cli:hl-2",
+			AgentType:     "agy",
+			ProfileID:     "agy",
+			Title:         "agent-with-bg",
+			Project:       "agentmux",
+		},
+		{
+			NodeKey:       "tmux:$303:1000",
+			TmuxSessionID: "$303",
+			TmuxCreatedAt: 1000,
+			AgentType:     "shell",
+			Title:         "hidden-shell",
+			Hidden:        true,
+		},
+	})
+	drainStateEvents()
+
+	// 1. Highlight a quiet shell session: broadcasts state_changed with highlighted=true,
+	// should_notify=false, keeps state="shell", unread_count=0, JumpNext=nil.
+	unread, curState, hl, changed, found := m.SetHighlighted(ctx, "tmux:$301:1000", "$301", true)
+	if !found || !changed || !hl || curState != StateShell || unread != 0 {
+		t.Fatalf("SetHighlighted($301, true) = (unread=%d, state=%q, hl=%v, changed=%v, found=%v)", unread, curState, hl, changed, found)
+	}
+	evts := drainStateEvents()
+	if len(evts) != 1 || evts[0].TmuxSessionID != "$301" || !evts[0].Highlighted || evts[0].State != StateShell || evts[0].ShouldNotify {
+		t.Fatalf("unexpected SetHighlighted SSE event: %+v", evts)
+	}
+	if jt := m.JumpNext(); jt != nil {
+		t.Fatalf("JumpNext should stay nil for highlighted shell, got %+v", jt)
+	}
+
+	// Repeat with same value is idempotent and emits no duplicate SSE event.
+	unread, curState, hl, changed, found = m.SetHighlighted(ctx, "tmux:$301:1000", "$301", true)
+	if !found || changed || !hl || curState != StateShell || unread != 0 {
+		t.Fatalf("repeat SetHighlighted($301, true) = (unread=%d, state=%q, hl=%v, changed=%v, found=%v)", unread, curState, hl, changed, found)
+	}
+	if evts := drainStateEvents(); len(evts) != 0 {
+		t.Fatalf("expected no SSE event on idempotent SetHighlighted, got %+v", evts)
+	}
+
+	// 2. Highlight an agent session and ensure focus, PTY input, hooks, MarkUnread, and ClearPending
+	// never wipe the manual highlight flag.
+	if _, _, hl, changed, found := m.SetHighlighted(ctx, "av:antigravity-cli:hl-2", "$302", true); !found || !changed || !hl {
+		t.Fatalf("SetHighlighted($302, true) failed: hl=%v changed=%v found=%v", hl, changed, found)
+	}
+	drainStateEvents()
+
+	m.SetFocus(ctx, "web-1", "av:antigravity-cli:hl-2", "$302")
+	m.HandlePTYInput("$302", []byte("status\r"))
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:hl-2",
+		EventName:   "pre_invocation",
+	})
+	_ = m.HandleHook(ctx, &provider.HookSignal{
+		AgentType:   "agy",
+		AVSessionID: "antigravity-cli:hl-2",
+		EventName:   "stop",
+	})
+	m.MarkUnread(ctx, "av:antigravity-cli:hl-2", "$302")
+	m.ClearPending(ctx, "av:antigravity-cli:hl-2", "$302")
+	if got := m.GetNodeState("av:antigravity-cli:hl-2", "$302", "antigravity-cli:hl-2", "agy"); !got.Highlighted || got.State != StateIdle || got.UnreadDone {
+		t.Fatalf("expected manual highlight to survive focus/input/hooks/mark-unread/clear-pending, got %+v", got)
+	}
+	// Every broadcast during those transitions carried Highlighted=true.
+	for _, ev := range drainStateEvents() {
+		if ev.TmuxSessionID == "$302" && !ev.Highlighted {
+			t.Fatalf("expected transition SSE event for $302 to carry Highlighted=true, got %+v", ev)
+		}
+	}
+
+	// 3. SnapshotStates includes Highlighted=true.
+	snap := m.SnapshotStates()
+	if !snap["tmux:$301:1000"].Highlighted || !snap["av:antigravity-cli:hl-2"].Highlighted {
+		t.Fatalf("expected SnapshotStates to carry highlighted=true, got %+v", snap)
+	}
+
+	// 4. Hidden session and mismatched tmuxID return found=false.
+	if _, _, _, _, found := m.SetHighlighted(ctx, "tmux:$303:1000", "$303", true); found {
+		t.Fatal("expected hidden session $303 SetHighlighted to return found=false")
+	}
+	if _, _, _, _, found := m.SetHighlighted(ctx, "tmux:$301:1000", "$999", true); found {
+		t.Fatal("expected mismatched tmuxID $999 SetHighlighted to return found=false")
+	}
+
+	// 5. Turning highlight off clears it and emits highlighted=false.
+	unread, curState, hl, changed, found = m.SetHighlighted(ctx, "av:antigravity-cli:hl-2", "$302", false)
+	if !found || !changed || hl || curState != StateIdle || unread != 0 {
+		t.Fatalf("SetHighlighted($302, false) = (unread=%d, state=%q, hl=%v, changed=%v, found=%v)", unread, curState, hl, changed, found)
+	}
+	evts = drainStateEvents()
+	if len(evts) != 1 || evts[0].TmuxSessionID != "$302" || evts[0].Highlighted {
+		t.Fatalf("expected highlighted=false SSE event, got %+v", evts)
+	}
+
+	// 6. Verify SQLite persistence survives machine reload, and resets when tmux session is recycled.
+	cancel()
+	m.Wait()
+
+	reloaded := NewMachine(st)
+	if got := reloaded.GetNodeState("tmux:$301:1000", "$301", "", "shell"); !got.Highlighted {
+		t.Fatalf("expected persisted highlight for $301 after reload, got %+v", got)
+	}
+	if got := reloaded.GetNodeState("av:antigravity-cli:hl-2", "$302", "antigravity-cli:hl-2", "agy"); got.Highlighted {
+		t.Fatalf("expected cleared highlight for $302 after reload, got %+v", got)
+	}
+
+	// Same $301 ID with a new TmuxCreatedAt (recycled tmux server) must reset highlighted to false.
+	reloaded.SyncLiveSessions([]LiveSessionInfo{
+		{
+			NodeKey:       "tmux:$301:2000",
+			TmuxSessionID: "$301",
+			TmuxCreatedAt: 2000,
+			AgentType:     "shell",
+			Title:         "new-shell",
+		},
+	})
+	if got := reloaded.GetNodeState("tmux:$301:2000", "$301", "", "shell"); got.Highlighted {
+		t.Fatalf("expected recycled tmux session $301 to clear highlighted, got %+v", got)
+	}
+}

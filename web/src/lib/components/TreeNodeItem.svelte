@@ -7,7 +7,7 @@
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
   import { revealTreeRow } from '../utils/listNavigation';
-  import { countAttention } from '../utils/attention';
+  import { countAttention, countHighlighted } from '../utils/attention';
   import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
   import { longPress } from '../utils/longPress';
   import {
@@ -99,6 +99,21 @@
   const foldedAttention = $derived(
     hasChildren && !expanded ? countAttention(node.children) : null,
   );
+  const foldedHighlighted = $derived(
+    hasChildren && !expanded ? countHighlighted(node.children) : 0,
+  );
+  const foldedBadgeTitle = $derived.by(() => {
+    const waiting = foldedAttention?.waiting ?? 0;
+    const unread = foldedAttention?.unread ?? 0;
+    if (waiting > 0 || unread > 0) {
+      const base = `折叠的子会话中：${waiting} 个等待输入，${unread} 个未读`;
+      return foldedHighlighted > 0 ? `${base}，${foldedHighlighted} 个手动高亮` : base;
+    }
+    if (foldedHighlighted > 0) {
+      return `折叠的子会话中：${foldedHighlighted} 个手动高亮`;
+    }
+    return '';
+  });
   const rowPaddingLeftPx = $derived(computeRowPaddingLeftPx(depth, hasChildren));
   const parentGuideX = $derived(depth > 0 ? guideXPx(depth - 1) : 0);
   const elbowLeftPx = $derived(computeElbowLeftPx(depth));
@@ -146,24 +161,37 @@
   }
 
   function stateLabel(n: TreeNode): string {
+    let base: string;
     switch (n.state) {
       case 'working':
-        return n.unread_done ? '运行中（未读）' : '运行中';
+        base = n.unread_done ? '运行中（未读）' : '运行中';
+        break;
       case 'waiting_input':
-        return '等待审批或输入';
+        base = '等待审批或输入';
+        break;
       case 'done':
-        return '已完成未读';
+        base = '已完成未读';
+        break;
       case 'idle':
-        return n.unread_done ? '未读' : '空闲';
+        base = n.unread_done ? '未读' : '空闲';
+        break;
       case 'shell':
-        return n.unread_done ? 'Shell（未读）' : 'Shell';
+        base = n.unread_done ? 'Shell（未读）' : 'Shell';
+        break;
       case 'other':
-        return n.unread_done ? '未读' : '终端';
+        base = n.unread_done ? '未读' : '终端';
+        break;
       case 'ghost':
         return '历史骨架';
       default:
-        return n.unread_done ? `${n.state}（未读）` : n.state;
+        base = n.unread_done ? `${n.state}（未读）` : n.state;
+        break;
     }
+    if (!n.highlighted) return base;
+    if (n.state === 'idle' || n.state === 'shell' || n.state === 'other') {
+      return n.unread_done ? `${base} · 手动高亮` : '运行中（手动高亮）';
+    }
+    return `${base} · 手动高亮`;
   }
 
   function handleSelect(): void {
@@ -233,9 +261,7 @@
       titleText,
       node.kind === 'live' ? stateLabel(node) : '历史骨架',
       node.project ? `项目 ${node.project}` : '',
-      foldedAttention && (foldedAttention.waiting > 0 || foldedAttention.unread > 0)
-        ? `折叠的子会话中 ${foldedAttention.waiting} 个等待输入，${foldedAttention.unread} 个未读`
-        : '',
+      foldedBadgeTitle,
     ]
       .filter(Boolean)
       .join('，'),
@@ -348,6 +374,7 @@
       class:ghost={node.kind === 'ghost'}
       class:waiting={node.kind === 'live' && node.state === 'waiting_input'}
       class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
+      class:highlighted={node.kind === 'live' && Boolean(node.highlighted)}
       class:dragging={isDragging}
       class:drop-target={isDropTarget}
       class:touch={touchInput}
@@ -404,6 +431,7 @@
     {#if node.kind === 'live'}
       <span
         class="state-dot state-{node.state}"
+        class:highlighted={Boolean(node.highlighted)}
         aria-hidden="true"
         title={stateLabel(node) + (node.state_detail ? `: ${node.state_detail}` : '')}
       ></span>
@@ -441,17 +469,30 @@
       <span class="unread-tag" title="本轮已完成，尚未查看">未读</span>
     {/if}
 
-    {#if foldedAttention && (foldedAttention.waiting > 0 || foldedAttention.unread > 0)}
+    {#if node.kind === 'live' && node.highlighted}
+      <span
+        class="highlight-tag"
+        data-testid="highlight-tag"
+        title="已手动高亮，标识此会话正在工作"
+      >
+        高亮
+      </span>
+    {/if}
+
+    {#if (foldedAttention && (foldedAttention.waiting > 0 || foldedAttention.unread > 0)) || foldedHighlighted > 0}
       <span
         class="fold-attention"
         data-testid="fold-attention"
-        title="折叠的子会话中：{foldedAttention.waiting} 个等待输入，{foldedAttention.unread} 个未读"
+        title={foldedBadgeTitle}
       >
-        {#if foldedAttention.waiting > 0}
+        {#if foldedAttention && foldedAttention.waiting > 0}
           <span class="fold-waiting">{foldedAttention.waiting}</span>
         {/if}
-        {#if foldedAttention.unread > 0}
+        {#if foldedAttention && foldedAttention.unread > 0}
           <span class="fold-unread">{foldedAttention.unread}</span>
+        {/if}
+        {#if foldedHighlighted > 0}
+          <span class="fold-highlighted" data-testid="fold-highlighted">{foldedHighlighted}</span>
         {/if}
       </span>
     {/if}
@@ -512,6 +553,23 @@
           <Icon name="mail-unread" size={13} />
         </button>
       {/if}
+      {#if node.kind === 'live' && node.tmux_session_id}
+        <button
+          type="button"
+          class="quick-btn highlight-quick"
+          class:active={Boolean(node.highlighted)}
+          tabindex="-1"
+          title={node.highlighted ? '取消手动高亮' : '手动高亮（标识后台运行中）'}
+          aria-label={node.highlighted ? '取消高亮' : '手动高亮'}
+          aria-pressed={Boolean(node.highlighted)}
+          onclick={(e) => {
+            e.stopPropagation();
+            void appStore.toggleHighlightNode(node);
+          }}
+        >
+          <Icon name="sparkles" size={13} />
+        </button>
+      {/if}
       <button
         type="button"
         class="quick-btn"
@@ -569,7 +627,6 @@
             <Icon name="check" size={13} strokeWidth={2.2} />
             <span>清除提醒</span>
           </button>
-          <div class="menu-sep" role="separator"></div>
         {:else if node.kind === 'live' && node.tmux_session_id}
           <button
             type="button"
@@ -580,6 +637,21 @@
           >
             <Icon name="mail-unread" size={13} />
             <span>设为未读</span>
+          </button>
+        {/if}
+
+        {#if node.kind === 'live' && node.tmux_session_id}
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item highlight-item"
+            class:active={Boolean(node.highlighted)}
+            data-testid="toggle-highlight-item"
+            onclick={() => runAction(() => void appStore.toggleHighlightNode(node))}
+          >
+            <Icon name="sparkles" size={13} />
+            <span>{node.highlighted ? '取消高亮' : '手动高亮（运行中）'}</span>
           </button>
           <div class="menu-sep" role="separator"></div>
         {/if}
@@ -951,6 +1023,16 @@
     box-shadow: inset 2px 0 0 var(--signal-done);
   }
 
+  .tree-row.highlighted:not(.selected):not(.waiting):not(.done) {
+    background: var(--signal-working-bg);
+    box-shadow: inset 2px 0 0 var(--signal-working);
+  }
+
+  .tree-row.highlighted.selected:not(.waiting):not(.done) {
+    background: color-mix(in srgb, var(--signal-working) 18%, transparent);
+    box-shadow: inset 2px 0 0 var(--signal-working);
+  }
+
   .tree-row.ghost {
     color: var(--ink-muted);
   }
@@ -1014,7 +1096,8 @@
    * Scale = (7px dot + 2 * old spread) / 7px, so the ring reaches the same size.
    */
   .state-dot.state-working::after,
-  .state-dot.state-waiting_input::after {
+  .state-dot.state-waiting_input::after,
+  .state-dot.highlighted:not(.state-waiting_input):not(.state-done)::after {
     content: '';
     position: absolute;
     inset: 0;
@@ -1023,11 +1106,14 @@
     opacity: 0;
   }
 
-  .state-dot.state-working {
+  .state-dot.state-working,
+  .state-dot.highlighted:not(.state-waiting_input):not(.state-done) {
     background: var(--signal-working);
+    box-shadow: none;
   }
 
-  .state-dot.state-working::after {
+  .state-dot.state-working::after,
+  .state-dot.highlighted:not(.state-waiting_input):not(.state-done)::after {
     background: color-mix(in srgb, var(--signal-working) 65%, transparent);
     animation: pulse-working 1.8s infinite;
   }
@@ -1048,7 +1134,8 @@
    * the window is in the background; the `waiting_input` ring keeps asking for attention.
    */
   :global(:root.motion-paused) .state-dot::after,
-  :global(:root.window-inactive) .state-dot.state-working::after {
+  :global(:root.window-inactive) .state-dot.state-working::after,
+  :global(:root.window-inactive) .state-dot.highlighted:not(.state-waiting_input)::after {
     animation: none;
   }
 
@@ -1185,6 +1272,17 @@
     flex-shrink: 0;
   }
 
+  .highlight-tag {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--signal-working-ink);
+    background: var(--signal-working-bg);
+    border: 1px solid var(--signal-working-border);
+    border-radius: 4px;
+    padding: 0 4px;
+    flex-shrink: 0;
+  }
+
   .fold-attention {
     display: inline-flex;
     align-items: center;
@@ -1193,7 +1291,8 @@
   }
 
   .fold-waiting,
-  .fold-unread {
+  .fold-unread,
+  .fold-highlighted {
     font-size: 10px;
     font-weight: 700;
     line-height: 1.4;
@@ -1214,6 +1313,12 @@
     color: var(--signal-done);
     background: var(--signal-done-bg);
     border: 1px solid var(--signal-done-border);
+  }
+
+  .fold-highlighted {
+    color: var(--signal-working-ink);
+    background: var(--signal-working-bg);
+    border: 1px solid var(--signal-working-border);
   }
 
   .project-tag {
@@ -1313,6 +1418,16 @@
     color: var(--signal-done);
   }
 
+  .quick-btn.highlight-quick.active {
+    color: var(--signal-working-ink);
+    background: var(--signal-working-bg);
+  }
+
+  .quick-btn.highlight-quick:hover {
+    background: var(--signal-working-bg);
+    color: var(--signal-working-ink);
+  }
+
   .node-menu {
     /* R3-L-09: placed by floatingMenu in window coordinates. */
     position: fixed;
@@ -1392,6 +1507,15 @@
 
   .menu-item.mark-unread-item:hover {
     background: var(--signal-done-bg);
+  }
+
+  .menu-item.highlight-item {
+    color: var(--signal-working-ink);
+    font-weight: 500;
+  }
+
+  .menu-item.highlight-item:hover {
+    background: var(--signal-working-bg);
   }
 
   .ws-toggle-item {

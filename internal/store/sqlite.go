@@ -66,8 +66,11 @@ type RuntimeState struct {
 	UnreadDone    bool   `json:"unread_done"`
 	// HasHooks records that Layer 1 hooks were seen for this session, so a restart
 	// does not fall back to the hookless Layer 3 heuristics for a hooked agent.
-	HasHooks  bool   `json:"has_hooks"`
-	UpdatedAt string `json:"updated_at"`
+	HasHooks bool `json:"has_hooks"`
+	// Highlighted marks a session manually highlighted by the user (e.g. long-running
+	// background work monitored from a quiet shell).
+	Highlighted bool   `json:"highlighted"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 type Preferences struct {
@@ -332,6 +335,7 @@ CREATE TABLE IF NOT EXISTS runtime_states (
     detail          TEXT NOT NULL DEFAULT '',
     unread_done     INTEGER NOT NULL DEFAULT 0,
     has_hooks       INTEGER NOT NULL DEFAULT 0,
+    highlighted     INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
@@ -567,6 +571,11 @@ func (s *Store) migrateRuntimeStatesColumns(ctx context.Context) error {
 	if !cols["has_hooks"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN has_hooks INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add runtime_states.has_hooks: %w", err)
+		}
+	}
+	if !cols["highlighted"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN highlighted INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add runtime_states.highlighted: %w", err)
 		}
 	}
 	return nil
@@ -986,6 +995,10 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	if st.HasHooks {
 		hooksInt = 1
 	}
+	highlightedInt := 0
+	if st.Highlighted {
+		highlightedInt = 1
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin runtime_state tx: %w", err)
@@ -1004,10 +1017,10 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	const q = `
 INSERT INTO runtime_states (
     session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id,
-    state, detail, unread_done, has_hooks, updated_at
+    state, detail, unread_done, has_hooks, highlighted, updated_at
 ) VALUES (
     ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
 )
 ON CONFLICT(session_key) DO UPDATE SET
     av_session_id = excluded.av_session_id,
@@ -1019,10 +1032,11 @@ ON CONFLICT(session_key) DO UPDATE SET
     detail = excluded.detail,
     unread_done = excluded.unread_done,
     has_hooks = excluded.has_hooks,
+    highlighted = excluded.highlighted,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
 	if _, err := tx.ExecContext(ctx, q,
 		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.TmuxCreatedAt, st.AgentType, st.ProfileID,
-		st.State, st.Detail, unreadInt, hooksInt,
+		st.State, st.Detail, unreadInt, hooksInt, highlightedInt,
 	); err != nil {
 		return fmt.Errorf("upsert runtime_state: %w", err)
 	}
@@ -1033,7 +1047,7 @@ ON CONFLICT(session_key) DO UPDATE SET
 }
 
 func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, highlighted, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list runtime_states: %w", err)
 	}
@@ -1042,16 +1056,17 @@ func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
 	var out []RuntimeState
 	for rows.Next() {
 		var item RuntimeState
-		var unreadInt, hooksInt int
+		var unreadInt, hooksInt, highlightedInt int
 		if err := rows.Scan(
 			&item.SessionKey, &item.AVSessionID, &item.TmuxSessionID, &item.TmuxCreatedAt,
 			&item.AgentType, &item.ProfileID, &item.State, &item.Detail,
-			&unreadInt, &hooksInt, &item.UpdatedAt,
+			&unreadInt, &hooksInt, &highlightedInt, &item.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan runtime_state: %w", err)
 		}
 		item.UnreadDone = unreadInt != 0
 		item.HasHooks = hooksInt != 0
+		item.Highlighted = highlightedInt != 0
 		out = append(out, item)
 	}
 	return out, rows.Err()

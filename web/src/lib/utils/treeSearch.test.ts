@@ -69,4 +69,15 @@ describe('R3-M-13: session search', () => {
     expect(order('$3')).toEqual(['gamma']);
     expect(order('ghost')).toEqual([]);
   });
+
+  it('quick switch ranks manually highlighted sessions after waiting/unread and before normal idle sessions', () => {
+    const nodes = [
+      node('n1', { title: 'alpha' }),
+      node('n2', { title: 'beta', state: 'done' }),
+      node('n3', { title: 'gamma', state: 'waiting_input' }),
+      node('n4', { title: 'delta', state: 'shell', highlighted: true }),
+    ];
+    const titles = rankQuickSwitchNodes(nodes, '').map((n) => n.title);
+    expect(titles).toEqual(['gamma', 'beta', 'delta', 'alpha']);
+  });
 });

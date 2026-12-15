@@ -459,6 +459,18 @@
               type="button"
               role="menuitem"
               tabindex="-1"
+              class="more-item highlight-item"
+              class:active={Boolean(active.highlighted)}
+              data-testid="topbar-more-highlight"
+              onclick={() => runMore(() => void appStore.toggleHighlightNode(active))}
+            >
+              <Icon name="sparkles" size={14} />
+              <span>{active.highlighted ? '取消高亮' : '手动高亮（运行中）'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
               class="more-item"
               onclick={() => runMore(() => void appStore.collapseNode(active))}
             >
@@ -608,6 +620,18 @@
           <span>设为未读</span>
         </button>
       {/if}
+      <button
+        type="button"
+        class="tool-btn highlight-btn"
+        class:active={Boolean(active.highlighted)}
+        data-testid="topbar-highlight"
+        aria-pressed={Boolean(active.highlighted)}
+        onclick={() => void appStore.toggleHighlightNode(active)}
+        title={active.highlighted ? '取消当前终端的手动高亮' : '手动高亮当前终端（标识后台运行中）'}
+      >
+        <Icon name="sparkles" size={13} />
+        <span>{active.highlighted ? '已高亮' : '高亮'}</span>
+      </button>
       <button
         type="button"
         class="tool-btn"
@@ -1105,6 +1129,19 @@
     color: var(--signal-done);
   }
 
+  .tool-btn.highlight-btn.active {
+    border-color: var(--signal-working-border);
+    background: var(--signal-working-bg);
+    color: var(--signal-working-ink);
+    font-weight: 600;
+  }
+
+  .tool-btn.highlight-btn:hover {
+    background: var(--signal-working-bg);
+    border-color: var(--signal-working-border);
+    color: var(--signal-working-ink);
+  }
+
   @media (max-width: 960px) {
     .kbd-hint,
     .tmux-id-chip {
@@ -1201,6 +1238,15 @@
   .more-item.clear-pending-item {
     color: var(--signal-waiting);
     font-weight: 500;
+  }
+
+  .more-item.highlight-item {
+    color: var(--signal-working-ink);
+    font-weight: 500;
+  }
+
+  .more-item.highlight-item:hover:not(:disabled) {
+    background: var(--signal-working-bg);
   }
 
   .more-font {

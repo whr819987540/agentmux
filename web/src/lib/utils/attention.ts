@@ -38,6 +38,19 @@ export function countAttention(nodes: readonly TreeNode[] | undefined): Attentio
   return out;
 }
 
+/** Counts manually highlighted live sessions in `nodes` and all their descendants. */
+export function countHighlighted(nodes: readonly TreeNode[] | undefined): number {
+  let count = 0;
+  const walk = (list: readonly TreeNode[]) => {
+    for (const node of list) {
+      if (node.kind === 'live' && node.highlighted) count += 1;
+      if (node.children?.length) walk(node.children);
+    }
+  };
+  if (nodes?.length) walk(nodes);
+  return count;
+}
+
 export const BASE_DOCUMENT_TITLE = 'AgentMux — 会话驾驶舱';
 
 /**

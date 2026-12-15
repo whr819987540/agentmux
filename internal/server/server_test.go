@@ -2323,3 +2323,123 @@ func TestReviveSession_AutoDetectAGYProfile_CustomCommand_AndShellMode(t *testin
 		t.Fatalf("expected 400 for NUL command, got %d %s", recBad.Code, recBad.Body.String())
 	}
 }
+
+func TestHighlightSessionEndpoint_TreeProjectionAndValidation(t *testing.T) {
+	env := setupTestEnv(t)
+
+	// Add a quiet shell session ($21) without pre-syncing to exercise the ScanLiveSessions fallback.
+	env.tmux.mu.Lock()
+	env.tmux.sessions = append(env.tmux.sessions, tmux.Session{
+		ID:        "$21",
+		Name:      "bg-monitor-shell",
+		CreatedAt: 2100,
+	})
+	env.tmux.panes = append(env.tmux.panes, tmux.Pane{
+		SessionID:    "$21",
+		WindowID:     "@21",
+		WindowActive: true,
+		PaneID:       "%21",
+		PaneActive:   true,
+		Command:      "bash",
+		CWD:          "/tmp/proj",
+		PID:          2121,
+	})
+	env.tmux.mu.Unlock()
+
+	// Invalid tmux ID -> 400
+	recBadID := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/bad-id/highlight", env.token, map[string]any{
+		"highlighted": true,
+	})
+	if recBadID.Code != http.StatusBadRequest {
+		t.Fatalf("highlight bad id = %d %s, want 400", recBadID.Code, recBadID.Body.String())
+	}
+
+	// Missing highlighted bool -> 400
+	recMissingField := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$21/highlight", env.token, map[string]any{})
+	if recMissingField.Code != http.StatusBadRequest {
+		t.Fatalf("highlight missing field = %d %s, want 400", recMissingField.Code, recMissingField.Body.String())
+	}
+
+	// Unknown live session -> 404
+	recNotFound := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$999/highlight", env.token, map[string]any{
+		"highlighted": true,
+	})
+	if recNotFound.Code != http.StatusNotFound {
+		t.Fatalf("highlight unknown session = %d %s, want 404", recNotFound.Code, recNotFound.Body.String())
+	}
+
+	// Highlight $21 before GET /api/tree (exercises ScanLiveSessions fallback)
+	recOn := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$21/highlight", env.token, map[string]any{
+		"node_key":    "tmux:$21:2100",
+		"highlighted": true,
+	})
+	if recOn.Code != http.StatusOK {
+		t.Fatalf("highlight $21 on = %d %s", recOn.Code, recOn.Body.String())
+	}
+	var resp struct {
+		OK          bool   `json:"ok"`
+		Changed     bool   `json:"changed"`
+		Highlighted bool   `json:"highlighted"`
+		State       string `json:"state"`
+		UnreadCount int    `json:"unread_count"`
+	}
+	if err := json.Unmarshal(recOn.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode highlight resp: %v", err)
+	}
+	if !resp.OK || !resp.Changed || !resp.Highlighted || resp.State != state.StateShell || resp.UnreadCount != 0 {
+		t.Fatalf("unexpected highlight on response: %+v", resp)
+	}
+
+	// GET /api/tree shows highlighted=true on $21 with unread_count=0
+	findNode := func(tmuxID string) *tree.TreeNode {
+		t.Helper()
+		recTree := doAuthReq(t, env.handler, http.MethodGet, "/api/tree", env.token, nil)
+		if recTree.Code != http.StatusOK {
+			t.Fatalf("GET /api/tree = %d %s", recTree.Code, recTree.Body.String())
+		}
+		var treeResp tree.TreeResponse
+		if err := json.Unmarshal(recTree.Body.Bytes(), &treeResp); err != nil {
+			t.Fatalf("decode tree: %v", err)
+		}
+		if treeResp.UnreadCount != 0 {
+			t.Fatalf("tree.UnreadCount = %d, want 0", treeResp.UnreadCount)
+		}
+		for _, r := range treeResp.Roots {
+			if r.TmuxSessionID == tmuxID {
+				return r
+			}
+		}
+		return nil
+	}
+
+	node := findNode("$21")
+	if node == nil || !node.Highlighted || node.State != state.StateShell {
+		t.Fatalf("expected $21 in tree with highlighted=true and state=shell, got %+v", node)
+	}
+
+	// Turn highlight off -> 200 and GET /api/tree reflects highlighted=false
+	recOff := doAuthReq(t, env.handler, http.MethodPost, "/api/sessions/$21/highlight", env.token, map[string]any{
+		"node_key":    "tmux:$21:2100",
+		"highlighted": false,
+	})
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("highlight $21 off = %d %s", recOff.Code, recOff.Body.String())
+	}
+	resp = struct {
+		OK          bool   `json:"ok"`
+		Changed     bool   `json:"changed"`
+		Highlighted bool   `json:"highlighted"`
+		State       string `json:"state"`
+		UnreadCount int    `json:"unread_count"`
+	}{}
+	if err := json.Unmarshal(recOff.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode highlight off resp: %v", err)
+	}
+	if !resp.OK || !resp.Changed || resp.Highlighted {
+		t.Fatalf("unexpected highlight off response: %+v", resp)
+	}
+	node = findNode("$21")
+	if node == nil || node.Highlighted {
+		t.Fatalf("expected $21 in tree with highlighted=false, got %+v", node)
+	}
+}
