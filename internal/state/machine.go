@@ -85,6 +85,7 @@ type SessionState struct {
 	State         string `json:"state"`
 	Detail        string `json:"detail,omitempty"`
 	UnreadDone    bool   `json:"unread_done"`
+	Highlighted   bool   `json:"highlighted"`
 	UpdatedAt     string `json:"updated_at"`
 }
 
@@ -121,6 +122,7 @@ type StateChangedPayload struct {
 	State         string `json:"state"`
 	Detail        string `json:"detail"`
 	UnreadDone    bool   `json:"unread_done"`
+	Highlighted   bool   `json:"highlighted"`
 	UnreadCount   int    `json:"unread_count"`
 	ShouldNotify  bool   `json:"should_notify"`
 	Timestamp     string `json:"timestamp"`
@@ -287,6 +289,7 @@ type sessionRecord struct {
 	state          string
 	detail         string
 	unreadDone     bool
+	highlighted    bool
 	hasHooks       bool
 	avBoundByHook  bool
 	updatedAt      time.Time
@@ -351,6 +354,7 @@ func (r *sessionRecord) runtimeRow(key string) store.RuntimeState {
 		Detail:        r.detail,
 		UnreadDone:    r.unreadDone,
 		HasHooks:      r.hasHooks,
+		Highlighted:   r.highlighted,
 	}
 }
 
@@ -524,6 +528,7 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 			state:         row.State,
 			detail:        row.Detail,
 			unreadDone:    row.UnreadDone,
+			highlighted:   row.Highlighted,
 			hasHooks:      row.HasHooks,
 			updatedAt:     ts,
 			// Output timers restart with the process: the persisted updatedAt can be
@@ -1053,6 +1058,7 @@ func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, track
 					State:         rec.state,
 					Detail:        rec.detail,
 					UnreadDone:    rec.unreadDone,
+					Highlighted:   rec.highlighted,
 					UnreadCount:   unreadCount,
 					ShouldNotify:  shouldNotify,
 					Timestamp:     now.UTC().Format(time.RFC3339Nano),
@@ -1167,6 +1173,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				recTmux.lastStopAt = recAV.lastStopAt
 				recTmux.lastBellAt = recAV.lastBellAt
 				recTmux.bellFlagActive = recAV.bellFlagActive
+				recTmux.highlighted = recTmux.highlighted || recAV.highlighted
 				if recAV.tmuxSessionID == "" && (recTmux.state == StateWaitingInput || recTmux.state == StateDone) {
 					boundOrphanPending = true
 				}
@@ -1182,6 +1189,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 					}
 				}
 				recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
+				recTmux.highlighted = recTmux.highlighted || recAV.highlighted
 				if recAV.lastStopAt.After(recTmux.lastStopAt) {
 					recTmux.lastStopAt = recAV.lastStopAt
 				}
@@ -1239,6 +1247,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.state = defaultStateForAgent(info.AgentType)
 		rec.detail = ""
 		rec.unreadDone = false
+		rec.highlighted = false
 		rec.hasHooks = false
 		rec.avBoundByHook = false
 		rec.lastStopAt = time.Time{}
@@ -1521,6 +1530,7 @@ func (r *sessionRecord) toSessionState() SessionState {
 		State:         r.state,
 		Detail:        r.detail,
 		UnreadDone:    r.unreadDone,
+		Highlighted:   r.highlighted,
 		UpdatedAt:     r.updatedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -2033,6 +2043,74 @@ func (m *Machine) MarkUnread(_ context.Context, nodeKey, tmuxID string) (unreadC
 	return unreadCount, currentState, unreadDone, marked, found
 }
 
+// SetHighlighted sets or clears the user's manual highlight flag on a canonical live
+// session. Highlighting is orthogonal to automatic state/unread detection: it persists
+// across reloads and restarts, survives focus/input/idle transitions, never changes
+// UnreadCount or triggers notifications, and broadcasts a state_changed SSE event so
+// every connected client reflects the change immediately.
+func (m *Machine) SetHighlighted(_ context.Context, nodeKey, tmuxID string, highlighted bool) (unreadCount int, currentState string, curHighlighted bool, changed bool, found bool) {
+	nodeKey = strings.TrimSpace(nodeKey)
+	tmuxID = strings.TrimSpace(tmuxID)
+
+	var evt *SSEEvent
+	m.mu.Lock()
+	rec := m.resolveRecordLocked(nodeKey, tmuxID, "")
+	if rec != nil && tmuxID != "" && rec.tmuxSessionID != tmuxID {
+		rec = nil
+	}
+	if rec == nil || !m.isCanonicalLiveLocked(rec) {
+		unreadCount = m.unreadCountLocked()
+		m.mu.Unlock()
+		return unreadCount, "", false, false, false
+	}
+
+	found = true
+	if rec.highlighted != highlighted {
+		now := m.now()
+		rec.highlighted = highlighted
+		rec.updatedAt = now
+		changed = true
+
+		key := rec.nodeKey
+		if key == "" && rec.tmuxSessionID != "" {
+			key = "tmux:" + rec.tmuxSessionID
+		} else if key == "" && rec.avSessionID != "" {
+			key = "av:" + rec.avSessionID
+		}
+		if m.store != nil && key != "" && rec.tmuxSessionID != "" {
+			m.enqueuePersistLocked(rec.runtimeRow(key))
+		}
+		evt = &SSEEvent{
+			Event: "state_changed",
+			Data: StateChangedPayload{
+				NodeKey:       key,
+				TmuxSessionID: rec.tmuxSessionID,
+				AVSessionID:   rec.avSessionID,
+				Title:         rec.title,
+				Project:       rec.project,
+				ProfileID:     rec.profileID,
+				State:         rec.state,
+				Detail:        rec.detail,
+				UnreadDone:    rec.unreadDone,
+				Highlighted:   rec.highlighted,
+				UnreadCount:   m.unreadCountLocked(),
+				ShouldNotify:  false,
+				Timestamp:     now.UTC().Format(time.RFC3339Nano),
+			},
+		}
+	}
+
+	currentState = rec.state
+	curHighlighted = rec.highlighted
+	unreadCount = m.unreadCountLocked()
+	m.mu.Unlock()
+
+	if evt != nil {
+		m.Broadcast(*evt)
+	}
+	return unreadCount, currentState, curHighlighted, changed, found
+}
+
 func (m *Machine) ClearFocus(clientID string) {
 	if clientID == "" {
 		clientID = "default"
@@ -2469,6 +2547,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 			State:         rec.state,
 			Detail:        rec.detail,
 			UnreadDone:    rec.unreadDone,
+			Highlighted:   rec.highlighted,
 			UnreadCount:   m.unreadCountLocked(),
 			ShouldNotify:  shouldNotify,
 			Timestamp:     now.UTC().Format(time.RFC3339Nano),

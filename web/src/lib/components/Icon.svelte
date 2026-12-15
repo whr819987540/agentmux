@@ -42,7 +42,8 @@
     | 'alert-triangle'
     | 'tag'
     | 'tag-off'
-    | 'mail-unread';
+    | 'mail-unread'
+    | 'sparkles';
 
   let {
     name,
@@ -233,5 +234,8 @@
     <path d="M21 11.5V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h9.5" />
     <path d="M3.5 7.5L11.2 12.6a1.5 1.5 0 0 0 1.6 0l2.7-1.8" />
     <circle cx="19" cy="6" r="2.6" fill="currentColor" stroke="none" />
+  {:else if name === 'sparkles'}
+    <path d="M11 3l1.9 5.1L18 10l-5.1 1.9L11 17l-1.9-5.1L4 10l5.1-1.9L11 3z" />
+    <path d="M19 15l.7 1.8L21.5 17.5l-1.8.7L19 20l-.7-1.8-1.8-.7 1.8-.7L19 15z" />
   {/if}
 </svg>

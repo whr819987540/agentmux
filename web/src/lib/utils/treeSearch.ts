@@ -55,12 +55,13 @@ export function filterTreeByQuery(roots: TreeNode[], query: string): TreeNode[] 
   return filterList(roots);
 }
 
-/** How a node ranks in the quick switcher before the text score: waiting first, then unread. */
+/** How a node ranks in the quick switcher before the text score: waiting first, then unread, then highlighted. */
 export function urgencyRank(node: TreeNode): number {
-  if (node.kind !== 'live') return 3;
+  if (node.kind !== 'live') return 4;
   if (node.state === 'waiting_input') return 0;
   if (node.state === 'done' || node.unread_done) return 1;
-  return 2;
+  if (node.highlighted) return 2;
+  return 3;
 }
 
 function textScore(node: TreeNode, tokens: string[]): number {

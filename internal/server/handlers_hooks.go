@@ -149,6 +149,51 @@ func (s *Server) handleMarkUnreadSession(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleSetHighlightSession(w http.ResponseWriter, r *http.Request) {
+	if s.deps.StateMachine == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "state machine unavailable")
+		return
+	}
+	tmuxID := strings.TrimSpace(r.PathValue("tmuxID"))
+	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		NodeKey     string `json:"node_key"`
+		Highlighted *bool  `json:"highlighted"`
+	}
+	if err := decodeJSONBody(r, &req, 64<<10); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if req.Highlighted == nil {
+		writeJSONError(w, http.StatusBadRequest, "highlighted boolean is required")
+		return
+	}
+	unread, curState, curHighlighted, changed, found := s.deps.StateMachine.SetHighlighted(r.Context(), req.NodeKey, tmuxID, *req.Highlighted)
+	if !found && s.deps.Builder != nil {
+		// Reserve the snapshot ticket before scanning so a poller snapshot applied
+		// meanwhile is not rolled back by this one (R2-M-03).
+		seq := s.deps.StateMachine.BeginLiveSnapshot()
+		if live, err := s.deps.Builder.ScanLiveSessions(r.Context()); err == nil {
+			s.deps.StateMachine.SyncLiveSessionsAt(seq, live)
+			unread, curState, curHighlighted, changed, found = s.deps.StateMachine.SetHighlighted(r.Context(), req.NodeKey, tmuxID, *req.Highlighted)
+		}
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "live session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"changed":      changed,
+		"highlighted":  curHighlighted,
+		"state":        curState,
+		"unread_count": unread,
+	})
+}
+
 func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 	agent := strings.TrimSpace(r.PathValue("agent"))
 	if agent == "" || s.deps.Registry == nil {

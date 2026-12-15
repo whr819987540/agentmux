@@ -18,6 +18,7 @@ import type {
   RestoreArchiveResponse,
   ReviveRequest,
   ReviveResponse,
+  SetHighlightResponse,
   SetSessionProjectResponse,
   SessionAgentsResponse,
   RenameAgentSessionResponse,
@@ -393,6 +394,17 @@ export function markUnreadSession(tmuxId: string, nodeKey = ''): Promise<MarkUnr
   return request<MarkUnreadResponse>(`./api/sessions/${encodeURIComponent(tmuxId)}/mark-unread`, {
     method: 'POST',
     body: JSON.stringify(nodeKey ? { node_key: nodeKey } : {}),
+  });
+}
+
+export function setSessionHighlight(
+  tmuxId: string,
+  highlighted: boolean,
+  nodeKey = '',
+): Promise<SetHighlightResponse> {
+  return request<SetHighlightResponse>(`./api/sessions/${encodeURIComponent(tmuxId)}/highlight`, {
+    method: 'POST',
+    body: JSON.stringify(nodeKey ? { highlighted, node_key: nodeKey } : { highlighted }),
   });
 }
 

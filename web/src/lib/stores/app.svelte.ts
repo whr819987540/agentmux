@@ -27,6 +27,7 @@ import {
   restoreSession,
   reviveSession,
   setContinuation,
+  setSessionHighlight,
   setSessionProject,
   skipUpdateVersion,
   syncSessionContinuation,
@@ -954,6 +955,28 @@ export function pickNextUrgentNode(
 }
 
 /**
+ * Selects the next manually highlighted live node, cycling across all highlighted nodes.
+ */
+export function pickNextHighlightedNode(
+  roots: TreeNode[],
+  currentNodeKey: string,
+  currentTmuxSessionID = '',
+): TreeNode | null {
+  const candidates = flattenTree(roots).filter((n) => n.kind === 'live' && Boolean(n.highlighted));
+  if (candidates.length === 0) return null;
+
+  const currentIdx = candidates.findIndex(
+    (n) =>
+      (currentTmuxSessionID && n.tmux_session_id === currentTmuxSessionID) ||
+      (currentNodeKey && n.node_key === currentNodeKey),
+  );
+  if (currentIdx === -1 || candidates.length === 1) {
+    return candidates[0];
+  }
+  return candidates[(currentIdx + 1) % candidates.length];
+}
+
+/**
  * Resolves the active node across tree updates while keeping PTY identity stable
  * when a node's `node_key` upgrades from `tmux:...` to `av:...`.
  */
@@ -1151,6 +1174,7 @@ export function applyStateChangedToTree(
           state: evt.state,
           state_detail: evt.detail ?? node.state_detail,
           unread_done: evt.unread_done,
+          highlighted: typeof evt.highlighted === 'boolean' ? evt.highlighted : node.highlighted,
           children: children ?? [],
         };
       }
@@ -1282,6 +1306,40 @@ export function markUnreadOnNodeInTree(
   return withPatchedRoots(tree, roots);
 }
 
+export function setHighlightOnNodeInTree(
+  tree: TreeResponse,
+  nodeKey: string,
+  tmuxSessionID: string,
+  highlighted: boolean,
+): TreeResponse {
+  const targetTmux = (tmuxSessionID ?? '').trim();
+  const patch = (node: TreeNode): TreeNode => {
+    const nodeTmux = (node.tmux_session_id ?? '').trim();
+    const isMatch =
+      node.kind === 'live' &&
+      (nodeTmux && targetTmux
+        ? nodeTmux === targetTmux
+        : Boolean(nodeKey && node.node_key === nodeKey));
+    if (!isMatch || Boolean(node.highlighted) === highlighted) {
+      return node;
+    }
+    return {
+      ...node,
+      highlighted,
+    };
+  };
+  const roots = patchTreeNodes(tree.roots, patch);
+  const collapsed = patchTreeNodes(tree.collapsed, patch);
+  if (roots === tree.roots && collapsed === tree.collapsed) {
+    return tree;
+  }
+  return {
+    ...tree,
+    roots,
+    collapsed,
+  };
+}
+
 export function clearDoneOnNodeInTree(
   tree: TreeResponse,
   nodeKey: string,
@@ -1346,10 +1404,17 @@ export function applySnapshotStatesToTree(
     const state = rec.state as TreeNode['state'];
     const detail = rec.detail ?? '';
     const unreadDone = Boolean(rec.unread_done);
-    if (node.state === state && node.unread_done === unreadDone && (node.state_detail ?? '') === detail) {
+    const highlighted =
+      typeof rec.highlighted === 'boolean' ? rec.highlighted : Boolean(node.highlighted);
+    if (
+      node.state === state &&
+      node.unread_done === unreadDone &&
+      (node.state_detail ?? '') === detail &&
+      Boolean(node.highlighted) === highlighted
+    ) {
       return node;
     }
-    return { ...node, state, state_detail: detail, unread_done: unreadDone };
+    return { ...node, state, state_detail: detail, unread_done: unreadDone, highlighted };
   };
 
   const roots = patchTreeNodes(tree.roots, patch);
@@ -3441,6 +3506,23 @@ export class AppStore {
     }
   }
 
+  async jumpToNextHighlighted(): Promise<boolean> {
+    const scopedTarget = pickNextHighlightedNode(
+      this.filteredRoots,
+      this.selectedNodeKey,
+      this.selectedTmuxSessionID,
+    );
+    const target =
+      scopedTarget ??
+      pickNextHighlightedNode(this.tree.roots, this.selectedNodeKey, this.selectedTmuxSessionID);
+    if (!target) {
+      this.showToast('当前没有手动高亮的会话');
+      return false;
+    }
+    await this.switchToNode(target);
+    return true;
+  }
+
   private closeSSEStream(): void {
     this.sseConnectionSeq += 1;
     if (this.sseReconnectTimer) {
@@ -4244,6 +4326,35 @@ export class AppStore {
       this.reportActionError('设为未读失败', err);
       return false;
     }
+  }
+
+  async setHighlightNode(node: TreeNode, highlighted: boolean): Promise<boolean> {
+    if (node.kind !== 'live' || !node.tmux_session_id) return false;
+    try {
+      const res = await setSessionHighlight(node.tmux_session_id, highlighted, node.node_key);
+      this.actionError = '';
+      const resolvedHighlighted =
+        typeof res?.highlighted === 'boolean' ? res.highlighted : highlighted;
+      this.tree = setHighlightOnNodeInTree(
+        this.tree,
+        node.node_key,
+        node.tmux_session_id,
+        resolvedHighlighted,
+      );
+      const label = node.title || node.tmux_session_name || node.tmux_session_id;
+      this.showToast(
+        resolvedHighlighted ? `已高亮「${label}」（标识后台运行中）` : `已取消「${label}」的高亮`,
+        1800,
+      );
+      return true;
+    } catch (err) {
+      this.reportActionError(highlighted ? '设置高亮失败' : '取消高亮失败', err);
+      return false;
+    }
+  }
+
+  async toggleHighlightNode(node: TreeNode): Promise<boolean> {
+    return this.setHighlightNode(node, !node.highlighted);
   }
 
   /**

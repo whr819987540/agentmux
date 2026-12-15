@@ -40,6 +40,8 @@ export interface TreeNode {
   state: NodeState;
   state_detail?: string;
   unread_done: boolean;
+  /** Manually highlighted by the user to mark background work when automatic working detection is quiet. */
+  highlighted?: boolean;
   started_at?: string;
   ended_at?: string;
   message_count?: number;
@@ -325,6 +327,14 @@ export interface MarkUnreadResponse {
   unread_count: number;
 }
 
+export interface SetHighlightResponse {
+  ok: boolean;
+  changed: boolean;
+  highlighted: boolean;
+  state: NodeState | string;
+  unread_count: number;
+}
+
 export interface SetSessionProjectResponse {
   /** The stored @cc_project override; empty means "inferred from cwd". */
   project: string;
@@ -413,6 +423,7 @@ export interface SseSnapshotSessionState {
   state?: string;
   detail?: string;
   unread_done?: boolean;
+  highlighted?: boolean;
 }
 
 export interface SseSnapshotEvent {
@@ -432,6 +443,7 @@ export interface SseStateChangedEvent {
   state: NodeState;
   detail?: string;
   unread_done: boolean;
+  highlighted?: boolean;
   unread_count: number;
   should_notify: boolean;
   timestamp: string;

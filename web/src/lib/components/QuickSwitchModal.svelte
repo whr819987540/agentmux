@@ -79,6 +79,7 @@
   function stateText(node: TreeNode): string {
     if (node.state === 'waiting_input') return '等待输入';
     if (node.state === 'done' || node.unread_done) return '未读';
+    if (node.highlighted) return '高亮';
     if (node.state === 'working') return '运行中';
     return '';
   }
@@ -126,7 +127,11 @@
             onmousemove={(e) => handleMouseMove(e, i)}
             onclick={() => pick(node)}
           >
-            <span class="qs-dot state-{node.state}" aria-hidden="true"></span>
+            <span
+              class="qs-dot state-{node.state}"
+              class:highlighted={Boolean(node.highlighted)}
+              aria-hidden="true"
+            ></span>
             <span class="qs-title">{node.title || node.tmux_session_name || node.node_key}</span>
             <span class="qs-meta">
               {[
@@ -142,9 +147,16 @@
                 class="qs-tag"
                 class:waiting={node.state === 'waiting_input'}
                 class:unread={node.state !== 'waiting_input' && (node.state === 'done' || node.unread_done)}
+                class:highlighted={node.state !== 'waiting_input' &&
+                  node.state !== 'done' &&
+                  !node.unread_done &&
+                  Boolean(node.highlighted)}
               >
                 {stateText(node)}
               </span>
+            {/if}
+            {#if node.highlighted && (node.state === 'waiting_input' || node.state === 'done' || node.unread_done)}
+              <span class="qs-tag highlighted">高亮</span>
             {/if}
             {#if isCurrent(node)}
               <span class="qs-current">当前</span>
@@ -239,7 +251,8 @@
     box-shadow: inset 0 0 0 1.5px var(--signal-idle);
   }
 
-  .qs-dot.state-working {
+  .qs-dot.state-working,
+  .qs-dot.highlighted:not(.state-waiting_input):not(.state-done) {
     background: var(--signal-working);
     box-shadow: none;
   }
@@ -293,6 +306,12 @@
     color: var(--signal-done);
     background: var(--signal-done-bg);
     border-color: var(--signal-done-border);
+  }
+
+  .qs-tag.highlighted {
+    color: var(--signal-working-ink);
+    background: var(--signal-working-bg);
+    border-color: var(--signal-working-border);
   }
 
   .qs-current {

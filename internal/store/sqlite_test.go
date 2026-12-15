@@ -608,18 +608,18 @@ VALUES ('tmux:$5:1000', '', '$5', 'other', 'done', 1);
 			t.Fatalf("Open #%d: rows = %+v, err = %v", i+1, rows, err)
 		}
 		if i == 0 {
-			if r := rows[0]; r.SessionKey != "tmux:$5:1000" || r.State != "done" || !r.UnreadDone || r.TmuxCreatedAt != 0 || r.HasHooks {
+			if r := rows[0]; r.SessionKey != "tmux:$5:1000" || r.State != "done" || !r.UnreadDone || r.TmuxCreatedAt != 0 || r.HasHooks || r.Highlighted {
 				_ = st.Close()
 				t.Fatalf("legacy row not preserved with zero defaults: %+v", r)
 			}
 			if err := st.UpsertRuntimeState(ctx, RuntimeState{
 				SessionKey: "tmux:$5:1000", TmuxSessionID: "$5", TmuxCreatedAt: 1000,
-				AgentType: "other", State: "done", UnreadDone: true, HasHooks: true,
+				AgentType: "other", State: "done", UnreadDone: true, HasHooks: true, Highlighted: true,
 			}); err != nil {
 				_ = st.Close()
 				t.Fatal(err)
 			}
-		} else if r := rows[0]; r.TmuxCreatedAt != 1000 || !r.HasHooks {
+		} else if r := rows[0]; r.TmuxCreatedAt != 1000 || !r.HasHooks || !r.Highlighted {
 			_ = st.Close()
 			t.Fatalf("new columns not round-tripped: %+v", r)
 		}

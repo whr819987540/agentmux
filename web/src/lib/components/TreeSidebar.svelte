@@ -230,6 +230,13 @@
     () => flattenTree(appStore.filteredRoots).filter((n) => n.kind === 'live').length,
   );
 
+  const highlightedLiveCount = $derived.by(
+    () =>
+      flattenTree(appStore.filteredRoots).filter(
+        (n) => n.kind === 'live' && Boolean(n.highlighted),
+      ).length,
+  );
+
   const showProjectTags = $derived(appStore.showProjectTags);
 
   const projectTagShortcut = $derived(
@@ -299,6 +306,17 @@
                 {#if wsProjects.length > 0}
                   · {wsProjects.length} 项目
                 {/if}
+                {#if highlightedLiveCount > 0}
+                  · <button
+                    type="button"
+                    class="meta-highlight-btn"
+                    data-testid="sidebar-highlight-jump"
+                    title="点击跳转到下一个手动高亮的会话"
+                    onclick={() => void appStore.jumpToNextHighlighted()}
+                  >
+                    {highlightedLiveCount} 高亮
+                  </button>
+                {/if}
               </span>
             </div>
           </div>
@@ -367,6 +385,17 @@
               </span>
               <span class="scope-meta">
                 {appStore.filteredRoots.length} 棵树 · {totalLiveCount} 活跃终端
+                {#if highlightedLiveCount > 0}
+                  · <button
+                    type="button"
+                    class="meta-highlight-btn"
+                    data-testid="sidebar-highlight-jump"
+                    title="点击跳转到下一个手动高亮的会话"
+                    onclick={() => void appStore.jumpToNextHighlighted()}
+                  >
+                    {highlightedLiveCount} 高亮
+                  </button>
+                {/if}
               </span>
             </div>
           </div>
@@ -766,6 +795,22 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .meta-highlight-btn {
+    border: none;
+    background: transparent;
+    padding: 0 3px;
+    margin: 0;
+    border-radius: 4px;
+    font-size: inherit;
+    font-weight: 600;
+    color: var(--signal-working-ink);
+    cursor: pointer;
+  }
+
+  .meta-highlight-btn:hover {
+    background: var(--signal-working-bg);
   }
 
   .ws-desc {

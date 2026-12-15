@@ -50,6 +50,7 @@ type TreeNode struct {
 	State           string      `json:"state"`                    // "working"|"waiting_input"|"done"|"idle"|"shell"|"other"|"ghost"
 	StateDetail     string      `json:"state_detail,omitempty"`
 	UnreadDone      bool        `json:"unread_done"`
+	Highlighted     bool        `json:"highlighted"`
 	StartedAt       string      `json:"started_at,omitempty"`
 	EndedAt         string      `json:"ended_at,omitempty"`
 	MessageCount    int         `json:"message_count,omitempty"`
@@ -814,11 +815,13 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		nodeState := defaultFallbackState(agentType)
 		stateDetail := ""
 		unreadDone := false
+		highlighted := false
 		if b.stateMachine != nil {
 			st := b.stateMachine.GetNodeState(it.nodeKey, it.tmuxSess.ID, avID, agentType)
 			nodeState = st.State
 			stateDetail = st.Detail
 			unreadDone = st.UnreadDone
+			highlighted = st.Highlighted
 		}
 
 		node := &TreeNode{
@@ -842,6 +845,7 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			State:           nodeState,
 			StateDetail:     stateDetail,
 			UnreadDone:      unreadDone,
+			Highlighted:     highlighted,
 			StartedAt:       startedAt,
 			EndedAt:         endedAt,
 			MessageCount:    msgCount,

@@ -40,6 +40,9 @@
 
   /* Semantic agent signals */
   --signal-working: #38bdf8;
+  --signal-working-ink: #38bdf8;
+  --signal-working-bg: rgba(56, 189, 248, 0.11);
+  --signal-working-border: rgba(56, 189, 248, 0.34);
   --signal-waiting: #f59e0b;
   --signal-waiting-bg: rgba(245, 158, 11, 0.11);
   --signal-waiting-border: rgba(245, 158, 11, 0.34);
@@ -116,6 +119,9 @@
   --accent-border: rgba(67, 97, 238, 0.32);
 
   --signal-working: #0284c7;
+  --signal-working-ink: #0369a1;
+  --signal-working-bg: rgba(2, 132, 199, 0.09);
+  --signal-working-border: rgba(2, 132, 199, 0.34);
   /* R3-L-14: the waiting / done inks reach 4.5:1 on their own tinted tags (were 2.9 / 3.1:1). */
   --signal-waiting: #92400e;
   --signal-waiting-bg: rgba(217, 119, 6, 0.1);
