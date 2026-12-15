@@ -2183,7 +2183,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		res := captureRes{req: req}
 		if txt, ok := captured[req.paneID]; ok {
 			res.captureText = txt
-			sum := sha256.Sum256([]byte(txt))
+			sum := sha256.Sum256([]byte(blankClaudeNoticeRow(txt)))
 			res.captureSum = hex.EncodeToString(sum[:])
 		}
 		results = append(results, res)
