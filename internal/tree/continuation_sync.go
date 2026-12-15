@@ -2,6 +2,8 @@ package tree
 
 import (
 	"context"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +37,17 @@ const (
 	pendingPruneInterval = time.Hour
 	syncedRowRetention   = 24 * time.Hour
 	failedRowRetention   = archive.DefaultRetention
+
+	// failedRetryInterval: rows that failed after their child was detected (AgentsView
+	// had not ingested it within the timeout, or did not answer) are pushed again this
+	// often, so a child AgentsView picks up late (a newly watched directory, a resync)
+	// still gets its parent. A 400 (AgentsView rejected the pair) is final.
+	failedRetryInterval = 5 * time.Minute
 )
+
+// badRequestErrorPrefix starts the error message stored for a push AgentsView
+// rejected with 400; such rows are not retried in the background.
+var badRequestErrorPrefix = (&agentsview.APIError{StatusCode: http.StatusBadRequest}).Error()
 
 // syncTmuxCallTimeout bounds each tmux call made by SyncOnce, so a hung tmux server
 // cannot stop continuation syncing for good (R2-L-12). A var for tests.
@@ -64,9 +76,10 @@ type ContinuationSyncer struct {
 	// every writer of a pending row calls: an idle poll then costs no query at all.
 	mayHavePending atomic.Bool
 
-	mu        sync.Mutex // one cycle at a time; guards backoff and lastPrune
-	backoff   map[int64]pushBackoff
-	lastPrune time.Time
+	mu              sync.Mutex // one cycle at a time; guards backoff, lastPrune, lastFailedRetry
+	backoff         map[int64]pushBackoff
+	lastPrune       time.Time
+	lastFailedRetry time.Time
 }
 
 // syncSnapshot is one poll's tmux listing.
@@ -168,6 +181,7 @@ func (s *ContinuationSyncer) Start(ctx context.Context) {
 			_ = s.syncCycle(ctx, &snap, true)
 		case <-ticker.C:
 			s.maybePrune(ctx)
+			s.maybeRetryFailed(ctx)
 			if !s.pollerFeeding() && s.mayHavePending.Load() {
 				_ = s.syncCycle(ctx, nil, true)
 			}
@@ -448,6 +462,118 @@ func (s *ContinuationSyncer) maybePrune(ctx context.Context) {
 	if err == nil && n > 0 && s.onUpdate != nil {
 		s.onUpdate("pending_pruned")
 	}
+}
+
+// failedRowRetryable reports whether a failed row is pushed again in the background:
+// its child was detected and AgentsView did not reject the pair with 400.
+func failedRowRetryable(row store.PendingContinuation) bool {
+	return row.Status == "failed" && row.ChildAVSessionID != "" && row.ParentAVSessionID != "" &&
+		!strings.HasPrefix(row.ErrorMessage, badRequestErrorPrefix)
+}
+
+// maybeRetryFailed pushes the retryable failed rows again, at most once per
+// failedRetryInterval. A success marks the row synced; a 400 makes the failure final;
+// anything else leaves the row as it is (its updated_at too, so the prune still drops
+// it once the archive no longer keeps its session).
+func (s *ContinuationSyncer) maybeRetryFailed(ctx context.Context) {
+	if s.store == nil || s.av == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFn()
+	if !s.lastFailedRetry.IsZero() && now.Sub(s.lastFailedRetry) < failedRetryInterval {
+		return
+	}
+	s.lastFailedRetry = now
+	s.retryFailedLocked(ctx)
+}
+
+func (s *ContinuationSyncer) retryFailedLocked(ctx context.Context) {
+	rows, err := s.store.ListPendingContinuations(ctx, "failed")
+	if err != nil {
+		return
+	}
+	changed := false
+	reason := ""
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		if !failedRowRetryable(row) {
+			continue
+		}
+		err := s.av.PutContinuation(ctx, row.ChildAVSessionID, row.ParentAVSessionID)
+		switch {
+		case err == nil:
+			if ok, markErr := s.store.MarkFailedContinuationSyncedIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID); markErr == nil && ok {
+				changed = true
+				reason = "continuation_synced"
+			}
+		case agentsview.IsBadRequest(err):
+			if ok, markErr := s.store.SetFailedContinuationErrorIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID, err.Error()); markErr == nil && ok {
+				changed = true
+				reason = "continuation_failed"
+			}
+		}
+	}
+	if changed && s.onUpdate != nil {
+		s.onUpdate(reason)
+	}
+}
+
+// SyncSessionNow is the manual "sync the relation now" for the live tmux session
+// tmuxID (tmuxCreatedAt 0 matches any incarnation). A failed row that has its child
+// is made pending again with a fresh ingestion timeout, then a cycle pushes every
+// pending row at once (a failed row still waiting for its child gets the child the
+// pane shows now). It returns the row as it is afterwards; found is false when the
+// session has no unsynced row (or the cycle dropped it).
+func (s *ContinuationSyncer) SyncSessionNow(ctx context.Context, tmuxID string, tmuxCreatedAt int64) (row store.PendingContinuation, found bool, err error) {
+	if s.store == nil {
+		return store.PendingContinuation{}, false, nil
+	}
+	find := func() (store.PendingContinuation, bool, error) {
+		rows, err := s.store.ListPendingContinuations(ctx, "pending", "failed")
+		if err != nil {
+			return store.PendingContinuation{}, false, err
+		}
+		for _, r := range rows {
+			if r.TmuxSessionID == tmuxID && (tmuxCreatedAt == 0 || r.TmuxCreatedAt == tmuxCreatedAt) {
+				return r, true, nil
+			}
+		}
+		return store.PendingContinuation{}, false, nil
+	}
+	row, found, err = find()
+	if err != nil || !found {
+		return row, found, err
+	}
+	if row.Status == "failed" && row.ChildAVSessionID != "" {
+		requeued, err := s.store.RequeueFailedContinuation(ctx, row.ID, s.nowFn().UTC())
+		if err != nil {
+			return row, true, err
+		}
+		if requeued && s.onUpdate != nil {
+			defer s.onUpdate("continuation_requeued")
+		}
+	}
+	s.mu.Lock()
+	delete(s.backoff, row.ID)
+	s.mu.Unlock()
+	s.mayHavePending.Store(true)
+	if err := s.SyncOnce(ctx); err != nil {
+		return row, true, err
+	}
+	rows, err := s.store.ListPendingContinuations(ctx)
+	if err != nil {
+		return row, true, err
+	}
+	for _, r := range rows {
+		if r.ID == row.ID {
+			return r, true, nil
+		}
+	}
+	return store.PendingContinuation{}, false, nil
 }
 
 // rowWrittenSince reports whether row was created or last updated at or after t.

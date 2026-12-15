@@ -300,6 +300,12 @@ export interface FocusResponse {
   state: NodeState | string;
 }
 
+/** POST /api/sessions/{tmuxID}/sync-continuation: the relation's state afterwards. */
+export interface SyncContinuationResponse {
+  status: 'synced' | 'pending' | 'failed' | 'cleared';
+  error?: string;
+}
+
 export interface ClearPendingResponse {
   ok: boolean;
   cleared: boolean;

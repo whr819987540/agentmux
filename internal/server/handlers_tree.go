@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -1283,4 +1285,47 @@ func extractRawCID(avID string) string {
 		return avID[idx+1:]
 	}
 	return avID
+}
+
+// handleSyncSessionContinuation is the tree's "立即同步父子关系": it pushes the
+// unsynced parent relation of live tmux session {tmuxID} to AgentsView now, also
+// when it had failed (see tree.ContinuationSyncer.SyncSessionNow). The response's
+// status is the row's status afterwards: "synced", "pending" (AgentsView has not
+// ingested the child yet; the syncer keeps trying) or "failed" (with error), or
+// "cleared" when no unsynced relation is left for the session.
+func (s *Server) handleSyncSessionContinuation(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Syncer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "continuation syncer unavailable")
+		return
+	}
+	tmuxID := strings.TrimSpace(r.PathValue("tmuxID"))
+	if err := tmux.ValidateTmuxID(tmuxID); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		TmuxCreatedAt int64 `json:"tmux_created_at"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req, 64<<10); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+	ctx := r.Context()
+	row, found, err := s.deps.Syncer.SyncSessionNow(ctx, tmuxID, req.TmuxCreatedAt)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		// Nothing unsynced is left for the session (it may have synced meanwhile).
+		writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})
+		return
+	}
+	resp := map[string]string{"status": row.Status}
+	if row.Status == "failed" && row.ErrorMessage != "" {
+		resp["error"] = row.ErrorMessage
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

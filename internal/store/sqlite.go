@@ -775,6 +775,72 @@ WHERE id = ? AND status = 'pending' AND child_av_session_id = ? AND parent_av_se
 	return n > 0, nil
 }
 
+// MarkFailedContinuationSyncedIf marks a failed row as synced once a later push of
+// exactly its child/parent pair succeeded (compare-and-set): AgentsView ingested the
+// child after the row had timed out.
+func (s *Store) MarkFailedContinuationSyncedIf(ctx context.Context, id int64, childAVSessionID, parentAVSessionID string) (bool, error) {
+	const q = `
+UPDATE pending_continuations
+SET status = 'synced',
+    error_message = '',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+    synced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND status = 'failed' AND child_av_session_id = ? AND parent_av_session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, id, childAVSessionID, parentAVSessionID)
+	if err != nil {
+		return false, fmt.Errorf("mark failed pending_continuation synced: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("mark failed pending_continuation synced: %w", err)
+	}
+	return n > 0, nil
+}
+
+// SetFailedContinuationErrorIf replaces the error of a failed row whose child/parent
+// pair is unchanged (compare-and-set), e.g. when a retry is rejected for good.
+func (s *Store) SetFailedContinuationErrorIf(ctx context.Context, id int64, childAVSessionID, parentAVSessionID, errMsg string) (bool, error) {
+	const q = `
+UPDATE pending_continuations
+SET error_message = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND status = 'failed' AND child_av_session_id = ? AND parent_av_session_id = ?;`
+	res, err := s.db.ExecContext(ctx, q, errMsg, id, childAVSessionID, parentAVSessionID)
+	if err != nil {
+		return false, fmt.Errorf("set failed pending_continuation error: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("set failed pending_continuation error: %w", err)
+	}
+	return n > 0, nil
+}
+
+// RequeueFailedContinuation makes a failed row that already has its child pending
+// again, with the ingestion timeout counted from detectedAt (a manual "sync now").
+// Rows without a child are left alone: the syncer revives those when the child shows.
+func (s *Store) RequeueFailedContinuation(ctx context.Context, id int64, detectedAt time.Time) (bool, error) {
+	if detectedAt.IsZero() {
+		detectedAt = time.Now()
+	}
+	const q = `
+UPDATE pending_continuations
+SET status = 'pending',
+    error_message = '',
+    child_detected_at = ?,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ? AND status = 'failed' AND child_av_session_id <> '';`
+	res, err := s.db.ExecContext(ctx, q, detectedAt.UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, fmt.Errorf("requeue pending_continuation: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("requeue pending_continuation: %w", err)
+	}
+	return n > 0, nil
+}
+
 func (s *Store) MarkPendingContinuationFailed(ctx context.Context, id int64, errMsg string) error {
 	const q = `
 UPDATE pending_continuations
