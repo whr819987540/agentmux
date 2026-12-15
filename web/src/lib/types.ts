@@ -33,6 +33,10 @@ export interface TreeNode {
   parent_node_key?: string;
   pending_sync?: boolean;
   pending_status?: 'pending' | 'failed' | '';
+  /** Why a failed relation did not sync, and what fixes it. */
+  pending_reason?: string;
+  /** The directory to add in AgentsView, when its absence is the cause. */
+  pending_dir?: string;
   state: NodeState;
   state_detail?: string;
   unread_done: boolean;

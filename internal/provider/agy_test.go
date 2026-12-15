@@ -121,6 +121,9 @@ func TestAGYProfileDiscoveryAndProcInspection(t *testing.T) {
 	if det.RawCID != cid || det.AVSessionID != "antigravity-cli:"+cid {
 		t.Fatalf("unexpected cid detection: %+v", det)
 	}
+	if det.SourceDir == "" || det.SourceDir != filepath.Clean(det.Profile.DataDir) {
+		t.Fatalf("det.SourceDir = %q, want the profile data dir %q", det.SourceDir, det.Profile.DataDir)
+	}
 	if det.Title != `Fix \"Auth\" Flow` {
 		t.Errorf("det.Title = %q, want %q", det.Title, `Fix \"Auth\" Flow`)
 	}
