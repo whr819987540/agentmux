@@ -28,6 +28,7 @@ import type {
   Workspace,
   WorkspaceMember,
   WorkspacesResponse,
+  SyncContinuationResponse,
 } from './types';
 
 /**
@@ -372,6 +373,20 @@ export function clearPendingSession(tmuxId: string, nodeKey = ''): Promise<Clear
     method: 'POST',
     body: JSON.stringify(nodeKey ? { node_key: nodeKey } : {}),
   });
+}
+
+/** Pushes the session's unsynced parent relation to AgentsView now, also after it failed. */
+export function syncSessionContinuation(
+  tmuxId: string,
+  tmuxCreatedAt = 0,
+): Promise<SyncContinuationResponse> {
+  return request<SyncContinuationResponse>(
+    `./api/sessions/${encodeURIComponent(tmuxId)}/sync-continuation`,
+    {
+      method: 'POST',
+      body: JSON.stringify(tmuxCreatedAt ? { tmux_created_at: tmuxCreatedAt } : {}),
+    },
+  );
 }
 
 export function markUnreadSession(tmuxId: string, nodeKey = ''): Promise<MarkUnreadResponse> {

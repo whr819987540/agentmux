@@ -29,6 +29,7 @@ import {
   setContinuation,
   setSessionProject,
   skipUpdateVersion,
+  syncSessionContinuation,
   triggerUnauthorized,
   updatePreferences,
   updateWorkspace,
@@ -4380,6 +4381,34 @@ export class AppStore {
     } catch (err) {
       this.reportActionError('解除父子关系失败', err);
       return false;
+    }
+  }
+
+  /**
+   * "立即同步父子关系": pushes the node's unsynced (pending or failed) parent relation to
+   * AgentsView now. Returns the relation's state afterwards ('' on a request error).
+   */
+  async syncContinuationNode(node: TreeNode): Promise<string> {
+    if (!node.tmux_session_id) return '';
+    try {
+      const res = await syncSessionContinuation(node.tmux_session_id, node.tmux_created_at ?? 0);
+      this.actionError = '';
+      await this.refreshTree(true);
+      switch (res.status) {
+        case 'synced':
+        case 'cleared':
+          this.showToast('父子关系已同步到 AgentsView');
+          break;
+        case 'pending':
+          this.showToast('AgentsView 尚未收录该会话，已重新排队，收录后会自动同步', 5000);
+          break;
+        default:
+          this.reportActionError('同步父子关系失败', res.error || res.status);
+      }
+      return res.status;
+    } catch (err) {
+      this.reportActionError('同步父子关系失败', err);
+      return '';
     }
   }
 

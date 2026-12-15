@@ -426,7 +426,7 @@
         class="pending-badge"
         class:failed={node.pending_status === 'failed'}
         title={node.pending_status === 'failed'
-          ? '父子关系同步失败，可手动调整'
+          ? '父子关系同步失败（后台会定期重试）；可右键「立即同步父子关系」或手动调整'
           : '正在等待 AgentsView 入库同步父子关系'}
       >
         {node.pending_status === 'failed' ? '!' : '↻'}
@@ -692,6 +692,20 @@
           >
             <Icon name="link" size={13} />
             <span>设为某节点的子会话...</span>
+          </button>
+        {/if}
+
+        {#if node.pending_sync && node.tmux_session_id}
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item sync-continuation-item"
+            data-testid="sync-continuation-item"
+            onclick={() => runAction(() => void appStore.syncContinuationNode(node))}
+          >
+            <Icon name="refresh" size={13} />
+            <span>立即同步父子关系</span>
           </button>
         {/if}
 
