@@ -1,6 +1,6 @@
 [package]
 name = "agentmux-core"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 description = "Pure Rust core logic for AgentMux thin client (config, SSE parser, notification router, updater)"
 
