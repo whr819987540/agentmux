@@ -131,7 +131,9 @@ func (s *Server) listTmuxSessionAgents(ctx context.Context, tmuxID string) (resp
 				if sess, hit := byID[agents[i].AVSessionID]; hit {
 					agents[i].InAgentsView = true
 					agents[i].DisplayName = strings.TrimSpace(sess.DisplayName)
-					agents[i].FirstMessage = clipRunes(strings.TrimSpace(sess.FirstMessage), 120)
+					if fm := strings.TrimSpace(sess.FirstMessage); fm != "" && !tree.IsSlashCommandTitle(fm) {
+						agents[i].FirstMessage = clipRunes(fm, 120)
+					}
 				}
 			}
 		}

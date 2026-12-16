@@ -180,3 +180,35 @@ func TestSanitizeAgentDisplayName(t *testing.T) {
 		}
 	}
 }
+
+func TestListSessionAgents_OmitsSlashCommandFirstMessage(t *testing.T) {
+	env := setupMultiAgentEnv(t)
+	env.av.mu.Lock()
+	env.av.sessions[agentCIDA] = agentsview.Session{ID: agentCIDA, Agent: "claude", FirstMessage: "/model"}
+	env.av.sessions[agentCIDOther] = agentsview.Session{ID: agentCIDOther, Agent: "claude", FirstMessage: "/boost run checks"}
+	env.av.mu.Unlock()
+
+	rec := doAuthReq(t, env.handler, http.MethodGet, "/api/sessions/$20/agents", env.token, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var resp sessionAgentsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Agents) == 0 || resp.Agents[0].FirstMessage != "" {
+		t.Fatalf("slash-command FirstMessage should be omitted, got %+v", resp.Agents)
+	}
+
+	rec2 := doAuthReq(t, env.handler, http.MethodGet, "/api/sessions/$21/agents", env.token, nil)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 sessionAgentsResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp2.Agents) != 1 || resp2.Agents[0].FirstMessage != "/boost run checks" {
+		t.Fatalf("prompt-carrying slash FirstMessage should be preserved, got %+v", resp2.Agents)
+	}
+}

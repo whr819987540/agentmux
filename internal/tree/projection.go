@@ -1573,7 +1573,7 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 		avFirstMessage := ""
 		if !manualTmuxName && avSess != nil {
 			avDisplayName = strings.TrimSpace(avSess.DisplayName)
-			if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
+			if fm := usablePreviewTitle(avSess.FirstMessage); fm != "" {
 				avFirstMessage = truncateRunes(fm, 60)
 			}
 		}
@@ -1679,8 +1679,8 @@ func clientInputAt(it inspectedLive) int64 {
 // 1. Manually provided / user-renamed tmux session name
 // 2. AgentsView DisplayName
 // 3. Agent-detected explicit title (AGY pbtxt / conversation_summaries.title, Claude JSONL/pane title, Codex thread title)
-// 4. AgentsView truncated FirstMessage (already fork-trimmed by AgentsView)
-// 5. Agent-detected preview fallback (AGY conversation_summaries.preview)
+// 4. AgentsView truncated FirstMessage (already fork-trimmed by AgentsView, excluding client slash commands)
+// 5. Agent-detected preview fallback (AGY conversation_summaries.preview, excluding client slash commands)
 // 6. Auto-incremented default tmux session name
 func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle, pbFallbackTitle string, avSess *agentsview.Session) string {
 	if manualTmuxName && strings.TrimSpace(tmuxName) != "" {
@@ -1695,14 +1695,99 @@ func resolveLiveTitle(tmuxName string, manualTmuxName bool, pbTitle, pbFallbackT
 		return strings.TrimSpace(pbTitle)
 	}
 	if avSess != nil {
-		if fm := strings.TrimSpace(avSess.FirstMessage); fm != "" {
+		if fm := usablePreviewTitle(avSess.FirstMessage); fm != "" {
 			return truncateRunes(fm, 60)
 		}
 	}
-	if strings.TrimSpace(pbFallbackTitle) != "" {
-		return strings.TrimSpace(pbFallbackTitle)
+	if fb := usablePreviewTitle(pbFallbackTitle); fb != "" {
+		return fb
 	}
 	return tmuxName
+}
+
+// clientControlSlashCommands lists interactive CLI control commands whose
+// arguments (if any) are settings or session identifiers rather than task
+// prompts, so they should never be promoted into automatic session titles.
+var clientControlSlashCommands = map[string]struct{}{
+	"/agents":      {},
+	"/clear":       {},
+	"/compact":     {},
+	"/config":      {},
+	"/copy":        {},
+	"/cost":        {},
+	"/doctor":      {},
+	"/effort":      {},
+	"/exit":        {},
+	"/fork":        {},
+	"/help":        {},
+	"/hooks":       {},
+	"/login":       {},
+	"/logout":      {},
+	"/mcp":         {},
+	"/memory":      {},
+	"/model":       {},
+	"/new":         {},
+	"/permissions": {},
+	"/quit":        {},
+	"/rename":      {},
+	"/resume":      {},
+	"/status":      {},
+	"/theme":       {},
+	"/usage":       {},
+	"/vim":         {},
+}
+
+// IsSlashCommandTitle reports whether s is a client-side slash command
+// (such as "/model", "/effort xhigh", "/resume <id>", or bare "/compact")
+// that should not be used as an automatic session title fallback.
+// Prompt-carrying slash invocations (e.g. "/boost <task>", "/swarm <task>",
+// "/plan <task>") and filesystem paths (e.g. "/home/user/file.png ...")
+// return false so meaningful first prompts are preserved.
+func IsSlashCommandTitle(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	cmd, args, hasArgs := splitLeadingSlashCommand(trimmed)
+	if cmd == "" {
+		return false
+	}
+	if !hasArgs || args == "" {
+		return true
+	}
+	_, isControl := clientControlSlashCommands[strings.ToLower(cmd)]
+	return isControl
+}
+
+func splitLeadingSlashCommand(trimmed string) (cmd, args string, hasArgs bool) {
+	rest := trimmed[1:]
+	i := 0
+	for i < len(rest) {
+		r, size := utf8.DecodeRuneInString(rest[i:])
+		if unicode.IsSpace(r) {
+			if i == 0 {
+				return "", "", false
+			}
+			return trimmed[:1+i], strings.TrimSpace(rest[i:]), true
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' && r != ':' {
+			// Another "/" (e.g. "/home/user/file") or punctuation means this is not a slash command.
+			return "", "", false
+		}
+		i += size
+	}
+	if i == 0 {
+		return "", "", false
+	}
+	return trimmed, "", false
+}
+
+func usablePreviewTitle(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || IsSlashCommandTitle(trimmed) {
+		return ""
+	}
+	return trimmed
 }
 
 // isManualTmuxSessionName determines whether a tmux session name was manually provided
@@ -1785,7 +1870,7 @@ func resolveGhostTitle(s agentsview.Session, fallback string) string {
 	if strings.TrimSpace(s.DisplayName) != "" {
 		return strings.TrimSpace(s.DisplayName)
 	}
-	if fm := strings.TrimSpace(s.FirstMessage); fm != "" {
+	if fm := usablePreviewTitle(s.FirstMessage); fm != "" {
 		return truncateRunes(fm, 60)
 	}
 	return fallback

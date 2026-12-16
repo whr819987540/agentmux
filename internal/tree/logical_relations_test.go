@@ -641,3 +641,113 @@ func TestAGYLocalForkParentInstantMountDegradeAndBridge(t *testing.T) {
 		t.Fatalf("bridgeTransientAVMiss lost fields: %+v", bridged)
 	}
 }
+
+func TestIsSlashCommandTitle(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		// Bare slash commands (never meaningful titles)
+		{in: "/model", want: true},
+		{in: "  /model  ", want: true},
+		{in: "/effort", want: true},
+		{in: "/compact", want: true},
+		{in: "/clear", want: true},
+		{in: "/usage", want: true},
+		{in: "/resume", want: true},
+		{in: "/fork", want: true},
+		{in: "/exit", want: true},
+		{in: "/new", want: true},
+		{in: "/btw", want: true},
+		{in: "/boost", want: true},
+		{in: "/plugin:cmd", want: true},
+
+		// Known client-control slash commands with arguments
+		{in: "/effort xhigh", want: true},
+		{in: "/EFFORT medium", want: true},
+		{in: "/model opus", want: true},
+		{in: "/resume da5e2417-9a71-403e-9b0b-95fffd087fd4", want: true},
+		{in: "/theme dark", want: true},
+		{in: "/compact focus on tests", want: true},
+
+		// Prompt-carrying slash invocations must be kept
+		{in: "/boost audit the retry loop", want: false},
+		{in: "/swarm fix batch 4 bugs", want: false},
+		{in: "/plan inspect stage 1 results", want: false},
+		{in: "/teamwork implement v1 spec", want: false},
+		{in: "/goal verify deployment", want: false},
+		{in: "/btw what does this flag do?", want: false},
+
+		// Filesystem paths and normal prompts must be kept
+		{in: "/home/user/uploads/clip.png inspect this bug", want: false},
+		{in: "/usr/local/bin", want: false},
+		{in: "/", want: false},
+		{in: "", want: false},
+		{in: "   ", want: false},
+		{in: "Federated Lora Security Deployment Setup", want: false},
+		{in: "explain /model behavior", want: false},
+	}
+	for _, tc := range tests {
+		if got := IsSlashCommandTitle(tc.in); got != tc.want {
+			t.Errorf("IsSlashCommandTitle(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestResolveTitlesSkipSlashCommands(t *testing.T) {
+	// AV FirstMessage holding a slash command must fall through to usable preview or tmux name.
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "Parent preview", &agentsview.Session{FirstMessage: "/model"}); got != "Parent preview" {
+		t.Fatalf("slash FirstMessage should fall back to preview, got %q", got)
+	}
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "", &agentsview.Session{FirstMessage: "/effort xhigh"}); got != "fedlora_sec-1" {
+		t.Fatalf("slash FirstMessage with empty preview should fall back to tmux name, got %q", got)
+	}
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "/compact", &agentsview.Session{FirstMessage: "/model"}); got != "fedlora_sec-1" {
+		t.Fatalf("slash preview fallback should also be skipped, got %q", got)
+	}
+
+	// Prompt-carrying slash invocations and file paths remain usable.
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "", &agentsview.Session{FirstMessage: "/boost run stage 1"}); got != "/boost run stage 1" {
+		t.Fatalf("prompt-carrying slash invocation should be kept, got %q", got)
+	}
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "", &agentsview.Session{FirstMessage: "/tmp/img.png check bug"}); got != "/tmp/img.png check bug" {
+		t.Fatalf("path-prefixed prompt should be kept, got %q", got)
+	}
+
+	// Explicit titles (manual tmux name, AV DisplayName, detected explicit title) are never filtered.
+	if got := resolveLiveTitle("/model", true, "", "", nil); got != "/model" {
+		t.Fatalf("manual tmux name should not be filtered, got %q", got)
+	}
+	if got := resolveLiveTitle("fedlora_sec-1", false, "", "", &agentsview.Session{DisplayName: "/ops"}); got != "/ops" {
+		t.Fatalf("explicit DisplayName should not be filtered, got %q", got)
+	}
+	if got := resolveLiveTitle("fedlora_sec-1", false, "/ops", "", nil); got != "/ops" {
+		t.Fatalf("explicit detected title should not be filtered, got %q", got)
+	}
+
+	// Ghost titles also skip slash-command FirstMessage and keep DisplayName / prompt-carrying invocations.
+	if got := resolveGhostTitle(agentsview.Session{FirstMessage: "/model"}, "antigravity-cli:abc"); got != "antigravity-cli:abc" {
+		t.Fatalf("ghost slash FirstMessage should fall back to ID, got %q", got)
+	}
+	if got := resolveGhostTitle(agentsview.Session{FirstMessage: "/boost stage 1"}, "antigravity-cli:abc"); got != "/boost stage 1" {
+		t.Fatalf("ghost prompt-carrying slash invocation should be kept, got %q", got)
+	}
+	if got := resolveGhostTitle(agentsview.Session{DisplayName: "/ops", FirstMessage: "/model"}, "antigravity-cli:abc"); got != "/ops" {
+		t.Fatalf("ghost explicit DisplayName should win, got %q", got)
+	}
+
+	// toStateLiveSessions omits slash-command AVFirstMessage so poll fingerprints match resolved titles.
+	inspected := []inspectedLive{
+		{
+			tmuxSess: tmux.Session{ID: "$1", Name: "fedlora_sec-1", CreatedAt: 1001, NameOrigin: tmux.AutoNameOrigin("fedlora_sec-1")},
+			detected: &provider.DetectedSession{AgentType: "agy", AVSessionID: "antigravity-cli:child"},
+			nodeKey:  "av:antigravity-cli:child",
+		},
+	}
+	live := toStateLiveSessions(inspected, map[string]agentsview.Session{
+		"antigravity-cli:child": {ID: "antigravity-cli:child", FirstMessage: "/model"},
+	}, nil)
+	if len(live) != 1 || live[0].Title != "fedlora_sec-1" || live[0].AVFirstMessage != "" {
+		t.Fatalf("toStateLiveSessions with slash FirstMessage = %+v, want Title='fedlora_sec-1' AVFirstMessage=''", live)
+	}
+}
