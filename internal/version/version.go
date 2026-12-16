@@ -4,7 +4,7 @@ import "strings"
 
 const (
 	// DefaultVersion is the fallback release version embedded in binaries when not overridden via -ldflags.
-	DefaultVersion = "v0.9.3"
+	DefaultVersion = "v0.10.0"
 
 	// DefaultGitHubRepo is the upstream GitHub repository used for release update checks.
 	DefaultGitHubRepo = "whr819987540/agentmux"

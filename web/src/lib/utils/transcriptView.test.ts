@@ -5,7 +5,10 @@ import {
   activityToolNames,
   buildTranscriptItems,
   formatTranscriptTime,
+  messageCopyText,
   splitCodeFences,
+  toolCategory,
+  transcriptRoleBadge,
   transcriptRoleLabel,
   type ActivityItem,
   type MessageItem,
@@ -124,5 +127,30 @@ describe('transcriptRoleLabel', () => {
     expect(transcriptRoleLabel('assistant', 'codex')).toBe('Codex');
     expect(transcriptRoleLabel('assistant', 'agy', 'agy4')).toBe('AGY4');
     expect(transcriptRoleLabel('assistant', '')).toBe('Agent');
+  });
+
+  it('produces single-letter role badges, tool categories, and copyable message text', () => {
+    expect(transcriptRoleBadge('user')).toBe('U');
+    expect(transcriptRoleBadge('assistant')).toBe('A');
+    expect(transcriptRoleBadge('custom')).toBe('C');
+
+    expect(toolCategory('Read')).toBe('read');
+    expect(toolCategory('Grep')).toBe('read');
+    expect(toolCategory('Edit')).toBe('edit');
+    expect(toolCategory('apply_patch')).toBe('edit');
+    expect(toolCategory('Bash')).toBe('bash');
+    expect(toolCategory('exec_command')).toBe('bash');
+    expect(toolCategory('Subagent')).toBe('task');
+    expect(toolCategory('Skill')).toBe('tool');
+    expect(toolCategory('UnknownCustom')).toBe('other');
+
+    const items = buildTranscriptItems([
+      msg(1, 'assistant', [
+        { kind: 'thinking', text: 'secret plan' },
+        { kind: 'text', text: 'Answer\n```go\nfunc f() {}\n```' },
+      ]),
+    ]);
+    const bubble = items[0] as MessageItem;
+    expect(messageCopyText(bubble)).toBe('Answer\n```go\nfunc f() {}\n```');
   });
 });

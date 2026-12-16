@@ -2,9 +2,9 @@ import type { TranscriptMessage } from '../types';
 
 /**
  * View model of the read-only transcript a ghost node shows (a session whose tmux terminal is
- * gone). Message text stays plain text: it is untrusted, so nothing is rendered as HTML, only
- * fenced code blocks get a monospace box. Tool calls, and thinking that comes without any text,
- * fold into one "activity" row per run, so a long stretch of tool use takes a single line.
+ * gone). Message text is rendered safely via an AST-only Markdown renderer (no raw HTML) aligned
+ * with AgentsView's formatting. Tool calls, and thinking that comes without any text, fold into
+ * one "activity" row per run, so a long stretch of tool use takes a single line.
  */
 
 export interface BubblePart {
@@ -45,6 +45,8 @@ export interface ActivityItem {
 }
 
 export type TranscriptItem = MessageItem | ActivityItem;
+
+export type ToolCategory = 'read' | 'edit' | 'bash' | 'task' | 'tool' | 'other';
 
 const FENCE = '```';
 
@@ -138,12 +140,78 @@ export function buildTranscriptItems(messages: TranscriptMessage[]): TranscriptI
       if (seg.kind === 'thinking') {
         bubble.parts.push({ type: 'thinking', text: seg.text ?? '' });
       } else {
-        bubble.parts.push(...splitCodeFences(seg.text ?? ''));
+        const body = (seg.text ?? '').replace(/^\n+|\n+$/g, '');
+        if (body.trim() !== '') {
+          bubble.parts.push({ type: 'text', text: body });
+        }
       }
       if (seg.truncated) bubble.truncated = true;
     });
   }
   return items;
+}
+
+/** Joins the visible text/code parts of a message for one-click copy. */
+export function messageCopyText(item: MessageItem): string {
+  return item.parts
+    .filter((p) => p.type !== 'thinking')
+    .map((p) => p.text)
+    .join('\n\n')
+    .trim();
+}
+
+/** Maps an AgentsView tool name to its AgentsView color taxonomy category. */
+export function toolCategory(toolName: string | undefined): ToolCategory {
+  if (!toolName) return 'other';
+  const norm = toolName.trim().toLowerCase();
+  switch (norm) {
+    case 'read':
+    case 'grep':
+    case 'glob':
+    case 'list_files':
+    case 'view_image':
+      return 'read';
+    case 'edit':
+    case 'write':
+    case 'patch':
+    case 'applypatch':
+    case 'apply_patch':
+      return 'edit';
+    case 'bash':
+    case 'shell':
+    case 'shell_command':
+    case 'exec_command':
+    case 'write_stdin':
+      return 'bash';
+    case 'task':
+    case 'agent':
+    case 'subagent':
+    case 'spawn_agent':
+    case 'spawn_subagent':
+    case 'wait':
+    case 'wait_agent':
+    case 'sendmessage':
+    case 'send_input':
+    case 'close_agent':
+      return 'task';
+    case 'skill':
+    case 'tool':
+    case 'web_search':
+    case 'web_search_call':
+    case 'image_generation':
+    case 'image_generation_call':
+    case 'question':
+    case 'request_user_input':
+    case 'todo list':
+    case 'update_plan':
+    case 'taskcreate':
+    case 'taskupdate':
+    case 'taskget':
+    case 'tasklist':
+      return 'tool';
+    default:
+      return 'other';
+  }
 }
 
 /** One-line summary of a folded activity row, e.g. "12 个工具调用 · 思考 3 次". */
@@ -199,4 +267,11 @@ export function transcriptRoleLabel(role: string, agentType: string, profileId =
     return agentType || 'Agent';
   }
   return role;
+}
+
+/** Single-letter circular role badge glyph, matching AgentsView's `.role-icon`. */
+export function transcriptRoleBadge(role: string): string {
+  if (role === 'user') return 'U';
+  if (role === 'assistant') return 'A';
+  return (role.trim()[0] || '?').toUpperCase();
 }

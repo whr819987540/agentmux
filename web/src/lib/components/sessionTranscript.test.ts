@@ -188,4 +188,130 @@ describe('GhostCard transcript', () => {
     expect(urls).toEqual([]);
     expect(target.querySelector('.no-transcript')?.textContent).toContain('没有 AgentsView 会话 ID');
   });
+
+  it('renders AgentsView-style Markdown safely (headings, lists, tables, links, bash wrappers, XML blocks) with zero raw HTML injection', async () => {
+    const md = [
+      '## 排查结果',
+      '',
+      '已修复 **登录校验** 与 `token` 解析，见 [文档](https://example.com/docs) 与 [非法链接](javascript:alert(1))。',
+      '',
+      '- [x] 修复 `auth.go`',
+      '- [ ] 补充压测',
+      '',
+      '| 文件 | 状态 |',
+      '|:---|---:|',
+      '| `a.go`<br>line2 | **OK** |',
+      '',
+      '> 引用说明',
+      '',
+      '<bash-input>go test ./...</bash-input>',
+      '<bash-stdout>ok all</bash-stdout>',
+      '',
+      '<system-reminder>',
+      'internal note',
+      '</system-reminder>',
+      '',
+      '![screenshot](https://cdn.example/s.png) <script>window.__xss=1</script>',
+    ].join('\n');
+
+    stubFetch(() =>
+      json(
+        200,
+        page({
+          messages: [{ ordinal: 1, role: 'assistant', segments: [{ kind: 'text', text: md }] }],
+        }),
+      ),
+    );
+    await open(ghostNode());
+
+    const transcript = target.querySelector('[data-testid="ghost-transcript"]')!;
+    expect(transcript.querySelector('h2')?.textContent).toBe('排查结果');
+    expect(transcript.querySelector('strong')?.textContent).toBe('登录校验');
+    expect(transcript.querySelector('code.md-inline-code')?.textContent).toBe('token');
+
+    // Safe link works; unsafe javascript: link stays inert text.
+    const links = [...transcript.querySelectorAll('a')];
+    const docLink = links.find((a) => a.textContent?.trim() === '文档');
+    expect(docLink?.getAttribute('href')).toBe('https://example.com/docs');
+    expect(docLink?.getAttribute('target')).toBe('_blank');
+    expect(docLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(links.some((a) => (a.getAttribute('href') ?? '').startsWith('javascript:'))).toBe(false);
+    expect(transcript.textContent).toContain('非法链接');
+
+    // Task list checkboxes rendered.
+    const boxes = [...transcript.querySelectorAll<HTMLInputElement>('input.md-task-box')];
+    expect(boxes.map((b) => b.checked)).toEqual([true, false]);
+
+    // GFM table + safe <br> rendered.
+    expect(transcript.querySelectorAll('table th')).toHaveLength(2);
+    expect(transcript.querySelector('table td br')).not.toBeNull();
+    expect(transcript.querySelector('blockquote')?.textContent?.trim()).toBe('引用说明');
+
+    // Bash wrapper code blocks + unknown XML block.
+    const codeBlocks = [...transcript.querySelectorAll('[data-code-block]')];
+    expect(codeBlocks).toHaveLength(2);
+    expect(codeBlocks[0].getAttribute('data-language')).toBe('shell');
+    expect(codeBlocks[0].querySelector('pre.msg-code')?.textContent).toBe('!go test ./...');
+    expect(codeBlocks[1].querySelector('pre.msg-code')?.textContent).toBe('ok all');
+    expect(transcript.querySelector('pre.unknown-xml-block')?.textContent).toContain(
+      '<system-reminder>',
+    );
+
+    // Zero raw HTML/image/script injection.
+    expect(transcript.querySelector('script')).toBeNull();
+    expect(transcript.querySelector('img')).toBeNull();
+    expect(transcript.textContent).toContain('<script>window.__xss=1</script>');
+    expect(transcript.textContent).toContain('[图片: screenshot]');
+  });
+
+  it('supports code block collapse/expand and clipboard copy for code blocks and messages', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    stubFetch(() =>
+      json(
+        200,
+        page({
+          messages: [
+            {
+              ordinal: 1,
+              role: 'assistant',
+              segments: [{ kind: 'text', text: '测试代码：\n```go\nfmt.Println("hi")\n```' }],
+            },
+          ],
+        }),
+      ),
+    );
+    await open(ghostNode());
+
+    const transcript = target.querySelector('[data-testid="ghost-transcript"]')!;
+    const toggleBtn = transcript.querySelector<HTMLButtonElement>('.code-toggle')!;
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(transcript.querySelector('pre.msg-code')?.textContent).toBe('fmt.Println("hi")');
+
+    // Collapse shows preview and hides <pre>.
+    toggleBtn.click();
+    flushSync();
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(transcript.querySelector('pre.msg-code')).toBeNull();
+    expect(transcript.querySelector('.code-preview')?.textContent).toContain('fmt.Println("hi")');
+
+    // Expand back and copy code.
+    toggleBtn.click();
+    flushSync();
+    const copyCodeBtn = transcript.querySelector<HTMLButtonElement>('.code-copy')!;
+    copyCodeBtn.click();
+    await settle();
+    expect(writeText).toHaveBeenCalledWith('fmt.Println("hi")');
+    expect(copyCodeBtn.textContent).toContain('已复制');
+
+    // Copy whole message source.
+    const copyMsgBtn = transcript.querySelector<HTMLButtonElement>('.msg-copy')!;
+    copyMsgBtn.click();
+    await settle();
+    expect(writeText).toHaveBeenLastCalledWith('测试代码：\n```go\nfmt.Println("hi")\n```');
+  });
 });
