@@ -134,6 +134,8 @@ export interface Workspace {
   name: string;
   color: string;
   description: string;
+  default_project?: string;
+  default_cwd?: string;
   sort_order: number;
   members: WorkspaceMember[];
   created_at: string;
@@ -148,6 +150,8 @@ export interface CreateWorkspaceRequest {
   name: string;
   color?: string;
   description?: string;
+  default_project?: string;
+  default_cwd?: string;
   members?: WorkspaceMember[];
 }
 
@@ -155,6 +159,8 @@ export interface UpdateWorkspaceRequest {
   name?: string;
   color?: string;
   description?: string;
+  default_project?: string;
+  default_cwd?: string;
   members?: WorkspaceMember[];
 }
 

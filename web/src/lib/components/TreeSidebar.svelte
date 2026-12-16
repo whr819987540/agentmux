@@ -355,6 +355,30 @@
           <p class="ws-desc" title={activeWs.description}>{activeWs.description}</p>
         {/if}
 
+        {#if activeWs.default_project || activeWs.default_cwd}
+          <button
+            type="button"
+            class="ws-defaults-row"
+            data-testid="ws-defaults-badge"
+            title={[
+              activeWs.default_project ? `绑定项目：${activeWs.default_project}` : '',
+              activeWs.default_cwd ? `默认目录：${activeWs.default_cwd}` : '',
+              '点击编辑工作区配置',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            onclick={() => appStore.openEditWorkspaceModal(activeWs.id)}
+          >
+            <Icon name="folder" size={11} />
+            {#if activeWs.default_project}
+              <span class="ws-default-proj">{activeWs.default_project}</span>
+            {/if}
+            {#if activeWs.default_cwd}
+              <span class="ws-default-cwd">{activeWs.default_cwd}</span>
+            {/if}
+          </button>
+        {/if}
+
         <div class="ws-action-strip">
           <button
             type="button"
@@ -820,6 +844,56 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ws-defaults-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    min-width: 0;
+    margin: -2px 0 0;
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-inset);
+    color: var(--ink-muted);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+    transition:
+      border-color 0.12s ease,
+      color 0.12s ease,
+      background-color 0.12s ease;
+  }
+
+  .ws-defaults-row:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .ws-default-proj {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 4px;
+    padding: 0 5px;
+    font-weight: 500;
+    flex-shrink: 0;
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-default-cwd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
   }
 
   .header-actions {

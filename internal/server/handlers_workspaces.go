@@ -6,9 +6,30 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/whr-pc/agentmux/internal/store"
 )
+
+const maxWorkspaceCWDLen = 4096
+
+func validateWorkspaceDefaults(defaultProject, defaultCWD string) error {
+	project := strings.TrimSpace(defaultProject)
+	if len(project) > maxProjectNameLen {
+		return fmt.Errorf("default project name too long (max %d bytes)", maxProjectNameLen)
+	}
+	if strings.ContainsFunc(project, unicode.IsControl) {
+		return errors.New("default project name contains control characters")
+	}
+	cwd := strings.TrimSpace(defaultCWD)
+	if len(cwd) > maxWorkspaceCWDLen {
+		return fmt.Errorf("default working directory too long (max %d bytes)", maxWorkspaceCWDLen)
+	}
+	if strings.ContainsFunc(cwd, unicode.IsControl) {
+		return errors.New("default working directory contains control characters")
+	}
+	return nil
+}
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
@@ -29,10 +50,12 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        string                  `json:"name"`
-		Color       string                  `json:"color"`
-		Description string                  `json:"description"`
-		Members     []store.WorkspaceMember `json:"members"`
+		Name           string                  `json:"name"`
+		Color          string                  `json:"color"`
+		Description    string                  `json:"description"`
+		DefaultProject string                  `json:"default_project"`
+		DefaultCWD     string                  `json:"default_cwd"`
+		Members        []store.WorkspaceMember `json:"members"`
 	}
 	if err := decodeJSONBody(r, &req, 256<<10); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
@@ -42,11 +65,17 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "workspace name is required")
 		return
 	}
+	if err := validateWorkspaceDefaults(req.DefaultProject, req.DefaultCWD); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	ws, err := s.deps.Store.CreateWorkspace(r.Context(), store.Workspace{
-		Name:        req.Name,
-		Color:       req.Color,
-		Description: req.Description,
-		Members:     req.Members,
+		Name:           req.Name,
+		Color:          req.Color,
+		Description:    req.Description,
+		DefaultProject: req.DefaultProject,
+		DefaultCWD:     req.DefaultCWD,
+		Members:        req.Members,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -69,16 +98,36 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name        *string                  `json:"name"`
-		Color       *string                  `json:"color"`
-		Description *string                  `json:"description"`
-		Members     *[]store.WorkspaceMember `json:"members"`
+		Name           *string                  `json:"name"`
+		Color          *string                  `json:"color"`
+		Description    *string                  `json:"description"`
+		DefaultProject *string                  `json:"default_project"`
+		DefaultCWD     *string                  `json:"default_cwd"`
+		Members        *[]store.WorkspaceMember `json:"members"`
 	}
 	if err := decodeJSONBody(r, &req, 256<<10); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	ws, err := s.deps.Store.UpdateWorkspace(r.Context(), id, req.Name, req.Color, req.Description, req.Members)
+	var projCheck, cwdCheck string
+	if req.DefaultProject != nil {
+		projCheck = *req.DefaultProject
+	}
+	if req.DefaultCWD != nil {
+		cwdCheck = *req.DefaultCWD
+	}
+	if err := validateWorkspaceDefaults(projCheck, cwdCheck); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ws, err := s.deps.Store.UpdateWorkspace(r.Context(), id, store.WorkspacePatch{
+		Name:           req.Name,
+		Color:          req.Color,
+		Description:    req.Description,
+		DefaultProject: req.DefaultProject,
+		DefaultCWD:     req.DefaultCWD,
+		Members:        req.Members,
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "workspace not found")
