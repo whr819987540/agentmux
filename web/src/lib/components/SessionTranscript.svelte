@@ -4,8 +4,21 @@
   import TranscriptCodeBlock from './TranscriptCodeBlock.svelte';
   import TranscriptMarkdown from './TranscriptMarkdown.svelte';
   import { ApiError, fetchTranscript } from '../api';
+  import { appStore } from '../stores/app.svelte';
   import type { TranscriptMessage } from '../types';
   import { copyTextToClipboard } from '../utils/transcriptMarkdown';
+  import {
+    TRANSCRIPT_ZOOM_DEFAULT,
+    TRANSCRIPT_ZOOM_MAX,
+    TRANSCRIPT_ZOOM_MIN,
+    clampTranscriptZoom,
+    createWheelZoomAccumulator,
+    isZoomResetKeyEvent,
+    isZoomWheelEvent,
+    loadTranscriptZoom,
+    saveTranscriptZoom,
+    stepTranscriptZoom,
+  } from '../utils/transcriptZoom';
   import {
     activitySummary,
     activityToolNames,
@@ -40,7 +53,13 @@
   let nextBefore = $state(0);
   let loadingOlder = $state(false);
   let olderError = $state('');
+  let shell = $state<HTMLDivElement | undefined>();
   let scroller = $state<HTMLDivElement | undefined>();
+  /** Zoom percentage (60–200) applied only to the rendered transcript log. */
+  let zoomPercent = $state<number>(loadTranscriptZoom());
+  let showZoomToast = $state(false);
+  let zoomToastTimer: ReturnType<typeof setTimeout> | undefined;
+  const wheelZoomAcc = createWheelZoomAccumulator();
   /** Key of the message or tool entry whose copy button recently succeeded. */
   let copiedKey = $state<string | null>(null);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -123,11 +142,91 @@
     }
   }
 
+  function flashZoomPill(): void {
+    showZoomToast = true;
+    if (zoomToastTimer !== undefined) clearTimeout(zoomToastTimer);
+    zoomToastTimer = setTimeout(() => {
+      showZoomToast = false;
+      zoomToastTimer = undefined;
+    }, 1400);
+  }
+
+  async function applyZoom(next: number): Promise<void> {
+    const clamped = clampTranscriptZoom(next);
+    if (clamped === zoomPercent) {
+      flashZoomPill();
+      return;
+    }
+    const el = scroller;
+    const wasNearBottom =
+      el != null &&
+      el.scrollHeight > el.clientHeight &&
+      el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    const centerRatio =
+      el && el.scrollHeight > el.clientHeight
+        ? (el.scrollTop + el.clientHeight / 2) / el.scrollHeight
+        : null;
+
+    zoomPercent = clamped;
+    saveTranscriptZoom(clamped);
+    flashZoomPill();
+
+    if (el) {
+      await tick();
+      if (wasNearBottom) {
+        el.scrollTop = el.scrollHeight;
+      } else if (centerRatio !== null && el.scrollHeight > el.clientHeight) {
+        el.scrollTop = Math.max(0, centerRatio * el.scrollHeight - el.clientHeight / 2);
+      }
+    }
+  }
+
   function onScroll(): void {
     if (scroller && scroller.scrollTop < LOAD_OLDER_THRESHOLD_PX && !olderError) {
       void loadOlder();
     }
   }
+
+  $effect(() => {
+    const el = shell;
+    if (!el) return;
+    const onWheel = (ev: WheelEvent): void => {
+      if (!isZoomWheelEvent(ev)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const step = wheelZoomAcc.consume(ev.deltaY, ev.timeStamp || Date.now());
+      if (step !== 0) {
+        void applyZoom(stepTranscriptZoom(zoomPercent, step));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      wheelZoomAcc.reset();
+    };
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (!isZoomResetKeyEvent(ev)) return;
+      if (appStore.hasBlockingModalOpen) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      void applyZoom(TRANSCRIPT_ZOOM_DEFAULT);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   $effect(() => {
     const id = avSessionId;
@@ -144,6 +243,7 @@
 
   onDestroy(() => {
     if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+    if (zoomToastTimer !== undefined) clearTimeout(zoomToastTimer);
   });
 
   const assistantLabel = $derived(transcriptRoleLabel('assistant', agentType, profileId));
@@ -151,27 +251,73 @@
     role === 'assistant' ? assistantLabel : transcriptRoleLabel(role, agentType, profileId);
 </script>
 
-<div
-  class="transcript"
-  bind:this={scroller}
-  onscroll={onScroll}
-  data-testid="ghost-transcript"
-  aria-busy={status === 'loading' || loadingOlder}
->
-  {#if status === 'loading'}
-    <div class="state">正在读取会话记录…</div>
-  {:else if status === 'error'}
-    <div class="state error">
-      <p>{errorText}</p>
-      {#if avSessionId}
-        <button type="button" class="link-btn" onclick={() => void loadNewest(avSessionId)}>
-          <Icon name="refresh" size={13} />
-          <span>重试</span>
-        </button>
-      {/if}
+<div class="transcript-shell" bind:this={shell}>
+  {#if zoomPercent !== TRANSCRIPT_ZOOM_DEFAULT || showZoomToast}
+    <div
+      class="zoom-pill"
+      role="group"
+      aria-label="会话内容缩放"
+      data-testid="transcript-zoom-pill"
+    >
+      <button
+        type="button"
+        class="zoom-step"
+        title="缩小会话内容 (Ctrl+滚轮下)"
+        aria-label="缩小会话内容"
+        disabled={zoomPercent <= TRANSCRIPT_ZOOM_MIN}
+        onclick={() => void applyZoom(stepTranscriptZoom(zoomPercent, -1))}
+      >
+        −
+      </button>
+      <button
+        type="button"
+        class="zoom-value"
+        title="点击重置为 100% (Ctrl+0)"
+        aria-label={`当前缩放 ${zoomPercent}%，点击重置为 100%`}
+        onclick={() => void applyZoom(TRANSCRIPT_ZOOM_DEFAULT)}
+      >
+        {zoomPercent}%
+      </button>
+      <button
+        type="button"
+        class="zoom-step"
+        title="放大会话内容 (Ctrl+滚轮上)"
+        aria-label="放大会话内容"
+        disabled={zoomPercent >= TRANSCRIPT_ZOOM_MAX}
+        onclick={() => void applyZoom(stepTranscriptZoom(zoomPercent, 1))}
+      >
+        +
+      </button>
     </div>
-  {:else}
-    <div class="log">
+  {/if}
+
+  <div
+    class="transcript"
+    bind:this={scroller}
+    onscroll={onScroll}
+    data-testid="ghost-transcript"
+    aria-busy={status === 'loading' || loadingOlder}
+  >
+    {#if status === 'loading'}
+      <div class="state">正在读取会话记录…</div>
+    {:else if status === 'error'}
+      <div class="state error">
+        <p>{errorText}</p>
+        {#if avSessionId}
+          <button type="button" class="link-btn" onclick={() => void loadNewest(avSessionId)}>
+            <Icon name="refresh" size={13} />
+            <span>重试</span>
+          </button>
+        {/if}
+      </div>
+    {:else}
+      <div
+        class="log"
+        data-zoom={zoomPercent}
+        style:--transcript-zoom={zoomPercent !== TRANSCRIPT_ZOOM_DEFAULT
+          ? String(zoomPercent / 100)
+          : undefined}
+      >
       <div class="edge">
         {#if hasMore}
           <button
@@ -312,9 +458,69 @@
       {/each}
     </div>
   {/if}
+  </div>
 </div>
 
 <style>
+  .transcript-shell {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .zoom-pill {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
+    box-shadow: var(--shadow-popover);
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+
+  .zoom-step,
+  .zoom-value {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    border-radius: 999px;
+    line-height: 1;
+    padding: 4px 6px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .zoom-step {
+    font-weight: 600;
+    min-width: 22px;
+  }
+
+  .zoom-value {
+    min-width: 44px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .zoom-step:hover:not(:disabled),
+  .zoom-value:hover {
+    background: var(--surface-hover);
+  }
+
+  .zoom-step:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
   .transcript {
     flex: 1;
     min-height: 0;
@@ -324,6 +530,7 @@
   }
 
   .log {
+    zoom: var(--transcript-zoom, 1);
     max-width: 900px;
     margin: 0 auto;
     padding: 12px 20px 28px;
