@@ -22,16 +22,22 @@
   const forwardTarget = $derived(appStore.forwardHistoryTarget);
 
   const backTitle = $derived.by(() => {
-    const keyHint = appStore.shortcuts.nav_back ? ` (${appStore.getShortcutLabel('nav_back')})` : '';
+    const hints = [
+      appStore.shortcuts.nav_back ? appStore.getShortcutLabel('nav_back') : '',
+      '鼠标后退键',
+    ].filter(Boolean);
+    const keyHint = ` (${hints.join(' / ')})`;
     if (!backTarget) return `返回上一个终端${keyHint}`;
     const name = backTarget.node.title || backTarget.node.tmux_session_name || backTarget.node.node_key;
     return `返回上一个终端: ${name}${keyHint}`;
   });
 
   const forwardTitle = $derived.by(() => {
-    const keyHint = appStore.shortcuts.nav_forward
-      ? ` (${appStore.getShortcutLabel('nav_forward')})`
-      : '';
+    const hints = [
+      appStore.shortcuts.nav_forward ? appStore.getShortcutLabel('nav_forward') : '',
+      '鼠标前进键',
+    ].filter(Boolean);
+    const keyHint = ` (${hints.join(' / ')})`;
     if (!forwardTarget) return `前进到下一个终端${keyHint}`;
     const name =
       forwardTarget.node.title || forwardTarget.node.tmux_session_name || forwardTarget.node.node_key;

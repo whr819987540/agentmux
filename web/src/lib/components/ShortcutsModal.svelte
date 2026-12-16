@@ -16,6 +16,7 @@
     { keys: ['Ctrl', 'C'], label: '终端里有选中文字时复制，否则发送中断（SIGINT）' },
     { keys: ['Ctrl', 'V'], label: '在终端里粘贴（含图片 / 文件）' },
     { keys: ['Shift', 'Enter'], label: '在终端里换行而不提交' },
+    { keys: ['鼠标后退 / 前进'], label: '按访问历史返回上一个 / 前进到下一个终端' },
     { keys: ['Esc'], label: '关闭对话框或菜单' },
     // R3-L-14: the session tree is one Tab stop.
     { keys: ['↑ / ↓'], label: '在会话树中移动（焦点在树上时）' },
