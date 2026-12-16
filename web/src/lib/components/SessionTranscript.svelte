@@ -1,20 +1,27 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import Icon from './Icon.svelte';
+  import TranscriptCodeBlock from './TranscriptCodeBlock.svelte';
+  import TranscriptMarkdown from './TranscriptMarkdown.svelte';
   import { ApiError, fetchTranscript } from '../api';
   import type { TranscriptMessage } from '../types';
+  import { copyTextToClipboard } from '../utils/transcriptMarkdown';
   import {
     activitySummary,
     activityToolNames,
     buildTranscriptItems,
     formatTranscriptTime,
+    messageCopyText,
+    toolCategory,
+    transcriptRoleBadge,
     transcriptRoleLabel,
+    type MessageItem,
   } from '../utils/transcriptView';
 
   /**
    * Read-only transcript of a session whose tmux terminal is gone (a ghost node), read from
    * AgentsView through AgentMux. Newest page first; older pages load when scrolled to the top.
-   * Text is untrusted and stays plain text (never HTML).
+   * Markdown is rendered strictly from a typed AST (never `{@html}`), matching AgentsView's format.
    */
   let {
     avSessionId,
@@ -34,6 +41,9 @@
   let loadingOlder = $state(false);
   let olderError = $state('');
   let scroller = $state<HTMLDivElement | undefined>();
+  /** Key of the message or tool entry whose copy button recently succeeded. */
+  let copiedKey = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   /** Bumped per session so a late answer for the previous session is dropped. */
   let generation = 0;
 
@@ -46,6 +56,22 @@
       return err.message || `HTTP ${err.status}`;
     }
     return err instanceof Error ? err.message : String(err);
+  }
+
+  async function copyWithFeedback(key: string, text: string): Promise<void> {
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+    copiedKey = key;
+    copiedTimer = setTimeout(() => {
+      copiedKey = null;
+      copiedTimer = undefined;
+    }, 1500);
+  }
+
+  async function copyMessage(item: MessageItem): Promise<void> {
+    await copyWithFeedback(item.key, messageCopyText(item));
   }
 
   async function loadNewest(id: string): Promise<void> {
@@ -116,6 +142,10 @@
     });
   });
 
+  onDestroy(() => {
+    if (copiedTimer !== undefined) clearTimeout(copiedTimer);
+  });
+
   const assistantLabel = $derived(transcriptRoleLabel('assistant', agentType, profileId));
   const roleLabel = (role: string): string =>
     role === 'assistant' ? assistantLabel : transcriptRoleLabel(role, agentType, profileId);
@@ -169,32 +199,58 @@
 
       {#each items as item (item.key)}
         {#if item.type === 'message'}
+          {@const copyable = messageCopyText(item)}
           <article
             class="msg"
             class:user={item.role === 'user'}
+            class:assistant={item.role !== 'user'}
             class:continued={item.continued}
             title={item.continued ? formatTranscriptTime(item.timestamp) : undefined}
           >
             {#if !item.continued}
               <header class="msg-head">
+                <span class="role-icon" class:user={item.role === 'user'} aria-hidden="true">
+                  {transcriptRoleBadge(item.role)}
+                </span>
                 <span class="who">{roleLabel(item.role)}</span>
                 {#if item.timestamp}
                   <time datetime={item.timestamp}>{formatTranscriptTime(item.timestamp)}</time>
                 {/if}
+                {#if copyable}
+                  <button
+                    type="button"
+                    class="msg-copy"
+                    class:copied={copiedKey === item.key}
+                    title={copiedKey === item.key ? '已复制' : '复制消息'}
+                    aria-label={copiedKey === item.key ? '已复制消息' : '复制消息'}
+                    onclick={() => void copyMessage(item)}
+                  >
+                    <Icon name={copiedKey === item.key ? 'check' : 'copy'} size={12} />
+                  </button>
+                {/if}
               </header>
             {/if}
-            {#each item.parts as part, i (i)}
-              {#if part.type === 'text'}
-                <div class="msg-text">{part.text}</div>
-              {:else if part.type === 'code'}
-                <pre class="msg-code" data-lang={part.lang || undefined}><code>{part.text}</code></pre>
-              {:else}
-                <details class="thinking">
-                  <summary>思考过程</summary>
-                  <div class="thinking-text">{part.text}</div>
-                </details>
-              {/if}
-            {/each}
+            <div class="msg-body">
+              {#each item.parts as part, i (i)}
+                {#if part.type === 'text'}
+                  <div class="msg-text">
+                    <TranscriptMarkdown text={part.text} />
+                  </div>
+                {:else if part.type === 'code'}
+                  <TranscriptCodeBlock text={part.text} lang={part.lang} />
+                {:else}
+                  <details class="thinking">
+                    <summary>
+                      <span class="fold-chevron" aria-hidden="true">
+                        <Icon name="chevron-right" size={11} strokeWidth={2.2} />
+                      </span>
+                      <span class="thinking-label">思考过程</span>
+                    </summary>
+                    <div class="thinking-text">{part.text}</div>
+                  </details>
+                {/if}
+              {/each}
+            </div>
             {#if item.truncated}
               <p class="cut">内容过长，这里只显示前一部分；完整内容请在 AgentsView 中查看。</p>
             {/if}
@@ -202,6 +258,9 @@
         {:else}
           <details class="activity">
             <summary>
+              <span class="fold-chevron" aria-hidden="true">
+                <Icon name="chevron-right" size={11} strokeWidth={2.2} />
+              </span>
               <Icon name="terminal" size={12} />
               <span class="activity-count">{activitySummary(item)}</span>
               {#if item.toolCount > 0}
@@ -212,20 +271,35 @@
               {#each item.entries as entry (entry.key)}
                 <li class="entry">
                   {#if entry.type === 'tool'}
+                    {@const cat = toolCategory(entry.tool)}
                     <div class="entry-head">
-                      <span class="entry-name">{entry.tool}</span>
+                      <span class="entry-name cat-{cat}">{entry.tool || 'Tool'}</span>
                       {#if entry.label}
                         <span class="entry-label">{entry.label}</span>
+                      {/if}
+                      {#if entry.text}
+                        <button
+                          type="button"
+                          class="entry-copy"
+                          class:copied={copiedKey === entry.key}
+                          title={copiedKey === entry.key ? '已复制' : '复制工具内容'}
+                          aria-label={copiedKey === entry.key ? '已复制工具内容' : '复制工具内容'}
+                          onclick={() => void copyWithFeedback(entry.key, entry.text)}
+                        >
+                          <Icon name={copiedKey === entry.key ? 'check' : 'copy'} size={11} />
+                        </button>
                       {/if}
                     </div>
                     {#if entry.text}
                       <pre class="entry-body">{entry.text}</pre>
                     {/if}
                   {:else}
-                    <div class="entry-head">
-                      <span class="entry-name thinking-name">思考</span>
+                    <div class="entry-thinking-card">
+                      <div class="entry-head">
+                        <span class="entry-name thinking-name">思考</span>
+                      </div>
+                      <div class="entry-thinking">{entry.text}</div>
                     </div>
-                    <div class="entry-thinking">{entry.text}</div>
                   {/if}
                   {#if entry.truncated}
                     <span class="cut">（已截断）</span>
@@ -250,7 +324,7 @@
   }
 
   .log {
-    max-width: 880px;
+    max-width: 900px;
     margin: 0 auto;
     padding: 12px 20px 28px;
     display: flex;
@@ -317,17 +391,18 @@
   .msg {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 14px;
-    border-radius: var(--radius-md);
+    gap: 8px;
+    padding: 12px 16px;
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
     border: 1px solid var(--border-hairline);
-    background: var(--surface-panel);
+    border-left: 4px solid var(--av-assistant-rail);
+    background: var(--av-assistant-bg);
     min-width: 0;
   }
 
   .msg.user {
-    background: var(--surface-inset);
-    border-left: 3px solid var(--accent);
+    background: var(--av-user-bg);
+    border-left-color: var(--av-user-rail);
   }
 
   .msg.continued {
@@ -336,59 +411,139 @@
 
   .msg-head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
+    min-width: 0;
+  }
+
+  .role-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    color: #ffffff;
+    background: var(--av-assistant-badge);
+    flex-shrink: 0;
+  }
+
+  .role-icon.user {
+    background: var(--av-user-badge);
   }
 
   .who {
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
-    color: var(--ink-secondary);
+    color: var(--ink-primary);
+    letter-spacing: 0.01em;
   }
 
   .msg-head time {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--ink-muted);
+  }
+
+  .msg-copy {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink-muted);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.14s ease, background 0.12s ease, color 0.12s ease;
+  }
+
+  .msg:hover .msg-copy,
+  .msg-copy:focus-visible,
+  .msg-copy.copied {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .msg-copy {
+      opacity: 0.72;
+    }
+  }
+
+  .msg-copy:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-hairline);
+    color: var(--ink-primary);
+  }
+
+  .msg-copy.copied {
+    color: var(--signal-done);
+  }
+
+  .msg-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
   }
 
   .msg-text {
-    font-size: 13.5px;
-    line-height: 1.6;
-    color: var(--ink-primary);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    min-width: 0;
   }
 
-  .msg-code,
-  .entry-body {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border-hairline);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--ink-primary);
-    white-space: pre;
-    overflow-x: auto;
-    max-height: 420px;
-    overflow-y: auto;
+  .fold-chevron {
+    display: inline-flex;
+    align-items: center;
+    color: var(--ink-muted);
+    transition: transform 0.14s ease;
+    flex-shrink: 0;
   }
 
-  .thinking summary,
-  .activity summary {
+  details[open] > summary .fold-chevron {
+    transform: rotate(90deg);
+  }
+
+  .thinking {
+    border-left: 2px solid var(--av-thinking-accent);
+    background: var(--av-thinking-bg);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    overflow: hidden;
+  }
+
+  .thinking summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
     cursor: pointer;
     font-size: 12px;
-    color: var(--ink-muted);
+    font-weight: 600;
+    color: var(--av-thinking-accent);
     user-select: none;
+    list-style: none;
   }
 
-  .thinking-text,
-  .entry-thinking {
-    margin-top: 6px;
+  .thinking summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .thinking summary:hover {
+    background: var(--surface-hover);
+  }
+
+  .thinking-label {
+    letter-spacing: 0.01em;
+  }
+
+  .thinking-text {
+    padding: 2px 12px 10px 14px;
     font-size: 12.5px;
-    line-height: 1.55;
+    line-height: 1.6;
     color: var(--ink-secondary);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
@@ -401,10 +556,11 @@
   }
 
   .activity {
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-md);
+    border: 1px solid var(--av-tool-border);
+    border-left: 3px solid var(--av-tool-accent);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
     padding: 6px 12px;
-    background: transparent;
+    background: var(--av-tool-bg);
   }
 
   .activity summary {
@@ -413,6 +569,10 @@
     gap: 6px;
     min-height: 22px;
     list-style: none;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--ink-muted);
+    user-select: none;
   }
 
   .activity summary::-webkit-details-marker {
@@ -420,7 +580,8 @@
   }
 
   .activity-count {
-    color: var(--ink-secondary);
+    color: var(--ink-primary);
+    font-weight: 500;
     flex-shrink: 0;
   }
 
@@ -429,6 +590,9 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-muted);
   }
 
   .activity-list {
@@ -449,7 +613,7 @@
 
   .entry-head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
     min-width: 0;
   }
@@ -457,26 +621,120 @@
   .entry-name {
     flex-shrink: 0;
     font-family: var(--font-mono);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     color: var(--ink-secondary);
     background: var(--surface-chip);
     border-radius: 4px;
     padding: 1px 6px;
+    border: 1px solid var(--border-hairline);
+  }
+
+  .entry-name.cat-read {
+    color: var(--av-cat-read);
+    border-color: color-mix(in srgb, var(--av-cat-read) 32%, transparent);
+    background: color-mix(in srgb, var(--av-cat-read) 10%, transparent);
+  }
+
+  .entry-name.cat-edit {
+    color: var(--av-cat-edit);
+    border-color: color-mix(in srgb, var(--av-cat-edit) 32%, transparent);
+    background: color-mix(in srgb, var(--av-cat-edit) 10%, transparent);
+  }
+
+  .entry-name.cat-bash {
+    color: var(--av-cat-bash);
+    border-color: color-mix(in srgb, var(--av-cat-bash) 34%, transparent);
+    background: color-mix(in srgb, var(--av-cat-bash) 11%, transparent);
+  }
+
+  .entry-name.cat-task {
+    color: var(--av-cat-task);
+    border-color: color-mix(in srgb, var(--av-cat-task) 32%, transparent);
+    background: color-mix(in srgb, var(--av-cat-task) 10%, transparent);
+  }
+
+  .entry-name.cat-tool {
+    color: var(--av-cat-tool);
+    border-color: color-mix(in srgb, var(--av-cat-tool) 32%, transparent);
+    background: color-mix(in srgb, var(--av-cat-tool) 10%, transparent);
+  }
+
+  .entry-name.cat-other {
+    color: var(--av-cat-other);
   }
 
   .thinking-name {
     font-family: var(--font-sans);
+    color: var(--av-thinking-accent);
+    border-color: color-mix(in srgb, var(--av-thinking-accent) 32%, transparent);
+    background: color-mix(in srgb, var(--av-thinking-accent) 10%, transparent);
   }
 
   .entry-label {
     font-size: 12.5px;
     color: var(--ink-primary);
     overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .entry-copy {
+    margin-left: auto;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--ink-muted);
+    cursor: pointer;
+  }
+
+  .entry-copy:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-hairline);
+    color: var(--ink-primary);
+  }
+
+  .entry-copy.copied {
+    color: var(--signal-done);
   }
 
   .entry-body {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--av-code-bg);
+    border: 1px solid var(--av-code-border);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--av-code-text);
+    white-space: pre;
+    overflow-x: auto;
     max-height: 240px;
+    overflow-y: auto;
+  }
+
+  .entry-thinking-card {
+    border-left: 2px solid var(--av-thinking-accent);
+    background: var(--av-thinking-bg);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    padding: 6px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .entry-thinking {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-secondary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   @media (max-width: 600px) {
@@ -485,7 +743,7 @@
     }
 
     .msg {
-      padding: 9px 11px;
+      padding: 10px 12px;
     }
   }
 </style>

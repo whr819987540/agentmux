@@ -98,9 +98,14 @@ export const loadTerminalPane = lazyModule(() =>
 /** All dialogs in one chunk: they are small, and prefetched together after sign-in. */
 export const loadModals = lazyModule(() => import('./components/modals'));
 
+/** Read-only ghost card + transcript Markdown renderer, kept out of the main bundle. */
+export const loadGhostCard = lazyModule(() =>
+  import('./components/GhostCard.svelte').then((m) => m.default),
+);
+
 type IdleScheduler = (cb: () => void) => void;
 
-/** Prefetches the split chunks after sign-in: the terminal now, the dialogs when idle. */
+/** Prefetches the split chunks after sign-in: the terminal now, dialogs & ghost transcript when idle. */
 export function prefetchAppChunks(
   idle: IdleScheduler = (cb) => {
     const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void })
@@ -112,5 +117,6 @@ export function prefetchAppChunks(
   void loadTerminalPane().catch(() => {});
   idle(() => {
     void loadModals().catch(() => {});
+    void loadGhostCard().catch(() => {});
   });
 }

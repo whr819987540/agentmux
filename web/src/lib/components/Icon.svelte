@@ -31,6 +31,7 @@
     | 'settings'
     | 'search'
     | 'check'
+    | 'copy'
     | 'x'
     | 'eye'
     | 'eye-off'
@@ -178,6 +179,9 @@
     <path d="M21 21l-4.35-4.35" />
   {:else if name === 'check'}
     <path d="M20 6L9 17l-5-5" />
+  {:else if name === 'copy'}
+    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
   {:else if name === 'x'}
     <path d="M18 6L6 18" />
     <path d="M6 6l12 12" />

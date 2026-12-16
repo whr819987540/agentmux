@@ -54,6 +54,28 @@
   --signal-danger-bg: rgba(240, 101, 101, 0.12);
   --signal-danger-border: rgba(240, 101, 101, 0.34);
 
+  /* AgentsView-aligned transcript surfaces & category accents */
+  --av-user-bg: #151b2a;
+  --av-user-rail: #6e8efb;
+  --av-user-badge: #4b6ee8;
+  --av-assistant-bg: #1b1926;
+  --av-assistant-rail: #a78bfa;
+  --av-assistant-badge: #7c3aed;
+  --av-thinking-bg: #1f1a33;
+  --av-thinking-accent: #a78bfa;
+  --av-tool-bg: rgba(245, 158, 11, 0.07);
+  --av-tool-border: rgba(245, 158, 11, 0.28);
+  --av-tool-accent: #f59e0b;
+  --av-code-bg: #0d0f16;
+  --av-code-text: #cdd6f4;
+  --av-code-border: rgba(255, 255, 255, 0.09);
+  --av-cat-read: #60a5fa;
+  --av-cat-edit: #4ade80;
+  --av-cat-bash: #f5b95b;
+  --av-cat-task: #f87171;
+  --av-cat-tool: #a78bfa;
+  --av-cat-other: #9ca3af;
+
   /* Shadows & backdrops */
   /* R3-M-26: a plain translucent backdrop; blur made the compositor repaint everything behind it. */
   --backdrop: rgba(8, 10, 14, 0.76);
@@ -133,6 +155,28 @@
   --signal-danger: #dc2626;
   --signal-danger-bg: rgba(220, 38, 38, 0.08);
   --signal-danger-border: rgba(220, 38, 38, 0.28);
+
+  /* AgentsView-aligned transcript surfaces & category accents */
+  --av-user-bg: #eef2ff;
+  --av-user-rail: #4361ee;
+  --av-user-badge: #4361ee;
+  --av-assistant-bg: #faf9ff;
+  --av-assistant-rail: #7c3aed;
+  --av-assistant-badge: #7c3aed;
+  --av-thinking-bg: #f5f3ff;
+  --av-thinking-accent: #7c3aed;
+  --av-tool-bg: #fffbf0;
+  --av-tool-border: rgba(217, 119, 6, 0.34);
+  --av-tool-accent: #b45309;
+  --av-code-bg: #1e1e2e;
+  --av-code-text: #cdd6f4;
+  --av-code-border: rgba(20, 22, 28, 0.14);
+  --av-cat-read: #2563eb;
+  --av-cat-edit: #15803d;
+  --av-cat-bash: #b45309;
+  --av-cat-task: #dc2626;
+  --av-cat-tool: #7c3aed;
+  --av-cat-other: #64748b;
 
   --backdrop: rgba(18, 20, 26, 0.5);
   --shadow-popover: 0 12px 30px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--border-strong);

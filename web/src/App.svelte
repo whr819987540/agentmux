@@ -1,15 +1,14 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import AuthGate from './lib/components/AuthGate.svelte';
-  import GhostCard from './lib/components/GhostCard.svelte';
   import Icon from './lib/components/Icon.svelte';
   import LazyLoadError from './lib/components/LazyLoadError.svelte';
   import SidebarDrawer from './lib/components/SidebarDrawer.svelte';
   import TopStatusBar from './lib/components/TopStatusBar.svelte';
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
-  // R3-L-21: the terminal (xterm) and the dialogs are split out of the main bundle.
-  import { loadModals, loadTerminalPane, prefetchAppChunks } from './lib/lazyComponents';
+  // R3-L-21: the terminal (xterm), ghost transcript (marked), and dialogs are split out of the main bundle.
+  import { loadGhostCard, loadModals, loadTerminalPane, prefetchAppChunks } from './lib/lazyComponents';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { SHORTCUT_ACTION_MAP, formatShortcutLabel, handleGlobalShortcut } from './lib/utils/shortcuts';
@@ -394,7 +393,11 @@
           {/await}
         {/key}
       {:else if appStore.selectedNode?.kind === 'ghost'}
-        <GhostCard node={appStore.selectedNode} />
+        {#await loadGhostCard() then GhostCard}
+          <GhostCard node={appStore.selectedNode} />
+        {:catch}
+          <LazyLoadError what="会话记录组件" inline />
+        {/await}
       {:else if !appStore.treeReady}
         <!-- R3-L-11: nothing is selected yet because the sessions are still loading. -->
         <div class="empty-focus" data-testid="main-loading">
