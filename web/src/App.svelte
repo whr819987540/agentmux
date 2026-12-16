@@ -13,6 +13,10 @@
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { SHORTCUT_ACTION_MAP, formatShortcutLabel, handleGlobalShortcut } from './lib/utils/shortcuts';
+  import {
+    handleBrowserNavigationKeyEvent,
+    handleMouseNavigationEvent,
+  } from './lib/utils/mouseNavigation';
   import { modalShell } from './lib/utils/modalShell';
   import { guardStrayDrop } from './lib/utils/strayDrop';
   import { attentionLevel, buildAttentionFavicon, formatAttentionTitle } from './lib/utils/attention';
@@ -76,9 +80,34 @@
     if (appStore.authLocked) {
       return;
     }
+    handleBrowserNavigationKeyEvent(
+      ev,
+      {
+        onBack: () => void appStore.navigateBack(),
+        onForward: () => void appStore.navigateForward(),
+      },
+      { disabled: appStore.hasBlockingModalOpen },
+    );
+    if (ev.defaultPrevented) {
+      return;
+    }
     handleGlobalShortcut(ev, appStore.shortcuts, appStore.buildShortcutHandlers(), {
       disabled: appStore.hasBlockingModalOpen,
     });
+  }
+
+  function handleMouseNavigation(ev: MouseEvent): void {
+    handleMouseNavigationEvent(
+      ev,
+      {
+        onBack: () => void appStore.navigateBack(),
+        onForward: () => void appStore.navigateForward(),
+      },
+      {
+        locked: appStore.authLocked,
+        disabled: appStore.hasBlockingModalOpen,
+      },
+    );
   }
 
   async function confirmKill(): Promise<void> {
@@ -118,6 +147,9 @@
     stopLayoutMedia = watchLayoutMedia((media) => appStore.setLayoutMedia(media));
     stopViewportFit = installViewportFit();
     window.addEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('mousedown', handleMouseNavigation, true);
+    window.addEventListener('mouseup', handleMouseNavigation, true);
+    window.addEventListener('auxclick', handleMouseNavigation, true);
     window.addEventListener('dragover', blockStrayFileDrop);
     window.addEventListener('drop', blockStrayFileDrop);
     document.addEventListener('visibilitychange', handleNotificationPermissionRecheck);
@@ -147,6 +179,9 @@
     document.title = formatAttentionTitle({ waiting: 0, unread: 0 });
     document.documentElement.classList.remove('motion-paused', 'window-inactive');
     window.removeEventListener('keydown', handleGlobalKeyDown);
+    window.removeEventListener('mousedown', handleMouseNavigation, true);
+    window.removeEventListener('mouseup', handleMouseNavigation, true);
+    window.removeEventListener('auxclick', handleMouseNavigation, true);
     window.removeEventListener('dragover', blockStrayFileDrop);
     window.removeEventListener('drop', blockStrayFileDrop);
     appStore.disconnectSSE();

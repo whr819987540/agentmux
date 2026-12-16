@@ -70,14 +70,14 @@ export const SHORTCUT_ACTIONS: ShortcutActionMeta[] = [
     id: 'nav_back',
     category: 'navigation',
     label: '返回上一个终端',
-    description: '按访问历史后退到上一次打开的活跃终端',
+    description: '按访问历史后退到上一次打开的活跃终端（也支持鼠标后退键）',
     defaultBinding: 'Ctrl+Shift+ArrowLeft',
   },
   {
     id: 'nav_forward',
     category: 'navigation',
     label: '前进到下一个终端',
-    description: '按访问历史前进到下一次打开的活跃终端',
+    description: '按访问历史前进到下一次打开的活跃终端（也支持鼠标前进键）',
     defaultBinding: 'Ctrl+Shift+ArrowRight',
   },
   {
