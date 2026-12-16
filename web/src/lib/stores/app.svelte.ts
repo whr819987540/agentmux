@@ -104,6 +104,10 @@ import { findAdjacentListTerminal } from '../utils/listNavigation';
 import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
 import { isBrowserOffline, reconnectDelayMs } from '../utils/reconnectBackoff';
 import {
+  findConfiguredProject,
+  resolveWorkspaceDefaults,
+} from '../utils/workspaceDefaults';
+import {
   createPendingFocusTarget,
   findFocusTargetNode,
   isPendingFocusTargetExpired,
@@ -404,20 +408,11 @@ export function buildQuickProjectDeriveValues(
   prefs: Preferences,
   availableProfiles: Profile[],
 ): DeriveFormValues | null {
-  const findProjectInfo = (projName: string): ProjectInfo | undefined => {
-    const trimmed = projName.trim();
-    if (!trimmed) return undefined;
-    return (
-      configuredProjects.find((p) => p.name === trimmed) ??
-      configuredProjects.find((p) => p.name.toLowerCase() === trimmed.toLowerCase())
-    );
-  };
-
   if (selectedNode) {
     const project = (selectedNode.project || '').trim();
     let cwd = (selectedNode.cwd || '').trim();
     if (!cwd && project) {
-      const info = findProjectInfo(project);
+      const info = findConfiguredProject(project, configuredProjects);
       if (info) {
         cwd = info.path || info.expanded_path || '';
       }
@@ -461,7 +456,7 @@ export function buildQuickProjectDeriveValues(
 
   const filterProj = projectFilter.trim();
   if (filterProj) {
-    const info = findProjectInfo(filterProj);
+    const info = findConfiguredProject(filterProj, configuredProjects);
     return {
       parent: null,
       project: filterProj,
@@ -475,6 +470,25 @@ export function buildQuickProjectDeriveValues(
       initialTask: '',
       workspaceId: activeWorkspace ? activeWorkspace.id : undefined,
     };
+  }
+
+  if (activeWorkspace) {
+    const wsDefaults = resolveWorkspaceDefaults(activeWorkspace, configuredProjects);
+    if (wsDefaults.project || wsDefaults.cwd) {
+      return {
+        parent: null,
+        project: wsDefaults.project,
+        cwd: wsDefaults.cwd,
+        agentType: 'agy',
+        profileId: chooseDefaultProfile(null, prefs, availableProfiles),
+        launchMode: prefs.launch_mode || 'direct',
+        name: '',
+        injectContext: false,
+        contextPrompt: '',
+        initialTask: '',
+        workspaceId: activeWorkspace.id,
+      };
+    }
   }
 
   return null;
@@ -2898,12 +2912,14 @@ export class AppStore {
     this.editingWorkspaceId = '';
     this.workspacePreselectNode = preselectNode;
     this.workspaceModalOpen = true;
+    void this.refreshProjects();
   }
 
   openEditWorkspaceModal(workspaceId: string): void {
     this.editingWorkspaceId = workspaceId;
     this.workspacePreselectNode = null;
     this.workspaceModalOpen = true;
+    void this.refreshProjects();
   }
 
   closeWorkspaceModal(): void {

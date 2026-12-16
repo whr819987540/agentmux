@@ -22,14 +22,25 @@ type WorkspaceMember struct {
 }
 
 type Workspace struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Color       string            `json:"color"`
-	Description string            `json:"description"`
-	SortOrder   int               `json:"sort_order"`
-	Members     []WorkspaceMember `json:"members"`
-	CreatedAt   string            `json:"created_at"`
-	UpdatedAt   string            `json:"updated_at"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Color          string            `json:"color"`
+	Description    string            `json:"description"`
+	DefaultProject string            `json:"default_project"`
+	DefaultCWD     string            `json:"default_cwd"`
+	SortOrder      int               `json:"sort_order"`
+	Members        []WorkspaceMember `json:"members"`
+	CreatedAt      string            `json:"created_at"`
+	UpdatedAt      string            `json:"updated_at"`
+}
+
+type WorkspacePatch struct {
+	Name           *string
+	Color          *string
+	Description    *string
+	DefaultProject *string
+	DefaultCWD     *string
+	Members        *[]WorkspaceMember
 }
 
 func generateWorkspaceID() string {
@@ -57,7 +68,7 @@ func normalizeWorkspaceMember(m WorkspaceMember) (WorkspaceMember, bool) {
 
 func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, color, description, sort_order, created_at, updated_at
+SELECT id, name, color, description, default_project, default_cwd, sort_order, created_at, updated_at
 FROM workspaces
 ORDER BY sort_order ASC, created_at ASC, id ASC`)
 	if err != nil {
@@ -71,6 +82,7 @@ ORDER BY sort_order ASC, created_at ASC, id ASC`)
 		var ws Workspace
 		if err := rows.Scan(
 			&ws.ID, &ws.Name, &ws.Color, &ws.Description,
+			&ws.DefaultProject, &ws.DefaultCWD,
 			&ws.SortOrder, &ws.CreatedAt, &ws.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan workspace: %w", err)
@@ -123,9 +135,10 @@ type wsQuerier interface {
 func (s *Store) getWorkspaceWithQuerier(ctx context.Context, q wsQuerier, id string) (*Workspace, error) {
 	var ws Workspace
 	err := q.QueryRowContext(ctx, `
-SELECT id, name, color, description, sort_order, created_at, updated_at
+SELECT id, name, color, description, default_project, default_cwd, sort_order, created_at, updated_at
 FROM workspaces WHERE id = ?`, id).Scan(
 		&ws.ID, &ws.Name, &ws.Color, &ws.Description,
+		&ws.DefaultProject, &ws.DefaultCWD,
 		&ws.SortOrder, &ws.CreatedAt, &ws.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -173,6 +186,8 @@ func (s *Store) CreateWorkspace(ctx context.Context, ws Workspace) (*Workspace, 
 		color = "#6e8efb"
 	}
 	desc := strings.TrimSpace(ws.Description)
+	defaultProject := strings.TrimSpace(ws.DefaultProject)
+	defaultCWD := strings.TrimSpace(ws.DefaultCWD)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -187,9 +202,9 @@ func (s *Store) CreateWorkspace(ctx context.Context, ws Workspace) (*Workspace, 
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO workspaces (id, name, color, description, sort_order, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
-		id, name, color, desc, nextOrder,
+INSERT INTO workspaces (id, name, color, description, default_project, default_cwd, sort_order, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+		id, name, color, desc, defaultProject, defaultCWD, nextOrder,
 	); err != nil {
 		return nil, fmt.Errorf("insert workspace: %w", err)
 	}
@@ -214,7 +229,7 @@ VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT
 	return created, nil
 }
 
-func (s *Store) UpdateWorkspace(ctx context.Context, id string, name, color, description *string, members *[]WorkspaceMember) (*Workspace, error) {
+func (s *Store) UpdateWorkspace(ctx context.Context, id string, patch WorkspacePatch) (*Workspace, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin update workspace tx: %w", err)
@@ -227,34 +242,42 @@ func (s *Store) UpdateWorkspace(ctx context.Context, id string, name, color, des
 	}
 
 	nextName := existing.Name
-	if name != nil {
-		trimmed := strings.TrimSpace(*name)
+	if patch.Name != nil {
+		trimmed := strings.TrimSpace(*patch.Name)
 		if trimmed == "" {
 			return nil, errors.New("workspace name cannot be empty")
 		}
 		nextName = trimmed
 	}
 	nextColor := existing.Color
-	if color != nil && strings.TrimSpace(*color) != "" {
-		nextColor = strings.TrimSpace(*color)
+	if patch.Color != nil && strings.TrimSpace(*patch.Color) != "" {
+		nextColor = strings.TrimSpace(*patch.Color)
 	}
 	nextDesc := existing.Description
-	if description != nil {
-		nextDesc = strings.TrimSpace(*description)
+	if patch.Description != nil {
+		nextDesc = strings.TrimSpace(*patch.Description)
+	}
+	nextDefaultProject := existing.DefaultProject
+	if patch.DefaultProject != nil {
+		nextDefaultProject = strings.TrimSpace(*patch.DefaultProject)
+	}
+	nextDefaultCWD := existing.DefaultCWD
+	if patch.DefaultCWD != nil {
+		nextDefaultCWD = strings.TrimSpace(*patch.DefaultCWD)
 	}
 
 	if _, err := tx.ExecContext(ctx, `
 UPDATE workspaces
-SET name = ?, color = ?, description = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?`, nextName, nextColor, nextDesc, id); err != nil {
+SET name = ?, color = ?, description = ?, default_project = ?, default_cwd = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id = ?`, nextName, nextColor, nextDesc, nextDefaultProject, nextDefaultCWD, id); err != nil {
 		return nil, fmt.Errorf("update workspace %s: %w", id, err)
 	}
 
-	if members != nil {
+	if patch.Members != nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ?`, id); err != nil {
 			return nil, fmt.Errorf("clear workspace_members %s: %w", id, err)
 		}
-		for _, raw := range *members {
+		for _, raw := range *patch.Members {
 			m, ok := normalizeWorkspaceMember(raw)
 			if !ok {
 				continue

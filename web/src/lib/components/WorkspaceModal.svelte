@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import DirectoryBrowser from './DirectoryBrowser.svelte';
   import Icon from './Icon.svelte';
   import {
     WORKSPACE_COLORS,
@@ -10,8 +11,13 @@
     flattenTree,
     treeContainsMember,
   } from '../stores/app.svelte';
-  import type { TreeNode, WorkspaceMember } from '../types';
+  import type { ProjectInfo, TreeNode, WorkspaceMember } from '../types';
   import { modalShell } from '../utils/modalShell';
+  import {
+    findConfiguredProject,
+    findConfiguredProjectByPath,
+    isSameDir,
+  } from '../utils/workspaceDefaults';
 
   const editingWorkspace = $derived(
     appStore.editingWorkspaceId
@@ -19,9 +25,16 @@
       : null,
   );
 
+  let modalCardEl: HTMLDivElement | undefined = $state();
   let name = $state('');
   let color = $state(WORKSPACE_COLORS[0]);
   let description = $state('');
+  let defaultProject = $state('');
+  let defaultCwd = $state('');
+  let lastAutoProject = '';
+  let lastAutoCwd = '';
+  let browserOpen = $state(false);
+  let browserRef: { loadDirectory: (targetPath?: string) => Promise<void> } | undefined = $state();
   let selectedRootKeys = $state<Set<string>>(new Set());
   let searchQuery = $state('');
   let pickerProject = $state('');
@@ -29,6 +42,36 @@
   let deleting = $state(false);
   let confirmDelete = $state(false);
   let errorText = $state('');
+
+  const quickProjects = $derived.by<ProjectInfo[]>(() => {
+    const byName = new Map<string, ProjectInfo>();
+    for (const p of appStore.configuredProjects) {
+      if (p.name) byName.set(p.name, p);
+    }
+    return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  });
+
+  const matchedDefaultProject = $derived(
+    findConfiguredProject(defaultProject, appStore.configuredProjects),
+  );
+
+  const defaultCwdPlaceholder = $derived(
+    matchedDefaultProject?.path || matchedDefaultProject?.expanded_path
+      ? `留空自动使用 ${matchedDefaultProject.path || matchedDefaultProject.expanded_path}`
+      : '例如 ~/projects/fedlora_sec（可选）',
+  );
+
+  const matchedByName = $derived(
+    !defaultProject.trim() && !defaultCwd.trim()
+      ? findConfiguredProject(name, appStore.configuredProjects)
+      : undefined,
+  );
+
+  const defaultProjectPlaceholder = $derived(
+    matchedByName
+      ? `留空将按同名项目匹配「${matchedByName.name}」`
+      : '可选，例如 fedlora_sec',
+  );
 
   $effect(() => {
     const isOpen = appStore.workspaceModalOpen;
@@ -44,6 +87,10 @@
         name = ws.name;
         color = ws.color || WORKSPACE_COLORS[0];
         description = ws.description || '';
+        defaultProject = ws.default_project || '';
+        defaultCwd = ws.default_cwd || '';
+        lastAutoProject = defaultProject;
+        lastAutoCwd = defaultCwd;
         const next = new Set<string>();
         for (const root of appStore.tree.roots) {
           if (treeContainsMember(root, ws.members)) {
@@ -55,6 +102,10 @@
         name = '';
         color = WORKSPACE_COLORS[appStore.workspaces.length % WORKSPACE_COLORS.length];
         description = '';
+        defaultProject = '';
+        defaultCwd = '';
+        lastAutoProject = '';
+        lastAutoCwd = '';
         const next = new Set<string>();
         if (preselect) {
           const root = findContainingRoot(appStore.tree.roots, preselect) ?? preselect;
@@ -62,12 +113,84 @@
         }
         selectedRootKeys = next;
       }
+      browserOpen = false;
       searchQuery = '';
       pickerProject = '';
       confirmDelete = false;
       errorText = '';
     });
   });
+
+  function handleDefaultProjectInput(nextProj: string): void {
+    defaultProject = nextProj;
+    const canAutoUpdateCwd = !defaultCwd.trim() || defaultCwd === lastAutoCwd;
+    if (canAutoUpdateCwd) {
+      const found = findConfiguredProject(nextProj, appStore.configuredProjects);
+      const targetPath = found?.path || found?.expanded_path || '';
+      if (targetPath) {
+        defaultCwd = targetPath;
+        lastAutoCwd = targetPath;
+      }
+    }
+  }
+
+  function handleDefaultCwdInput(nextCwd: string): void {
+    defaultCwd = nextCwd;
+    if (!defaultProject.trim() || defaultProject === lastAutoProject) {
+      const matched = findConfiguredProjectByPath(nextCwd, appStore.configuredProjects);
+      if (matched) {
+        defaultProject = matched.name;
+        lastAutoProject = matched.name;
+      }
+    }
+  }
+
+  function selectQuickProject(proj: ProjectInfo): void {
+    defaultProject = proj.name;
+    lastAutoProject = proj.name;
+    const target = proj.path || proj.expanded_path || '';
+    if (target) {
+      defaultCwd = target;
+      lastAutoCwd = target;
+      if (browserOpen) {
+        void browserRef?.loadDirectory(target);
+      }
+    }
+  }
+
+  function applyChosenDirectory(displayPath: string, fullPath: string, projectName?: string): void {
+    const nextCwd = displayPath || fullPath;
+    defaultCwd = nextCwd;
+    lastAutoCwd = nextCwd;
+
+    if (!defaultProject.trim() || defaultProject === lastAutoProject) {
+      const matched =
+        projectName ||
+        findConfiguredProjectByPath(fullPath, appStore.configuredProjects)?.name ||
+        findConfiguredProjectByPath(nextCwd, appStore.configuredProjects)?.name ||
+        '';
+      defaultProject = matched;
+      lastAutoProject = matched;
+    }
+  }
+
+  function handleConfirmBrowserDir(
+    displayPath: string,
+    fullPath: string,
+    projectName?: string,
+  ): void {
+    applyChosenDirectory(displayPath, fullPath, projectName);
+    browserOpen = false;
+    modalCardEl?.focus({ preventScroll: true });
+  }
+
+  function clearDefaults(): void {
+    defaultProject = '';
+    defaultCwd = '';
+    lastAutoProject = '';
+    lastAutoCwd = '';
+    browserOpen = false;
+  }
 
   interface TreeEntry {
     root: TreeNode;
@@ -167,6 +290,8 @@
           name: trimmedName,
           color,
           description: description.trim(),
+          default_project: defaultProject.trim(),
+          default_cwd: defaultCwd.trim(),
           members,
         });
       } else {
@@ -174,6 +299,8 @@
           name: trimmedName,
           color,
           description: description.trim(),
+          default_project: defaultProject.trim(),
+          default_cwd: defaultCwd.trim(),
           members,
         });
       }
@@ -221,6 +348,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="modal-card"
+    bind:this={modalCardEl}
     onclick={(e) => e.stopPropagation()}
     role="dialog"
     aria-modal="true"
@@ -248,6 +376,7 @@
         </button>
       </div>
 
+      <div class="modal-body">
       <div class="meta-row">
         <div class="field name-field">
           <label for="ws-name">工作区名称</label>
@@ -284,6 +413,102 @@
           placeholder="记录这个工作区的目标或涉及模块"
           maxlength="120"
         />
+      </div>
+
+      <div class="defaults-section">
+        <div class="defaults-head">
+          <div class="defaults-title-group">
+            <span class="field-label">默认目录 / 绑定项目（可选）</span>
+            <span class="defaults-hint">在此工作区新建终端时自动预填</span>
+          </div>
+          {#if defaultProject.trim() || defaultCwd.trim()}
+            <button
+              type="button"
+              class="clear-defaults-btn"
+              onclick={clearDefaults}
+            >
+              清空
+            </button>
+          {/if}
+        </div>
+
+        <div class="defaults-grid">
+          <div class="field">
+            <label for="ws-default-project">绑定项目 (@cc_project)</label>
+            <input
+              id="ws-default-project"
+              list="ws-project-list"
+              value={defaultProject}
+              oninput={(e) => handleDefaultProjectInput((e.target as HTMLInputElement).value)}
+              placeholder={defaultProjectPlaceholder}
+              maxlength="128"
+            />
+            <datalist id="ws-project-list">
+              {#each appStore.allProjects as proj (proj)}
+                <option value={proj}></option>
+              {/each}
+            </datalist>
+          </div>
+
+          <div class="field">
+            <label for="ws-default-cwd">默认工作目录 (CWD)</label>
+            <div class="cwd-input-row">
+              <input
+                id="ws-default-cwd"
+                value={defaultCwd}
+                oninput={(e) => handleDefaultCwdInput((e.target as HTMLInputElement).value)}
+                placeholder={defaultCwdPlaceholder}
+              />
+              <button
+                type="button"
+                class="browse-btn"
+                class:active={browserOpen}
+                aria-expanded={browserOpen}
+                onclick={() => (browserOpen = !browserOpen)}
+              >
+                <Icon name={browserOpen ? 'folder-open' : 'folder'} size={14} />
+                <span>{browserOpen ? '收起' : '浏览'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {#if quickProjects.length > 0}
+          <div class="quick-projects" aria-label="快捷绑定项目">
+            {#each quickProjects as proj (proj.name)}
+              {@const selected =
+                defaultProject === proj.name ||
+                (!defaultProject.trim() &&
+                  isSameDir(defaultCwd, proj.path || '', proj.expanded_path || ''))}
+              <button
+                type="button"
+                class="proj-chip"
+                class:selected
+                aria-pressed={selected}
+                title="{proj.name} ({proj.path || proj.expanded_path || ''})"
+                onclick={() => selectQuickProject(proj)}
+              >
+                {#if proj.color}
+                  <span class="chip-dot" style="background: {proj.color}"></span>
+                {:else}
+                  <span class="chip-dot discovered"></span>
+                {/if}
+                <span>{proj.name}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if browserOpen}
+          <DirectoryBrowser
+            bind:this={browserRef}
+            selectedCwd={defaultCwd}
+            initialPath={defaultCwd}
+            configuredProjects={appStore.configuredProjects}
+            onSelect={applyChosenDirectory}
+            onConfirmCurrent={handleConfirmBrowserDir}
+          />
+        {/if}
       </div>
 
       <div class="picker-section">
@@ -384,6 +609,7 @@
             {/each}
           {/if}
         </div>
+      </div>
       </div>
 
       {#if errorText}
@@ -487,6 +713,17 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .modal-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-right: 2px;
   }
 
   .modal-header h3 {
@@ -595,12 +832,164 @@
     box-shadow: 0 0 0 2px var(--surface-panel) inset;
   }
 
+  .defaults-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 11px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-inset);
+    flex-shrink: 0;
+  }
+
+  .defaults-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .defaults-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .defaults-hint {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .clear-defaults-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .clear-defaults-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .defaults-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr);
+    gap: 10px;
+  }
+
+  .defaults-section .field input {
+    background: var(--surface-panel);
+  }
+
+  .cwd-input-row {
+    display: flex;
+    gap: 6px;
+    align-items: stretch;
+  }
+
+  .cwd-input-row input {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+  }
+
+  .browse-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .browse-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .browse-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .quick-projects {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-height: 68px;
+    overflow-y: auto;
+  }
+
+  .proj-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-panel);
+    color: var(--ink-secondary);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .proj-chip:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--ink-primary);
+  }
+
+  .proj-chip.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .chip-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .chip-dot.discovered {
+    background: var(--ink-muted);
+    opacity: 0.65;
+  }
+
+  @media (max-width: 560px) {
+    .defaults-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   .picker-section {
     display: flex;
     flex-direction: column;
     gap: 10px;
     min-height: 0;
-    flex: 1;
+    flex: 1 0 auto;
     border-top: 1px solid var(--border-hairline);
     padding-top: 14px;
   }
@@ -653,8 +1042,8 @@
 
   .tree-picker-list {
     flex: 1;
-    min-height: 160px;
-    max-height: 310px;
+    min-height: 150px;
+    max-height: 260px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -832,6 +1221,7 @@
     padding-top: 10px;
     border-top: 1px solid var(--border-hairline);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .footer-left,

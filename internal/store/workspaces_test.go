@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -17,9 +18,11 @@ func TestWorkspacesCRUD_And_Backfill(t *testing.T) {
 
 	// Create workspace with mixed AV + transient tmux members
 	ws, err := st.CreateWorkspace(ctx, Workspace{
-		Name:        "Cross-Project Sprint",
-		Color:       "#34d399",
-		Description: "Backend + Frontend",
+		Name:           "Cross-Project Sprint",
+		Color:          "#34d399",
+		Description:    "Backend + Frontend",
+		DefaultProject: "  fedlora_sec  ",
+		DefaultCWD:     "  ~/projects/fedlora_sec  ",
 		Members: []WorkspaceMember{
 			{MemberKey: "av:antigravity-cli:root-a", AVSessionID: "antigravity-cli:root-a"},
 			{MemberKey: "tmux:$25:1700000025", TmuxSessionID: "$25", TmuxCreatedAt: 1700000025},
@@ -30,6 +33,9 @@ func TestWorkspacesCRUD_And_Backfill(t *testing.T) {
 	}
 	if ws.ID == "" || ws.Name != "Cross-Project Sprint" || len(ws.Members) != 2 {
 		t.Fatalf("unexpected created workspace: %+v", ws)
+	}
+	if ws.DefaultProject != "fedlora_sec" || ws.DefaultCWD != "~/projects/fedlora_sec" {
+		t.Fatalf("expected trimmed defaults, got project=%q cwd=%q", ws.DefaultProject, ws.DefaultCWD)
 	}
 
 	// Backfill discovered AV ID for transient tmux member
@@ -71,15 +77,46 @@ func TestWorkspacesCRUD_And_Backfill(t *testing.T) {
 		t.Fatalf("expected 2 members after remove, got %+v", afterRemove.Members)
 	}
 
-	// Rename & replace members
+	// Rename & replace members without touching default_project / default_cwd
 	newName := "Unified Workspace"
 	newMembers := []WorkspaceMember{{MemberKey: "av:antigravity-cli:only-one", AVSessionID: "antigravity-cli:only-one"}}
-	patched, err := st.UpdateWorkspace(ctx, ws.ID, &newName, nil, nil, &newMembers)
+	patched, err := st.UpdateWorkspace(ctx, ws.ID, WorkspacePatch{
+		Name:    &newName,
+		Members: &newMembers,
+	})
 	if err != nil {
 		t.Fatalf("UpdateWorkspace: %v", err)
 	}
 	if patched.Name != "Unified Workspace" || len(patched.Members) != 1 {
 		t.Fatalf("unexpected patched workspace: %+v", patched)
+	}
+	if patched.DefaultProject != "fedlora_sec" || patched.DefaultCWD != "~/projects/fedlora_sec" {
+		t.Fatalf("omitted defaults should be preserved, got project=%q cwd=%q", patched.DefaultProject, patched.DefaultCWD)
+	}
+
+	// Update default_project & default_cwd, then clear them explicitly
+	nextProj := "agentmux"
+	nextCWD := "~/projects/agentmux"
+	patched, err = st.UpdateWorkspace(ctx, ws.ID, WorkspacePatch{
+		DefaultProject: &nextProj,
+		DefaultCWD:     &nextCWD,
+	})
+	if err != nil {
+		t.Fatalf("UpdateWorkspace defaults: %v", err)
+	}
+	if patched.DefaultProject != "agentmux" || patched.DefaultCWD != "~/projects/agentmux" {
+		t.Fatalf("expected updated defaults, got project=%q cwd=%q", patched.DefaultProject, patched.DefaultCWD)
+	}
+	empty := ""
+	patched, err = st.UpdateWorkspace(ctx, ws.ID, WorkspacePatch{
+		DefaultProject: &empty,
+		DefaultCWD:     &empty,
+	})
+	if err != nil {
+		t.Fatalf("UpdateWorkspace clear defaults: %v", err)
+	}
+	if patched.DefaultProject != "" || patched.DefaultCWD != "" {
+		t.Fatalf("expected cleared defaults, got project=%q cwd=%q", patched.DefaultProject, patched.DefaultCWD)
 	}
 
 	// ListWorkspaces returns 1 workspace
@@ -189,5 +226,59 @@ func TestRemoveWorkspaceMembers_PreservesDifferentTmuxCreatedAt(t *testing.T) {
 	}
 	if len(updated.Members) != 1 || updated.Members[0].MemberKey != "av:cid-old" {
 		t.Fatalf("expected only av:cid-old remaining, got %+v", updated.Members)
+	}
+}
+
+func TestWorkspacesMigration_AddsDefaultProjectAndCWDColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Seed a legacy workspaces table without default_project / default_cwd.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE workspaces (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    color       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+INSERT INTO workspaces (id, name, color, description, sort_order)
+VALUES ('ws_legacy', 'fedlora', '#f472b6', 'Legacy row', 1);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	ws, err := st.GetWorkspace(ctx, "ws_legacy")
+	if err != nil {
+		t.Fatalf("GetWorkspace(ws_legacy): %v", err)
+	}
+	if ws.Name != "fedlora" || ws.DefaultProject != "" || ws.DefaultCWD != "" {
+		t.Fatalf("unexpected migrated workspace: %+v", ws)
+	}
+
+	proj := "fedlora_sec"
+	cwd := "~/projects/fedlora_sec"
+	updated, err := st.UpdateWorkspace(ctx, "ws_legacy", WorkspacePatch{
+		DefaultProject: &proj,
+		DefaultCWD:     &cwd,
+	})
+	if err != nil {
+		t.Fatalf("UpdateWorkspace after migration: %v", err)
+	}
+	if updated.DefaultProject != "fedlora_sec" || updated.DefaultCWD != "~/projects/fedlora_sec" {
+		t.Fatalf("expected updated defaults after migration, got %+v", updated)
 	}
 }

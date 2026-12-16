@@ -97,12 +97,13 @@
         {@const waiting = summary?.waiting ?? false}
         {@const waitingCount = summary?.waitingCount ?? 0}
         {@const treeCount = summary?.roots.length ?? 0}
+        {@const defaultHint = [ws.default_project, ws.default_cwd].filter(Boolean).join(' · ')}
         <button
           type="button"
           class="rail-item ws-item"
           class:active={isActive}
           style="--ws-color: {ws.color || '#6e8efb'}"
-          title="{ws.name}（{treeCount} 棵活跃树 · {appStore.touchInput ? '长按' : '右键'}编辑）"
+          title="{ws.name}{defaultHint ? ` · ${defaultHint}` : ''}（{treeCount} 棵活跃树 · {appStore.touchInput ? '长按' : '右键'}编辑）"
           onclick={() => handleSelectWorkspace(ws)}
           oncontextmenu={(e) => handleWorkspaceContextMenu(e, ws)}
           use:longPress={{

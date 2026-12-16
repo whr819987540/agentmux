@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/whr-pc/agentmux/internal/store"
@@ -11,11 +12,13 @@ import (
 func TestWorkspacesAPI_And_DeriveAutoJoin(t *testing.T) {
 	env := setupTestEnv(t)
 
-	// 1. Create workspace
+	// 1. Create workspace with default_project and default_cwd
 	recCreate := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces", env.token, map[string]any{
-		"name":        "Fullstack Feature",
-		"color":       "#f59e0b",
-		"description": "API + Web",
+		"name":            "Fullstack Feature",
+		"color":           "#f59e0b",
+		"description":     "API + Web",
+		"default_project": "fedlora_sec",
+		"default_cwd":     "~/projects/fedlora_sec",
 		"members": []map[string]any{
 			{"member_key": "av:antigravity-cli:tree-1", "av_session_id": "antigravity-cli:tree-1"},
 		},
@@ -27,7 +30,7 @@ func TestWorkspacesAPI_And_DeriveAutoJoin(t *testing.T) {
 	if err := json.Unmarshal(recCreate.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode workspace: %v", err)
 	}
-	if created.ID == "" || len(created.Members) != 1 {
+	if created.ID == "" || len(created.Members) != 1 || created.DefaultProject != "fedlora_sec" || created.DefaultCWD != "~/projects/fedlora_sec" {
 		t.Fatalf("unexpected created workspace: %+v", created)
 	}
 
@@ -81,12 +84,59 @@ func TestWorkspacesAPI_And_DeriveAutoJoin(t *testing.T) {
 		t.Fatalf("expected only tree-2 left, got %+v", afterRem.Members)
 	}
 
-	// 5. Patch metadata & delete workspace
+	// 5. Patch metadata preserves omitted defaults, updates defaults, clears them, then deletes workspace
 	recPatch := doAuthReq(t, env.handler, http.MethodPatch, "/api/workspaces/"+created.ID, env.token, map[string]any{
 		"name": "Renamed Workspace",
 	})
 	if recPatch.Code != http.StatusOK {
 		t.Fatalf("PATCH workspace = %d %s", recPatch.Code, recPatch.Body.String())
+	}
+	var patched store.Workspace
+	_ = json.Unmarshal(recPatch.Body.Bytes(), &patched)
+	if patched.Name != "Renamed Workspace" || patched.DefaultProject != "fedlora_sec" || patched.DefaultCWD != "~/projects/fedlora_sec" {
+		t.Fatalf("omitted defaults should stay intact on PATCH, got %+v", patched)
+	}
+
+	recPatchDefaults := doAuthReq(t, env.handler, http.MethodPatch, "/api/workspaces/"+created.ID, env.token, map[string]any{
+		"default_project": "agentmux",
+		"default_cwd":     "~/projects/agentmux",
+	})
+	if recPatchDefaults.Code != http.StatusOK {
+		t.Fatalf("PATCH workspace defaults = %d %s", recPatchDefaults.Code, recPatchDefaults.Body.String())
+	}
+	_ = json.Unmarshal(recPatchDefaults.Body.Bytes(), &patched)
+	if patched.DefaultProject != "agentmux" || patched.DefaultCWD != "~/projects/agentmux" {
+		t.Fatalf("expected updated defaults, got %+v", patched)
+	}
+
+	recClearDefaults := doAuthReq(t, env.handler, http.MethodPatch, "/api/workspaces/"+created.ID, env.token, map[string]any{
+		"default_project": "",
+		"default_cwd":     "",
+	})
+	if recClearDefaults.Code != http.StatusOK {
+		t.Fatalf("PATCH workspace clear defaults = %d %s", recClearDefaults.Code, recClearDefaults.Body.String())
+	}
+	_ = json.Unmarshal(recClearDefaults.Body.Bytes(), &patched)
+	if patched.DefaultProject != "" || patched.DefaultCWD != "" {
+		t.Fatalf("expected cleared defaults, got %+v", patched)
+	}
+
+	// 6. Validation rejects control chars and overlong default_project / default_cwd
+	badPayloads := []map[string]any{
+		{"name": "Bad1", "default_project": "bad\nproj"},
+		{"name": "Bad2", "default_project": strings.Repeat("p", maxProjectNameLen+1)},
+		{"name": "Bad3", "default_cwd": "/tmp/bad\x00dir"},
+		{"name": "Bad4", "default_cwd": strings.Repeat("a", maxWorkspaceCWDLen+1)},
+	}
+	for _, body := range badPayloads {
+		recBadPost := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces", env.token, body)
+		if recBadPost.Code != http.StatusBadRequest {
+			t.Fatalf("POST invalid defaults %+v = %d, want 400", body, recBadPost.Code)
+		}
+		recBadPatch := doAuthReq(t, env.handler, http.MethodPatch, "/api/workspaces/"+created.ID, env.token, body)
+		if recBadPatch.Code != http.StatusBadRequest {
+			t.Fatalf("PATCH invalid defaults %+v = %d, want 400", body, recBadPatch.Code)
+		}
 	}
 
 	recDel := doAuthReq(t, env.handler, http.MethodDelete, "/api/workspaces/"+created.ID, env.token, nil)

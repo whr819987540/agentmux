@@ -346,13 +346,15 @@ CREATE TABLE IF NOT EXISTS preferences (
 );
 
 CREATE TABLE IF NOT EXISTS workspaces (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    color       TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    sort_order  INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    color           TEXT NOT NULL DEFAULT '',
+    description     TEXT NOT NULL DEFAULT '',
+    default_project TEXT NOT NULL DEFAULT '',
+    default_cwd     TEXT NOT NULL DEFAULT '',
+    sort_order      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
 CREATE TABLE IF NOT EXISTS workspace_members (
@@ -378,6 +380,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateRuntimeStatesColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateWorkspacesColumns(ctx); err != nil {
 		return err
 	}
 	if err := s.migrateSessionArchive(ctx); err != nil {
@@ -576,6 +581,24 @@ func (s *Store) migrateRuntimeStatesColumns(ctx context.Context) error {
 	if !cols["highlighted"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN highlighted INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add runtime_states.highlighted: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) migrateWorkspacesColumns(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "workspaces")
+	if err != nil {
+		return err
+	}
+	if !cols["default_project"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE workspaces ADD COLUMN default_project TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add workspaces.default_project: %w", err)
+		}
+	}
+	if !cols["default_cwd"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE workspaces ADD COLUMN default_cwd TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add workspaces.default_cwd: %w", err)
 		}
 	}
 	return nil
