@@ -337,6 +337,15 @@ type sessionRecord struct {
 	// from printed nothing that stayed, so it returns to that state instead of done + unread.
 	l3TurnFromSum   string
 	l3TurnFromState string
+
+	// l3RevertSum / l3RevertState: when a Layer 3 turn that began from a read screen stays
+	// changed past the 5 s quiet window (for example a >5 s daemon upgrade / bg-session
+	// reattach overlay) and marks the session done + unread, remember that read screen so
+	// settling back onto it later undoes the inferred unread mark. Cleared by explicit user
+	// actions (MarkUnread, PTY submit, focus/clear leaving done), hooks, waiting_input, or
+	// dropping the capture baseline.
+	l3RevertSum   string
+	l3RevertState string
 }
 
 // runtimeRow is the SQLite representation of rec (caller holds m.mu).
@@ -365,6 +374,10 @@ func (r *sessionRecord) dropCaptureBaseline() {
 	r.lastCaptureSum = ""
 	r.lastCaptureText = ""
 	r.lastCaptureWall = 0
+	r.l3TurnFromSum = ""
+	r.l3TurnFromState = ""
+	r.l3RevertSum = ""
+	r.l3RevertState = ""
 }
 
 // captureMayBeStale reports whether the agent pane of a working session may have
@@ -1179,6 +1192,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				recTmux.lastStopAt = recAV.lastStopAt
 				recTmux.lastBellAt = recAV.lastBellAt
 				recTmux.bellFlagActive = recAV.bellFlagActive
+				recTmux.l3TurnFromSum, recTmux.l3TurnFromState = "", ""
+				recTmux.l3RevertSum, recTmux.l3RevertState = "", ""
 				recTmux.highlighted = recTmux.highlighted || recAV.highlighted
 				if recAV.tmuxSessionID == "" && (recTmux.state == StateWaitingInput || recTmux.state == StateDone) {
 					boundOrphanPending = true
@@ -1190,6 +1205,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 					recTmux.detail = recAV.detail
 					recTmux.unreadDone = recAV.unreadDone
 					recTmux.updatedAt = recAV.updatedAt
+					recTmux.l3TurnFromSum, recTmux.l3TurnFromState = "", ""
+					recTmux.l3RevertSum, recTmux.l3RevertState = "", ""
 					if recAV.tmuxSessionID == "" && (recTmux.state == StateWaitingInput || recTmux.state == StateDone) {
 						boundOrphanPending = true
 					}
@@ -1316,6 +1333,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.bellFlagActive = false
 			rec.restoredWorking = false
 			rec.restoreInferredDone = false
+			rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
+			rec.l3RevertSum, rec.l3RevertState = "", ""
 			shouldPersist = true
 		} else if info.AgentType == "shell" && isManagedAgentType(oldAgentType) {
 			rec.state = StateShell
@@ -1328,6 +1347,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.bellFlagActive = false
 			rec.restoredWorking = false
 			rec.restoreInferredDone = false
+			rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
+			rec.l3RevertSum, rec.l3RevertState = "", ""
 			shouldPersist = true
 		}
 	}
@@ -1739,6 +1760,7 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	keepUnread := rec.unreadDone && !rec.restoreInferredDone
 	rec.restoredWorking = false
 	rec.restoreInferredDone = false
+	rec.l3RevertSum, rec.l3RevertState = "", ""
 
 	var newState, newDetail string
 	var newUnread bool
@@ -1873,6 +1895,7 @@ func (m *Machine) HandlePTYInput(tmuxID string, data []byte) {
 	rec := m.resolveRecordLocked("", tmuxID, "")
 	if rec != nil && rec.paste.feed(data, now) {
 		rec.lastOutputAt = now
+		rec.l3RevertSum, rec.l3RevertState = "", ""
 		switch {
 		case rec.state == StateWaitingInput:
 			evt = m.applyTransitionLocked(rec, StateWorking, "", false, false)
@@ -2020,6 +2043,7 @@ func (m *Machine) MarkUnread(_ context.Context, nodeKey, tmuxID string) (unreadC
 
 	found = true
 	rec.restoreInferredDone = false // an explicit mark is the user's, not a heuristic's
+	rec.l3RevertSum, rec.l3RevertState = "", ""
 	for cid, ft := range m.focusClients {
 		if focusTargetsTmux(ft, rec.tmuxSessionID) {
 			delete(m.focusClients, cid)
@@ -2405,7 +2429,25 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 					if back == StateDone && !rec.unreadDone {
 						back = defaultStateForAgent(rec.agentType) // read while it blinked
 					}
+					revertSum, revertState := rec.l3RevertSum, rec.l3RevertState
 					if evt := m.applyTransitionLocked(rec, back, "", rec.unreadDone, false); evt != nil {
+						events = append(events, *evt)
+					}
+					if back == StateDone && rec.unreadDone {
+						rec.l3RevertSum, rec.l3RevertState = revertSum, revertState
+					}
+					continue
+				}
+				// A transient overlay or daemon reattach stayed on screen past the 5 s
+				// quiet window (marking the session done + unread) and has now settled
+				// back on the exact read screen from before it began: undo the Layer 3
+				// inferred unread mark.
+				if rec.l3RevertSum != "" && res.captureSum == rec.l3RevertSum {
+					back := rec.l3RevertState
+					if back == "" {
+						back = defaultStateForAgent(rec.agentType)
+					}
+					if evt := m.applyTransitionLocked(rec, back, "", false, false); evt != nil {
 						events = append(events, *evt)
 					}
 					continue
@@ -2425,9 +2467,14 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 						events = append(events, *evt)
 					}
 				} else {
+					revertSum, revertState := rec.l3RevertSum, rec.l3RevertState
+					if revertSum == "" && rec.l3TurnFromSum != "" && rec.l3TurnFromState != StateDone && !rec.unreadDone {
+						revertSum, revertState = rec.l3TurnFromSum, rec.l3TurnFromState
+					}
 					if evt := m.applyTransitionLocked(rec, StateDone, "", true, false); evt != nil {
 						events = append(events, *evt)
 					}
+					rec.l3RevertSum, rec.l3RevertState = revertSum, revertState
 				}
 			}
 			continue
@@ -2523,6 +2570,7 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 	} else {
 		rec.restoredWorking = false
 		rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
+		rec.l3RevertSum, rec.l3RevertState = "", ""
 	}
 
 	if !changed || rec.tmuxSessionID == "" {

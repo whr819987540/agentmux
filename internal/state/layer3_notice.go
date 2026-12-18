@@ -38,17 +38,39 @@ func blankClaudeNoticeRow(txt string) string {
 }
 
 // minClaudeRuleWidth keeps short "────" runs inside answers from counting as the input box.
-const minClaudeRuleWidth = 20
+// minTitledRuleRun is the shortest contiguous "─" run accepted on either side of a titled
+// input-box divider ("────...──── <session title> ─").
+const (
+	minClaudeRuleWidth = 20
+	minTitledRuleRun   = 10
+)
 
 func isClaudeRule(line string) bool {
 	line = strings.TrimRight(line, " ")
 	if utf8.RuneCountInString(line) < minClaudeRuleWidth {
 		return false
 	}
-	for _, r := range line {
-		if r != '─' {
-			return false
-		}
+	lead := 0
+	rest := line
+	for strings.HasPrefix(rest, "─") {
+		lead++
+		rest = rest[len("─"):]
 	}
-	return true
+	if rest == "" {
+		return true
+	}
+	if lead == 0 {
+		return false
+	}
+	trail := 0
+	for strings.HasSuffix(rest, "─") {
+		trail++
+		rest = rest[:len(rest)-len("─")]
+	}
+	if trail == 0 || (lead < minTitledRuleRun && trail < minTitledRuleRun) {
+		return false
+	}
+	// Claude Code embeds custom / forked session names in the top divider as
+	// "────...──── <title> ─" (spaces framing a non-empty title).
+	return strings.HasPrefix(rest, " ") && strings.HasSuffix(rest, " ") && strings.TrimSpace(rest) != ""
 }
