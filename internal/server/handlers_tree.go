@@ -28,8 +28,13 @@ func (s *Server) handleGetTree(w http.ResponseWriter, r *http.Request) {
 	}
 	qRefresh := r.URL.Query().Get("refresh")
 	refresh := qRefresh == "1" || strings.EqualFold(qRefresh, "true")
+	qExited := r.URL.Query().Get("include_exited_children")
+	includeExited := qExited == "1" || strings.EqualFold(qExited, "true")
 
-	res, err := s.deps.Builder.Build(r.Context(), refresh)
+	res, err := s.deps.Builder.BuildWithOptions(r.Context(), tree.BuildOptions{
+		Refresh:               refresh,
+		IncludeExitedChildren: includeExited,
+	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

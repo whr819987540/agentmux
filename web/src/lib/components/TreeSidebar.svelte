@@ -255,6 +255,20 @@
       '，每个工作区单独记忆',
   );
 
+  const showExitedChildren = $derived(appStore.showExitedChildren);
+
+  const exitedChildrenToggleLabel = $derived(
+    showExitedChildren
+      ? '隐藏会话树中已退出的历史子节点'
+      : '在会话树中保留已退出的历史子节点（以历史骨架展示）',
+  );
+
+  const exitedChildrenToggleTitle = $derived(
+    `${exitedChildrenToggleLabel}` +
+      (activeWs ? `，只作用于工作区「${activeWs.name}」` : '，只作用于「全部」视图') +
+      '，每个工作区单独记忆',
+  );
+
   function handleWindowClick(): void {
     if (openMenuKey) openMenuKey = '';
   }
@@ -547,6 +561,19 @@
           onclick={() => appStore.toggleProjectTags(true)}
         >
           <Icon name={showProjectTags ? 'tag' : 'tag-off'} size={15} strokeWidth={2} />
+        </button>
+
+        <button
+          type="button"
+          class="exited-children-toggle"
+          class:active={showExitedChildren}
+          aria-pressed={showExitedChildren}
+          aria-label={exitedChildrenToggleLabel}
+          title={exitedChildrenToggleTitle}
+          data-testid="exited-children-toggle"
+          onclick={() => appStore.toggleExitedChildren(true)}
+        >
+          <Icon name="history" size={15} strokeWidth={2} />
         </button>
       </div>
     </div>
@@ -1106,7 +1133,7 @@
   .filter-toolbar-row {
     display: flex;
     align-items: stretch;
-    gap: 6px;
+    gap: 4px;
   }
 
   .segmented-filter {
@@ -1148,8 +1175,9 @@
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
   }
 
-  .project-tag-toggle {
-    width: 36px;
+  .project-tag-toggle,
+  .exited-children-toggle {
+    width: 30px;
     min-height: 29px;
     padding: 0;
     flex-shrink: 0;
@@ -1170,24 +1198,28 @@
       transform 0.1s ease;
   }
 
-  .project-tag-toggle:hover {
+  .project-tag-toggle:hover,
+  .exited-children-toggle:hover {
     border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent);
   }
 
-  .project-tag-toggle:active {
+  .project-tag-toggle:active,
+  .exited-children-toggle:active {
     transform: scale(0.96);
   }
 
-  .project-tag-toggle.active {
+  .project-tag-toggle.active,
+  .exited-children-toggle.active {
     background: color-mix(in srgb, var(--accent) 16%, var(--surface-elevated));
     border-color: var(--accent);
     color: var(--accent);
     box-shadow: 0 1px 4px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
-  .project-tag-toggle.active:hover {
+  .project-tag-toggle.active:hover,
+  .exited-children-toggle.active:hover {
     background: color-mix(in srgb, var(--accent) 24%, var(--surface-elevated));
     border-color: var(--accent-hover);
     color: var(--accent-hover);

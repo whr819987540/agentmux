@@ -80,6 +80,22 @@ describe('api URL builders and auth handling', () => {
     expect((init.headers as Headers).has('Authorization')).toBe(false);
     expect(init.credentials).toBe('same-origin');
 
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ roots: [], collapsed: [], unread_count: 0, projects: [], synced_at: '', include_exited_children: true }), {
+        status: 200,
+      }),
+    );
+    await fetchTree(false, true);
+    expect((fetchMock.mock.calls[1] as [string, RequestInit])[0]).toBe('./api/tree?include_exited_children=1');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ roots: [], collapsed: [], unread_count: 0, projects: [], synced_at: '', include_exited_children: true }), {
+        status: 200,
+      }),
+    );
+    await fetchTree(true, true);
+    expect((fetchMock.mock.calls[2] as [string, RequestInit])[0]).toBe('./api/tree?refresh=1&include_exited_children=1');
+
     const onUnauth = vi.fn();
     setUnauthorizedHandler(onUnauth);
     fetchMock.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));

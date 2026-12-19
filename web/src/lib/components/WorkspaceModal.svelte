@@ -9,9 +9,11 @@
     collectTreeProjects,
     findContainingRoot,
     flattenTree,
+    pruneDeadGhostNodes,
     treeContainsMember,
   } from '../stores/app.svelte';
   import type { ProjectInfo, TreeNode, WorkspaceMember } from '../types';
+  import { areExitedChildrenShown } from '../utils/exitedChildrenScope';
   import { modalShell } from '../utils/modalShell';
   import {
     findConfiguredProject,
@@ -199,14 +201,18 @@
     projects: string[];
   }
 
-  const allEntries = $derived.by<TreeEntry[]>(() =>
-    appStore.tree.roots.map((root) => {
+  const allEntries = $derived.by<TreeEntry[]>(() => {
+    const scopeId = editingWorkspace?.id ?? appStore.activeWorkspace?.id;
+    const roots = areExitedChildrenShown(appStore.exitedChildrenScopes, scopeId)
+      ? appStore.tree.roots
+      : pruneDeadGhostNodes(appStore.tree.roots);
+    return roots.map((root) => {
       const nodes = flattenTree([root]);
       const liveCount = nodes.filter((n) => n.kind === 'live').length;
       const projects = collectTreeProjects([root]);
       return { root, nodes, liveCount, projects };
-    }),
-  );
+    });
+  });
 
   const filteredEntries = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();

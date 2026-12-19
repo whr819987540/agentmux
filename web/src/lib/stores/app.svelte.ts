@@ -99,6 +99,13 @@ import {
   withScopedProjectTags,
   writeStoredHiddenProjectTagScopes,
 } from '../utils/projectTagScope';
+import {
+  areExitedChildrenShown,
+  pruneExitedChildrenScopes,
+  readStoredExitedChildrenScopes,
+  withScopedExitedChildren,
+  writeStoredExitedChildrenScopes,
+} from '../utils/exitedChildrenScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
 import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
@@ -561,10 +568,39 @@ export function matchesNodeFilter(
 
 const NO_CHILDREN: TreeNode[] = [];
 
+/**
+ * Recursively strips ghost nodes that have no remaining descendants, preserving references
+ * when nothing is pruned (R3-H-06). Used when switching to a scope where exited historical
+ * children are hidden while the cached tree snapshot still carries them.
+ */
+export function pruneDeadGhostNodes(nodes: TreeNode[]): TreeNode[] {
+  let changed = false;
+  const out: TreeNode[] = [];
+  for (const node of nodes) {
+    const children = node.children ?? NO_CHILDREN;
+    const keptChildren = children.length > 0 ? pruneDeadGhostNodes(children) : children;
+    if (node.kind === 'ghost' && keptChildren.length === 0) {
+      changed = true;
+      continue;
+    }
+    if (keptChildren === children) {
+      out.push(node);
+    } else {
+      changed = true;
+      out.push({
+        ...node,
+        children: keptChildren,
+      });
+    }
+  }
+  return changed ? out : nodes;
+}
+
 function filterTreeNodesStrict(
   nodes: TreeNode[],
   typeFilter: AgentTypeFilter,
   projectFilter: string,
+  showExitedChildren = false,
 ): TreeNode[] {
   if (typeFilter === 'all' && !projectFilter) {
     return nodes;
@@ -576,9 +612,16 @@ function filterTreeNodesStrict(
   const out: TreeNode[] = [];
   for (const node of nodes) {
     const children = node.children ?? NO_CHILDREN;
-    const filteredChildren = filterTreeNodesStrict(children, typeFilter, projectFilter);
-    const selfLiveMatch = node.kind === 'live' && matchesNodeFilter(node, typeFilter, projectFilter);
-    if (selfLiveMatch || filteredChildren.length > 0) {
+    const filteredChildren = filterTreeNodesStrict(
+      children,
+      typeFilter,
+      projectFilter,
+      showExitedChildren,
+    );
+    const selfMatch =
+      (showExitedChildren || node.kind === 'live') &&
+      matchesNodeFilter(node, typeFilter, projectFilter);
+    if (selfMatch || filteredChildren.length > 0) {
       if (filteredChildren === children) {
         out.push(node);
       } else {
@@ -619,22 +662,29 @@ function treeHasTypeMatch(root: TreeNode, typeFilter: AgentTypeFilter): boolean 
  * any tree (after project filtering, if any) that contains at least one node
  * matching `typeFilter` is kept intact — exempting other nodes in the same tree
  * from the agent type filter so mixed-type trees stay complete.
+ *
+ * When `showExitedChildren` is false, dead ghost leaves (with no live descendants)
+ * are pruned. When `showExitedChildren` is true, exited ghost children that match the
+ * active filters stay attached to trees that still contain at least one live node.
  */
 export function filterTreeNodes(
   nodes: TreeNode[],
   typeFilter: AgentTypeFilter,
   projectFilter: string,
   wholeTreeTypeFilter = true,
+  showExitedChildren = false,
 ): TreeNode[] {
+  const base = showExitedChildren ? nodes : pruneDeadGhostNodes(nodes);
   if (typeFilter === 'all' && !projectFilter) {
-    return nodes;
+    return base;
   }
   if (!wholeTreeTypeFilter || typeFilter === 'all') {
-    return filterTreeNodesStrict(nodes, typeFilter, projectFilter);
+    const strict = filterTreeNodesStrict(base, typeFilter, projectFilter, showExitedChildren);
+    return showExitedChildren ? strict.filter((root) => treeHasLiveNode(root)) : strict;
   }
   const projectScoped = projectFilter
-    ? filterTreeNodesStrict(nodes, 'all', projectFilter)
-    : nodes;
+    ? filterTreeNodesStrict(base, 'all', projectFilter, showExitedChildren)
+    : base;
   return projectScoped.filter((root) => treeHasLiveNode(root) && treeHasTypeMatch(root, typeFilter));
 }
 
@@ -1560,6 +1610,11 @@ export class AppStore {
     readStoredHiddenProjectTagScopes() ??
       (readLegacyProjectTagsHidden() ? hideProjectTagsIn([], [null]) : []),
   );
+  /**
+   * Sidebar scopes (workspace id, or the "全部" scope) that keep exited historical child
+   * sessions in the tree as ghost nodes (expanded downward from AgentsView). Off by default.
+   */
+  exitedChildrenScopes = $state<string[]>(readStoredExitedChildrenScopes());
   projectFilter = $state<string>('');
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
@@ -1817,6 +1872,42 @@ export class AppStore {
     writeStoredHiddenProjectTagScopes(next);
   }
 
+  /** Whether exited child sessions are kept as ghost nodes in the active scope: each workspace remembers its own. */
+  get showExitedChildren(): boolean {
+    return areExitedChildrenShown(this.exitedChildrenScopes, this.activeWorkspace?.id);
+  }
+
+  setShowExitedChildren(
+    show: boolean,
+    workspaceId: string | null = this.activeWorkspace?.id ?? null,
+  ): void {
+    const next = withScopedExitedChildren(this.exitedChildrenScopes, workspaceId, show);
+    if (sameScopeList(next, this.exitedChildrenScopes)) return;
+    this.exitedChildrenScopes = next;
+    writeStoredExitedChildrenScopes(next);
+  }
+
+  private pruneExitedChildrenScopes(): void {
+    const next = pruneExitedChildrenScopes(
+      this.exitedChildrenScopes,
+      this.workspaces.map((w) => w.id),
+    );
+    if (sameScopeList(next, this.exitedChildrenScopes)) return;
+    this.exitedChildrenScopes = next;
+    writeStoredExitedChildrenScopes(next);
+  }
+
+  private ensureExitedChildrenLoaded(): void {
+    if (
+      this.authAuthenticated &&
+      this.treeLoaded &&
+      this.showExitedChildren &&
+      !this.tree.include_exited_children
+    ) {
+      void this.refreshTree(false);
+    }
+  }
+
   get agyProfiles(): Profile[] {
     return filterAgyProfiles(this.profiles);
   }
@@ -1850,15 +1941,16 @@ export class AppStore {
 
   workspaceScopedRoots = $derived.by(() => {
     const ws = this.activeWorkspace;
-    if (!ws) return this.tree.roots;
-    return this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
+    const roots = ws ? (this.workspaceIndex.byId.get(ws.id)?.roots ?? []) : this.tree.roots;
+    return this.showExitedChildren ? roots : pruneDeadGhostNodes(roots);
   });
 
   filteredRoots = $derived.by(() => {
     const wholeTree = this.preferences.type_filter_whole_tree;
+    const includeExited = this.showExitedChildren;
     const scoped = this.activeWorkspace
-      ? filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree)
-      : filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree);
+      ? filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree, includeExited)
+      : filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
     // R3-M-13: the name filter keeps every match with its ancestors.
     return filterTreeByQuery(scoped, this.treeQuery);
   });
@@ -2891,6 +2983,8 @@ export class AppStore {
       }
       this.pruneTypeFilters();
       this.pruneProjectTagScopes();
+      this.pruneExitedChildrenScopes();
+      this.ensureExitedChildrenLoaded();
     } catch {
       // keep existing workspaces if endpoint transiently fails
     }
@@ -2900,12 +2994,14 @@ export class AppStore {
     this.activeWorkspaceId = '';
     writeStoredActiveWorkspace('');
     this.projectFilter = project;
+    this.ensureExitedChildrenLoaded();
   }
 
   selectWorkspace(workspaceId: string): void {
     this.activeWorkspaceId = workspaceId;
     writeStoredActiveWorkspace(workspaceId);
     this.projectFilter = '';
+    this.ensureExitedChildrenLoaded();
   }
 
   openCreateWorkspaceModal(preselectNode: TreeNode | null = null): void {
@@ -2955,6 +3051,7 @@ export class AppStore {
       }
       this.pruneTypeFilters();
       this.pruneProjectTagScopes();
+      this.pruneExitedChildrenScopes();
       this.closeWorkspaceModal();
       this.showToast(`已删除工作区${target ? `「${target.name}」` : ''}`);
       return true;
@@ -3037,7 +3134,7 @@ export class AppStore {
     this.activeTreeRefreshes += 1;
     this.loadingTree = true;
     try {
-      let nextTree = await fetchTree(forceRefresh);
+      let nextTree = await fetchTree(forceRefresh, this.showExitedChildren);
       if (seq === this.treeRefreshSeq) {
         // R3-L-01: re-apply, in order, the state changes that arrived while this request was
         // in flight; the response may predate them. Replaying one it already reflects is a
@@ -3722,11 +3819,27 @@ export class AppStore {
         const payload = JSON.parse(ev.data) as SseSnapshotEvent;
         if (payload.tree) {
           hasTree = true;
-          // Built after this stream subscribed: newer than any tree_updated of an older stream.
-          this.treeStale = false;
-          // R3-L-01: a /api/tree response still in flight may predate this snapshot.
-          this.treeRefreshSeq += 1;
-          this.applyTreeSnapshot(payload.tree);
+          const needsExited = this.showExitedChildren && !payload.tree.include_exited_children;
+          if (needsExited && this.treeLoaded && this.tree.include_exited_children) {
+            // Reconnect while exited children are already displayed: merge live states
+            // without flickering exited ghost children away, then refetch with them.
+            const merged = applySnapshotStatesToTree(
+              this.tree,
+              payload.states,
+              payload.unread_count,
+            );
+            if (merged !== this.tree) this.tree = merged;
+            this.scheduleTreeResync(true);
+          } else {
+            // Built after this stream subscribed: newer than any tree_updated of an older stream.
+            this.treeStale = false;
+            // R3-L-01: a /api/tree response still in flight may predate this snapshot.
+            this.treeRefreshSeq += 1;
+            this.applyTreeSnapshot(payload.tree);
+            if (needsExited) {
+              void this.refreshTree(false);
+            }
+          }
         } else {
           // R3-M-05: the server could not build the tree in time and sent states only:
           // apply them now, and fetch the topology through the regular coalesced refresh.
@@ -4625,6 +4738,30 @@ export class AppStore {
           : `${scope}已隐藏终端末尾项目名（扩大标题空间）`,
         1400,
       );
+    }
+    return next;
+  }
+
+  /**
+   * Toggles keeping exited historical child sessions as ghost nodes for the active scope only
+   * (each workspace remembers its own). When enabled, fetches the AgentsView-expanded tree if
+   * the current snapshot does not include exited children yet.
+   */
+  toggleExitedChildren(showFeedback = false): boolean {
+    const next = !this.showExitedChildren;
+    this.setShowExitedChildren(next);
+    if (showFeedback) {
+      const ws = this.activeWorkspace;
+      const scope = ws ? `工作区「${ws.name}」` : '「全部」视图';
+      this.showToast(
+        next
+          ? `${scope}已开启保留已退出子节点（以历史骨架展示）`
+          : `${scope}已隐藏已退出子节点`,
+        1600,
+      );
+    }
+    if (this.authAuthenticated && next && !this.tree.include_exited_children) {
+      void this.refreshTree(false);
     }
     return next;
   }

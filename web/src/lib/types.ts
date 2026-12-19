@@ -63,6 +63,8 @@ export interface TreeResponse {
   agentsview_ok?: boolean;
   /** R3-M-20: why AgentsView could not be reached, when `agentsview_ok` is false. */
   agentsview_error?: string;
+  /** True when the server expanded exited historical descendants from AgentsView as ghost nodes. */
+  include_exited_children?: boolean;
 }
 
 /** How a restore brings a session back: resume the conversation, start the agent bare, or open a shell. */

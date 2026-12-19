@@ -275,8 +275,12 @@ export function deleteSession(): Promise<void> {
   );
 }
 
-export function fetchTree(refresh = false): Promise<TreeResponse> {
-  const url = refresh ? './api/tree?refresh=1' : './api/tree';
+export function fetchTree(refresh = false, includeExitedChildren = false): Promise<TreeResponse> {
+  const params = new URLSearchParams();
+  if (refresh) params.set('refresh', '1');
+  if (includeExitedChildren) params.set('include_exited_children', '1');
+  const qs = params.toString();
+  const url = qs ? `./api/tree?${qs}` : './api/tree';
   return request<TreeResponse>(url, { method: 'GET' });
 }
 
