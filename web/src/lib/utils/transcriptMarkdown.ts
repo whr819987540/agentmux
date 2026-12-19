@@ -28,6 +28,11 @@ export type MdInline =
 export interface MdListItem {
   task: boolean;
   checked: boolean;
+  /**
+   * Position of this task item among all task items of the document, in source order
+   * (only set when `task`). Notes use it to write a toggled checkbox back to the source.
+   */
+  taskIndex?: number;
   loose: boolean;
   blocks: MdBlock[];
 }
@@ -445,6 +450,9 @@ function clampHeadingDepth(d: number): 1 | 2 | 3 | 4 | 5 | 6 {
   return 6;
 }
 
+/** Numbers task list items while one document converts (parsing is synchronous). */
+let taskCounter = 0;
+
 function convertBlocks(tokens: Token[] | undefined, depth: number): MdBlock[] {
   if (!tokens || tokens.length === 0) return [];
   const out: MdBlock[] = [];
@@ -535,12 +543,17 @@ function convertBlocks(tokens: Token[] | undefined, depth: number): MdBlock[] {
       case 'list': {
         const tok = rawTok as Tokens.List;
         const startNum = typeof tok.start === 'number' ? tok.start : Number(tok.start) || 1;
-        const items: MdListItem[] = tok.items.map((item) => ({
-          task: Boolean(item.task),
-          checked: Boolean(item.checked),
-          loose: Boolean(item.loose),
-          blocks: convertBlocks(item.tokens, depth + 1),
-        }));
+        const items: MdListItem[] = tok.items.map((item) => {
+          // Number the item before its nested content: source (pre-)order.
+          const taskIndex = item.task ? taskCounter++ : undefined;
+          return {
+            task: Boolean(item.task),
+            checked: Boolean(item.checked),
+            ...(taskIndex !== undefined ? { taskIndex } : {}),
+            loose: Boolean(item.loose),
+            blocks: convertBlocks(item.tokens, depth + 1),
+          };
+        });
         if (items.length > 0) {
           out.push({
             type: 'list',
@@ -629,6 +642,7 @@ export function parseTranscriptMarkdown(text: string): MdBlock[] {
 
   const normalized = text.replace(/\r\n/g, '\n');
   const tokens = markedInstance.lexer(normalized);
+  taskCounter = 0;
   const blocks = convertBlocks(tokens, 0);
 
   const entrySize = text.length;
@@ -647,30 +661,4 @@ export function parseTranscriptMarkdown(text: string): MdBlock[] {
   return blocks;
 }
 
-/** Copies text to the clipboard with a legacy execCommand fallback. */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to textarea copy fallback.
-    }
-  }
-  if (typeof document === 'undefined') return false;
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    ta.style.pointerEvents = 'none';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
+export { copyTextToClipboard } from './clipboard';

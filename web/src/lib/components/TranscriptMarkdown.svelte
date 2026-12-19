@@ -2,7 +2,7 @@
   import TranscriptCodeBlock from './TranscriptCodeBlock.svelte';
   import TranscriptInline from './TranscriptInline.svelte';
   import TranscriptMarkdown from './TranscriptMarkdown.svelte';
-  import { parseTranscriptMarkdown, type MdBlock } from '../utils/transcriptMarkdown';
+  import { parseTranscriptMarkdown, type MdBlock, type MdListItem } from '../utils/transcriptMarkdown';
 
   let {
     text = '',
@@ -10,18 +10,38 @@
     nested = false,
     tight = false,
     muted = false,
+    note = false,
+    onToggleTask = undefined,
   }: {
     text?: string;
     blocks?: MdBlock[];
     nested?: boolean;
     tight?: boolean;
     muted?: boolean;
+    /** Note reading layout (larger type). */
+    note?: boolean;
+    /**
+     * Makes task checkboxes clickable (notes): called with the item's source-order task
+     * index and the requested state. The checkbox itself stays controlled by the source.
+     */
+    onToggleTask?: (taskIndex: number, checked: boolean) => void;
   } = $props();
 
   const resolvedBlocks = $derived(blocks ?? parseTranscriptMarkdown(text));
+
+  function canToggle(item: MdListItem): boolean {
+    return Boolean(onToggleTask) && item.taskIndex !== undefined;
+  }
+
+  function handleTaskClick(e: MouseEvent, item: MdListItem): void {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!onToggleTask || item.taskIndex === undefined) return;
+    onToggleTask(item.taskIndex, !item.checked);
+  }
 </script>
 
-<div class="markdown" class:nested class:tight class:muted>
+<div class="markdown" class:nested class:tight class:muted class:note>
   {#each resolvedBlocks as block, i (i)}
     {#if block.type === 'paragraph'}
       <p><TranscriptInline nodes={block.inlines} /></p>
@@ -45,7 +65,7 @@
       <pre class="unknown-xml-block"><code>{block.text}</code></pre>
     {:else if block.type === 'blockquote'}
       <blockquote>
-        <TranscriptMarkdown blocks={block.blocks} nested muted />
+        <TranscriptMarkdown blocks={block.blocks} nested muted {onToggleTask} />
       </blockquote>
     {:else if block.type === 'list'}
       {#if block.ordered}
@@ -56,15 +76,17 @@
                 <input
                   type="checkbox"
                   class="md-task-box"
-                  disabled
+                  class:interactive={canToggle(item)}
+                  disabled={!canToggle(item)}
                   checked={item.checked}
                   aria-label={item.checked ? '已完成' : '未完成'}
+                  onclick={(e) => handleTaskClick(e, item)}
                 />
                 <div class="li-body">
-                  <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} />
+                  <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
                 </div>
               {:else}
-                <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} />
+                <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
               {/if}
             </li>
           {/each}
@@ -77,15 +99,17 @@
                 <input
                   type="checkbox"
                   class="md-task-box"
-                  disabled
+                  class:interactive={canToggle(item)}
+                  disabled={!canToggle(item)}
                   checked={item.checked}
                   aria-label={item.checked ? '已完成' : '未完成'}
+                  onclick={(e) => handleTaskClick(e, item)}
                 />
                 <div class="li-body">
-                  <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} />
+                  <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
                 </div>
               {:else}
-                <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} />
+                <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
               {/if}
             </li>
           {/each}
@@ -131,6 +155,11 @@
     color: var(--ink-primary);
     overflow-wrap: anywhere;
     min-width: 0;
+  }
+
+  .markdown.note {
+    font-size: 14.5px;
+    line-height: 1.75;
   }
 
   .markdown.nested {
@@ -226,6 +255,11 @@
     flex-shrink: 0;
     accent-color: var(--accent);
     pointer-events: none;
+  }
+
+  .md-task-box.interactive {
+    pointer-events: auto;
+    cursor: pointer;
   }
 
   .li-body {

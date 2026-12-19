@@ -45,7 +45,9 @@
     | 'tag-off'
     | 'history'
     | 'mail-unread'
-    | 'sparkles';
+    | 'sparkles'
+    | 'note'
+    | 'columns';
 
   let {
     name,
@@ -129,6 +131,14 @@
     <circle cx="6" cy="18" r="2.5" />
     <path d="M6 8.5v7" />
     <path d="M18 8.5c0 4-3 5.5-12 5.5" />
+  {:else if name === 'note'}
+    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+    <path d="M14 3v5h5" />
+    <path d="M9 13h6" />
+    <path d="M9 17h4" />
+  {:else if name === 'columns'}
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M12 4v16" />
   {:else if name === 'edit'}
     <path d="M12 20h9" />
     <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />

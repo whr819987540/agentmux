@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,6 +19,11 @@ import (
 type Store struct {
 	db   *sql.DB
 	path string
+
+	// notesAwaitingAV is true while some note may be anchored only by a tmux
+	// identity, so NotesAwaitingAVID can skip its query in the steady state and
+	// the poller keeps its statement budget (R3-L-23).
+	notesAwaitingAV atomic.Bool
 }
 
 type PendingContinuation struct {
@@ -389,6 +395,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateLegacyShortcutDefaults(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateNotes(ctx); err != nil {
 		return err
 	}
 	return nil

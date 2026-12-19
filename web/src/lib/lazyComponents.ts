@@ -103,6 +103,11 @@ export const loadGhostCard = lazyModule(() =>
   import('./components/GhostCard.svelte').then((m) => m.default),
 );
 
+/** Markdown note editor (reuses the transcript renderer chunk's Markdown code). */
+export const loadNotePane = lazyModule(() =>
+  import('./components/NotePane.svelte').then((m) => m.default),
+);
+
 type IdleScheduler = (cb: () => void) => void;
 
 /** Prefetches the split chunks after sign-in: the terminal now, dialogs & ghost transcript when idle. */

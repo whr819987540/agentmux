@@ -6,8 +6,10 @@ import {
   checkSession,
   clearPendingSession,
   collapseSession,
+  createNote,
   createWorkspace,
   deleteContinuation,
+  deleteNote,
   deleteWorkspace,
   deriveSession,
   dismissArchivedSessions,
@@ -17,6 +19,9 @@ import {
   fetchUpdateStatus,
   fetchWorkspaces,
   getJumpNext,
+  getNote,
+  listNotes,
+  NoteConflictError,
   killSession,
   markUnreadSession,
   postFocus,
@@ -32,6 +37,7 @@ import {
   skipUpdateVersion,
   syncSessionContinuation,
   triggerUnauthorized,
+  updateNote,
   updatePreferences,
   updateWorkspace,
 } from '../api';
@@ -40,6 +46,8 @@ import type {
   CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
+  Note,
+  NoteMeta,
   Preferences,
   Profile,
   ProjectInfo,
@@ -52,6 +60,7 @@ import type {
   ReviveResponse,
   ShortcutActionId,
   ShortcutMap,
+  SseNotesUpdatedEvent,
   SseSnapshotEvent,
   SseSnapshotSessionState,
   SseStateChangedEvent,
@@ -109,6 +118,14 @@ import {
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
 import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
+import { copyTextToClipboard } from '../utils/clipboard';
+import {
+  anchorFromNode,
+  canAnchorToNode,
+  noteExportFileName,
+  notesMatchQuery,
+  resolveNoteAnchors,
+} from '../utils/notesTree';
 import { isBrowserOffline, reconnectDelayMs } from '../utils/reconnectBackoff';
 import {
   findConfiguredProject,
@@ -1538,6 +1555,57 @@ function writeStoredActiveWorkspace(id: string): void {
 const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
 /** R3-M-13: the folds in effect while the name filter shows every match. */
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
+const EMPTY_NOTES: NoteMeta[] = [];
+
+function sameAnchor(a: NoteMeta['anchor'], b: NoteMeta['anchor']): boolean {
+  return (
+    (a?.av_session_id ?? '') === (b?.av_session_id ?? '') &&
+    (a?.tmux_session_id ?? '') === (b?.tmux_session_id ?? '') &&
+    (a?.tmux_created_at ?? 0) === (b?.tmux_created_at ?? 0) &&
+    (a?.title ?? '') === (b?.title ?? '')
+  );
+}
+
+/** Whether two note lists carry the same metadata (keeps the array when nothing changed). */
+export function sameNoteList(a: NoteMeta[], b: NoteMeta[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.revision !== y.revision ||
+      x.title !== y.title ||
+      x.size !== y.size ||
+      x.updated_at !== y.updated_at ||
+      !sameAnchor(x.anchor, y.anchor)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function errorText(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return String(err ?? '未知错误');
+}
+
+/** Saves `content` as a Markdown file through a temporary object URL. */
+export function downloadMarkdown(fileName: string, content: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return;
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 /** R3-M-06: the "shortcuts changed" notice was read in this browser. */
 export const SHORTCUT_DEFAULTS_NOTICE_KEY = 'agentmux_shortcut_defaults_notice_seen';
 
@@ -1616,6 +1684,18 @@ export class AppStore {
    */
   exitedChildrenScopes = $state<string[]>(readStoredExitedChildrenScopes());
   projectFilter = $state<string>('');
+  /** Markdown notes (metadata only). The tree never holds them: `noteAnchors` merges them in. */
+  notes = $state.raw<NoteMeta[]>([]);
+  /** The note shown in the main area ('' = none); exclusive with the session selection. */
+  selectedNoteId = $state<string>('');
+  /** A note waiting for its delete confirmation. */
+  noteDeleteTarget = $state.raw<NoteMeta | null>(null);
+  /** The note the next opened NotePane starts editing (a note just created). */
+  noteEditRequest = $state<string>('');
+  /** Latest change another client made to a note (`seq` makes repeats observable). */
+  remoteNoteChange = $state.raw<{ id: string; revision: number; seq: number } | null>(null);
+  private notesReloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private remoteNoteSeq = 0;
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
   /** R3-M-04: tmux creation time of the selected `$N` (0 = not known yet). */
@@ -1951,8 +2031,12 @@ export class AppStore {
     const scoped = this.activeWorkspace
       ? filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree, includeExited)
       : filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
-    // R3-M-13: the name filter keeps every match with its ancestors.
-    return filterTreeByQuery(scoped, this.treeQuery);
+    // R3-M-13: the name filter keeps every match with its ancestors (a note title counts
+    // for the session it hangs under).
+    const byParent = this.noteAnchors.byParentKey;
+    return filterTreeByQuery(scoped, this.treeQuery, (node, tokens) =>
+      notesMatchQuery(byParent.get(node.node_key), tokens),
+    );
   });
 
   /** R3-M-13: while the name filter is on, folds are ignored so every match is shown. */
@@ -1993,6 +2077,29 @@ export class AppStore {
   );
 
   /**
+   * Notes by the tree node they hang under, and the notes whose session is not in the tree.
+   * Resolved against the whole tree as the current scope would show it (dead ghosts pruned
+   * unless exited children are kept), so a workspace filter hides notes with their session
+   * instead of orphaning them.
+   */
+  noteAnchors = $derived.by(() => {
+    const roots = this.showExitedChildren ? this.tree.roots : pruneDeadGhostNodes(this.tree.roots);
+    return resolveNoteAnchors({ ...this.tree, roots }, this.notes);
+  });
+
+  selectedNote = $derived.by(() =>
+    this.selectedNoteId ? (this.notes.find((n) => n.id === this.selectedNoteId) ?? null) : null,
+  );
+
+  /** The session the selected note hangs under (null when it is an orphan). */
+  selectedNoteParent = $derived.by(() => {
+    const id = this.selectedNoteId;
+    if (!id) return null;
+    const key = this.noteParentKey(id);
+    return key ? findNodeInTree(this.tree.roots, (n) => n.node_key === key) : null;
+  });
+
+  /**
    * R3-M-04: the terminal pane's identity (`{#key}` in App.svelte): `$N` plus a generation
    * that changes when the same `$N` now names another session. Learning the creation time of
    * a session created a moment ago does not change it, so its terminal is not rebuilt.
@@ -2008,6 +2115,7 @@ export class AppStore {
     if (tmuxSessionId && tmuxSessionId === prevTmux && !tmuxCreatedAtCompatible(prevCreatedAt, createdAt)) {
       this.terminalGeneration += 1;
     }
+    if (tmuxSessionId || nodeKey) this.selectedNoteId = '';
     this.selectedTmuxSessionID = tmuxSessionId;
     this.selectedNodeKey = nodeKey;
     this.selectedTmuxCreatedAt = !tmuxSessionId
@@ -2128,6 +2236,7 @@ export class AppStore {
       Boolean(this.reviveTargetNode) ||
       this.recoveryModalOpen ||
       this.killConfirmOpen ||
+      Boolean(this.noteDeleteTarget) ||
       this.shortcutsHelpOpen ||
       this.quickSwitchOpen ||
       this.shortcutRecordingActive,
@@ -2406,6 +2515,7 @@ export class AppStore {
     // the snapshot's initial selection sees the active workspace. Without EventSource, or when
     // no snapshot tree arrives in time, /api/tree remains the fallback.
     await Promise.all([this.loadPreferences(), this.loadWorkspaces()]);
+    void this.loadNotes();
     if (typeof EventSource === 'undefined') {
       await this.refreshTree(false);
     } else {
@@ -3856,6 +3966,8 @@ export class AppStore {
       }
       if (resync) {
         void this.refreshUpdateStatus();
+        // Notes changed while the stream was down are not replayed.
+        this.scheduleNotesReload();
       }
     });
 
@@ -3901,6 +4013,16 @@ export class AppStore {
       }
       // R3-M-28: debounced and single-flight instead of one tree build per event.
       this.scheduleTreeResync(!workspacesOnly);
+    });
+
+    es.addEventListener('notes_updated', (ev: MessageEvent) => {
+      if (!isCurrent()) return;
+      this.noteSseFrame();
+      try {
+        this.handleNotesUpdated(JSON.parse(ev.data) as SseNotesUpdatedEvent);
+      } catch {
+        this.scheduleNotesReload();
+      }
     });
 
     es.addEventListener('heartbeat', () => {
@@ -4536,6 +4658,199 @@ export class AppStore {
     this.reparentTargetNode = null;
     await this.refreshTree(true);
     this.showToast('已更新父子关系');
+  }
+
+  // --- Markdown notes -------------------------------------------------------------------
+
+  /** Loads the note list (metadata). Unchanged content keeps the current array. */
+  async loadNotes(): Promise<void> {
+    try {
+      const res = await listNotes();
+      const next = res?.notes ?? [];
+      if (!sameNoteList(this.notes, next)) this.notes = next;
+      if (this.selectedNoteId && !next.some((n) => n.id === this.selectedNoteId)) {
+        this.selectedNoteId = '';
+      }
+    } catch {
+      // keep the current notes when the endpoint transiently fails
+    }
+  }
+
+  private scheduleNotesReload(delayMs = 250): void {
+    if (this.notesReloadTimer) return;
+    this.notesReloadTimer = setTimeout(() => {
+      this.notesReloadTimer = null;
+      void this.loadNotes();
+    }, delayMs);
+  }
+
+  private handleNotesUpdated(evt: SseNotesUpdatedEvent): void {
+    const own = Boolean(evt.client_id) && evt.client_id === this.clientId;
+    if (
+      !own &&
+      evt.note_id &&
+      evt.note_id === this.selectedNoteId &&
+      (evt.reason === 'updated' || evt.reason === 'reanchored') &&
+      typeof evt.revision === 'number'
+    ) {
+      this.remoteNoteSeq += 1;
+      this.remoteNoteChange = { id: evt.note_id, revision: evt.revision, seq: this.remoteNoteSeq };
+    }
+    // The sender already applied its own change; everyone else reloads the list.
+    if (!own || evt.reason === 'deleted' || evt.reason === 'created') this.scheduleNotesReload();
+  }
+
+  /** Key of the tree node the note hangs under ('' = orphan). */
+  noteParentKey(noteId: string): string {
+    for (const [key, list] of this.noteAnchors.byParentKey) {
+      if (list.some((n) => n.id === noteId)) return key;
+    }
+    return '';
+  }
+
+  /** Notes shown under a tree node. */
+  notesFor(nodeKey: string): NoteMeta[] {
+    return this.noteAnchors.byParentKey.get(nodeKey) ?? EMPTY_NOTES;
+  }
+
+  /** Records a note the open editor just saved (title / revision / size) without a reload. */
+  applyNoteSaved(note: Note | NoteMeta): void {
+    const meta: NoteMeta = {
+      id: note.id,
+      title: note.title,
+      anchor: note.anchor,
+      revision: note.revision,
+      size: note.size,
+      created_at: note.created_at,
+      updated_at: note.updated_at,
+    };
+    const idx = this.notes.findIndex((n) => n.id === meta.id);
+    if (idx < 0) {
+      this.notes = [...this.notes, meta];
+      return;
+    }
+    const cur = this.notes[idx];
+    if (
+      cur.revision === meta.revision &&
+      cur.title === meta.title &&
+      cur.size === meta.size &&
+      sameAnchor(cur.anchor, meta.anchor)
+    ) {
+      return;
+    }
+    const next = [...this.notes];
+    next[idx] = meta;
+    this.notes = next;
+  }
+
+  /** Creates an empty note under `node`, opens it and starts editing. */
+  async createNoteFor(node: TreeNode): Promise<boolean> {
+    if (!canAnchorToNode(node)) {
+      this.showToast('这个节点还没有可识别的会话，暂时无法添加笔记');
+      return false;
+    }
+    try {
+      const note = await createNote({ anchor: anchorFromNode(node), client_id: this.clientId });
+      this.applyNoteSaved(note);
+      if (this.treeFoldedKeys.has(node.node_key)) this.toggleTreeFold(node.node_key);
+      await this.selectNote(note.id, { edit: true });
+      return true;
+    } catch (err) {
+      this.actionError = `添加笔记失败：${errorText(err)}`;
+      return false;
+    }
+  }
+
+  /** Shows a note in the main area (the session selection is cleared, like a ghost's). */
+  async selectNote(id: string, options?: { edit?: boolean }): Promise<void> {
+    if (!id) return;
+    this.clearManualUnreadSelectionGuard();
+    this.setSelectedSession('', '', 0);
+    this.selectedNoteId = id;
+    if (options?.edit) this.noteEditRequest = id;
+    this.hasAutoSelectedInitial = true;
+    if (this.narrowLayout) this.sidebarDrawerOpen = false;
+    this.syncDesktopActiveSession(null);
+    const parentKey = this.noteParentKey(id);
+    if (parentKey) {
+      const parent = findNodeInTree(this.tree.roots, (n) => n.node_key === parentKey);
+      if (parent) this.revealNodeInTree(parent);
+      if (this.treeFoldedKeys.has(parentKey)) this.toggleTreeFold(parentKey);
+    }
+    this.stopFocusHeartbeat();
+    await this.clearServerFocus();
+  }
+
+  /** Closes the note view (back to the empty main area). */
+  closeNote(): void {
+    this.selectedNoteId = '';
+  }
+
+  requestDeleteNote(note: NoteMeta): void {
+    this.noteDeleteTarget = note;
+  }
+
+  async confirmDeleteNote(): Promise<boolean> {
+    const target = this.noteDeleteTarget;
+    if (!target) return false;
+    try {
+      await deleteNote(target.id, this.clientId);
+    } catch (err) {
+      if (!(err instanceof Error && 'status' in err && (err as { status: number }).status === 404)) {
+        this.actionError = `删除笔记失败：${errorText(err)}`;
+        return false;
+      }
+    }
+    this.noteDeleteTarget = null;
+    this.notes = this.notes.filter((n) => n.id !== target.id);
+    if (this.selectedNoteId === target.id) this.selectedNoteId = '';
+    this.showToast('已删除笔记', 1800);
+    return true;
+  }
+
+  /** Moves a note under another session (orphaned notes: "attach to the selected session"). */
+  async reanchorNote(note: NoteMeta, node: TreeNode): Promise<boolean> {
+    if (!canAnchorToNode(node)) return false;
+    const anchor = anchorFromNode(node);
+    const attempt = (rev: number) =>
+      updateNote(note.id, { base_revision: rev, anchor, client_id: this.clientId });
+    try {
+      let saved: Note;
+      try {
+        saved = await attempt(note.revision);
+      } catch (err) {
+        // The anchor is independent of the content: retry on top of the newer revision.
+        if (!(err instanceof NoteConflictError)) throw err;
+        saved = await attempt(err.current.revision);
+      }
+      this.applyNoteSaved(saved);
+      this.showToast(`已将笔记挂到「${node.title || node.tmux_session_name || '会话'}」`, 2200);
+      return true;
+    } catch (err) {
+      this.actionError = `移动笔记失败：${errorText(err)}`;
+      return false;
+    }
+  }
+
+  /** Copies a note's Markdown source. */
+  async copyNoteMarkdown(noteId: string): Promise<void> {
+    try {
+      const note = await getNote(noteId);
+      const ok = await copyTextToClipboard(note.content);
+      this.showToast(ok ? '已复制 Markdown' : '复制失败', 1600);
+    } catch (err) {
+      this.actionError = `读取笔记失败：${errorText(err)}`;
+    }
+  }
+
+  /** Downloads a note as a `.md` file. */
+  async exportNote(noteId: string): Promise<void> {
+    try {
+      const note = await getNote(noteId);
+      downloadMarkdown(noteExportFileName(note.title), note.content);
+    } catch (err) {
+      this.actionError = `导出笔记失败：${errorText(err)}`;
+    }
   }
 
   toggleTreeFold(nodeKey: string): void {

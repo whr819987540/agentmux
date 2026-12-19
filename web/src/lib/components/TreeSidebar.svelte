@@ -14,6 +14,7 @@
   import { listVisibleTerminals } from '../utils/listNavigation';
   import { isImeComposingKey } from '../utils/modalKeys';
   import { nodeMatchesQuery } from '../utils/treeSearch';
+  import { canAnchorToNode, noteDisplayTitle } from '../utils/notesTree';
 
   let {
     width = 304,
@@ -46,6 +47,11 @@
 
   let openMenuKey = $state('');
   let collapsedDrawerOpen = $state(false);
+  let orphanDrawerOpen = $state(false);
+  const orphanNotes = $derived(appStore.noteAnchors.orphans);
+  const reanchorTarget = $derived(
+    appStore.selectedNode && canAnchorToNode(appStore.selectedNode) ? appStore.selectedNode : null,
+  );
   let resizing = $state(false);
 
   // R3-H-06: an SSE event that leaves the selection path as it was keeps the previous Set, so
@@ -57,7 +63,8 @@
       collectActivePathKeys(
         appStore.filteredRoots,
         appStore.selectedTmuxSessionID,
-        appStore.selectedNodeKey,
+        // An open note lights the path down to the session it hangs under.
+        appStore.selectedNoteId ? appStore.noteParentKey(appStore.selectedNoteId) : appStore.selectedNodeKey,
       ),
     );
     return lastActivePathKeys;
@@ -724,6 +731,66 @@
           <span>可恢复（tmux 重启前的会话）</span>
           <span class="drawer-count warn">{appStore.recoverableSessions.length}</span>
         </button>
+      </div>
+    {/if}
+
+    {#if orphanNotes.length > 0}
+      <div class="collapsed-drawer orphan-drawer" data-testid="orphan-notes">
+        <button
+          type="button"
+          class="drawer-toggle"
+          title="所挂会话已不在会话树中的笔记"
+          onclick={() => (orphanDrawerOpen = !orphanDrawerOpen)}
+        >
+          <Icon name={orphanDrawerOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+          <span>孤立笔记</span>
+          <span class="drawer-count">{orphanNotes.length}</span>
+        </button>
+
+        {#if orphanDrawerOpen}
+          <div class="collapsed-list">
+            {#if appStore.tree.agentsview_ok === false}
+              <div class="collapsed-empty">AgentsView 不可用，部分笔记可能暂时显示为孤立</div>
+            {/if}
+            {#each orphanNotes as o (o.note.id)}
+              <div class="collapsed-item orphan-item" class:selected={appStore.selectedNoteId === o.note.id}>
+                <button
+                  type="button"
+                  class="collapsed-info orphan-open"
+                  title="打开笔记"
+                  onclick={() => void appStore.selectNote(o.note.id)}
+                >
+                  <span class="collapsed-title">{noteDisplayTitle(o.note)}</span>
+                  <span class="collapsed-proj">
+                    {o.reason === 'collapsed' ? '已收起' : '已退出'}{o.note.anchor.title
+                      ? ` · 原挂在：${o.note.anchor.title}`
+                      : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="restore-btn"
+                  disabled={!reanchorTarget}
+                  title={reanchorTarget
+                    ? `挂到当前选中的会话「${reanchorTarget.title || reanchorTarget.tmux_session_name}」`
+                    : '先在会话树中选中一个会话'}
+                  onclick={() => reanchorTarget && void appStore.reanchorNote(o.note, reanchorTarget)}
+                >
+                  挂到选中
+                </button>
+                <button
+                  type="button"
+                  class="restore-btn danger"
+                  title="删除笔记"
+                  aria-label="删除笔记"
+                  onclick={() => appStore.requestDeleteNote(o.note)}
+                >
+                  <Icon name="trash" size={12} />
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -1433,6 +1500,47 @@
   .restore-btn:hover {
     border-color: var(--accent-border);
     color: var(--accent);
+  }
+
+  .restore-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .restore-btn.danger {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 6px;
+  }
+
+  .restore-btn.danger:hover {
+    border-color: var(--signal-danger);
+    color: var(--signal-danger);
+  }
+
+  .orphan-item {
+    gap: 6px;
+  }
+
+  .orphan-item.selected {
+    border-color: var(--accent-border);
+  }
+
+  .orphan-open {
+    flex: 1;
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+  }
+
+  .orphan-open .collapsed-proj {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .resize-handle {

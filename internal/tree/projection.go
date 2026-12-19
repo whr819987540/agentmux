@@ -316,6 +316,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	assignLiveNodeKeys(inspected)
 
 	b.backfillWorkspaceAVIDs(ctx, inspected)
+	b.backfillNoteAVIDs(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
@@ -629,6 +630,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	primaryByAV, hiddenByAV := assignLiveNodeKeys(inspected)
 
 	b.backfillWorkspaceAVIDs(ctx, inspected)
+	b.backfillNoteAVIDs(ctx, inspected)
 
 	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
 	var activeLive []*inspectedLive
@@ -1570,6 +1572,55 @@ func (b *Builder) backfillWorkspaceAVIDs(ctx context.Context, inspected []inspec
 				break
 			}
 		}
+	}
+}
+
+// backfillNoteAVIDs writes discovered av_session_ids into notes anchored only by a
+// tmux identity, so a note stays attached after its session's node key upgrades from
+// tmux:<sid>:<created> to av:<id> and after the session exits. Steady state costs no
+// statement: the store skips the lookup while no note awaits an AV ID (R3-L-23).
+func (b *Builder) backfillNoteAVIDs(ctx context.Context, inspected []inspectedLive) {
+	if b.store == nil {
+		return
+	}
+	awaiting, err := b.store.NotesAwaitingAVID(ctx)
+	if err != nil || len(awaiting) == 0 {
+		return
+	}
+	live := make(map[string][]*inspectedLive, len(inspected))
+	for i := range inspected {
+		it := &inspected[i]
+		live[it.tmuxSess.ID] = append(live[it.tmuxSess.ID], it)
+	}
+	changed := int64(0)
+	stillPending := false
+	for _, id := range awaiting {
+		var match *inspectedLive
+		for _, it := range live[id.TmuxSessionID] {
+			if id.TmuxCreatedAt == 0 || it.tmuxSess.CreatedAt == id.TmuxCreatedAt {
+				match = it
+				break
+			}
+		}
+		if match == nil {
+			continue // the session is gone: its notes can never gain an AV ID
+		}
+		if match.detected == nil || match.detected.AVSessionID == "" {
+			stillPending = true
+			continue
+		}
+		n, err := b.store.BackfillNoteAVID(ctx, match.tmuxSess.ID, match.tmuxSess.CreatedAt, match.detected.AVSessionID)
+		if err != nil {
+			stillPending = true
+			continue
+		}
+		changed += n
+	}
+	if !stillPending {
+		b.store.SettleNotesAVBackfill()
+	}
+	if changed > 0 && b.stateMachine != nil {
+		b.stateMachine.BroadcastNotesUpdated(state.NotesUpdatedPayload{Reason: "anchor_backfilled"})
 	}
 }
 
