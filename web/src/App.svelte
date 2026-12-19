@@ -8,7 +8,13 @@
   import TreeSidebar from './lib/components/TreeSidebar.svelte';
   import WorkspaceRail from './lib/components/WorkspaceRail.svelte';
   // R3-L-21: the terminal (xterm), ghost transcript (marked), and dialogs are split out of the main bundle.
-  import { loadGhostCard, loadModals, loadTerminalPane, prefetchAppChunks } from './lib/lazyComponents';
+  import {
+    loadGhostCard,
+    loadModals,
+    loadNotePane,
+    loadTerminalPane,
+    prefetchAppChunks,
+  } from './lib/lazyComponents';
   import { appStore } from './lib/stores/app.svelte';
   import type { TreeNode } from './lib/types';
   import { SHORTCUT_ACTION_MAP, formatShortcutLabel, handleGlobalShortcut } from './lib/utils/shortcuts';
@@ -107,6 +113,17 @@
         disabled: appStore.hasBlockingModalOpen,
       },
     );
+  }
+
+  let deletingNote = $state(false);
+
+  async function confirmDeleteNote(): Promise<void> {
+    deletingNote = true;
+    try {
+      await appStore.confirmDeleteNote();
+    } finally {
+      deletingNote = false;
+    }
   }
 
   async function confirmKill(): Promise<void> {
@@ -380,7 +397,16 @@
         </div>
       {/if}
 
-      {#if appStore.selectedNode?.kind === 'live' && appStore.selectedTmuxSessionID}
+      {#if appStore.selectedNoteId}
+        <!-- A Markdown note hanging under a session: one editor instance per note. -->
+        {#key appStore.selectedNoteId}
+          {#await loadNotePane() then NotePane}
+            <NotePane noteId={appStore.selectedNoteId} />
+          {:catch}
+            <LazyLoadError what="笔记组件" inline />
+          {/await}
+        {/key}
+      {:else if appStore.selectedNode?.kind === 'live' && appStore.selectedTmuxSessionID}
         <!-- R3-M-04: keyed on the session identity, not just `$N` (reused after a tmux restart). -->
         {#key appStore.terminalSessionKey}
           {#await loadTerminalPane() then TerminalPane}
@@ -608,6 +634,45 @@
     {:catch}
       <LazyLoadError what="对话框" />
     {/await}
+  {/if}
+
+  {#if appStore.noteDeleteTarget}
+    <div
+      class="modal-backdrop"
+      role="presentation"
+      use:modalShell={{ onClose: () => (appStore.noteDeleteTarget = null), canClose: () => !deletingNote }}
+    >
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <div
+        class="confirm-card"
+        onclick={(e) => e.stopPropagation()}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="note-delete-title"
+        tabindex="-1"
+        data-testid="note-delete-confirm"
+      >
+        <h3 id="note-delete-title">删除这篇笔记？</h3>
+        <p>
+          将永久删除笔记
+          <strong>{appStore.noteDeleteTarget.title || '未命名笔记'}</strong>，无法恢复。需要保留可先「导出 .md」。
+        </p>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn"
+            data-autofocus
+            onclick={() => (appStore.noteDeleteTarget = null)}
+            disabled={deletingNote}
+          >
+            取消
+          </button>
+          <button type="button" class="btn danger" onclick={confirmDeleteNote} disabled={deletingNote}>
+            {deletingNote ? '删除中...' : '确认删除'}
+          </button>
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if killConfirmNode}

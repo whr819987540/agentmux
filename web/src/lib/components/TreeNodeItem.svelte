@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
+  import NoteTreeItem from './NoteTreeItem.svelte';
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { canReparentNode } from '../utils/modalsTreeHelpers';
@@ -8,6 +9,7 @@
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
   import { revealTreeRow } from '../utils/listNavigation';
   import { countAttention, countHighlighted } from '../utils/attention';
+  import { canAnchorToNode } from '../utils/notesTree';
   import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
   import { longPress } from '../utils/longPress';
   import {
@@ -93,7 +95,13 @@
     !isSelected && resolvedActivePathKeys.has(node.node_key),
   );
 
-  const hasChildren = $derived((node.children?.length ?? 0) > 0);
+  // Markdown notes hang under the row before its child sessions (leaves, merged in by the store).
+  const notes = $derived(appStore.notesFor(node.node_key));
+  const childCount = $derived(node.children?.length ?? 0);
+  const hasChildren = $derived(childCount > 0 || notes.length > 0);
+  const selectedNoteIndex = $derived(
+    appStore.selectedNoteId ? notes.findIndex((n) => n.id === appStore.selectedNoteId) : -1,
+  );
   // R3-M-07: a folded row says how many sessions under it wait for input / are unread, so
   // folding a subtree never hides that something needs attention.
   const foldedAttention = $derived(
@@ -119,8 +127,9 @@
   const elbowLeftPx = $derived(computeElbowLeftPx(depth));
   const elbowWidthPx = $derived(computeElbowWidthPx(depth, hasChildren));
   const lastActiveChildIndex = $derived(
-    hasChildren ? findLastActiveChildIndex(node.children ?? [], resolvedActivePathKeys) : -1,
+    childCount > 0 ? findLastActiveChildIndex(node.children ?? [], resolvedActivePathKeys) : -1,
   );
+  const canAddNote = $derived(canAnchorToNode(node));
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
   const isPending = $derived(isNodePending(node));
@@ -497,6 +506,12 @@
       </span>
     {/if}
 
+    {#if notes.length > 0 && !expanded}
+      <span class="fold-notes" data-testid="fold-notes" title="折叠的笔记：{notes.length} 篇">
+        <Icon name="note" size={11} />{notes.length}
+      </span>
+    {/if}
+
     {#if showProjectBadge}
       <span class="project-tag" title="项目: {node.project}">
         {#if node.project_color}
@@ -666,6 +681,20 @@
           <Icon name="git-branch" size={13} />
           <span>续接 / 分叉子会话</span>
         </button>
+
+        {#if canAddNote}
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item"
+            data-testid="add-note-item"
+            onclick={() => runAction(() => void appStore.createNoteFor(node))}
+          >
+            <Icon name="note" size={13} />
+            <span>添加笔记</span>
+          </button>
+        {/if}
 
         {#if node.kind === 'ghost' && node.raw_cid}
           <button
@@ -872,6 +901,20 @@
       <!-- R3-L-14: the rows carry aria-level / -posinset / -setsize (a flat tree): this
            wrapper is layout only (a role=group outside its treeitem was invalid). -->
       <div class="tree-children">
+        {#each notes as n, j (n.id)}
+          <NoteTreeItem
+            note={n}
+            depth={depth + 1}
+            isLastChild={childCount === 0 && j === notes.length - 1}
+            upperStemActive={lastActiveChildIndex >= 0 || j <= selectedNoteIndex}
+            elbowActive={j === selectedNoteIndex}
+            lowerStemActive={lastActiveChildIndex >= 0 || j < selectedNoteIndex}
+            posInSet={j + 1}
+            setSize={notes.length + childCount}
+            {openMenuKey}
+            {onToggleMenu}
+          />
+        {/each}
         {#each node.children ?? [] as child, idx (child.node_key)}
           {@const childGuide = getChildGuideHighlight(
             idx,
@@ -893,8 +936,8 @@
             {openMenuKey}
             {onToggleMenu}
             {onRequestKill}
-            posInSet={idx + 1}
-            setSize={node.children?.length ?? 0}
+            posInSet={notes.length + idx + 1}
+            setSize={notes.length + childCount}
             {tabStopKey}
             {onRowFocus}
           />
@@ -1426,6 +1469,15 @@
   .quick-btn.highlight-quick:hover {
     background: var(--signal-working-bg);
     color: var(--signal-working-ink);
+  }
+
+  .fold-notes {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    flex-shrink: 0;
   }
 
   .node-menu {

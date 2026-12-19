@@ -499,3 +499,64 @@ export interface HealthResponse {
   status: string;
   version?: string;
 }
+
+/** The session a Markdown note hangs under (AgentsView ID and / or tmux identity). */
+export interface NoteAnchor {
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+  /** The session title when the note was attached (shown for orphaned notes). */
+  title?: string;
+}
+
+/** A note without its content: what GET /api/notes lists. */
+export interface NoteMeta {
+  id: string;
+  title: string;
+  anchor: NoteAnchor;
+  revision: number;
+  /** Content length in bytes. */
+  size: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Note extends NoteMeta {
+  content: string;
+}
+
+export interface NotesResponse {
+  notes: NoteMeta[];
+}
+
+export interface CreateNoteRequest {
+  anchor: NoteAnchor;
+  title?: string;
+  content?: string;
+  client_id?: string;
+}
+
+export interface UpdateNoteRequest {
+  base_revision: number;
+  title?: string;
+  content?: string;
+  anchor?: NoteAnchor;
+  client_id?: string;
+}
+
+/** SSE `notes_updated`: reload the note list (and the open note when it moved on). */
+export interface SseNotesUpdatedEvent {
+  reason: 'created' | 'updated' | 'deleted' | 'reanchored' | 'anchor_backfilled' | string;
+  note_id?: string;
+  revision?: number;
+  client_id?: string;
+  timestamp: string;
+}
+
+/** Why a note is not shown in the tree. */
+export type OrphanNoteReason = 'collapsed' | 'exited';
+
+export interface OrphanNote {
+  note: NoteMeta;
+  reason: OrphanNoteReason;
+}

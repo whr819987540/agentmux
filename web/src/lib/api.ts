@@ -1,5 +1,6 @@
 import type {
   ClearPendingResponse,
+  CreateNoteRequest,
   CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
@@ -10,6 +11,8 @@ import type {
   HealthResponse,
   JumpNextResponse,
   MarkUnreadResponse,
+  Note,
+  NotesResponse,
   Preferences,
   PreferencesResponse,
   RemoveWorkspaceMembersRequest,
@@ -24,6 +27,7 @@ import type {
   RenameAgentSessionResponse,
   TranscriptPage,
   TreeResponse,
+  UpdateNoteRequest,
   UpdateStatus,
   UpdateWorkspaceRequest,
   Workspace,
@@ -616,4 +620,60 @@ export function skipUpdateVersion(version: string): Promise<UpdateStatus> {
     method: 'POST',
     body: JSON.stringify({ version }),
   });
+}
+
+/** PATCH /api/notes/{id} answered 409: the note moved on; `current` is the stored version. */
+export class NoteConflictError extends Error {
+  readonly current: Note;
+
+  constructor(current: Note) {
+    super('笔记已在其他窗口修改');
+    this.name = 'NoteConflictError';
+    this.current = current;
+  }
+}
+
+export function listNotes(): Promise<NotesResponse> {
+  return request<NotesResponse>('./api/notes', { method: 'GET', cache: 'no-store' });
+}
+
+export function getNote(id: string): Promise<Note> {
+  return request<Note>(`./api/notes/${encodeURIComponent(id)}`, { method: 'GET', cache: 'no-store' });
+}
+
+export function createNote(payload: CreateNoteRequest): Promise<Note> {
+  return request<Note>('./api/notes', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+/**
+ * Saves a note edited from `base_revision`. Throws NoteConflictError when another client
+ * saved in between. `keepalive` lets a save started while the page hides still finish.
+ */
+export async function updateNote(
+  id: string,
+  payload: UpdateNoteRequest,
+  options: { keepalive?: boolean } = {},
+): Promise<Note> {
+  try {
+    return await request<Note>(`./api/notes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      keepalive: options.keepalive,
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      try {
+        const body = JSON.parse(err.body) as { current?: Note };
+        if (body?.current) throw new NoteConflictError(body.current);
+      } catch (parseErr) {
+        if (parseErr instanceof NoteConflictError) throw parseErr;
+      }
+    }
+    throw err;
+  }
+}
+
+export function deleteNote(id: string, clientId = ''): Promise<void> {
+  const qs = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
+  return request<void>(`./api/notes/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
 }

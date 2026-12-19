@@ -34,10 +34,16 @@ export function nodeMatchesQuery(node: TreeNode, query: string): boolean {
  * its place in the hierarchy). Children of a match that do not match themselves are left
  * out. An empty query returns `roots` unchanged; unchanged subtrees keep their identity.
  */
-export function filterTreeByQuery(roots: TreeNode[], query: string): TreeNode[] {
+export function filterTreeByQuery(
+  roots: TreeNode[],
+  query: string,
+  /** Extra match (e.g. a note title under the node), given the query tokens. */
+  extraMatch?: (node: TreeNode, tokens: string[]) => boolean,
+): TreeNode[] {
   const tokens = queryTokens(query);
   if (tokens.length === 0) return roots;
-  const matches = (node: TreeNode) => tokens.every((token) => tokenMatches(node, token));
+  const matches = (node: TreeNode) =>
+    tokens.every((token) => tokenMatches(node, token)) || Boolean(extraMatch?.(node, tokens));
 
   const filterList = (list: TreeNode[]): TreeNode[] => {
     const out: TreeNode[] = [];

@@ -81,3 +81,18 @@ describe('R3-M-13: session search', () => {
     expect(titles).toEqual(['gamma', 'beta', 'delta', 'alpha']);
   });
 });
+
+describe('session search with note titles', () => {
+  it('keeps a session (and its ancestors) whose note title matches', () => {
+    const child = node('c1', { title: 'worker' });
+    const other = node('o2', { title: 'unrelated' });
+    const root = node('r1', { title: 'root' }, [child, other]);
+    const noteTitles: Record<string, string> = { c1: '接口设计 review' };
+    const out = filterTreeByQuery([root], '设计', (n, tokens) =>
+      tokens.every((t) => (noteTitles[n.node_key] ?? '').toLowerCase().includes(t)),
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].children.map((c) => c.node_key)).toEqual(['c1']);
+    expect(filterTreeByQuery([root], '设计')).toEqual([]);
+  });
+});
