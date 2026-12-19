@@ -102,6 +102,13 @@ type AgentDirsReader interface {
 	GetAgentDirs(ctx context.Context) (map[string][]string, error)
 }
 
+// ChildSessionsReader is implemented by clients that can list direct native
+// children of a session (GET /api/v1/sessions/{id}/children). It is optional:
+// callers type-assert for it.
+type ChildSessionsReader interface {
+	GetChildSessions(ctx context.Context, parentID string) ([]Session, error)
+}
+
 // agentDirsTTL: how long GetAgentDirs reuses an answer. The directories change only
 // when the user edits AgentsView's configuration.
 const agentDirsTTL = 30 * time.Second
@@ -151,6 +158,7 @@ type HTTPClient struct {
 	cacheTTL           time.Duration
 	sessionsCache      map[string]cachedSession
 	continuationsCache *cachedContinuations
+	childrenCache      map[string]cachedChildren
 	// unknownCache holds requested IDs AgentsView did not return, until their expiry
 	// (R3-M-25: without it each unknown ID was requested again on every poll).
 	unknownCache map[string]time.Time
@@ -169,6 +177,11 @@ type cachedContinuations struct {
 	expiresAt time.Time
 }
 
+type cachedChildren struct {
+	items     []Session
+	expiresAt time.Time
+}
+
 func NewClient(baseURL, token string) *HTTPClient {
 	return &HTTPClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
@@ -179,6 +192,7 @@ func NewClient(baseURL, token string) *HTTPClient {
 		nowFn:         time.Now,
 		cacheTTL:      defaultCacheTTL,
 		sessionsCache: make(map[string]cachedSession),
+		childrenCache: make(map[string]cachedChildren),
 		unknownCache:  make(map[string]time.Time),
 	}
 }
@@ -196,6 +210,11 @@ func (c *HTTPClient) evictExpiredSessionsLocked(now time.Time) {
 			delete(c.sessionsCache, id)
 		}
 	}
+	for id, entry := range c.childrenCache {
+		if !now.Before(entry.expiresAt) {
+			delete(c.childrenCache, id)
+		}
+	}
 	for id, exp := range c.unknownCache {
 		if !now.Before(exp) {
 			delete(c.unknownCache, id)
@@ -209,6 +228,7 @@ func (c *HTTPClient) SetCacheTTL(d time.Duration) {
 	c.cacheTTL = d
 	if d <= 0 {
 		c.sessionsCache = make(map[string]cachedSession)
+		c.childrenCache = make(map[string]cachedChildren)
 		c.unknownCache = make(map[string]time.Time)
 		c.continuationsCache = nil
 	}
@@ -218,6 +238,7 @@ func (c *HTTPClient) InvalidateCache() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sessionsCache = make(map[string]cachedSession)
+	c.childrenCache = make(map[string]cachedChildren)
 	c.unknownCache = make(map[string]time.Time)
 	c.continuationsCache = nil
 }
@@ -231,6 +252,7 @@ func (c *HTTPClient) invalidateContinuation(ids ...string) {
 	c.continuationsCache = nil
 	for _, id := range ids {
 		delete(c.sessionsCache, id)
+		delete(c.childrenCache, id)
 		delete(c.unknownCache, id)
 	}
 }
@@ -445,6 +467,96 @@ func (c *HTTPClient) GetSession(ctx context.Context, id string) (*Session, error
 		return nil, fmt.Errorf("decode session %s: %w", id, err)
 	}
 	return &sess, nil
+}
+
+// GetChildSessions calls GET /api/v1/sessions/{id}/children to retrieve direct
+// native child sessions (forks, continuations, subagents) of parentID. Older
+// AgentsView servers without this route (404/405/501) degrade cleanly to an
+// empty list.
+func (c *HTTPClient) GetChildSessions(ctx context.Context, parentID string) ([]Session, error) {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return nil, nil
+	}
+
+	now := c.now()
+	hasExpired := false
+	c.mu.RLock()
+	ttl := c.cacheTTL
+	if ttl > 0 && c.childrenCache != nil {
+		if cached, ok := c.childrenCache[parentID]; ok {
+			if now.Before(cached.expiresAt) {
+				items := append([]Session(nil), cached.items...)
+				c.mu.RUnlock()
+				return items, nil
+			}
+			hasExpired = true
+		}
+	}
+	c.mu.RUnlock()
+
+	if hasExpired {
+		c.mu.Lock()
+		c.evictExpiredSessionsLocked(c.now())
+		c.mu.Unlock()
+	}
+
+	reqURL := c.baseURL + "/api/v1/sessions/" + url.PathEscape(parentID) + "/children"
+	body, status, err := c.doRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		if ttl > 0 {
+			writeNow := c.now()
+			c.mu.Lock()
+			if c.cacheTTL > 0 {
+				if c.childrenCache == nil {
+					c.childrenCache = make(map[string]cachedChildren)
+				}
+				c.childrenCache[parentID] = cachedChildren{
+					items:     nil,
+					expiresAt: writeNow.Add(c.cacheTTL),
+				}
+			}
+			c.mu.Unlock()
+		}
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, parseAPIError(status, body)
+	}
+
+	var children []Session
+	if err := json.Unmarshal(body, &children); err != nil {
+		return nil, fmt.Errorf("decode child sessions for %s: %w", parentID, err)
+	}
+
+	if ttl > 0 {
+		writeNow := c.now()
+		c.mu.Lock()
+		c.evictExpiredSessionsLocked(writeNow)
+		if c.cacheTTL > 0 {
+			exp := writeNow.Add(c.cacheTTL)
+			if c.childrenCache == nil {
+				c.childrenCache = make(map[string]cachedChildren)
+			}
+			c.childrenCache[parentID] = cachedChildren{
+				items:     append([]Session(nil), children...),
+				expiresAt: exp,
+			}
+			for _, s := range children {
+				if s.ID == "" || s.DeletedAt != "" {
+					continue
+				}
+				c.sessionsCache[s.ID] = cachedSession{sess: s, expiresAt: exp}
+				delete(c.unknownCache, s.ID)
+			}
+		}
+		c.mu.Unlock()
+	}
+
+	return children, nil
 }
 
 // GetAgentDirs reads the directories AgentsView watches per agent from its settings.

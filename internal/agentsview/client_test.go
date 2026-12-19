@@ -354,3 +354,102 @@ func TestRenameSessionSendsDisplayNameAndClears(t *testing.T) {
 		t.Fatalf("expected not found error, got %v", err)
 	}
 }
+
+func TestHTTPClientGetChildSessions(t *testing.T) {
+	var hits int
+	var byIDsHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/antigravity-cli:p1/children":
+			hits++
+			_ = json.NewEncoder(w).Encode([]Session{
+				{
+					ID:               "antigravity-cli:c-fork",
+					Agent:            "antigravity-cli",
+					ParentSessionID:  "antigravity-cli:p1",
+					RelationshipType: "fork",
+					DisplayName:      "Fork Child",
+				},
+				{
+					ID:               "antigravity-cli:c-sub",
+					Agent:            "antigravity-cli",
+					ParentSessionID:  "antigravity-cli:p1",
+					RelationshipType: "subagent",
+					DisplayName:      "Internal Subagent",
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/legacy/children":
+			hits++
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/broken/children":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"db down"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions":
+			byIDsHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []Session{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "tok")
+	ctx := context.Background()
+
+	children, err := client.GetChildSessions(ctx, "antigravity-cli:p1")
+	if err != nil {
+		t.Fatalf("GetChildSessions error = %v", err)
+	}
+	if len(children) != 2 || children[0].ID != "antigravity-cli:c-fork" || children[1].RelationshipType != "subagent" {
+		t.Fatalf("unexpected children: %+v", children)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 HTTP hit, got %d", hits)
+	}
+
+	// Second call is served from cache and returns a defensive copy.
+	children[0].DisplayName = "mutated"
+	cached, err := client.GetChildSessions(ctx, "antigravity-cli:p1")
+	if err != nil {
+		t.Fatalf("cached GetChildSessions error = %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected cache hit (hits=1), got %d", hits)
+	}
+	if cached[0].DisplayName != "Fork Child" {
+		t.Fatalf("cache was mutated through returned slice: %q", cached[0].DisplayName)
+	}
+
+	// sessionsCache was warmed by GetChildSessions, so GetSessionsByIDs needs no extra call.
+	warmed, err := client.GetSessionsByIDs(ctx, []string{"antigravity-cli:c-fork"})
+	if err != nil || len(warmed) != 1 || warmed[0].DisplayName != "Fork Child" || byIDsHits != 0 {
+		t.Fatalf("expected warmed sessionsCache hit, got warmed=%+v err=%v byIDsHits=%d", warmed, err, byIDsHits)
+	}
+
+	// InvalidateCache clears childrenCache too.
+	client.InvalidateCache()
+	if _, err := client.GetChildSessions(ctx, "antigravity-cli:p1"); err != nil {
+		t.Fatalf("GetChildSessions after invalidate error = %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("expected refetch after InvalidateCache (hits=2), got %d", hits)
+	}
+
+	// 404 (older AgentsView without /children route) degrades cleanly to nil, nil and caches.
+	legacy, err := client.GetChildSessions(ctx, "legacy")
+	if err != nil || len(legacy) != 0 {
+		t.Fatalf("expected graceful empty result for 404, got %+v, %v", legacy, err)
+	}
+	if hits != 3 {
+		t.Fatalf("expected 3 hits after legacy miss, got %d", hits)
+	}
+	if _, err := client.GetChildSessions(ctx, "legacy"); err != nil || hits != 3 {
+		t.Fatalf("expected cached empty result for legacy, hits=%d err=%v", hits, err)
+	}
+
+	// 500 surfaces as an error.
+	if _, err := client.GetChildSessions(ctx, "broken"); err == nil {
+		t.Fatal("expected error for 500 response")
+	}
+}

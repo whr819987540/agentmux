@@ -74,6 +74,15 @@ type TreeResponse struct {
 	// AgentsViewError is a short reason when AgentsViewOK is false. It never
 	// contains the AgentsView token or request URLs.
 	AgentsViewError string `json:"agentsview_error,omitempty"`
+	// IncludeExitedChildren reports whether this tree snapshot expanded exited
+	// historical descendants from AgentsView as ghost nodes.
+	IncludeExitedChildren bool `json:"include_exited_children,omitempty"`
+}
+
+// BuildOptions controls how Builder constructs a projection tree.
+type BuildOptions struct {
+	Refresh               bool
+	IncludeExitedChildren bool
 }
 
 type BuildResult struct {
@@ -105,10 +114,10 @@ type Builder struct {
 	lastLiveAV    map[string]agentsview.Session
 	lastLiveConts map[string]string // sessionID -> previousSessionID
 
-	// buildMu guards lastBuild, the newest Build (running or finished) that Build
-	// callers may share (R3-M-28).
+	// buildMu guards lastBuild, the newest Build (running or finished) per
+	// IncludeExitedChildren mode that Build callers may share (R3-M-28).
 	buildMu   sync.Mutex
-	lastBuild *sharedBuild
+	lastBuild [2]*sharedBuild
 
 	// avHealth records the outcome of every AgentsView call (R3-M-20): failures
 	// used to fall back to cached data without a trace.
@@ -528,12 +537,28 @@ func toArchiveObservations(inspected []inspectedLive) []archive.Observation {
 // tree_updated a client could have seen and expect reflected). refresh always builds.
 // The result is shared: callers must not modify it.
 func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error) {
-	if b.stateMachine == nil || refresh {
-		return b.runSharedBuild(ctx, refresh, nil)
+	return b.BuildWithOptions(ctx, BuildOptions{Refresh: refresh})
+}
+
+func buildCacheSlot(includeExited bool) int {
+	if includeExited {
+		return 1
 	}
+	return 0
+}
+
+// BuildWithOptions constructs the projection tree according to opts.
+// Concurrent and closely following callers with the same IncludeExitedChildren mode
+// share a single build run while nothing has been broadcast since it started (R3-M-28).
+// The result is shared: callers must not modify it.
+func (b *Builder) BuildWithOptions(ctx context.Context, opts BuildOptions) (*BuildResult, error) {
+	if b.stateMachine == nil || opts.Refresh {
+		return b.runSharedBuild(ctx, opts, nil)
+	}
+	slot := buildCacheSlot(opts.IncludeExitedChildren)
 	seq := b.stateMachine.BroadcastSeq()
 	b.buildMu.Lock()
-	if f := b.lastBuild; f != nil && f.seq == seq {
+	if f := b.lastBuild[slot]; f != nil && f.seq == seq {
 		select {
 		case <-f.done:
 			if f.err == nil && b.now().Sub(f.finished) < sharedBuildTTL {
@@ -551,25 +576,27 @@ func (b *Builder) Build(ctx context.Context, refresh bool) (*BuildResult, error)
 				return f.res, nil
 			}
 			// The run failed, perhaps only because its caller went away: build anew.
-			return b.runSharedBuild(ctx, false, nil)
+			return b.runSharedBuild(ctx, BuildOptions{IncludeExitedChildren: opts.IncludeExitedChildren}, nil)
 		}
 	}
 	f := &sharedBuild{seq: seq, done: make(chan struct{})}
-	b.lastBuild = f
+	b.lastBuild[slot] = f
 	b.buildMu.Unlock()
-	return b.runSharedBuild(ctx, false, f)
+	return b.runSharedBuild(ctx, BuildOptions{IncludeExitedChildren: opts.IncludeExitedChildren}, f)
 }
 
 // runSharedBuild runs one build and, when f is given (or for refresh), publishes it for
 // later callers.
-func (b *Builder) runSharedBuild(ctx context.Context, refresh bool, f *sharedBuild) (*BuildResult, error) {
-	if f == nil && refresh && b.stateMachine != nil {
+func (b *Builder) runSharedBuild(ctx context.Context, opts BuildOptions, f *sharedBuild) (*BuildResult, error) {
+	slot := buildCacheSlot(opts.IncludeExitedChildren)
+	if f == nil && opts.Refresh && b.stateMachine != nil {
 		f = &sharedBuild{seq: b.stateMachine.BroadcastSeq(), done: make(chan struct{})}
 		b.buildMu.Lock()
-		b.lastBuild = f
+		b.lastBuild[slot] = f
+		b.lastBuild[1-slot] = nil
 		b.buildMu.Unlock()
 	}
-	res, err := b.build(ctx, refresh)
+	res, err := b.build(ctx, opts)
 	if f != nil {
 		f.res, f.err, f.finished = res, err, b.now()
 		close(f.done)
@@ -577,8 +604,8 @@ func (b *Builder) runSharedBuild(ctx context.Context, refresh bool, f *sharedBui
 	return res, err
 }
 
-func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error) {
-	if refresh && b.av != nil {
+func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, error) {
+	if opts.Refresh && b.av != nil {
 		b.av.InvalidateCache()
 	}
 
@@ -746,6 +773,8 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			avErr = err
 		}
 	}
+	fetchedIDs := make(map[string]struct{})
+	avFetchFailed := false
 	if b.av != nil {
 		if conts, err := b.av.GetContinuations(ctx); err == nil {
 			logicalParent = continuationsToMap(conts)
@@ -754,7 +783,6 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			noteAV(err)
 		}
 
-		fetchedIDs := make(map[string]struct{})
 		frontier := make([]string, 0, len(activeLive)+len(pendingByTmux))
 		frontierSet := make(map[string]struct{})
 		enqueue := func(id string) {
@@ -780,7 +808,6 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 			}
 		}
 
-		avFetchFailed := false
 		const maxDepth = 64
 		for depth := 0; depth < maxDepth && len(frontier) > 0; depth++ {
 			batch := frontier
@@ -855,19 +882,6 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 		}
 		if !avFetchFailed {
 			b.replaceLiveAVCache(inspected, avSessions)
-		}
-	}
-	var avOK *bool
-	var avErrText string
-	if b.av != nil {
-		described := agentsview.Describe(avErr)
-		if ctx.Err() == nil {
-			b.avHealth.Report(described)
-		}
-		ok := avErr == nil
-		avOK = &ok
-		if described != nil {
-			avErrText = described.Error()
 		}
 	}
 
@@ -1195,6 +1209,35 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 	}
 	roots = pruneDeadGhosts(roots)
 
+	if opts.IncludeExitedChildren && b.av != nil && !avFetchFailed {
+		b.expandExitedChildren(
+			ctx,
+			roots,
+			avSessions,
+			fetchedIDs,
+			logicalParent,
+			primaryByAV,
+			hiddenByAV,
+			resolveParentAVID,
+			buildGhostNode,
+			noteAV,
+		)
+	}
+
+	var avOK *bool
+	var avErrText string
+	if b.av != nil {
+		described := agentsview.Describe(avErr)
+		if ctx.Err() == nil {
+			b.avHealth.Report(described)
+		}
+		ok := avErr == nil
+		avOK = &ok
+		if described != nil {
+			avErrText = described.Error()
+		}
+	}
+
 	// Build collapsed list
 	collapsedNodes := make([]*TreeNode, 0, len(collapsedLive))
 	for _, it := range collapsedLive {
@@ -1219,17 +1262,264 @@ func (b *Builder) build(ctx context.Context, refresh bool) (*BuildResult, error)
 
 	return &BuildResult{
 		Tree: &TreeResponse{
-			Roots:               roots,
-			Collapsed:           collapsedNodes,
-			UnreadCount:         unreadCount,
-			Projects:            projects,
-			SyncedAt:            time.Now().UTC().Format(time.RFC3339),
-			RecoverableSessions: recoverable,
-			AgentsViewOK:        avOK,
-			AgentsViewError:     avErrText,
+			Roots:                 roots,
+			Collapsed:             collapsedNodes,
+			UnreadCount:           unreadCount,
+			Projects:              projects,
+			SyncedAt:              time.Now().UTC().Format(time.RFC3339),
+			RecoverableSessions:   recoverable,
+			AgentsViewOK:          avOK,
+			AgentsViewError:       avErrText,
+			IncludeExitedChildren: opts.IncludeExitedChildren,
 		},
 		LiveSessions: liveStateInfos,
 	}, nil
+}
+
+const (
+	maxExitedDescendantDepth = 64
+	maxExitedDescendants     = 500
+	childFetchConcurrency    = 6
+)
+
+// expandExitedChildren walks downward from every canonical AgentsView node already
+// in the active projection tree, pulling historical child branches (both native
+// forks/continuations via ChildSessionsReader and logical continuations from
+// logicalParent) and attaching them as ghost nodes.
+//
+// Internal subagent runs (relationship_type == "subagent"), soft-deleted sessions,
+// and live collapsed sessions (still running in "已收起") are skipped.
+func (b *Builder) expandExitedChildren(
+	ctx context.Context,
+	roots []*TreeNode,
+	avSessions map[string]agentsview.Session,
+	fetchedIDs map[string]struct{},
+	logicalParent map[string]string,
+	primaryByAV map[string]*inspectedLive,
+	hiddenByAV map[string]*inspectedLive,
+	resolveParentAVID func(string) string,
+	buildGhostNode func(string) *TreeNode,
+	noteAV func(error),
+) {
+	activeNodeByAV := make(map[string]*TreeNode)
+	var collectActive func([]*TreeNode)
+	collectActive = func(nodes []*TreeNode) {
+		for _, n := range nodes {
+			if n.AVSessionID != "" && n.NodeKey == "av:"+n.AVSessionID {
+				activeNodeByAV[n.AVSessionID] = n
+			}
+			if len(n.Children) > 0 {
+				collectActive(n.Children)
+			}
+		}
+	}
+	collectActive(roots)
+	if len(activeNodeByAV) == 0 {
+		return
+	}
+
+	logicalChildren := make(map[string][]string)
+	for childID, parentID := range logicalParent {
+		if childID == "" || parentID == "" || childID == parentID {
+			continue
+		}
+		logicalChildren[parentID] = append(logicalChildren[parentID], childID)
+	}
+	for parentID := range logicalChildren {
+		sort.Strings(logicalChildren[parentID])
+	}
+
+	frontier := make([]string, 0, len(activeNodeByAV))
+	for avID := range activeNodeByAV {
+		frontier = append(frontier, avID)
+	}
+	sort.Strings(frontier)
+
+	childReader, hasChildReader := b.av.(agentsview.ChildSessionsReader)
+	expanded := make(map[string]struct{}, len(frontier))
+	added := 0
+
+	for depth := 0; depth < maxExitedDescendantDepth && len(frontier) > 0 && added < maxExitedDescendants; depth++ {
+		if ctx.Err() != nil {
+			break
+		}
+		batch := make([]string, 0, len(frontier))
+		for _, parentID := range frontier {
+			if _, seen := expanded[parentID]; seen {
+				continue
+			}
+			expanded[parentID] = struct{}{}
+			batch = append(batch, parentID)
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		// 1. Fetch direct native children (forks, native continuations) in bounded parallel.
+		nativeCandidates := make(map[string][]string)
+		if hasChildReader && childReader != nil {
+			type nativeResult struct {
+				children []agentsview.Session
+				err      error
+			}
+			results := make([]nativeResult, len(batch))
+			workers := min(len(batch), childFetchConcurrency)
+			jobs := make(chan int, len(batch))
+			for i := range batch {
+				jobs <- i
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						ch, err := childReader.GetChildSessions(ctx, batch[idx])
+						results[idx] = nativeResult{children: ch, err: err}
+					}
+				}()
+			}
+			wg.Wait()
+
+			for i, parentID := range batch {
+				res := results[i]
+				if res.err != nil {
+					noteAV(res.err)
+					continue
+				}
+				for _, child := range res.children {
+					if child.ID == "" || child.DeletedAt != "" {
+						continue
+					}
+					if child.ParentSessionID == "" {
+						child.ParentSessionID = parentID
+					}
+					avSessions[child.ID] = child
+					fetchedIDs[child.ID] = struct{}{}
+					if strings.EqualFold(child.RelationshipType, "subagent") {
+						continue
+					}
+					nativeCandidates[parentID] = append(nativeCandidates[parentID], child.ID)
+				}
+			}
+		}
+
+		// 2. Batch-fetch any logical continuation children whose metadata is not loaded yet.
+		var missingLogical []string
+		missingSeen := make(map[string]struct{})
+		for _, parentID := range batch {
+			for _, childID := range logicalChildren[parentID] {
+				if childID == "" || childID == parentID {
+					continue
+				}
+				if activeNodeByAV[childID] != nil {
+					continue
+				}
+				if _, isLive := primaryByAV[childID]; isLive {
+					continue
+				}
+				if _, isCollapsed := hiddenByAV[childID]; isCollapsed {
+					continue
+				}
+				if _, hasMeta := avSessions[childID]; hasMeta {
+					continue
+				}
+				if _, done := fetchedIDs[childID]; done {
+					continue
+				}
+				if _, queued := missingSeen[childID]; queued {
+					continue
+				}
+				missingSeen[childID] = struct{}{}
+				missingLogical = append(missingLogical, childID)
+			}
+		}
+		if len(missingLogical) > 0 {
+			sort.Strings(missingLogical)
+			for _, id := range missingLogical {
+				fetchedIDs[id] = struct{}{}
+			}
+			if fetched, err := b.av.GetSessionsByIDs(ctx, missingLogical); err == nil {
+				for _, s := range fetched {
+					if s.ID == "" || s.DeletedAt != "" {
+						continue
+					}
+					avSessions[s.ID] = s
+				}
+			} else {
+				noteAV(err)
+			}
+		}
+
+		// 3. Attach discovered historical children under their authoritative parent.
+		var nextFrontier []string
+		for _, parentID := range batch {
+			if added >= maxExitedDescendants {
+				break
+			}
+			parentNode := activeNodeByAV[parentID]
+			if parentNode == nil {
+				continue
+			}
+
+			candSet := make(map[string]struct{})
+			for _, id := range nativeCandidates[parentID] {
+				candSet[id] = struct{}{}
+			}
+			for _, id := range logicalChildren[parentID] {
+				candSet[id] = struct{}{}
+			}
+			if len(candSet) == 0 {
+				continue
+			}
+			cands := make([]string, 0, len(candSet))
+			for id := range candSet {
+				cands = append(cands, id)
+			}
+			sort.Strings(cands)
+
+			for _, childID := range cands {
+				if added >= maxExitedDescendants {
+					break
+				}
+				if childID == "" || childID == parentID {
+					continue
+				}
+				if activeNodeByAV[childID] != nil {
+					continue
+				}
+				if _, isLive := primaryByAV[childID]; isLive {
+					continue
+				}
+				if _, isCollapsed := hiddenByAV[childID]; isCollapsed {
+					continue
+				}
+				sess, ok := avSessions[childID]
+				if !ok || sess.DeletedAt != "" {
+					continue
+				}
+				if strings.EqualFold(sess.RelationshipType, "subagent") {
+					continue
+				}
+				if resolveParentAVID(childID) != parentID {
+					continue
+				}
+
+				ghost := buildGhostNode(childID)
+				ghost.ParentNodeKey = parentNode.NodeKey
+				parentNode.Children = append(parentNode.Children, ghost)
+				activeNodeByAV[childID] = ghost
+				added++
+				nextFrontier = append(nextFrontier, childID)
+			}
+		}
+		frontier = nextFrontier
+	}
 }
 
 func (b *Builder) fetchTmuxState(ctx context.Context) ([]tmux.Session, []tmux.Pane, error) {
