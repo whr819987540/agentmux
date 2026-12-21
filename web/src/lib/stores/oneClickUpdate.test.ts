@@ -89,7 +89,7 @@ describe('one-click update (server + desktop client)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('updates the server first and queues the desktop client behind its restart', async () => {
+  it('starts the server update and desktop pre-download in parallel without quitting early', async () => {
     const fetchMock = vi.fn(async (input: string) => {
       const url = String(input);
       if (url.includes('/api/update/apply')) {
@@ -99,7 +99,19 @@ describe('one-click update (server + desktop client)', () => {
       return json({});
     });
     vi.stubGlobal('fetch', fetchMock);
-    const invoke = installBridge((cmd) => (cmd === 'get_update_status' ? DESKTOP_AVAILABLE : null));
+    let prepared = false;
+    const invoke = installBridge((cmd) => {
+      if (cmd === 'prepare_desktop_update') {
+        prepared = true;
+        return null;
+      }
+      if (cmd === 'get_update_status') {
+        return prepared
+          ? { ...DESKTOP_AVAILABLE, phase: 'downloading', downloaded_bytes: 0, total_bytes: 1000 }
+          : DESKTOP_AVAILABLE;
+      }
+      return null;
+    });
 
     const store = newStore();
     store.handleUpdateStatusEvent(SERVER_AVAILABLE);
@@ -110,6 +122,8 @@ describe('one-click update (server + desktop client)', () => {
     await store.startOneClickUpdate();
 
     expect(fetchedPaths(fetchMock).some((p) => p.includes('/api/update/apply'))).toBe(true);
+    expect(invokedCommands(invoke)).toContain('prepare_desktop_update');
+    expect(store.desktopUpdate?.phase).toBe('downloading');
     expect(loadOneClickIntent()).toMatchObject({
       serverFrom: 'v0.8.0',
       serverTarget: 'v0.8.1',
@@ -120,6 +134,99 @@ describe('one-click update (server + desktop client)', () => {
     expect(store.oneClickBusy).toBe(false);
     // The client must not quit before the server update is done.
     expect(invokedCommands(invoke)).not.toContain('start_desktop_update');
+  });
+
+  it('falls back cleanly to serial update on older desktop clients lacking prepare_desktop_update', async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/api/update/apply')) {
+        return json({ ...SERVER_AVAILABLE, state: 'downloading' }, 202);
+      }
+      if (url.includes('/api/update/status')) return json({ ...SERVER_AVAILABLE, state: 'downloading' });
+      return json({});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const invoke = installBridge((cmd) => {
+      if (cmd === 'prepare_desktop_update') throw 'Command prepare_desktop_update not found';
+      return DESKTOP_AVAILABLE;
+    });
+
+    const store = newStore();
+    store.handleUpdateStatusEvent(SERVER_AVAILABLE);
+    store.setDesktopUpdate(DESKTOP_AVAILABLE);
+    await store.startOneClickUpdate();
+
+    expect(fetchedPaths(fetchMock).some((p) => p.includes('/api/update/apply'))).toBe(true);
+    expect(loadOneClickIntent()).toMatchObject({
+      serverTarget: 'v0.8.1',
+      desktopTarget: 'v0.8.1',
+    });
+    expect(store.oneClickDesktopTarget).toBe('v0.8.1');
+    expect(invokedCommands(invoke)).not.toContain('start_desktop_update');
+  });
+
+  it('after the reload, immediately applies a desktop package already in ready_to_install', async () => {
+    saveIntent();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) =>
+        String(input).includes('/api/update/status')
+          ? json({ ...SERVER_CURRENT, state: 'idle' })
+          : json({}),
+      ),
+    );
+    const invoke = installBridge((cmd) =>
+      cmd === 'get_update_status'
+        ? {
+            ...DESKTOP_AVAILABLE,
+            phase: 'ready_to_install',
+            downloaded_bytes: 1024,
+            total_bytes: 1024,
+          }
+        : null,
+    );
+
+    const store = newStore();
+    await store.loadUpdateStatus();
+    await vi.waitFor(() => expect(invokedCommands(invoke)).toContain('start_desktop_update'));
+
+    const cmds = invokedCommands(invoke);
+    expect(cmds).not.toContain('check_for_updates');
+    expect(cmds).not.toContain('cancel_prepared_desktop_update');
+    expect(loadOneClickIntent()).toBeNull();
+    expect(store.toastMessage).toContain('桌面客户端更新包已就绪，正在安装并重启至 v0.8.1');
+    expect(store.toastMessage).toContain('服务端已更新至 v0.8.1');
+    await vi.waitFor(() => expect(store.oneClickBusy).toBe(false));
+  });
+
+  it('after the reload, promotes an in-flight desktop prepare download to apply when verified', async () => {
+    saveIntent();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) =>
+        String(input).includes('/api/update/status')
+          ? json({ ...SERVER_CURRENT, state: 'idle' })
+          : json({}),
+      ),
+    );
+    const invoke = installBridge((cmd) =>
+      cmd === 'get_update_status'
+        ? {
+            ...DESKTOP_AVAILABLE,
+            phase: 'downloading',
+            downloaded_bytes: 512,
+            total_bytes: 1024,
+          }
+        : null,
+    );
+
+    const store = newStore();
+    await store.loadUpdateStatus();
+    await vi.waitFor(() => expect(invokedCommands(invoke)).toContain('start_desktop_update'));
+
+    expect(invokedCommands(invoke)).not.toContain('check_for_updates');
+    expect(store.toastMessage).toContain('桌面客户端正在完成下载校验 (v0.8.1)，完成后将自动重启');
+    await vi.waitFor(() => expect(store.oneClickBusy).toBe(false));
   });
 
   it('after the reload, starts the desktop update once the server reports the target version', async () => {
@@ -163,6 +270,7 @@ describe('one-click update (server + desktop client)', () => {
     expect(loadOneClickIntent()).toBeNull();
     expect(store.oneClickDesktopTarget).toBe('');
     expect(store.toastMessage).toBe('服务端更新失败（checksum mismatch），已取消桌面客户端更新');
+    expect(invokedCommands(invoke)).toContain('cancel_prepared_desktop_update');
     expect(invokedCommands(invoke)).not.toContain('start_desktop_update');
   });
 
@@ -181,6 +289,7 @@ describe('one-click update (server + desktop client)', () => {
 
     expect(loadOneClickIntent()).toBeNull();
     expect(store.toastMessage).toContain('服务端未更新到 v0.8.1');
+    expect(invokedCommands(invoke)).toContain('cancel_prepared_desktop_update');
     expect(invokedCommands(invoke)).not.toContain('start_desktop_update');
   });
 
@@ -327,5 +436,42 @@ describe('UpdateModal one-click button', () => {
     expect(
       host.querySelector('[data-testid="update-desktop-only"]')?.textContent,
     ).toContain('更新桌面客户端 (v0.8.1)');
+  });
+
+  it('shows parallel desktop download and ready_to_install progress during one-click update', () => {
+    appStore.updateStatus = {
+      ...SERVER_AVAILABLE,
+      state: 'downloading',
+      download_bytes: 500,
+      total_bytes: 1000,
+    };
+    appStore.applyingUpdate = true;
+    appStore.oneClickDesktopTarget = 'v0.8.1';
+    appStore.setDesktopUpdate({
+      ...DESKTOP_AVAILABLE,
+      phase: 'downloading',
+      downloaded_bytes: 250,
+      total_bytes: 1000,
+    });
+    render();
+    expect(host.querySelector('[data-testid="update-desktop-queued"]')?.textContent).toContain(
+      '正在并行下载桌面客户端',
+    );
+    expect(host.querySelector('[data-testid="update-desktop-queued"]')?.textContent).toContain('25%');
+    expect(host.querySelector('[data-testid="update-desktop-progress"]')).not.toBeNull();
+
+    appStore.setDesktopUpdate({
+      ...DESKTOP_AVAILABLE,
+      phase: 'ready_to_install',
+      downloaded_bytes: 1000,
+      total_bytes: 1000,
+    });
+    flushSync();
+    expect(host.querySelector('[data-testid="update-desktop-queued"]')?.textContent).toContain(
+      '已下载并校验完成，等待服务端重启后自动安装',
+    );
+    expect(host.querySelector('[data-testid="update-desktop-line"]')?.textContent).toContain(
+      '已下载就绪',
+    );
   });
 });

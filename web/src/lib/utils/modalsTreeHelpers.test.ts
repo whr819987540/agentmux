@@ -11,6 +11,7 @@ import {
   collapsedItemKey,
   collectExcludedReparentSets,
   createSidebarResizeController,
+  desktopUpdateProgressPercent,
   diffPreferences,
   filterReparentCandidates,
   formatDesktopCheckUpdateToast,
@@ -254,6 +255,10 @@ describe('L-09: UpdateModal & SettingsModal update state classification', () => 
         '桌面客户端正在更新中，请在更新窗口查看进度',
       ],
       [
+        { phase: 'ready_to_install', update_available: true, latest_version: 'v0.3.0', current_version: 'v0.2.8' },
+        '桌面客户端更新包已下载并校验完成，可立即安装',
+      ],
+      [
         { phase: 'installing', update_available: true, latest_version: 'v0.3.0', current_version: 'v0.2.8' },
         '桌面客户端正在更新中，请在更新窗口查看进度',
       ],
@@ -281,6 +286,14 @@ describe('L-09: UpdateModal & SettingsModal update state classification', () => 
       variant: 'checking',
       label: '检查中...',
     });
+    expect(classifyDesktopUpdateBadge({ phase: 'ready_to_install', update_available: true }, false)).toEqual({
+      variant: 'available',
+      label: '已下载待安装',
+    });
+    expect(desktopUpdateProgressPercent(null)).toBe(0);
+    expect(desktopUpdateProgressPercent({ phase: 'downloading', downloaded_bytes: 250, total_bytes: 1000 })).toBe(25);
+    expect(desktopUpdateProgressPercent({ phase: 'verifying' })).toBe(100);
+    expect(desktopUpdateProgressPercent({ phase: 'ready_to_install' })).toBe(100);
   });
 });
 

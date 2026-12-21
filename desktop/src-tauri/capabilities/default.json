@@ -18,6 +18,8 @@
     "allow-get-app-version",
     "allow-get-update-status",
     "allow-check-for-updates",
+    "allow-prepare-desktop-update",
+    "allow-cancel-prepared-desktop-update",
     "allow-start-desktop-update",
     "allow-skip-update-version",
     "allow-dismiss-update-window",

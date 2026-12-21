@@ -3,16 +3,21 @@
  *
  * The two updaters stay separate (the server swaps its own binary through `/api/update/*`, the
  * desktop client downloads its installer through Tauri commands), so the Web UI running inside
- * the desktop client drives them in order:
+ * the desktop client overlaps their downloads and coordinates the final restarts:
  *
- *   1. the server updates first and restarts; this page reloads once it is back;
- *   2. the reloaded page finds the intent saved in step 1 and starts the desktop update, which
- *      downloads, verifies and relaunches the client.
+ *   1. both sides download and verify SHA-256 in parallel (`applyUpdate` on the server and
+ *      `prepare_desktop_update` in the desktop backend, which stages the verified package as
+ *      `ready_to_install` without quitting the client);
+ *   2. the server restarts first and this page reloads once it is back (meanwhile the Rust
+ *      backend keeps the desktop download/staged package alive across the WebView reload);
+ *   3. the reloaded page finds the intent saved in step 1 and calls `start_desktop_update`,
+ *      which immediately applies the staged package (or promotes an in-flight download to apply
+ *      as soon as verification finishes). Older desktop builds without `prepare_desktop_update`
+ *      automatically fall back to starting the desktop download in step 3.
  *
- * The server goes first because its progress and errors show in this page; the desktop update
- * ends by quitting the client, after which nothing here could report a server failure. The
- * intent lives in localStorage because step 1 ends in a page reload (and possibly a recreated
- * webview); a failed server update cancels it, so the client never moves ahead alone.
+ * Coordinating restarts ensures server progress and errors remain visible until the server is
+ * confirmed on the target version; a failed server update cancels the intent and discards any
+ * staged desktop package so the client never moves ahead alone.
  */
 import type { UpdateStatus } from '../types';
 import type { DesktopUpdateSnapshot } from './modalsTreeHelpers';
