@@ -297,7 +297,7 @@
               查看并下载对应安装包。
             </li>
             <li>
-              <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后执行 <code>systemctl --user restart agentmux</code>（所有 tmux 会话不受影响）。
+              <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后执行 <code>chmod +x ~/.local/bin/agentmux &amp;&amp; systemctl --user restart agentmux</code>（所有 tmux 会话不受影响）。
             </li>
             <li>
               <strong>Windows 客户端</strong>：下载 <code>AgentMux_&lt;版本&gt;_x64-setup.exe</code> / <code>.msi</code> 直接覆盖安装，或退出便携版后替换 <code>AgentMux_&lt;版本&gt;_x64_portable.exe</code>。
@@ -433,7 +433,7 @@
               下载最新安装包。
             </li>
             <li>
-              <strong>Linux 服务端</strong>：解压 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code> 替换 <code>~/.local/bin/agentmux</code> 并执行 <code>systemctl --user restart agentmux</code>。
+              <strong>Linux 服务端</strong>：解压 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code> 替换 <code>~/.local/bin/agentmux</code> 并执行 <code>chmod +x ~/.local/bin/agentmux &amp;&amp; systemctl --user restart agentmux</code>。
             </li>
             <li>
               <strong>Windows 客户端</strong>：运行 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。

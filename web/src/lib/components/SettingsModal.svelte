@@ -689,7 +689,7 @@
                     </div>
                     <div class="manual-update-steps">
                       <span>
-                        <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后运行 <code>systemctl --user restart agentmux</code>。
+                        <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后运行 <code>chmod +x ~/.local/bin/agentmux &amp;&amp; systemctl --user restart agentmux</code>。
                       </span>
                       <span>
                         <strong>Windows 客户端</strong>：下载 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。
