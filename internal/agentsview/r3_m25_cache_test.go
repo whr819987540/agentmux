@@ -176,3 +176,35 @@ func TestR3L24_ContinuationWriteInvalidatesOnlyItsSessions(t *testing.T) {
 		t.Fatalf("requests after DeleteContinuation = %v, want one for [z]", reqs)
 	}
 }
+
+func TestHTTPClient_InvalidateUnknownClearsOnlySpecifiedNegativeEntries(t *testing.T) {
+	c, f, _ := newFakeAVClient(t, "known")
+	ctx := context.Background()
+
+	// Populate positive cache for "known" and negative cache for "fresh" and "still-missing".
+	if got, err := c.GetSessionsByIDs(ctx, []string{"known", "fresh", "still-missing"}); err != nil || len(got) != 1 {
+		t.Fatalf("initial fetch = (%+v, %v), want 1 known session", got, err)
+	}
+	f.take()
+
+	// AgentsView ingests "fresh".
+	f.mu.Lock()
+	f.known["fresh"] = true
+	f.mu.Unlock()
+
+	// Still hidden by unknownCache until invalidated.
+	if got, err := c.GetSessionsByIDs(ctx, []string{"fresh"}); err != nil || len(got) != 0 {
+		t.Fatalf("before InvalidateUnknown: got (%+v, %v), want cached miss", got, err)
+	}
+
+	c.InvalidateUnknown([]string{"fresh"})
+
+	// "fresh" is re-fetched immediately; "known" stays positively cached and "still-missing" stays negatively cached.
+	got, err := c.GetSessionsByIDs(ctx, []string{"known", "fresh", "still-missing"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("after InvalidateUnknown: got (%+v, %v), want 2 sessions", got, err)
+	}
+	if reqs := f.take(); len(reqs) != 1 || !slices.Equal(reqs[0], []string{"fresh"}) {
+		t.Fatalf("requests after InvalidateUnknown = %v, want only [fresh]", reqs)
+	}
+}

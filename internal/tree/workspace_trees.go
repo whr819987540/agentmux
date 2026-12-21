@@ -3,6 +3,7 @@ package tree
 import (
 	"context"
 	"sort"
+	"strings"
 
 	"github.com/whr-pc/agentmux/internal/agentsview"
 	"github.com/whr-pc/agentmux/internal/store"
@@ -270,6 +271,9 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 			if coveredIdx[mi] {
 				continue
 			}
+			if m.AVSessionID == "" && strings.HasPrefix(m.MemberKey, "av:") {
+				m.AVSessionID = strings.TrimSpace(strings.TrimPrefix(m.MemberKey, "av:"))
+			}
 			if m.AVSessionID == "" {
 				// Pure shell / tmux-only session with no AgentsView history cannot
 				// be reconstructed as a ghost tree.
@@ -309,15 +313,36 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 	}
 
 	// Check lost/restoring sessions so a tmux server crash never triggers "all exited" prompts.
+	// A stale historical 'lost' row whose conversation was later revived and cleanly exited
+	// or killed (a newer 'exited'/'killed' archive row for the same AVSessionID) does not
+	// suppress prompting.
 	lostAVs := make(map[string]struct{})
+	lostMaxIDByAV := make(map[string]int64)
 	lostTmux := make(map[store.TmuxIdentity]struct{})
+	supersededLostAVs := make(map[string]bool)
 	if archived, err := b.store.ListSessionArchive(ctx, store.ArchiveLost, store.ArchiveRestoring); err == nil {
 		for _, row := range archived {
 			if row.AVSessionID != "" {
 				lostAVs[row.AVSessionID] = struct{}{}
+				if row.ID > lostMaxIDByAV[row.AVSessionID] {
+					lostMaxIDByAV[row.AVSessionID] = row.ID
+				}
 			}
 			if row.TmuxSessionID != "" {
 				lostTmux[row.Identity()] = struct{}{}
+			}
+		}
+	}
+	if len(lostMaxIDByAV) > 0 {
+		if ended, err := b.store.ListSessionArchive(ctx, store.ArchiveExited, store.ArchiveKilled); err == nil {
+			for _, row := range ended {
+				if row.AVSessionID == "" {
+					continue
+				}
+				if lostID, ok := lostMaxIDByAV[row.AVSessionID]; ok && row.ID > lostID {
+					delete(lostAVs, row.AVSessionID)
+					supersededLostAVs[row.AVSessionID] = true
+				}
 			}
 		}
 	}
@@ -325,6 +350,15 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 	// Step 2: Fetch AgentsView metadata and ancestor chains for inactive candidates,
 	// collapsed live sessions (to detect trees still alive via collapsed descendants),
 	// and lost sessions (to detect trees lost in a tmux crash).
+	// Bypass negative-cache ("unknown ID") hits for inactive candidates so a recently
+	// created session that was polled before AgentsView finished indexing it is re-checked.
+	if inv, ok := b.av.(agentsview.UnknownCacheInvalidator); ok && inv != nil && len(candidateAVSet) > 0 {
+		candIDs := make([]string, 0, len(candidateAVSet))
+		for id := range candidateAVSet {
+			candIDs = append(candIDs, id)
+		}
+		inv.InvalidateUnknown(candIDs)
+	}
 	frontier := make([]string, 0, len(candidateAVSet)+len(collapsedLive)+len(lostAVs))
 	frontierSet := make(map[string]struct{})
 	enqueue := func(id string) {
@@ -511,7 +545,7 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 					hasLostMember = true
 					break
 				}
-				if m.TmuxSessionID != "" {
+				if m.TmuxSessionID != "" && !supersededLostAVs[m.AVSessionID] {
 					if _, ok := lostTmux[store.TmuxIdentity{TmuxSessionID: m.TmuxSessionID, TmuxCreatedAt: m.TmuxCreatedAt}]; ok {
 						hasLostMember = true
 						break

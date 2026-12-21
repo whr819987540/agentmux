@@ -327,6 +327,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	assignLiveNodeKeys(inspected)
 
 	b.backfillWorkspaceAVIDs(ctx, inspected)
+	b.promoteLiveLegacyWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
@@ -1577,31 +1578,73 @@ func listTmuxSnapshot(ctx context.Context, c tmux.Client) ([]tmux.Session, []tmu
 
 // backfillWorkspaceAVIDs writes discovered av_session_ids into workspace_members, so
 // transient tmux-only workspace anchors remain stable once the session upgrades to
-// av:<id>. R3-L-23: one query finds the members still waiting for an ID (usually
-// none); only those are updated, instead of one UPDATE per live agent every poll.
+// av:<id> or switches conversations (/clear, /new, /resume). When any row changes,
+// it broadcasts workspaces_updated so clients with root-only trees don't stay stuck
+// on stale tmux-only members.
 func (b *Builder) backfillWorkspaceAVIDs(ctx context.Context, inspected []inspectedLive) {
 	if b.store == nil {
 		return
 	}
-	awaiting, err := b.store.WorkspaceMembersAwaitingAVID(ctx)
-	if err != nil || len(awaiting) == 0 {
+	trackable, err := b.store.WorkspaceMembersTrackableByTmux(ctx)
+	if err != nil || len(trackable) == 0 {
 		return
 	}
-	created := make(map[string][]int64, len(awaiting))
-	for _, id := range awaiting {
-		created[id.TmuxSessionID] = append(created[id.TmuxSessionID], id.TmuxCreatedAt)
+	byTmux := make(map[string][]store.WorkspaceMemberTmuxBinding, len(trackable))
+	for _, row := range trackable {
+		byTmux[row.TmuxSessionID] = append(byTmux[row.TmuxSessionID], row)
 	}
+	var totalChanged int64
 	for i := range inspected {
 		it := &inspected[i]
 		if it.detected == nil || it.detected.AVSessionID == "" {
 			continue
 		}
-		for _, c := range created[it.tmuxSess.ID] {
-			if c == it.tmuxSess.CreatedAt || c == 0 {
-				_ = b.store.BackfillWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID)
+		needsSync := false
+		for _, row := range byTmux[it.tmuxSess.ID] {
+			if (row.TmuxCreatedAt == it.tmuxSess.CreatedAt || row.TmuxCreatedAt == 0) && row.AVSessionID != it.detected.AVSessionID {
+				needsSync = true
 				break
 			}
 		}
+		if !needsSync {
+			continue
+		}
+		if n, err := b.store.SyncWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID); err == nil && n > 0 {
+			totalChanged += n
+		}
+	}
+	if totalChanged > 0 && b.stateMachine != nil {
+		b.stateMachine.BroadcastTreeUpdated("workspaces_updated")
+	}
+}
+
+// promoteLiveLegacyWorkspaceMembers promotes migrated 'legacy' workspace members
+// seen live during polling so a session that exits before the first Build() after
+// upgrade is not silently ignored.
+func (b *Builder) promoteLiveLegacyWorkspaceMembers(ctx context.Context, inspected []inspectedLive) {
+	if b.store == nil || len(inspected) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(inspected))
+	avIDs := make([]string, 0, len(inspected))
+	tmuxIDs := make([]store.TmuxIdentity, 0, len(inspected))
+	for i := range inspected {
+		it := &inspected[i]
+		if it.nodeKey != "" {
+			keys = append(keys, it.nodeKey)
+		}
+		if it.detected != nil && it.detected.AVSessionID != "" {
+			avIDs = append(avIDs, it.detected.AVSessionID)
+		}
+		if it.tmuxSess.ID != "" {
+			tmuxIDs = append(tmuxIDs, store.TmuxIdentity{
+				TmuxSessionID: it.tmuxSess.ID,
+				TmuxCreatedAt: it.tmuxSess.CreatedAt,
+			})
+		}
+	}
+	if n, err := b.store.PromoteLiveLegacyWorkspaceMembers(ctx, keys, avIDs, tmuxIDs); err == nil && n > 0 && b.stateMachine != nil {
+		b.stateMachine.BroadcastTreeUpdated("workspaces_updated")
 	}
 }
 

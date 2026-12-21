@@ -93,6 +93,9 @@ func normalizeWorkspaceMember(m WorkspaceMember) (WorkspaceMember, bool) {
 	if !isValidWorkspaceMemberLifecycle(m.LifecycleState) {
 		m.LifecycleState = WorkspaceMemberLifecycleActive
 	}
+	if m.AVSessionID == "" && strings.HasPrefix(m.MemberKey, "av:") {
+		m.AVSessionID = strings.TrimSpace(strings.TrimPrefix(m.MemberKey, "av:"))
+	}
 	if m.MemberKey == "" {
 		if m.AVSessionID != "" {
 			m.MemberKey = "av:" + m.AVSessionID
@@ -249,10 +252,14 @@ VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-
 		return nil, fmt.Errorf("insert workspace: %w", err)
 	}
 
+	hasLegacy := false
 	for _, raw := range ws.Members {
 		m, ok := normalizeWorkspaceMember(raw)
 		if !ok {
 			continue
+		}
+		if m.LifecycleState == WorkspaceMemberLifecycleLegacy {
+			hasLegacy = true
 		}
 		if err := upsertWorkspaceMemberTx(ctx, tx, id, m); err != nil {
 			return nil, err
@@ -265,6 +272,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit create workspace: %w", err)
+	}
+	if hasLegacy {
+		s.hasLegacyWorkspaceMembers.Store(true)
 	}
 	return created, nil
 }
@@ -313,6 +323,7 @@ WHERE id = ?`, nextName, nextColor, nextDesc, nextDefaultProject, nextDefaultCWD
 		return nil, fmt.Errorf("update workspace %s: %w", id, err)
 	}
 
+	hasLegacy := false
 	if patch.Members != nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ?`, id); err != nil {
 			return nil, fmt.Errorf("clear workspace_members %s: %w", id, err)
@@ -321,6 +332,9 @@ WHERE id = ?`, nextName, nextColor, nextDesc, nextDefaultProject, nextDefaultCWD
 			m, ok := normalizeWorkspaceMember(raw)
 			if !ok {
 				continue
+			}
+			if m.LifecycleState == WorkspaceMemberLifecycleLegacy {
+				hasLegacy = true
 			}
 			if err := upsertWorkspaceMemberTx(ctx, tx, id, m); err != nil {
 				return nil, err
@@ -334,6 +348,9 @@ WHERE id = ?`, nextName, nextColor, nextDesc, nextDefaultProject, nextDefaultCWD
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit update workspace: %w", err)
+	}
+	if hasLegacy {
+		s.hasLegacyWorkspaceMembers.Store(true)
 	}
 	return updated, nil
 }
@@ -361,10 +378,14 @@ func (s *Store) AddWorkspaceMembers(ctx context.Context, workspaceID string, mem
 		return nil, err
 	}
 
+	hasLegacy := false
 	for _, raw := range members {
 		m, ok := normalizeWorkspaceMember(raw)
 		if !ok {
 			continue
+		}
+		if m.LifecycleState == WorkspaceMemberLifecycleLegacy {
+			hasLegacy = true
 		}
 		if err := upsertWorkspaceMemberTx(ctx, tx, workspaceID, m); err != nil {
 			return nil, err
@@ -381,6 +402,9 @@ func (s *Store) AddWorkspaceMembers(ctx context.Context, workspaceID string, mem
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit add workspace members: %w", err)
+	}
+	if hasLegacy {
+		s.hasLegacyWorkspaceMembers.Store(true)
 	}
 	return updated, nil
 }
@@ -519,6 +543,40 @@ func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, 
 	return updated, nil
 }
 
+// WorkspaceMemberTmuxBinding describes a workspace_members row whose live
+// tmux session can backfill or update its AgentsView session ID.
+type WorkspaceMemberTmuxBinding struct {
+	TmuxSessionID string
+	TmuxCreatedAt int64
+	AVSessionID   string
+}
+
+// WorkspaceMembersTrackableByTmux returns tmux-bound workspace members that
+// either still lack an AgentsView session ID or are keyed by tmux identity
+// (so conversation switches like /clear or /new in the same terminal stay synced).
+func (s *Store) WorkspaceMembersTrackableByTmux(ctx context.Context) ([]WorkspaceMemberTmuxBinding, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT tmux_session_id, tmux_created_at, av_session_id
+FROM workspace_members
+WHERE tmux_session_id <> '' AND (av_session_id = '' OR member_key LIKE 'tmux:%')`)
+	if err != nil {
+		return nil, fmt.Errorf("list trackable tmux workspace members: %w", err)
+	}
+	defer rows.Close()
+	var out []WorkspaceMemberTmuxBinding
+	for rows.Next() {
+		var b WorkspaceMemberTmuxBinding
+		if err := rows.Scan(&b.TmuxSessionID, &b.TmuxCreatedAt, &b.AVSessionID); err != nil {
+			return nil, fmt.Errorf("scan trackable tmux workspace member: %w", err)
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
 // WorkspaceMembersAwaitingAVID returns the tmux identities of workspace members still
 // without an AgentsView session ID, the only ones BackfillWorkspaceMemberAVID can
 // change (R3-L-23: the poller used to send one UPDATE per live agent every tick,
@@ -545,19 +603,101 @@ WHERE av_session_id = '' AND tmux_session_id <> ''`)
 	return out, rows.Err()
 }
 
+// SyncWorkspaceMemberAVID enriches transient tmux-only workspace memberships
+// (and keeps tmux-keyed rows aligned if the session switches conversations) with
+// the discovered av_session_id, returning the number of rows updated.
+func (s *Store) SyncWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) (int64, error) {
+	if s == nil || tmuxSessionID == "" || avSessionID == "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE workspace_members
+SET av_session_id = ?
+WHERE tmux_session_id = ?
+  AND (tmux_created_at = ? OR tmux_created_at = 0)
+  AND (av_session_id = '' OR member_key LIKE 'tmux:%')
+  AND av_session_id <> ?`,
+		avSessionID, tmuxSessionID, tmuxCreatedAt, avSessionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		_, _ = s.db.ExecContext(ctx, `
+UPDATE workspaces
+SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE id IN (
+    SELECT DISTINCT workspace_id FROM workspace_members
+    WHERE tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0) AND av_session_id = ?
+)`, tmuxSessionID, tmuxCreatedAt, avSessionID)
+	}
+	return n, nil
+}
+
 // BackfillWorkspaceMemberAVID enriches transient tmux-only workspace memberships
 // with their discovered av_session_id so membership persists across node_key upgrades.
 func (s *Store) BackfillWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) error {
-	if s == nil || tmuxSessionID == "" || avSessionID == "" {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `
-UPDATE workspace_members
-SET av_session_id = ?
-WHERE tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0) AND av_session_id = ''`,
-		avSessionID, tmuxSessionID, tmuxCreatedAt,
-	)
+	_, err := s.SyncWorkspaceMemberAVID(ctx, tmuxSessionID, tmuxCreatedAt, avSessionID)
 	return err
+}
+
+// PromoteLiveLegacyWorkspaceMembers upgrades migrated 'legacy' workspace members
+// that match currently live sessions to 'active' so they will prompt properly if
+// those sessions exit before the next tree Build(). Steady state skips SQL once
+// no 'legacy' rows remain.
+func (s *Store) PromoteLiveLegacyWorkspaceMembers(ctx context.Context, memberKeys, avSessionIDs []string, tmuxIDs []TmuxIdentity) (int64, error) {
+	if s == nil || !s.hasLegacyWorkspaceMembers.Load() {
+		return 0, nil
+	}
+	if len(memberKeys) == 0 && len(avSessionIDs) == 0 && len(tmuxIDs) == 0 {
+		return 0, nil
+	}
+	var matchParts []string
+	var args []any
+	args = append(args, WorkspaceMemberLifecycleActive, WorkspaceMemberLifecycleLegacy)
+
+	if len(memberKeys) > 0 {
+		matchParts = append(matchParts, "member_key IN ("+sqlPlaceholders(len(memberKeys))+")")
+		for _, k := range memberKeys {
+			args = append(args, k)
+		}
+	}
+	if len(avSessionIDs) > 0 {
+		matchParts = append(matchParts, "(av_session_id <> '' AND av_session_id IN ("+sqlPlaceholders(len(avSessionIDs))+"))")
+		for _, id := range avSessionIDs {
+			args = append(args, id)
+		}
+	}
+	if len(tmuxIDs) > 0 {
+		tmuxParts := make([]string, 0, len(tmuxIDs))
+		for _, id := range tmuxIDs {
+			if id.TmuxSessionID == "" {
+				continue
+			}
+			tmuxParts = append(tmuxParts, "(tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0))")
+			args = append(args, id.TmuxSessionID, id.TmuxCreatedAt)
+		}
+		if len(tmuxParts) > 0 {
+			matchParts = append(matchParts, "("+strings.Join(tmuxParts, " OR ")+")")
+		}
+	}
+	if len(matchParts) == 0 {
+		return 0, nil
+	}
+
+	query := "UPDATE workspace_members SET lifecycle_state = ? WHERE lifecycle_state = ? AND (" + strings.Join(matchParts, " OR ") + ")"
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("promote live legacy workspace members: %w", err)
+	}
+	n, _ := res.RowsAffected()
+
+	var remaining int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_members WHERE lifecycle_state = ?)`, WorkspaceMemberLifecycleLegacy).Scan(&remaining); err == nil && remaining == 0 {
+		s.hasLegacyWorkspaceMembers.Store(false)
+	}
+	return n, nil
 }
 
 // workspaceMemberMatches reports whether membership m covers node n (the identity of

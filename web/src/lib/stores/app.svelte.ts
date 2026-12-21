@@ -738,14 +738,13 @@ export function collectInactiveRootsForWorkspace(
   workspace: Workspace | null,
   activeRoots: TreeNode[] = [],
 ): TreeNode[] {
-  if (!workspace || !tree.inactive_workspace_trees?.length) return [];
+  if (!workspace || !workspace.members?.length || !tree.inactive_workspace_trees?.length) return [];
   const activeKeys = new Set(activeRoots.map((r) => r.node_key));
   const out: TreeNode[] = [];
   const seen = new Set<string>();
   for (const entry of tree.inactive_workspace_trees) {
     if (entry.workspace_id !== workspace.id || !entry.root) continue;
     if (activeKeys.has(entry.root.node_key) || seen.has(entry.root.node_key)) continue;
-    if (!treeContainsMember(entry.root, workspace.members)) continue;
     seen.add(entry.root.node_key);
     out.push(entry.root);
   }
@@ -776,8 +775,7 @@ export function collectPendingInactiveWorkspaceTrees(
   for (const entry of entries) {
     if (entry.status !== 'pending' || !entry.root) continue;
     const ws = wsById.get(entry.workspace_id);
-    if (!ws) continue;
-    if (!treeContainsMember(entry.root, ws.members)) continue;
+    if (!ws || !ws.members?.length) continue;
     const promptKey = inactiveTreePromptKey(entry.workspace_id, entry.tree_key);
     if (seen.has(promptKey) || deferredKeys.has(promptKey)) continue;
     seen.add(promptKey);
@@ -3401,6 +3399,16 @@ export class AppStore {
   async saveUpdatedWorkspace(id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> {
     const updated = await updateWorkspace(id, payload);
     this.workspaces = this.workspaces.map((w) => (w.id === id ? updated : w));
+    if (this.tree.inactive_workspace_trees?.length) {
+      const nextInactive = this.tree.inactive_workspace_trees.filter(
+        (entry) =>
+          entry.workspace_id !== id ||
+          (Boolean(entry.root) && treeContainsMember(entry.root, updated.members)),
+      );
+      if (nextInactive.length !== this.tree.inactive_workspace_trees.length) {
+        this.tree = { ...this.tree, inactive_workspace_trees: nextInactive };
+      }
+    }
     this.closeWorkspaceModal();
     this.showToast(`工作区「${updated.name}」已更新`);
     return updated;
@@ -3636,6 +3644,15 @@ export class AppStore {
       const nextDeferred = this.deferredInactiveTreePromptKeys.filter((k) => livePendingKeys.has(k));
       if (nextDeferred.length !== this.deferredInactiveTreePromptKeys.length) {
         this.deferredInactiveTreePromptKeys = nextDeferred;
+      }
+    }
+    if (nextTree.inactive_workspace_trees?.length && this.authAuthenticated) {
+      const needsWorkspaceSync = nextTree.inactive_workspace_trees.some((entry) => {
+        const ws = this.workspaces.find((w) => w.id === entry.workspace_id);
+        return Boolean(ws && entry.root && !treeContainsMember(entry.root, ws.members));
+      });
+      if (needsWorkspaceSync) {
+        void this.loadWorkspaces();
       }
     }
     this.syncHistoryMetadata(nextTree);
