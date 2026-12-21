@@ -14,6 +14,7 @@ import {
   buildDerivePayload,
   buildQuickProjectDeriveValues,
   buildWorkspaceMemberForTree,
+  buildWorkspaceMembersForTree,
   chooseDefaultProfile,
   clampFontSize,
   clearDoneOnNodeInTree,
@@ -866,6 +867,36 @@ describe('cross-project workspaces with whole-tree inclusion and hierarchy prese
       ]),
     );
     expect(removal.tmux_session_ids).toEqual(expect.arrayContaining(['$30', '$31', '$32']));
+  });
+
+  it('records every node of the tree so the children stay in the workspace after the root is killed', () => {
+    const members = buildWorkspaceMembersForTree(roots, leafC);
+    expect(members.map((m) => m.member_key)).toEqual([
+      'av:antigravity-cli:root-a',
+      'av:antigravity-cli:child-b',
+      'av:antigravity-cli:leaf-c',
+      'av:antigravity-cli:sibling-d',
+    ]);
+    expect(members[1]).toMatchObject({ av_session_id: 'antigravity-cli:child-b', tmux_session_id: '$30' });
+
+    // The root is killed and its ghost cannot be rebuilt: the children become top-level trees.
+    const ws: Workspace = {
+      id: 'ws_2',
+      name: 'Auth',
+      color: '#6e8efb',
+      description: '',
+      sort_order: 0,
+      created_at: '',
+      updated_at: '',
+      members,
+    };
+    const split = [childB, siblingD, rootTree2, rootTree3];
+    expect(filterRootsByWorkspace(split, ws).map((n) => n.node_key)).toEqual([
+      'av:antigravity-cli:child-b',
+      'av:antigravity-cli:sibling-d',
+    ]);
+    // A root anchor alone (the old behaviour) loses the whole tree.
+    expect(filterRootsByWorkspace(split, { ...ws, members: [members[0]] })).toEqual([]);
   });
 
   it('includes workspace_id in derive payload when creating a root inside an active workspace', () => {

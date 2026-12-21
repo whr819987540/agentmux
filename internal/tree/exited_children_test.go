@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,11 +19,11 @@ type mockAVWithChildren struct {
 	*mockAV
 	childrenByParent map[string][]agentsview.Session
 	childrenErr      map[string]error
-	childCalls       int
+	childCalls       atomic.Int64 // GetChildSessions runs on concurrent fetchers
 }
 
 func (m *mockAVWithChildren) GetChildSessions(_ context.Context, parentID string) ([]agentsview.Session, error) {
-	m.childCalls++
+	m.childCalls.Add(1)
 	if m.childrenErr != nil {
 		if err, ok := m.childrenErr[parentID]; ok && err != nil {
 			return nil, err
@@ -152,8 +153,8 @@ func TestExpandExitedChildrenLogicalAndNativeMultiGeneration(t *testing.T) {
 	if defaultRes.Tree.IncludeExitedChildren {
 		t.Fatal("default Build should have IncludeExitedChildren=false")
 	}
-	if av.childCalls != 0 {
-		t.Fatalf("default Build should not call GetChildSessions, got %d calls", av.childCalls)
+	if av.childCalls.Load() != 0 {
+		t.Fatalf("default Build should not call GetChildSessions, got %d calls", av.childCalls.Load())
 	}
 	defaultNodes := flattenByAV(defaultRes.Tree.Roots)
 	if len(defaultNodes) != 3 {
@@ -316,12 +317,12 @@ func TestExpandExitedChildrenSharedBuildCacheIsolationAndErrorReporting(t *testi
 	}
 
 	// Second expanded build within TTL reuses the cached expanded result.
-	callsBefore := av.childCalls
+	callsBefore := av.childCalls.Load()
 	resExpanded2, err := b.BuildWithOptions(ctx, BuildOptions{IncludeExitedChildren: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resExpanded2 != resExpanded || av.childCalls != callsBefore {
+	if resExpanded2 != resExpanded || av.childCalls.Load() != callsBefore {
 		t.Fatalf("expected shared expanded build within TTL")
 	}
 

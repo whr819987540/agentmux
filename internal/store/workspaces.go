@@ -520,6 +520,136 @@ WHERE tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0) AND a
 	return err
 }
 
+// workspaceMemberMatches reports whether membership m covers node n (the identity of
+// one tree node), following memberMatchesNode in the web UI: the same member key, the
+// same AgentsView session, or the same tmux session of a compatible generation (a
+// created-at of 0 on either side matches any generation).
+func workspaceMemberMatches(m, n WorkspaceMember) bool {
+	if m.MemberKey != "" && m.MemberKey == n.MemberKey {
+		return true
+	}
+	if m.AVSessionID != "" && m.AVSessionID == n.AVSessionID {
+		return true
+	}
+	if m.TmuxSessionID != "" && m.TmuxSessionID == n.TmuxSessionID {
+		return m.TmuxCreatedAt == 0 || n.TmuxCreatedAt == 0 || m.TmuxCreatedAt == n.TmuxCreatedAt
+	}
+	return false
+}
+
+func workspaceMembersCover(members []WorkspaceMember, n WorkspaceMember) bool {
+	for _, m := range members {
+		if workspaceMemberMatches(m, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExpandWorkspaceTrees keeps workspace membership covering whole session trees. Each
+// entry of trees lists the identities of every node of one top-level session tree; when
+// any of them is already a member of a workspace, the tree's nodes that workspace does not
+// cover yet are added to it. A tree then stays in its workspace after one of its nodes
+// (the root, typically) is killed and the rest of the tree falls apart into separate
+// trees. Nothing is written while every tree is covered. It returns the IDs of the
+// workspaces that gained members.
+//
+// The members are read and extended in one transaction: if another writer (a removal,
+// say) commits in between, the write fails instead of re-adding what it removed.
+func (s *Store) ExpandWorkspaceTrees(ctx context.Context, trees [][]WorkspaceMember) ([]string, error) {
+	if s == nil || len(trees) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin expand workspace trees tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at
+FROM workspace_members
+ORDER BY workspace_id ASC, added_at ASC, member_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace members: %w", err)
+	}
+	byWS := make(map[string][]WorkspaceMember)
+	var order []string
+	for rows.Next() {
+		var wsID string
+		var m WorkspaceMember
+		if err := rows.Scan(&wsID, &m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan workspace member: %w", err)
+		}
+		if _, seen := byWS[wsID]; !seen {
+			order = append(order, wsID)
+		}
+		byWS[wsID] = append(byWS[wsID], m)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(order) == 0 {
+		return nil, nil
+	}
+
+	changed := make(map[string]bool)
+	var changedOrder []string
+	for _, raw := range trees {
+		nodes := make([]WorkspaceMember, 0, len(raw))
+		for _, n := range raw {
+			if nm, ok := normalizeWorkspaceMember(n); ok {
+				nodes = append(nodes, nm)
+			}
+		}
+		if len(nodes) < 2 {
+			continue
+		}
+		for _, wsID := range order {
+			members := byWS[wsID]
+			inTree := false
+			for _, n := range nodes {
+				if workspaceMembersCover(members, n) {
+					inTree = true
+					break
+				}
+			}
+			if !inTree {
+				continue
+			}
+			for _, n := range nodes {
+				if workspaceMembersCover(members, n) {
+					continue
+				}
+				if err := upsertWorkspaceMemberTx(ctx, tx, wsID, n); err != nil {
+					return nil, err
+				}
+				members = append(members, n)
+				if !changed[wsID] {
+					changed[wsID] = true
+					changedOrder = append(changedOrder, wsID)
+				}
+			}
+			byWS[wsID] = members
+		}
+	}
+	if len(changedOrder) == 0 {
+		return nil, nil
+	}
+	for _, wsID := range changedOrder {
+		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, wsID); err != nil {
+			return nil, fmt.Errorf("touch workspace %s: %w", wsID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit expand workspace trees: %w", err)
+	}
+	return changedOrder, nil
+}
+
 func upsertWorkspaceMemberTx(ctx context.Context, tx *sql.Tx, workspaceID string, m WorkspaceMember) error {
 	const q = `
 INSERT INTO workspace_members (

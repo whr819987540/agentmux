@@ -1210,6 +1210,8 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		parentNode.Children = append(parentNode.Children, node)
 	}
 	roots = pruneDeadGhosts(roots)
+	// Before exited children are attached: only nodes of the active tree become members.
+	b.expandWorkspaceTrees(ctx, roots)
 
 	if opts.IncludeExitedChildren && b.av != nil && !avFetchFailed {
 		b.expandExitedChildren(
