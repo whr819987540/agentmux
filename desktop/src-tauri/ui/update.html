@@ -462,6 +462,7 @@
 
       const installingActive =
         phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+      const readyToInstall = phase === 'ready_to_install';
 
       if (phase === 'checking') {
         els.titleText.textContent = '正在检查版本更新';
@@ -469,6 +470,9 @@
       } else if (installingActive) {
         els.titleText.textContent = '正在更新 AgentMux 客户端';
         els.subtitleText.textContent = '正在下载、校验并安装新版本，请勿关闭窗口...';
+      } else if (readyToInstall) {
+        els.titleText.textContent = '新版本已下载就绪';
+        els.subtitleText.textContent = '更新包已完成下载与 SHA-256 校验，可立即安装并重启客户端。';
       } else if (phase === 'error') {
         els.titleText.textContent = snap.update_available ? '更新操作失败' : '检查更新失败';
         els.subtitleText.textContent = snap.update_available
@@ -534,8 +538,8 @@
       }
 
       // Progress indicator
-      setHidden(els.progressWrap, !busy);
-      if (busy) {
+      setHidden(els.progressWrap, !(busy || readyToInstall));
+      if (busy || readyToInstall) {
         if (phase === 'checking') {
           els.progressLabel.textContent = '正在检查 GitHub Releases 最新版本...';
           els.progressFill.className = 'progress-fill indet';
@@ -557,6 +561,10 @@
           els.progressLabel.textContent = '正在校验 SHA256SUMS.txt 完整性...';
           els.progressFill.className = 'progress-fill indet';
           els.progressFill.style.width = '';
+        } else if (readyToInstall) {
+          els.progressLabel.textContent = '已完成下载与 SHA-256 校验，等待安装并重启客户端...';
+          els.progressFill.className = 'progress-fill';
+          els.progressFill.style.width = '100%';
         } else if (phase === 'installing') {
           els.progressLabel.textContent = '校验通过，正在启动安装/替换并重启客户端...';
           els.progressFill.className = 'progress-fill';
@@ -593,6 +601,8 @@
         els.updateBtn.disabled = false;
         if (!snap.can_auto_install) {
           els.updateBtn.textContent = '前往 GitHub 下载';
+        } else if (readyToInstall) {
+          els.updateBtn.textContent = '立即安装并重启';
         } else {
           els.updateBtn.textContent = '立即更新';
         }

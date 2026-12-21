@@ -13,6 +13,8 @@ fn main() {
                 "get_app_version",
                 "get_update_status",
                 "check_for_updates",
+                "prepare_desktop_update",
+                "cancel_prepared_desktop_update",
                 "start_desktop_update",
                 "skip_update_version",
                 "dismiss_update_window",

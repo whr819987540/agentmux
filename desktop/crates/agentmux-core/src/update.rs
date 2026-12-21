@@ -200,6 +200,7 @@ pub enum UpdatePhase {
     UpToDate,
     Downloading,
     Verifying,
+    ReadyToInstall,
     Installing,
     Error,
 }
@@ -1035,6 +1036,14 @@ mod tests {
         assert!(!should_prompt_user(&snap, Some("0.1.3"), None));
         assert!(!should_prompt_user(&snap, None, Some("v0.1.3")));
         assert!(should_prompt_user(&snap, Some("v0.1.2"), None));
+    }
+
+    #[test]
+    fn ready_to_install_phase_roundtrips_as_snake_case() {
+        let encoded = serde_json::to_string(&UpdatePhase::ReadyToInstall).unwrap();
+        assert_eq!(encoded, "\"ready_to_install\"");
+        let decoded: UpdatePhase = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, UpdatePhase::ReadyToInstall);
     }
 
     #[test]

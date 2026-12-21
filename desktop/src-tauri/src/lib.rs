@@ -61,6 +61,8 @@ const REMOTE_MAIN_PERMISSIONS: &[&str] = &[
     "allow-get-update-status",
     "allow-check-for-updates",
     "allow-open-update-dialog",
+    "allow-prepare-desktop-update",
+    "allow-cancel-prepared-desktop-update",
     "allow-start-desktop-update",
     "allow-send-test-notification",
     "allow-open-settings-dialog",
@@ -1726,6 +1728,16 @@ async fn check_for_updates(
 }
 
 #[tauri::command]
+fn prepare_desktop_update(app: AppHandle) -> Result<(), String> {
+    updater::start_prepare_impl(app)
+}
+
+#[tauri::command]
+fn cancel_prepared_desktop_update(app: AppHandle) -> Result<(), String> {
+    updater::cancel_prepared_impl(app)
+}
+
+#[tauri::command]
 fn start_desktop_update(app: AppHandle) -> Result<(), String> {
     updater::start_install_impl(app)
 }
@@ -1981,6 +1993,8 @@ pub fn run() {
             get_app_version,
             get_update_status,
             check_for_updates,
+            prepare_desktop_update,
+            cancel_prepared_desktop_update,
             start_desktop_update,
             skip_update_version,
             dismiss_update_window,
@@ -2221,6 +2235,8 @@ mod tests {
         "get_update_status",
         "check_for_updates",
         "open_update_dialog",
+        "prepare_desktop_update",
+        "cancel_prepared_desktop_update",
         "start_desktop_update",
         "send_test_notification",
         "open_settings_dialog",
@@ -2394,6 +2410,8 @@ mod tests {
             "get_app_version",
             "get_update_status",
             "check_for_updates",
+            "prepare_desktop_update",
+            "cancel_prepared_desktop_update",
             "start_desktop_update",
             "open_update_dialog",
             "open_external_url",
@@ -2412,6 +2430,8 @@ mod tests {
         let update_cmds = [
             "get_update_status",
             "check_for_updates",
+            "prepare_desktop_update",
+            "cancel_prepared_desktop_update",
             "start_desktop_update",
             "skip_update_version",
             "dismiss_update_window",
@@ -2454,6 +2474,8 @@ mod tests {
             "save_desktop_config",
             "test_remote_connection",
             "open_external_url",
+            "prepare_desktop_update",
+            "cancel_prepared_desktop_update",
             "start_desktop_update",
             "set_active_session",
             "plugin:event|emit",

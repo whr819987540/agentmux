@@ -18,6 +18,8 @@
     "allow-get-update-status",
     "allow-check-for-updates",
     "allow-open-update-dialog",
+    "allow-prepare-desktop-update",
+    "allow-cancel-prepared-desktop-update",
     "allow-start-desktop-update",
     "allow-send-test-notification",
     "allow-open-settings-dialog",

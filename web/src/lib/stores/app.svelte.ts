@@ -216,8 +216,8 @@ const ONE_CLICK_CHECK_POLL_MS = 400;
 /** One-click toasts say what happens next across several steps: keep them up longer. */
 const ONE_CLICK_TOAST_MS = 8000;
 
-function isDesktopInstallPhase(phase: string | undefined): boolean {
-  return phase === 'downloading' || phase === 'verifying' || phase === 'installing';
+function isDesktopPreparingPhase(phase: string | undefined): boolean {
+  return phase === 'downloading' || phase === 'verifying';
 }
 
 function describeInvokeError(err: unknown): string {
@@ -2682,8 +2682,12 @@ export class AppStore {
         this.openUpdateModal();
         const started = await this.applyUpdate();
         if (!started) {
-          if (queueDesktop) this.cancelOneClickIntent();
+          if (queueDesktop) this.clearOneClickIntentState();
           return;
+        }
+        if (queueDesktop) {
+          // Run desktop download + SHA-256 verification in parallel while the server updates.
+          await this.prepareDesktopUpdateForOneClick(invoke);
         }
         const desktopNote =
           plan.desktop === 'unknown' ? '未能获取桌面客户端的更新信息，本次只更新服务端' : '';
@@ -2701,12 +2705,35 @@ export class AppStore {
     }
   }
 
-  private cancelOneClickIntent(): void {
+  private clearOneClickIntentState(): void {
     clearOneClickIntent();
     this.oneClickDesktopTarget = '';
   }
 
-  /** A failed server update cancels the desktop step queued behind it. */
+  private abortPreparedDesktopUpdate(): void {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    void invoke('cancel_prepared_desktop_update').catch(() => {
+      // Older desktop build without `cancel_prepared_desktop_update`: nothing staged to cancel.
+    });
+  }
+
+  /**
+   * Starts pre-downloading and verifying the desktop package in parallel with the server update.
+   * Silently falls back to the post-reload serial step on older desktop builds that do not expose
+   * `prepare_desktop_update`.
+   */
+  private async prepareDesktopUpdateForOneClick(invoke: TauriInvokeFn): Promise<void> {
+    try {
+      await invoke('prepare_desktop_update');
+      const snap = parseDesktopUpdateSnapshot(await invoke('get_update_status'));
+      if (snap) this.setDesktopUpdate(snap);
+    } catch {
+      // Keep the saved oneClickIntent so the reloaded page falls back to `start_desktop_update`.
+    }
+  }
+
+  /** A failed server update cancels the desktop step queued behind it and discards any staged package. */
   private abortOneClickOnServerError(status: UpdateStatus): void {
     const intent = loadOneClickIntent();
     if (!intent) {
@@ -2715,7 +2742,8 @@ export class AppStore {
     }
     const decision = decideOneClickResume(intent, status, false);
     if (decision.kind !== 'abort') return;
-    this.cancelOneClickIntent();
+    this.clearOneClickIntentState();
+    this.abortPreparedDesktopUpdate();
     this.showToast(decision.reason, ONE_CLICK_TOAST_MS);
   }
 
@@ -2781,16 +2809,40 @@ export class AppStore {
         // the progress window is a nicety; the update itself does not need it
       }
       let snap = parseDesktopUpdateSnapshot(await invoke('get_update_status'));
-      if (snap && isDesktopInstallPhase(snap.phase)) {
+      const versionMatches =
+        !expectedTarget || normalizeVersionTag(snap?.latest_version) === expectedTarget;
+      if (snap?.phase === 'installing') {
         this.setDesktopUpdate(snap);
-        toast('桌面客户端正在更新中，请在更新窗口查看进度');
+        toast('桌面客户端正在安装并重启，请在更新窗口查看进度');
         return true;
+      }
+      if (snap?.phase === 'ready_to_install' && snap.can_auto_install && versionMatches) {
+        this.setDesktopUpdate(snap);
+        await invoke('start_desktop_update');
+        toast(`桌面客户端更新包已就绪，正在安装并重启至 ${snap.latest_version || expectedTarget}`);
+        return true;
+      }
+      if (snap && isDesktopPreparingPhase(snap.phase)) {
+        this.setDesktopUpdate(snap);
+        try {
+          await invoke('start_desktop_update');
+          toast(
+            `桌面客户端正在完成下载校验${snap.latest_version ? ` (${snap.latest_version})` : ''}，完成后将自动重启`,
+          );
+          return true;
+        } catch (err) {
+          if (describeInvokeError(err).includes('进行中')) {
+            toast('桌面客户端正在更新中，请在更新窗口查看进度');
+            return true;
+          }
+          throw err;
+        }
       }
       const stale =
         !snap?.update_available ||
         !snap.can_auto_install ||
         snap.phase === 'checking' ||
-        (Boolean(expectedTarget) && normalizeVersionTag(snap.latest_version) !== expectedTarget);
+        !versionMatches;
       if (stale) {
         snap = parseDesktopUpdateSnapshot(
           await invoke('check_for_updates', { openDialogIfAvailable: false }),
@@ -2834,8 +2886,9 @@ export class AppStore {
     );
     if (decision.kind === 'none' || decision.kind === 'wait') return;
     // Cleared before any await, so a second load or event cannot start the step twice.
-    this.cancelOneClickIntent();
+    this.clearOneClickIntentState();
     if (decision.kind === 'abort') {
+      this.abortPreparedDesktopUpdate();
       this.showToast(decision.reason, ONE_CLICK_TOAST_MS);
       return;
     }

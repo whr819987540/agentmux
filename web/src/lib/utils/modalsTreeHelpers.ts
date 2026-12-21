@@ -8,6 +8,9 @@ export interface DesktopUpdateSnapshot {
   phase?: string;
   can_auto_install?: boolean;
   auto_install_reason?: string | null;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  asset_size?: number | null;
   last_error?: string | null;
 }
 
@@ -182,6 +185,27 @@ export function classifyServerUpdateBadge(
   return null;
 }
 
+/**
+ * Progress (0–100) for the desktop client's own download/verify/ready/install stages.
+ * Returns 0 when not downloading or total size is unknown.
+ */
+export function desktopUpdateProgressPercent(
+  snap: DesktopUpdateSnapshot | null | undefined,
+): number {
+  if (!snap) return 0;
+  if (
+    snap.phase === 'verifying' ||
+    snap.phase === 'ready_to_install' ||
+    snap.phase === 'installing'
+  ) {
+    return 100;
+  }
+  const total = snap.total_bytes || snap.asset_size || 0;
+  const downloaded = snap.downloaded_bytes || 0;
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round((downloaded / total) * 100));
+}
+
 function isDesktopInstallingPhase(phase: string | undefined): boolean {
   return phase === 'downloading' || phase === 'verifying' || phase === 'installing';
 }
@@ -193,6 +217,9 @@ export function classifyDesktopUpdateBadge(
   snap: DesktopUpdateSnapshot | null | undefined,
   checkingDesktop: boolean,
 ): UpdateBadgeInfo | null {
+  if (snap?.phase === 'ready_to_install') {
+    return { variant: 'available', label: '已下载待安装' };
+  }
   if (isDesktopInstallingPhase(snap?.phase)) {
     return { variant: 'available', label: '更新中...' };
   }
@@ -225,6 +252,9 @@ export function formatDesktopCheckUpdateToast(
   }
   if (snap.phase === 'checking') {
     return '正在检查桌面客户端更新，请稍候...';
+  }
+  if (snap.phase === 'ready_to_install') {
+    return '桌面客户端更新包已下载并校验完成，可立即安装';
   }
   if (isDesktopInstallingPhase(snap.phase)) {
     return '桌面客户端正在更新中，请在更新窗口查看进度';

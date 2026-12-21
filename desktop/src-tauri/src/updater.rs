@@ -9,6 +9,7 @@ use reqwest::header::{ACCEPT, USER_AGENT};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -30,11 +31,82 @@ const ASSET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const ASSET_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSET_TOTAL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum UpdaterOp {
     Idle,
     Checking,
+    Preparing {
+        apply_when_ready: bool,
+        cancel: Arc<AtomicBool>,
+    },
     Installing,
+}
+
+impl UpdaterOp {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreparedPackage {
+    version: String,
+    asset_name: String,
+    effective_kind: InstallKind,
+    downloaded_path: PathBuf,
+    current_exe: Option<PathBuf>,
+    expected_sha256: String,
+}
+
+impl PreparedPackage {
+    fn matches(&self, selected: &SelectedWindowsAssets, latest_version: Option<&str>) -> bool {
+        let target_ver = latest_version.map(normalize_tag).unwrap_or_default();
+        !target_ver.is_empty()
+            && self.version == target_ver
+            && self.asset_name == selected.asset.name
+            && self.effective_kind == selected.effective_kind
+    }
+}
+
+#[derive(Debug)]
+enum BeginPrepareOutcome {
+    AlreadyReady(UpdateStatusSnapshot),
+    AlreadyInProgress(UpdateStatusSnapshot),
+    StartDownload {
+        guard: OpGuard,
+        selected: SelectedWindowsAssets,
+        snap: UpdateStatusSnapshot,
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+#[derive(Debug)]
+enum BeginInstallOutcome {
+    PromotedInFlight(UpdateStatusSnapshot),
+    ApplyPrepared {
+        guard: OpGuard,
+        selected: SelectedWindowsAssets,
+        prepared: PreparedPackage,
+        snap: UpdateStatusSnapshot,
+    },
+    StartDownload {
+        guard: OpGuard,
+        selected: SelectedWindowsAssets,
+        snap: UpdateStatusSnapshot,
+    },
+}
+
+#[derive(Debug)]
+enum PrepareCompletion {
+    Cancelled(UpdateStatusSnapshot),
+    Ready(UpdateStatusSnapshot),
+    ApplyNow(UpdateStatusSnapshot),
+}
+
+#[derive(Debug)]
+enum DownloadStageError {
+    Cancelled,
+    Failed(String),
 }
 
 #[derive(Debug)]
@@ -94,6 +166,7 @@ impl Drop for OpGuard {
 pub struct DesktopUpdater {
     status: Arc<RwLock<UpdateStatusSnapshot>>,
     selected: RwLock<Option<SelectedWindowsAssets>>,
+    prepared: RwLock<Option<PreparedPackage>>,
     session_dismissed: RwLock<Option<String>>,
     op: Arc<Mutex<UpdaterOp>>,
 }
@@ -108,6 +181,7 @@ impl DesktopUpdater {
                 skipped_version,
             ))),
             selected: RwLock::new(None),
+            prepared: RwLock::new(None),
             session_dismissed: RwLock::new(None),
             op: Arc::new(Mutex::new(UpdaterOp::Idle)),
         }
@@ -169,7 +243,7 @@ impl DesktopUpdater {
             .op
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *op_guard != UpdaterOp::Idle {
+        if !op_guard.is_idle() {
             drop(op_guard);
             return Err(self.snapshot());
         }
@@ -204,8 +278,37 @@ impl DesktopUpdater {
         &self,
         mut op_guard: OpGuard,
         selected: Option<SelectedWindowsAssets>,
-        snapshot: UpdateStatusSnapshot,
+        mut snapshot: UpdateStatusSnapshot,
     ) -> UpdateStatusSnapshot {
+        let keep_ready = {
+            let mut prep_guard = self
+                .prepared
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let still_valid = match (prep_guard.as_ref(), selected.as_ref()) {
+                (Some(pkg), Some(sel))
+                    if snapshot.update_available
+                        && snapshot.can_auto_install
+                        && pkg.matches(sel, snapshot.latest_version.as_deref())
+                        && pkg.downloaded_path.exists() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !still_valid {
+                if let Some(stale) = prep_guard.take() {
+                    let _ = fs::remove_file(&stale.downloaded_path);
+                }
+            }
+            still_valid
+        };
+        if keep_ready {
+            snapshot.phase = UpdatePhase::ReadyToInstall;
+            let sz = snapshot.asset_size.unwrap_or(snapshot.total_bytes);
+            snapshot.downloaded_bytes = sz;
+            snapshot.total_bytes = sz;
+        }
         {
             let mut sel_guard = self
                 .selected
@@ -251,24 +354,32 @@ impl DesktopUpdater {
         prev
     }
 
-    /// Atomically transitions from `Idle` -> `Installing` while validating that a
-    /// verified asset is selected and auto-installable. Rejects overlapping checks
-    /// or installs to eliminate check/install TOCTOU races.
-    fn try_begin_install(
-        &self,
-    ) -> Result<(OpGuard, SelectedWindowsAssets, UpdateStatusSnapshot), String> {
+    /// Atomically begins pre-downloading and verifying the update package without exiting
+    /// the app (`Idle` -> `Preparing`). Idempotent when the same asset is already downloading
+    /// or `ReadyToInstall`.
+    fn try_begin_prepare(&self) -> Result<BeginPrepareOutcome, String> {
         let mut op_guard = self
             .op
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match *op_guard {
+        let already_preparing = match &*op_guard {
             UpdaterOp::Checking => {
                 return Err("正在检查更新，请稍候完成后再安装".to_string());
             }
             UpdaterOp::Installing => {
                 return Err("更新正在进行中，请稍候".to_string());
             }
-            UpdaterOp::Idle => {}
+            UpdaterOp::Preparing { cancel, .. } => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("正在取消预下载，请稍候重试".to_string());
+                }
+                true
+            }
+            UpdaterOp::Idle => false,
+        };
+        if already_preparing {
+            drop(op_guard);
+            return Ok(BeginPrepareOutcome::AlreadyInProgress(self.snapshot()));
         }
 
         let selected = self
@@ -291,6 +402,146 @@ impl DesktopUpdater {
                 .unwrap_or_else(|| "当前没有可用的自动更新".to_string()));
         }
 
+        let latest_ver = status_guard.latest_version.clone();
+        {
+            let mut prep_guard = self
+                .prepared
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pkg) = prep_guard.as_ref() {
+                if pkg.matches(&selected, latest_ver.as_deref()) && pkg.downloaded_path.exists() {
+                    status_guard.phase = UpdatePhase::ReadyToInstall;
+                    status_guard.last_error = None;
+                    let sz = status_guard.asset_size.unwrap_or(status_guard.total_bytes);
+                    if status_guard.downloaded_bytes == 0 {
+                        status_guard.downloaded_bytes = sz;
+                    }
+                    status_guard.total_bytes = status_guard.total_bytes.max(status_guard.downloaded_bytes);
+                    return Ok(BeginPrepareOutcome::AlreadyReady(status_guard.clone()));
+                }
+                if let Some(stale) = prep_guard.take() {
+                    let _ = fs::remove_file(&stale.downloaded_path);
+                }
+            }
+        }
+
+        let mut dl_snap = status_guard.clone();
+        dl_snap.phase = UpdatePhase::Downloading;
+        dl_snap.downloaded_bytes = 0;
+        dl_snap.total_bytes = selected.asset.size;
+        dl_snap.last_error = None;
+        *status_guard = dl_snap.clone();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        *op_guard = UpdaterOp::Preparing {
+            apply_when_ready: false,
+            cancel: cancel.clone(),
+        };
+
+        Ok(BeginPrepareOutcome::StartDownload {
+            guard: OpGuard {
+                op: self.op.clone(),
+                status: self.status.clone(),
+                app: None,
+                completed: false,
+            },
+            selected,
+            snap: dl_snap,
+            cancel,
+        })
+    }
+
+    /// Atomically transitions from `Idle` -> `Installing`, fast-paths a verified prepared
+    /// package (`ReadyToInstall`), or promotes an in-flight `Preparing` download so it installs
+    /// immediately upon verification without downloading twice.
+    fn try_begin_install(&self) -> Result<BeginInstallOutcome, String> {
+        let mut op_guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let promoted = match &mut *op_guard {
+            UpdaterOp::Checking => {
+                return Err("正在检查更新，请稍候完成后再安装".to_string());
+            }
+            UpdaterOp::Installing => {
+                return Err("更新正在进行中，请稍候".to_string());
+            }
+            UpdaterOp::Preparing {
+                apply_when_ready,
+                cancel,
+            } => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("正在取消预下载，请稍候重试".to_string());
+                }
+                *apply_when_ready = true;
+                true
+            }
+            UpdaterOp::Idle => false,
+        };
+        if promoted {
+            drop(op_guard);
+            return Ok(BeginInstallOutcome::PromotedInFlight(self.snapshot()));
+        }
+
+        let selected = self
+            .selected
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(selected) = selected else {
+            return Err("当前没有可自动安装的更新包".to_string());
+        };
+
+        let mut status_guard = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !status_guard.update_available || !status_guard.can_auto_install {
+            return Err(status_guard
+                .auto_install_reason
+                .clone()
+                .unwrap_or_else(|| "当前没有可用的自动更新".to_string()));
+        }
+
+        let latest_ver = status_guard.latest_version.clone();
+        let ready_pkg = {
+            let mut prep_guard = self
+                .prepared
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = prep_guard
+                .as_ref()
+                .is_some_and(|p| p.matches(&selected, latest_ver.as_deref()) && p.downloaded_path.exists());
+            if matches {
+                prep_guard.take()
+            } else {
+                if let Some(stale) = prep_guard.take() {
+                    let _ = fs::remove_file(&stale.downloaded_path);
+                }
+                None
+            }
+        };
+
+        if let Some(prepared) = ready_pkg {
+            let mut ver_snap = status_guard.clone();
+            ver_snap.phase = UpdatePhase::Verifying;
+            ver_snap.last_error = None;
+            *status_guard = ver_snap.clone();
+            *op_guard = UpdaterOp::Installing;
+
+            return Ok(BeginInstallOutcome::ApplyPrepared {
+                guard: OpGuard {
+                    op: self.op.clone(),
+                    status: self.status.clone(),
+                    app: None,
+                    completed: false,
+                },
+                selected,
+                prepared,
+                snap: ver_snap,
+            });
+        }
+
         let mut dl_snap = status_guard.clone();
         dl_snap.phase = UpdatePhase::Downloading;
         dl_snap.downloaded_bytes = 0;
@@ -299,16 +550,146 @@ impl DesktopUpdater {
         *status_guard = dl_snap.clone();
         *op_guard = UpdaterOp::Installing;
 
-        Ok((
-            OpGuard {
+        Ok(BeginInstallOutcome::StartDownload {
+            guard: OpGuard {
                 op: self.op.clone(),
                 status: self.status.clone(),
                 app: None,
                 completed: false,
             },
             selected,
-            dl_snap,
-        ))
+            snap: dl_snap,
+        })
+    }
+
+    /// Atomically decides what to do once `prepare_desktop_update` finishes downloading and
+    /// verifying: discard if cancelled, install immediately if promoted by `start_desktop_update`,
+    /// or stage as `ReadyToInstall`.
+    fn complete_prepare_or_promote(
+        &self,
+        prepared: PreparedPackage,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    ) -> PrepareCompletion {
+        let mut op_guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut status_guard = self
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (is_preparing, apply_now, is_cancelled) = match &*op_guard {
+            UpdaterOp::Preparing {
+                apply_when_ready,
+                cancel,
+            } => (true, *apply_when_ready, cancel.load(Ordering::SeqCst)),
+            _ => (false, false, false),
+        };
+        if !is_preparing {
+            let _ = fs::remove_file(&prepared.downloaded_path);
+            return PrepareCompletion::Cancelled(status_guard.clone());
+        }
+        if is_cancelled {
+            let _ = fs::remove_file(&prepared.downloaded_path);
+            status_guard.phase = if status_guard.update_available {
+                UpdatePhase::Available
+            } else {
+                UpdatePhase::Idle
+            };
+            status_guard.downloaded_bytes = 0;
+            status_guard.last_error = None;
+            return PrepareCompletion::Cancelled(status_guard.clone());
+        }
+        if apply_now {
+            *op_guard = UpdaterOp::Installing;
+            status_guard.phase = UpdatePhase::Installing;
+            status_guard.downloaded_bytes = downloaded_bytes;
+            status_guard.total_bytes = total_bytes.max(downloaded_bytes);
+            status_guard.last_error = None;
+            return PrepareCompletion::ApplyNow(status_guard.clone());
+        }
+        {
+            let mut prep_guard = self
+                .prepared
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(old) = prep_guard.replace(prepared) {
+                let _ = fs::remove_file(&old.downloaded_path);
+            }
+        }
+        status_guard.phase = UpdatePhase::ReadyToInstall;
+        status_guard.downloaded_bytes = downloaded_bytes;
+        status_guard.total_bytes = total_bytes.max(downloaded_bytes);
+        status_guard.last_error = None;
+        PrepareCompletion::Ready(status_guard.clone())
+    }
+
+    /// Cancels an in-flight `Preparing` download (unless already promoted to install) or
+    /// discards a staged `ReadyToInstall` package and deletes its file from disk.
+    fn cancel_prepared(&self) -> Option<UpdateStatusSnapshot> {
+        let op_guard = self
+            .op
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*op_guard {
+            UpdaterOp::Preparing {
+                apply_when_ready,
+                cancel,
+            } => {
+                if !*apply_when_ready {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                None
+            }
+            UpdaterOp::Idle => {
+                let removed = {
+                    let mut prep_guard = self
+                        .prepared
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    prep_guard.take()
+                };
+                if let Some(pkg) = removed {
+                    let _ = fs::remove_file(&pkg.downloaded_path);
+                    let mut status_guard = self
+                        .status
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if status_guard.phase == UpdatePhase::ReadyToInstall {
+                        status_guard.phase = if status_guard.update_available {
+                            UpdatePhase::Available
+                        } else {
+                            UpdatePhase::Idle
+                        };
+                        status_guard.downloaded_bytes = 0;
+                        status_guard.last_error = None;
+                        return Some(status_guard.clone());
+                    }
+                }
+                None
+            }
+            UpdaterOp::Checking | UpdaterOp::Installing => None,
+        }
+    }
+
+    fn finish_prepare_cancelled(&self, app: &AppHandle) {
+        let next = {
+            let mut status_guard = self
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status_guard.phase = if status_guard.update_available {
+                UpdatePhase::Available
+            } else {
+                UpdatePhase::Idle
+            };
+            status_guard.downloaded_bytes = 0;
+            status_guard.last_error = None;
+            status_guard.clone()
+        };
+        let _ = app.emit(UPDATE_EVENT_NAME, &next);
     }
 }
 
@@ -505,47 +886,160 @@ pub async fn check_for_updates_impl(
     }
 }
 
-pub fn start_install_impl(app: AppHandle) -> Result<(), String> {
+pub fn start_prepare_impl(app: AppHandle) -> Result<(), String> {
     let updater = app.state::<AppState>().updater.clone();
-    let (mut op_guard, selected, dl_snap) = updater.try_begin_install()?;
-    op_guard.attach_app(app.clone());
-    let _ = app.emit(UPDATE_EVENT_NAME, &dl_snap);
-
-    tauri::async_runtime::spawn(async move {
-        let mut guard = op_guard;
-        match run_install_task(&app, &updater, selected).await {
-            Ok(()) => {
-                guard.mark_completed();
-            }
-            Err(err) => {
-                let mut fail_snap = updater.snapshot();
-                fail_snap.phase = UpdatePhase::Error;
-                fail_snap.last_error = Some(err);
-                updater.set_status_and_emit(&app, fail_snap);
-                guard.mark_completed();
-            }
+    match updater.try_begin_prepare()? {
+        BeginPrepareOutcome::AlreadyReady(snap) | BeginPrepareOutcome::AlreadyInProgress(snap) => {
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+            Ok(())
         }
-    });
+        BeginPrepareOutcome::StartDownload {
+            mut guard,
+            selected,
+            snap,
+            cancel,
+        } => {
+            guard.attach_app(app.clone());
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
 
+            tauri::async_runtime::spawn(async move {
+                let mut guard = guard;
+                match download_and_verify_package(&app, &updater, &selected, Some(&cancel)).await {
+                    Ok((prepared, downloaded, total)) => {
+                        match updater.complete_prepare_or_promote(
+                            prepared.clone(),
+                            downloaded,
+                            total,
+                        ) {
+                            PrepareCompletion::Cancelled(snap)
+                            | PrepareCompletion::Ready(snap) => {
+                                let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+                                guard.mark_completed();
+                            }
+                            PrepareCompletion::ApplyNow(snap) => {
+                                let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+                                if let Err(err) = apply_verified_package(
+                                    &app,
+                                    prepared.effective_kind,
+                                    &prepared.downloaded_path,
+                                    prepared.current_exe.as_deref(),
+                                ) {
+                                    let _ = fs::remove_file(&prepared.downloaded_path);
+                                    let mut fail_snap = updater.snapshot();
+                                    fail_snap.phase = UpdatePhase::Error;
+                                    fail_snap.last_error = Some(err);
+                                    updater.set_status_and_emit(&app, fail_snap);
+                                }
+                                guard.mark_completed();
+                            }
+                        }
+                    }
+                    Err(DownloadStageError::Cancelled) => {
+                        updater.finish_prepare_cancelled(&app);
+                        guard.mark_completed();
+                    }
+                    Err(DownloadStageError::Failed(err)) => {
+                        let mut fail_snap = updater.snapshot();
+                        fail_snap.phase = UpdatePhase::Error;
+                        fail_snap.last_error = Some(err);
+                        updater.set_status_and_emit(&app, fail_snap);
+                        guard.mark_completed();
+                    }
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+pub fn cancel_prepared_impl(app: AppHandle) -> Result<(), String> {
+    let updater = app.state::<AppState>().updater.clone();
+    if let Some(snap) = updater.cancel_prepared() {
+        let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+    }
     Ok(())
 }
 
-async fn download_stream_to_file<S, B, E, F>(
+pub fn start_install_impl(app: AppHandle) -> Result<(), String> {
+    let updater = app.state::<AppState>().updater.clone();
+    match updater.try_begin_install()? {
+        BeginInstallOutcome::PromotedInFlight(snap) => {
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+            Ok(())
+        }
+        BeginInstallOutcome::ApplyPrepared {
+            mut guard,
+            selected,
+            prepared,
+            snap,
+        } => {
+            guard.attach_app(app.clone());
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+
+            tauri::async_runtime::spawn(async move {
+                let mut guard = guard;
+                let res = run_apply_prepared_or_fallback(&app, &updater, selected, prepared).await;
+                if let Err(err) = res {
+                    let mut fail_snap = updater.snapshot();
+                    fail_snap.phase = UpdatePhase::Error;
+                    fail_snap.last_error = Some(err);
+                    updater.set_status_and_emit(&app, fail_snap);
+                }
+                guard.mark_completed();
+            });
+            Ok(())
+        }
+        BeginInstallOutcome::StartDownload {
+            mut guard,
+            selected,
+            snap,
+        } => {
+            guard.attach_app(app.clone());
+            let _ = app.emit(UPDATE_EVENT_NAME, &snap);
+
+            tauri::async_runtime::spawn(async move {
+                let mut guard = guard;
+                match run_install_task(&app, &updater, selected).await {
+                    Ok(()) => {
+                        guard.mark_completed();
+                    }
+                    Err(err) => {
+                        let mut fail_snap = updater.snapshot();
+                        fail_snap.phase = UpdatePhase::Error;
+                        fail_snap.last_error = Some(err);
+                        updater.set_status_and_emit(&app, fail_snap);
+                        guard.mark_completed();
+                    }
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn download_stream_to_file_cancellable<S, B, E, F>(
     stream: S,
     dest_path: &Path,
     max_bytes: u64,
     chunk_idle_timeout: Duration,
     total_timeout: Duration,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
-) -> Result<u64, String>
+) -> Result<u64, DownloadStageError>
 where
     S: Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
     E: std::fmt::Display,
     F: FnMut(u64),
 {
-    let file = File::create(dest_path)
-        .map_err(|e| format!("无法写入更新临时文件 ({}): {e}", dest_path.display()))?;
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Err(DownloadStageError::Cancelled);
+    }
+
+    let file = File::create(dest_path).map_err(|e| {
+        DownloadStageError::Failed(format!("无法写入更新临时文件 ({}): {e}", dest_path.display()))
+    })?;
     let mut writer = BufWriter::new(file);
 
     let mut stream = std::pin::pin!(stream);
@@ -554,35 +1048,51 @@ where
     let total_deadline = start + total_timeout;
     let mut idle_deadline = start + chunk_idle_timeout;
 
-    let res: Result<(), String> = loop {
+    let res: Result<(), DownloadStageError> = loop {
+        if is_cancelled() {
+            break Err(DownloadStageError::Cancelled);
+        }
         let now = tokio::time::Instant::now();
         if now >= total_deadline {
-            break Err(format!(
+            break Err(DownloadStageError::Failed(format!(
                 "下载更新包超时（超过 {} 秒未完成），请检查网络后重试",
                 total_timeout.as_secs()
-            ));
+            )));
         }
         if now >= idle_deadline {
-            break Err(format!(
+            break Err(DownloadStageError::Failed(format!(
                 "下载更新包超时（{} 秒未收到数据），请检查网络后重试",
                 chunk_idle_timeout.as_secs()
-            ));
+            )));
         }
-        let step_deadline = idle_deadline.min(total_deadline);
+        let step_deadline = if cancel.is_some() {
+            idle_deadline
+                .min(total_deadline)
+                .min(now + Duration::from_millis(250))
+        } else {
+            idle_deadline.min(total_deadline)
+        };
 
         let next_item = match tokio::time::timeout_at(step_deadline, stream.next()).await {
             Ok(item) => item,
             Err(_) => {
-                if tokio::time::Instant::now() >= total_deadline {
-                    break Err(format!(
+                if is_cancelled() {
+                    break Err(DownloadStageError::Cancelled);
+                }
+                let now_after = tokio::time::Instant::now();
+                if now_after >= total_deadline {
+                    break Err(DownloadStageError::Failed(format!(
                         "下载更新包超时（超过 {} 秒未完成），请检查网络后重试",
                         total_timeout.as_secs()
-                    ));
+                    )));
                 }
-                break Err(format!(
-                    "下载更新包超时（{} 秒未收到数据），请检查网络后重试",
-                    chunk_idle_timeout.as_secs()
-                ));
+                if now_after >= idle_deadline {
+                    break Err(DownloadStageError::Failed(format!(
+                        "下载更新包超时（{} 秒未收到数据），请检查网络后重试",
+                        chunk_idle_timeout.as_secs()
+                    )));
+                }
+                continue;
             }
         };
 
@@ -592,7 +1102,7 @@ where
 
         let chunk = match chunk_res {
             Ok(c) => c,
-            Err(e) => break Err(format!("下载中断: {e}")),
+            Err(e) => break Err(DownloadStageError::Failed(format!("下载中断: {e}"))),
         };
         let bytes = chunk.as_ref();
         if bytes.is_empty() {
@@ -601,10 +1111,10 @@ where
         idle_deadline = tokio::time::Instant::now() + chunk_idle_timeout;
         downloaded = downloaded.saturating_add(bytes.len() as u64);
         if downloaded > max_bytes {
-            break Err("更新包体积超出安全上限".to_string());
+            break Err(DownloadStageError::Failed("更新包体积超出安全上限".to_string()));
         }
         if let Err(e) = writer.write_all(bytes) {
-            break Err(format!("写入更新包失败: {e}"));
+            break Err(DownloadStageError::Failed(format!("写入更新包失败: {e}")));
         }
         on_progress(downloaded);
     };
@@ -618,26 +1128,65 @@ where
     if let Err(e) = writer.flush() {
         drop(writer);
         let _ = fs::remove_file(dest_path);
-        return Err(format!("落盘更新包失败: {e}"));
+        return Err(DownloadStageError::Failed(format!("落盘更新包失败: {e}")));
     }
     drop(writer);
 
     Ok(downloaded)
 }
 
-async fn run_install_task(
+#[cfg(test)]
+async fn download_stream_to_file<S, B, E, F>(
+    stream: S,
+    dest_path: &Path,
+    max_bytes: u64,
+    chunk_idle_timeout: Duration,
+    total_timeout: Duration,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+    F: FnMut(u64),
+{
+    download_stream_to_file_cancellable(
+        stream,
+        dest_path,
+        max_bytes,
+        chunk_idle_timeout,
+        total_timeout,
+        None,
+        on_progress,
+    )
+    .await
+    .map_err(|err| match err {
+        DownloadStageError::Cancelled => "下载已取消".to_string(),
+        DownloadStageError::Failed(msg) => msg,
+    })
+}
+
+async fn download_and_verify_package(
     app: &AppHandle,
     updater: &DesktopUpdater,
-    selected: SelectedWindowsAssets,
-) -> Result<(), String> {
+    selected: &SelectedWindowsAssets,
+    cancel: Option<&AtomicBool>,
+) -> Result<(PreparedPackage, u64, u64), DownloadStageError> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        return Err(DownloadStageError::Cancelled);
+    }
+
     if !is_allowed_download_url(&selected.asset.browser_download_url)
         || !is_allowed_download_url(&selected.checksums.browser_download_url)
     {
-        return Err("更新下载地址不在受信任的 GitHub 域名范围内".to_string());
+        return Err(DownloadStageError::Failed(
+            "更新下载地址不在受信任的 GitHub 域名范围内".to_string(),
+        ));
     }
 
     let current_version = current_app_version(app);
-    let client = build_github_client()?;
+    let client = build_github_client().map_err(DownloadStageError::Failed)?;
 
     // 1. Download SHA256SUMS.txt first
     let sums_resp = tokio::time::timeout(
@@ -650,45 +1199,58 @@ async fn run_install_task(
     )
     .await
     .map_err(|_| {
-        format!(
+        DownloadStageError::Failed(format!(
             "下载 SHA256SUMS.txt 超时（{} 秒未收到响应）",
             CHECKSUMS_REQUEST_TIMEOUT.as_secs()
-        )
+        ))
     })?
-    .map_err(|e| format!("下载 SHA256SUMS.txt 失败: {e}"))?;
+    .map_err(|e| DownloadStageError::Failed(format!("下载 SHA256SUMS.txt 失败: {e}")))?;
 
+    if is_cancelled() {
+        return Err(DownloadStageError::Cancelled);
+    }
     if !sums_resp.status().is_success() {
-        return Err(format!(
+        return Err(DownloadStageError::Failed(format!(
             "下载 SHA256SUMS.txt 返回 HTTP {}",
             sums_resp.status().as_u16()
-        ));
+        )));
     }
     if let Some(len) = sums_resp.content_length() {
         if len > MAX_CHECKSUMS_BYTES as u64 {
-            return Err("SHA256SUMS.txt 文件异常过大".to_string());
+            return Err(DownloadStageError::Failed(
+                "SHA256SUMS.txt 文件异常过大".to_string(),
+            ));
         }
     }
     let sums_bytes = tokio::time::timeout(CHECKSUMS_REQUEST_TIMEOUT, sums_resp.bytes())
         .await
         .map_err(|_| {
-            format!(
+            DownloadStageError::Failed(format!(
                 "读取 SHA256SUMS.txt 超时（{} 秒未完成）",
                 CHECKSUMS_REQUEST_TIMEOUT.as_secs()
-            )
+            ))
         })?
-        .map_err(|e| format!("读取 SHA256SUMS.txt 失败: {e}"))?;
+        .map_err(|e| DownloadStageError::Failed(format!("读取 SHA256SUMS.txt 失败: {e}")))?;
+    if is_cancelled() {
+        return Err(DownloadStageError::Cancelled);
+    }
     if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
-        return Err("SHA256SUMS.txt 文件异常过大".to_string());
+        return Err(DownloadStageError::Failed(
+            "SHA256SUMS.txt 文件异常过大".to_string(),
+        ));
     }
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let sums = parse_sha256_sums(&sums_text);
-    let expected_sha = sums
-        .get(&selected.asset.name)
-        .cloned()
-        .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {} 的校验值", selected.asset.name))?;
+    let expected_sha = sums.get(&selected.asset.name).cloned().ok_or_else(|| {
+        DownloadStageError::Failed(format!(
+            "SHA256SUMS.txt 中未找到 {} 的校验值",
+            selected.asset.name
+        ))
+    })?;
 
     // 2. Prepare destination file path
-    let (dest_path, current_exe_opt) = prepare_download_path(&selected)?;
+    let (dest_path, current_exe_opt) =
+        prepare_download_path(selected).map_err(DownloadStageError::Failed)?;
 
     // 3. Stream download asset with response, per-chunk idle, and total duration timeouts
     let asset_resp = tokio::time::timeout(
@@ -700,32 +1262,38 @@ async fn run_install_task(
     )
     .await
     .map_err(|_| {
-        format!(
+        DownloadStageError::Failed(format!(
             "下载更新包超时（{} 秒未收到服务端响应），请检查网络后重试",
             ASSET_RESPONSE_TIMEOUT.as_secs()
-        )
+        ))
     })?
-    .map_err(|e| format!("下载更新包失败: {e}"))?;
+    .map_err(|e| DownloadStageError::Failed(format!("下载更新包失败: {e}")))?;
 
+    if is_cancelled() {
+        return Err(DownloadStageError::Cancelled);
+    }
     if !asset_resp.status().is_success() {
-        return Err(format!(
+        return Err(DownloadStageError::Failed(format!(
             "下载更新包返回 HTTP {}",
             asset_resp.status().as_u16()
-        ));
+        )));
     }
     let total_bytes = asset_resp.content_length().unwrap_or(selected.asset.size);
     if total_bytes > MAX_DOWNLOAD_BYTES {
-        return Err("更新包体积超出安全上限".to_string());
+        return Err(DownloadStageError::Failed(
+            "更新包体积超出安全上限".to_string(),
+        ));
     }
 
     let mut last_emit = Instant::now();
     let mut last_bytes: u64 = 0;
-    let downloaded = download_stream_to_file(
+    let downloaded = download_stream_to_file_cancellable(
         asset_resp.bytes_stream(),
         &dest_path,
         MAX_DOWNLOAD_BYTES,
         ASSET_CHUNK_IDLE_TIMEOUT,
         ASSET_TOTAL_DOWNLOAD_TIMEOUT,
+        cancel,
         |bytes_done| {
             if bytes_done.saturating_sub(last_bytes) >= 256 * 1024
                 || last_emit.elapsed() >= Duration::from_millis(150)
@@ -742,6 +1310,11 @@ async fn run_install_task(
     )
     .await?;
 
+    if is_cancelled() {
+        let _ = fs::remove_file(&dest_path);
+        return Err(DownloadStageError::Cancelled);
+    }
+
     // 4. Verify SHA-256
     let mut verifying = updater.snapshot();
     verifying.phase = UpdatePhase::Verifying;
@@ -754,18 +1327,54 @@ async fn run_install_task(
         .await
         .map_err(|e| {
             let _ = fs::remove_file(&dest_path);
-            format!("校验更新包 SHA-256 任务异常: {e}")
+            DownloadStageError::Failed(format!("校验更新包 SHA-256 任务异常: {e}"))
         })?
         .map_err(|e| {
             let _ = fs::remove_file(&dest_path);
-            format!("计算更新包 SHA-256 失败: {e}")
+            DownloadStageError::Failed(format!("计算更新包 SHA-256 失败: {e}"))
         })?;
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
         let _ = fs::remove_file(&dest_path);
-        return Err(format!(
+        return Err(DownloadStageError::Failed(format!(
             "SHA-256 校验失败（已中止安装）: 实际 {actual_sha}, 预期 {expected_sha}"
-        ));
+        )));
     }
+    if is_cancelled() {
+        let _ = fs::remove_file(&dest_path);
+        return Err(DownloadStageError::Cancelled);
+    }
+
+    let version = updater
+        .snapshot()
+        .latest_version
+        .map(|v| normalize_tag(&v))
+        .unwrap_or_default();
+
+    Ok((
+        PreparedPackage {
+            version,
+            asset_name: selected.asset.name.clone(),
+            effective_kind: selected.effective_kind,
+            downloaded_path: dest_path,
+            current_exe: current_exe_opt,
+            expected_sha256: expected_sha,
+        },
+        downloaded,
+        total_bytes.max(downloaded),
+    ))
+}
+
+async fn run_install_task(
+    app: &AppHandle,
+    updater: &DesktopUpdater,
+    selected: SelectedWindowsAssets,
+) -> Result<(), String> {
+    let (prepared, _, _) = download_and_verify_package(app, updater, &selected, None)
+        .await
+        .map_err(|err| match err {
+            DownloadStageError::Cancelled => "更新已取消".to_string(),
+            DownloadStageError::Failed(msg) => msg,
+        })?;
 
     // 5. Launch installer or swap portable binary
     let mut installing = updater.snapshot();
@@ -774,11 +1383,52 @@ async fn run_install_task(
 
     if let Err(err) = apply_verified_package(
         app,
-        selected.effective_kind,
-        &dest_path,
-        current_exe_opt.as_deref(),
+        prepared.effective_kind,
+        &prepared.downloaded_path,
+        prepared.current_exe.as_deref(),
     ) {
-        let _ = fs::remove_file(&dest_path);
+        let _ = fs::remove_file(&prepared.downloaded_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+async fn run_apply_prepared_or_fallback(
+    app: &AppHandle,
+    updater: &DesktopUpdater,
+    selected: SelectedWindowsAssets,
+    prepared: PreparedPackage,
+) -> Result<(), String> {
+    let hash_path = prepared.downloaded_path.clone();
+    let verified = tauri::async_runtime::spawn_blocking(move || sha256_file_hex(&hash_path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(&prepared.expected_sha256));
+
+    if !verified {
+        let _ = fs::remove_file(&prepared.downloaded_path);
+        let mut redownload = updater.snapshot();
+        redownload.phase = UpdatePhase::Downloading;
+        redownload.downloaded_bytes = 0;
+        redownload.total_bytes = selected.asset.size;
+        redownload.last_error = None;
+        updater.set_status_and_emit(app, redownload);
+        return run_install_task(app, updater, selected).await;
+    }
+
+    let mut installing = updater.snapshot();
+    installing.phase = UpdatePhase::Installing;
+    updater.set_status_and_emit(app, installing);
+
+    if let Err(err) = apply_verified_package(
+        app,
+        prepared.effective_kind,
+        &prepared.downloaded_path,
+        prepared.current_exe.as_deref(),
+    ) {
+        let _ = fs::remove_file(&prepared.downloaded_path);
         return Err(err);
     }
 
@@ -1022,9 +1672,16 @@ mod tests {
         assert_eq!(err_snap.last_error.as_deref(), Some("network timeout"));
 
         // Now start install: concurrent check must see Downloading and must not mutate state.
-        let (mut install_guard, _sel, dl_snap) = updater
+        let BeginInstallOutcome::StartDownload {
+            guard: mut install_guard,
+            snap: dl_snap,
+            ..
+        } = updater
             .try_begin_install()
-            .expect("install must succeed once check guard is consumed");
+            .expect("install must succeed once check guard is consumed")
+        else {
+            panic!("expected StartDownload when nothing was prepared");
+        };
         assert_eq!(dl_snap.phase, UpdatePhase::Downloading);
 
         let check_during_install = updater
@@ -1215,5 +1872,226 @@ mod tests {
         .expect_err("stream error must abort download");
         assert!(err.contains("reset by peer"));
         assert!(!dest_err.exists());
+    }
+
+    #[test]
+    fn prepare_stages_ready_to_install_and_fast_paths_subsequent_install() {
+        let updater = DesktopUpdater::new("v0.2.8", None);
+        let (selected, avail_snap) = sample_selected_and_available();
+        let (init_guard, _, _) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .unwrap();
+        updater.finish_check_success(init_guard, Some(selected.clone()), avail_snap);
+
+        let BeginPrepareOutcome::StartDownload {
+            mut guard,
+            snap,
+            ..
+        } = updater.try_begin_prepare().unwrap()
+        else {
+            panic!("expected StartDownload for first prepare");
+        };
+        assert_eq!(snap.phase, UpdatePhase::Downloading);
+
+        // Idempotent second prepare while downloading.
+        assert!(matches!(
+            updater.try_begin_prepare().unwrap(),
+            BeginPrepareOutcome::AlreadyInProgress(_)
+        ));
+
+        let staged_file = unique_temp_file("prepared-fastpath");
+        fs::write(&staged_file, b"verified-installer").unwrap();
+        let pkg = PreparedPackage {
+            version: "v0.2.9".to_string(),
+            asset_name: selected.asset.name.clone(),
+            effective_kind: selected.effective_kind,
+            downloaded_path: staged_file.clone(),
+            current_exe: None,
+            expected_sha256: "deadbeef".to_string(),
+        };
+        let PrepareCompletion::Ready(ready_snap) =
+            updater.complete_prepare_or_promote(pkg, 1024, 1024)
+        else {
+            panic!("expected Ready completion");
+        };
+        assert_eq!(ready_snap.phase, UpdatePhase::ReadyToInstall);
+        guard.mark_completed();
+        drop(guard);
+
+        // Subsequent prepare is a no-op returning AlreadyReady.
+        assert!(matches!(
+            updater.try_begin_prepare().unwrap(),
+            BeginPrepareOutcome::AlreadyReady(s) if s.phase == UpdatePhase::ReadyToInstall
+        ));
+
+        // Subsequent install fast-paths using the prepared package.
+        let BeginInstallOutcome::ApplyPrepared {
+            guard: mut install_guard,
+            prepared,
+            snap: ver_snap,
+            ..
+        } = updater.try_begin_install().unwrap()
+        else {
+            panic!("expected ApplyPrepared fast path");
+        };
+        assert_eq!(ver_snap.phase, UpdatePhase::Verifying);
+        assert_eq!(prepared.downloaded_path, staged_file);
+        install_guard.mark_completed();
+        drop(install_guard);
+        let _ = fs::remove_file(&staged_file);
+    }
+
+    #[test]
+    fn install_during_prepare_promotes_in_flight_task_without_redownload() {
+        let updater = DesktopUpdater::new("v0.2.8", None);
+        let (selected, avail_snap) = sample_selected_and_available();
+        let (init_guard, _, _) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .unwrap();
+        updater.finish_check_success(init_guard, Some(selected.clone()), avail_snap);
+
+        let BeginPrepareOutcome::StartDownload {
+            mut guard, ..
+        } = updater.try_begin_prepare().unwrap()
+        else {
+            panic!("expected StartDownload");
+        };
+
+        // Server finished first and triggered start_desktop_update while prepare is in flight.
+        assert!(matches!(
+            updater.try_begin_install().unwrap(),
+            BeginInstallOutcome::PromotedInFlight(_)
+        ));
+
+        // Cancelling after promotion must be ignored so the promoted install completes.
+        assert!(updater.cancel_prepared().is_none());
+
+        let staged_file = unique_temp_file("prepared-promoted");
+        fs::write(&staged_file, b"verified-installer").unwrap();
+        let pkg = PreparedPackage {
+            version: "v0.2.9".to_string(),
+            asset_name: selected.asset.name.clone(),
+            effective_kind: selected.effective_kind,
+            downloaded_path: staged_file.clone(),
+            current_exe: None,
+            expected_sha256: "deadbeef".to_string(),
+        };
+        let PrepareCompletion::ApplyNow(install_snap) =
+            updater.complete_prepare_or_promote(pkg, 1024, 1024)
+        else {
+            panic!("expected promoted prepare to return ApplyNow");
+        };
+        assert_eq!(install_snap.phase, UpdatePhase::Installing);
+        guard.mark_completed();
+        drop(guard);
+        let _ = fs::remove_file(&staged_file);
+    }
+
+    #[test]
+    fn cancel_prepared_aborts_ready_and_in_flight_prepares() {
+        let updater = DesktopUpdater::new("v0.2.8", None);
+        let (selected, avail_snap) = sample_selected_and_available();
+        let (init_guard, _, _) = updater
+            .try_begin_check("v0.2.8", InstallKind::Portable, None)
+            .unwrap();
+        updater.finish_check_success(init_guard, Some(selected.clone()), avail_snap);
+
+        // 1. Cancel an in-flight prepare
+        let BeginPrepareOutcome::StartDownload {
+            mut guard,
+            cancel,
+            ..
+        } = updater.try_begin_prepare().unwrap()
+        else {
+            panic!("expected StartDownload");
+        };
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(updater.cancel_prepared().is_none());
+        assert!(cancel.load(Ordering::SeqCst));
+
+        let staged1 = unique_temp_file("cancel-inflight");
+        fs::write(&staged1, b"tmp").unwrap();
+        let pkg1 = PreparedPackage {
+            version: "v0.2.9".to_string(),
+            asset_name: selected.asset.name.clone(),
+            effective_kind: selected.effective_kind,
+            downloaded_path: staged1.clone(),
+            current_exe: None,
+            expected_sha256: "deadbeef".to_string(),
+        };
+        let PrepareCompletion::Cancelled(cancelled_snap) =
+            updater.complete_prepare_or_promote(pkg1, 1024, 1024)
+        else {
+            panic!("expected Cancelled completion");
+        };
+        assert_eq!(cancelled_snap.phase, UpdatePhase::Available);
+        assert!(!staged1.exists(), "cancelled staged file must be removed");
+        guard.mark_completed();
+        drop(guard);
+
+        // 2. Cancel a ReadyToInstall package
+        let BeginPrepareOutcome::StartDownload {
+            guard: mut guard2, ..
+        } = updater.try_begin_prepare().unwrap()
+        else {
+            panic!("expected StartDownload");
+        };
+        let staged2 = unique_temp_file("cancel-ready");
+        fs::write(&staged2, b"ready").unwrap();
+        let pkg2 = PreparedPackage {
+            version: "v0.2.9".to_string(),
+            asset_name: selected.asset.name.clone(),
+            effective_kind: selected.effective_kind,
+            downloaded_path: staged2.clone(),
+            current_exe: None,
+            expected_sha256: "deadbeef".to_string(),
+        };
+        assert!(matches!(
+            updater.complete_prepare_or_promote(pkg2, 1024, 1024),
+            PrepareCompletion::Ready(_)
+        ));
+        guard2.mark_completed();
+        drop(guard2);
+
+        let reverted = updater
+            .cancel_prepared()
+            .expect("cancelling ReadyToInstall must emit Available snapshot");
+        assert_eq!(reverted.phase, UpdatePhase::Available);
+        assert_eq!(reverted.downloaded_bytes, 0);
+        assert!(!staged2.exists(), "discarded ready file must be deleted");
+    }
+
+    #[tokio::test]
+    async fn download_stream_to_file_cancellable_aborts_and_cleans_up() {
+        let dest = unique_temp_file("cancellable");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = cancel.clone();
+        let s = stream::unfold(0u8, move |step| {
+            let cancel_inner = cancel_clone.clone();
+            async move {
+                match step {
+                    0 => Some((Ok::<Vec<u8>, &'static str>(b"chunk1".to_vec()), 1)),
+                    _ => {
+                        cancel_inner.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        None
+                    }
+                }
+            }
+        });
+
+        let err = download_stream_to_file_cancellable(
+            s,
+            &dest,
+            1024,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Some(&cancel),
+            |_| {},
+        )
+        .await
+        .expect_err("cancelled stream must return Cancelled");
+        assert!(matches!(err, DownloadStageError::Cancelled));
+        assert!(!dest.exists(), "partial file must be removed on cancel");
     }
 }

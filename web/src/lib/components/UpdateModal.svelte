@@ -3,6 +3,7 @@
   import { appStore, formatByteSize } from '../stores/app.svelte';
   import {
     classifyServerUpdateModalView,
+    desktopUpdateProgressPercent,
     serverUpdateProgressPercent,
   } from '../utils/modalsTreeHelpers';
   import { modalShell } from '../utils/modalShell';
@@ -19,6 +20,13 @@
 
   const progressPercent = $derived(
     serverUpdateProgressPercent(status, appStore.restartingAfterUpdate),
+  );
+  const desktopProgressPercent = $derived(desktopUpdateProgressPercent(desktop));
+  const desktopStageActive = $derived(
+    desktop?.phase === 'downloading' ||
+      desktop?.phase === 'verifying' ||
+      desktop?.phase === 'ready_to_install' ||
+      desktop?.phase === 'installing',
   );
 
   const safeReleaseUrl = $derived.by(() => {
@@ -65,6 +73,41 @@
         return '正在校验 SHA-256 哈希并原子替换服务端程序...';
       default:
         return appStore.applyingUpdate ? '正在启动服务端更新...' : '';
+    }
+  }
+
+  function desktopStateLabel(): string {
+    const target = desktop?.latest_version || appStore.oneClickDesktopTarget;
+    if (!desktop) {
+      return appStore.oneClickDesktopTarget
+        ? `服务端完成后将自动更新桌面客户端至 ${appStore.oneClickDesktopTarget}`
+        : '';
+    }
+    switch (desktop.phase) {
+      case 'downloading': {
+        const total = desktop.total_bytes || desktop.asset_size || 0;
+        const done = desktop.downloaded_bytes || 0;
+        if (total > 0) {
+          return `正在并行下载桌面客户端 (${formatByteSize(done)} / ${formatByteSize(total)}, ${desktopProgressPercent}%)...`;
+        }
+        return `正在并行下载桌面客户端 (${formatByteSize(done)})...`;
+      }
+      case 'verifying':
+        return '正在校验桌面客户端 SHA-256 哈希...';
+      case 'ready_to_install':
+        return target
+          ? `桌面客户端 (${target}) 已下载并校验完成，等待服务端重启后自动安装`
+          : '桌面客户端更新包已下载并校验完成，等待服务端重启后自动安装';
+      case 'installing':
+        return '正在安装桌面客户端并准备重启...';
+      case 'error': {
+        const detail = desktop.last_error?.trim() || '未知错误';
+        return `桌面客户端预下载失败（${detail}），服务端完成后将自动重试`;
+      }
+      default:
+        return appStore.oneClickDesktopTarget
+          ? `服务端完成后将自动更新桌面客户端至 ${appStore.oneClickDesktopTarget}`
+          : '';
     }
   }
 </script>
@@ -145,6 +188,9 @@
           {#if appStore.hasDesktopUpdate && desktop.latest_version}
             <span class="ver-arrow small">→</span>
             <code class="ver-tag small accent">{desktop.latest_version}</code>
+            {#if desktop.phase === 'ready_to_install'}
+              <span class="desktop-note">已下载就绪</span>
+            {/if}
           {:else if desktop.phase === 'up_to_date'}
             <span class="desktop-note">已是最新</span>
           {/if}
@@ -175,7 +221,7 @@
           更新服务端期间所有后台 <code>tmux</code> 会话均保持运行不中断；下载完成后会校验
           <code>SHA256SUMS.txt</code> 并自动重启刷新页面。
           {#if appStore.oneClickOffered}
-            「一键更新」会在服务端重启、页面刷新后自动下载并安装桌面客户端（客户端随后自动重启）。
+            「一键更新」会并行下载并校验服务端与桌面客户端更新包；服务端重启并刷新页面后，桌面客户端将立即安装并自动重启。
           {/if}
         </div>
 
@@ -198,11 +244,6 @@
       {#if busy || isChecking}
         <div class="progress-section">
           <div class="progress-text">{stateLabel()}</div>
-          {#if appStore.oneClickDesktopTarget}
-            <div class="progress-text sub" data-testid="update-desktop-queued">
-              服务端完成后将自动更新桌面客户端至 {appStore.oneClickDesktopTarget}
-            </div>
-          {/if}
           <div class="progress-track">
             <div
               class="progress-bar"
@@ -218,6 +259,26 @@
                 : ''}
             ></div>
           </div>
+          {#if appStore.oneClickDesktopTarget || desktopStageActive}
+            <div class="progress-text sub" data-testid="update-desktop-queued">
+              {desktopStateLabel()}
+            </div>
+            {#if desktopStageActive}
+              <div class="progress-track" data-testid="update-desktop-progress">
+                <div
+                  class="progress-bar"
+                  class:ready={desktop?.phase === 'ready_to_install'}
+                  class:indeterminate={desktop?.phase === 'verifying' ||
+                    (desktop?.phase === 'downloading' && desktopProgressPercent === 0)}
+                  style={desktop?.phase === 'ready_to_install' ||
+                  desktop?.phase === 'installing' ||
+                  (desktop?.phase === 'downloading' && desktopProgressPercent > 0)
+                    ? `width: ${desktopProgressPercent}%`
+                    : ''}
+                ></div>
+              </div>
+            {/if}
+          {/if}
         </div>
       {/if}
 
@@ -648,6 +709,10 @@
     background: var(--accent);
     border-radius: 999px;
     transition: width 0.18s ease;
+  }
+
+  .progress-bar.ready {
+    background: var(--signal-done);
   }
 
   .progress-bar.indeterminate {
