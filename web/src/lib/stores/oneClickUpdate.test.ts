@@ -474,4 +474,22 @@ describe('UpdateModal one-click button', () => {
       '已下载就绪',
     );
   });
+
+  it('shows manual update instructions when update check fails', () => {
+    appStore.updateStatus = {
+      current_version: 'v1.0.1',
+      update_available: false,
+      state: 'error',
+      can_self_update: true,
+      last_error: 'GitHub API rate limit exceeded; please retry later',
+    };
+    render();
+    const guide = host.querySelector('[data-testid="update-manual-guide"]');
+    expect(guide).not.toBeNull();
+    expect(guide?.textContent).toContain('手动更新方法');
+    expect(guide?.textContent).toContain('systemctl --user restart agentmux');
+    expect(guide?.querySelector('a')?.getAttribute('href')).toBe(
+      'https://github.com/whr819987540/agentmux/releases/latest',
+    );
+  });
 });

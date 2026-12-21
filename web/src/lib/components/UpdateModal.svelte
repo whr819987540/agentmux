@@ -34,7 +34,7 @@
     if (raw.startsWith('https://github.com/')) {
       return raw;
     }
-    return 'https://github.com/whr819987540/agentmux/releases';
+    return 'https://github.com/whr819987540/agentmux/releases/latest';
   });
 
   function formatPublishedDate(raw?: string): string {
@@ -286,6 +286,24 @@
         <div class="error-box" role="alert">
           {appStore.updateActionError || status.last_error || '检查更新失败，请稍后重试'}
         </div>
+        <div class="manual-guide-box" data-testid="update-manual-guide">
+          <div class="manual-guide-title">手动更新方法</div>
+          <ol class="manual-guide-list">
+            <li>
+              前往
+              <a href="https://github.com/whr819987540/agentmux/releases/latest" target="_blank" rel="noopener noreferrer">
+                GitHub Releases 最新版本页
+              </a>
+              查看并下载对应安装包。
+            </li>
+            <li>
+              <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后执行 <code>systemctl --user restart agentmux</code>（所有 tmux 会话不受影响）。
+            </li>
+            <li>
+              <strong>Windows 客户端</strong>：下载 <code>AgentMux_&lt;版本&gt;_x64-setup.exe</code> / <code>.msi</code> 直接覆盖安装，或退出便携版后替换 <code>AgentMux_&lt;版本&gt;_x64_portable.exe</code>。
+            </li>
+          </ol>
+        </div>
       {/if}
 
       <div class="modal-footer">
@@ -404,6 +422,24 @@
       {/if}
       {#if appStore.updateActionError}
         <div class="error-box" role="alert">{appStore.updateActionError}</div>
+        <div class="manual-guide-box" data-testid="update-manual-guide">
+          <div class="manual-guide-title">手动更新方法</div>
+          <ol class="manual-guide-list">
+            <li>
+              前往
+              <a href="https://github.com/whr819987540/agentmux/releases/latest" target="_blank" rel="noopener noreferrer">
+                GitHub Releases 最新版本页
+              </a>
+              下载最新安装包。
+            </li>
+            <li>
+              <strong>Linux 服务端</strong>：解压 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code> 替换 <code>~/.local/bin/agentmux</code> 并执行 <code>systemctl --user restart agentmux</code>。
+            </li>
+            <li>
+              <strong>Windows 客户端</strong>：运行 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。
+            </li>
+          </ol>
+        </div>
       {/if}
       <div class="modal-footer">
         <span></span>
@@ -736,6 +772,45 @@
     border: 1px solid var(--signal-danger-border);
     border-radius: var(--radius-sm);
     padding: 8px 10px;
+  }
+
+  .manual-guide-box {
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--ink-secondary);
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .manual-guide-title {
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .manual-guide-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .manual-guide-list a {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
+  .manual-guide-list code {
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-primary);
   }
 
   .modal-footer {
