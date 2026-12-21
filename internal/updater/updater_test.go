@@ -873,3 +873,172 @@ func TestManagerWebFallbackUpToDateSkipsChecksumsAndRejectsUntrustedRedirect(t *
 		t.Fatal("expected strict validateDownloadURL to reject evil.example.com")
 	}
 }
+
+func TestManagerWebFallbackRetriesTransientChecksumsAndSynthesizesOnFailure(t *testing.T) {
+	t.Run("retries once on transient 502", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		exePath := filepath.Join(tmpDir, "agentmux")
+		_ = os.WriteFile(exePath, []byte("\x7fELF"), 0o755)
+		assetName := "agentmux_1.0.5_linux_amd64.tar.gz"
+		_, sumHex := buildTestTarGz(t, "agentmux_1.0.5_linux_amd64/agentmux", []byte("\x7fELF-new"))
+
+		var attempts int
+		var tsURL string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/owner/agentmux/releases/latest":
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				http.Error(w, "rate limited", http.StatusForbidden)
+			case "/owner/agentmux/releases/latest":
+				w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.5")
+				w.WriteHeader(http.StatusFound)
+			case "/owner/agentmux/releases/download/v1.0.5/SHA256SUMS.txt":
+				attempts++
+				if attempts == 1 {
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+				_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		tsURL = ts.URL
+
+		mgr := NewManager(Options{
+			CurrentVersion:        "v1.0.4",
+			Repo:                  "owner/agentmux",
+			APIBaseURL:            ts.URL,
+			WebBaseURL:            ts.URL,
+			GOOS:                  "linux",
+			GOARCH:                "amd64",
+			ExecutablePath:        exePath,
+			AllowInsecureDownload: true,
+		})
+		st, err := mgr.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check failed: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 SHA256SUMS.txt attempts, got %d", attempts)
+		}
+		if !st.CanSelfUpdate || st.AssetName != assetName {
+			t.Fatalf("expected CanSelfUpdate=true with %s, got %+v", assetName, st)
+		}
+	})
+
+	t.Run("synthesizes canonical asset when SHA256SUMS suffers transient 503", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		exePath := filepath.Join(tmpDir, "agentmux")
+		_ = os.WriteFile(exePath, []byte("\x7fELF-old"), 0o755)
+		newBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("-v1.0.5")...)
+		archiveBytes, sumHex := buildTestTarGz(t, "agentmux_1.0.5_linux_amd64/agentmux", newBin)
+		assetName := "agentmux_1.0.5_linux_amd64.tar.gz"
+
+		var checksumsFail bool = true
+		var tsURL string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/owner/agentmux/releases/latest":
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				http.Error(w, "rate limited", http.StatusForbidden)
+			case "/owner/agentmux/releases/latest":
+				w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.5")
+				w.WriteHeader(http.StatusFound)
+			case "/owner/agentmux/releases/download/v1.0.5/SHA256SUMS.txt":
+				if checksumsFail {
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
+			case "/owner/agentmux/releases/download/v1.0.5/" + assetName:
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		tsURL = ts.URL
+
+		restarted := make(chan string, 1)
+		mgr := NewManager(Options{
+			CurrentVersion:        "v1.0.4",
+			Repo:                  "owner/agentmux",
+			APIBaseURL:            ts.URL,
+			WebBaseURL:            ts.URL,
+			GOOS:                  "linux",
+			GOARCH:                "amd64",
+			ExecutablePath:        exePath,
+			AllowInsecureDownload: true,
+			OnRestart: func(p string) {
+				restarted <- p
+			},
+		})
+		st, err := mgr.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check failed: %v", err)
+		}
+		if !st.UpdateAvailable || !st.CanSelfUpdate || st.AssetName != assetName {
+			t.Fatalf("expected canonical asset fallback with CanSelfUpdate=true, got %+v", st)
+		}
+
+		// Once transient error clears, StartApply verifies SHA256SUMS.txt and updates cleanly.
+		checksumsFail = false
+		if _, err := mgr.StartApply("v1.0.5"); err != nil {
+			t.Fatalf("StartApply failed: %v", err)
+		}
+		select {
+		case <-restarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for self-update restart")
+		}
+	})
+
+	t.Run("does not synthesize assets on explicit 404 SHA256SUMS", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		exePath := filepath.Join(tmpDir, "agentmux")
+		_ = os.WriteFile(exePath, []byte("\x7fELF"), 0o755)
+
+		var attempts int
+		var tsURL string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/owner/agentmux/releases/latest":
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				http.Error(w, "rate limited", http.StatusForbidden)
+			case "/owner/agentmux/releases/latest":
+				w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.5")
+				w.WriteHeader(http.StatusFound)
+			case "/owner/agentmux/releases/download/v1.0.5/SHA256SUMS.txt":
+				attempts++
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer ts.Close()
+		tsURL = ts.URL
+
+		mgr := NewManager(Options{
+			CurrentVersion:        "v1.0.4",
+			Repo:                  "owner/agentmux",
+			APIBaseURL:            ts.URL,
+			WebBaseURL:            ts.URL,
+			GOOS:                  "linux",
+			GOARCH:                "amd64",
+			ExecutablePath:        exePath,
+			AllowInsecureDownload: true,
+		})
+		st, err := mgr.Check(context.Background())
+		if err != nil {
+			t.Fatalf("Check failed: %v", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("HTTP 404 must not retry; got %d attempts", attempts)
+		}
+		if st.CanSelfUpdate {
+			t.Fatalf("expected CanSelfUpdate=false on 404 SHA256SUMS, got %+v", st)
+		}
+	})
+}

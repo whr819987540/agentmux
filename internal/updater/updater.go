@@ -60,6 +60,7 @@ var (
 	ErrNoUpdateAvailable     = errors.New("no newer version is currently available")
 	ErrVersionMismatch       = errors.New("requested update version does not match detected latest version")
 	ErrSelfUpdateUnsupported = errors.New("self-update is not supported in this runtime environment")
+	errChecksumsNotFound     = errors.New("SHA256SUMS.txt not found (HTTP 404)")
 )
 
 // SemVer represents a parsed semantic version (major.minor.patch[-prerelease]).
@@ -819,7 +820,15 @@ func (m *Manager) fetchLatestReleaseFromWeb(ctx context.Context) (*githubRelease
 	if IsNewerVersion(m.opts.CurrentVersion, tag) {
 		downloadBase := fmt.Sprintf("%s/%s/releases/download/%s", m.opts.WebBaseURL, strings.Trim(m.opts.Repo, "/"), tag)
 		checksumsURL := downloadBase + "/SHA256SUMS.txt"
-		if sums, err := m.fetchChecksums(ctx, checksumsURL); err == nil && len(sums) > 0 {
+		sums, sumsErr := m.fetchChecksums(ctx, checksumsURL)
+		if sumsErr != nil && !errors.Is(sumsErr, errChecksumsNotFound) && ctx.Err() == nil {
+			select {
+			case <-time.After(300 * time.Millisecond):
+				sums, sumsErr = m.fetchChecksums(ctx, checksumsURL)
+			case <-ctx.Done():
+			}
+		}
+		if sumsErr == nil && len(sums) > 0 {
 			names := make([]string, 0, len(sums))
 			for name := range sums {
 				if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") {
@@ -840,6 +849,26 @@ func (m *Manager) fetchLatestReleaseFromWeb(ctx context.Context) (*githubRelease
 				})
 			}
 			rel.Assets = assets
+		} else if !errors.Is(sumsErr, errChecksumsNotFound) {
+			// A transient network error fetching SHA256SUMS.txt must not falsely report
+			// "release does not include a linux/<arch> archive". Synthesize the canonical
+			// release URLs here; StartApply/runApply still fetches and strictly verifies
+			// SHA256SUMS.txt before touching the installed binary.
+			log.Printf("updater: web fallback SHA256SUMS.txt fetch failed (%v); using canonical asset URLs for %s", sumsErr, tag)
+			if m.opts.GOOS == "linux" && (m.opts.GOARCH == "amd64" || m.opts.GOARCH == "arm64") {
+				ver := strings.TrimPrefix(tag, "v")
+				canonicalName := fmt.Sprintf("agentmux_%s_linux_%s.tar.gz", ver, m.opts.GOARCH)
+				rel.Assets = []githubAsset{
+					{
+						Name:               "SHA256SUMS.txt",
+						BrowserDownloadURL: checksumsURL,
+					},
+					{
+						Name:               canonicalName,
+						BrowserDownloadURL: downloadBase + "/" + url.PathEscape(canonicalName),
+					},
+				}
+			}
 		}
 	}
 
@@ -896,6 +925,9 @@ func (m *Manager) fetchChecksums(ctx context.Context, rawURL string) (map[string
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("HTTP %d fetching SHA256SUMS.txt: %w", resp.StatusCode, errChecksumsNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d fetching SHA256SUMS.txt", resp.StatusCode)
 	}

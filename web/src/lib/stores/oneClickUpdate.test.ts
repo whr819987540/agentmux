@@ -493,4 +493,17 @@ describe('UpdateModal one-click button', () => {
       'https://github.com/whr819987540/agentmux/releases/latest',
     );
   });
+
+  it('keeps a recheck button available when update_available has can_self_update=false', () => {
+    appStore.updateStatus = {
+      ...SERVER_AVAILABLE,
+      can_self_update: false,
+      self_update_reason: 'release v0.8.1 does not include a linux/amd64 archive',
+    };
+    render();
+    const recheck = host.querySelector<HTMLButtonElement>('[data-testid="update-recheck"]');
+    expect(recheck).not.toBeNull();
+    expect(recheck?.textContent).toContain('重新检查');
+    expect(host.textContent).toContain('前往下载');
+  });
 });

@@ -366,6 +366,15 @@
                 {busy ? '更新中...' : '立即更新'}
               </button>
             {:else}
+              <button
+                type="button"
+                class="btn"
+                data-testid="update-recheck"
+                disabled={isChecking || busy}
+                onclick={() => void appStore.checkForUpdates(false)}
+              >
+                {isChecking ? '检查中...' : '重新检查'}
+              </button>
               <a
                 class="btn primary link-btn"
                 href={safeReleaseUrl}
