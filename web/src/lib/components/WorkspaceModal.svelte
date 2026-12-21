@@ -5,7 +5,7 @@
   import {
     WORKSPACE_COLORS,
     appStore,
-    buildWorkspaceMemberForTree,
+    buildWorkspaceMembersForTree,
     collectTreeProjects,
     findContainingRoot,
     flattenTree,
@@ -271,10 +271,11 @@
 
     for (const root of appStore.tree.roots) {
       if (!selectedRootKeys.has(root.node_key)) continue;
-      const member = buildWorkspaceMemberForTree(appStore.tree.roots, root);
-      if (!seen.has(member.member_key)) {
-        seen.add(member.member_key);
-        members.push(member);
+      for (const member of buildWorkspaceMembersForTree(appStore.tree.roots, root)) {
+        if (!seen.has(member.member_key)) {
+          seen.add(member.member_key);
+          members.push(member);
+        }
       }
     }
     return members;

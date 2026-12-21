@@ -838,6 +838,30 @@ export function buildWorkspaceMemberForTree(roots: TreeNode[], node: TreeNode): 
 }
 
 /**
+ * Builds WorkspaceMember entries for every node of the session tree containing `node`: the
+ * root anchor (see buildWorkspaceMemberForTree) first, then each other node by its node key.
+ * Recording the whole tree keeps the rest of it in the workspace when one node — the root,
+ * typically — is killed and the remaining nodes split into separate top-level trees.
+ */
+export function buildWorkspaceMembersForTree(roots: TreeNode[], node: TreeNode): WorkspaceMember[] {
+  const anchor = findContainingRoot(roots, node) ?? node;
+  const members: WorkspaceMember[] = [buildWorkspaceMemberForTree(roots, node)];
+  const seen = new Set<string>([members[0].member_key]);
+  for (const n of flattenTree([anchor])) {
+    if (!n.node_key || seen.has(n.node_key)) continue;
+    if (n.av_session_id && seen.has(`av:${n.av_session_id}`)) continue;
+    seen.add(n.node_key);
+    members.push({
+      member_key: n.node_key,
+      av_session_id: n.av_session_id || undefined,
+      tmux_session_id: n.tmux_session_id || undefined,
+      tmux_created_at: n.tmux_created_at || undefined,
+    });
+  }
+  return members;
+}
+
+/**
  * Collects all keys/IDs across the entire session tree containing `node` so removing any node
  * cleanly detaches the entire tree from the workspace even if an interior node was originally added.
  */
@@ -3172,10 +3196,10 @@ export class AppStore {
   }
 
   async addTreeToWorkspace(workspaceId: string, node: TreeNode): Promise<boolean> {
-    const member = buildWorkspaceMemberForTree(this.tree.roots, node);
+    const members = buildWorkspaceMembersForTree(this.tree.roots, node);
     const ws = this.workspaces.find((w) => w.id === workspaceId);
     try {
-      const updated = await addWorkspaceMembers(workspaceId, [member]);
+      const updated = await addWorkspaceMembers(workspaceId, members);
       this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
       this.showToast(`已将整棵会话树拉入「${ws?.name ?? updated.name}」`);
       return true;
