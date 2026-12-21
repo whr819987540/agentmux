@@ -109,6 +109,14 @@ type ChildSessionsReader interface {
 	GetChildSessions(ctx context.Context, parentID string) ([]Session, error)
 }
 
+// UnknownCacheInvalidator clears negative ("unknown ID") cache entries so
+// callers reconstructing newly-exited sessions can bypass a stale negative
+// cache hit without evicting positive session metadata. It is optional:
+// callers type-assert for it.
+type UnknownCacheInvalidator interface {
+	InvalidateUnknown(ids []string)
+}
+
 // agentDirsTTL: how long GetAgentDirs reuses an answer. The directories change only
 // when the user edits AgentsView's configuration.
 const agentDirsTTL = 30 * time.Second
@@ -241,6 +249,22 @@ func (c *HTTPClient) InvalidateCache() {
 	c.childrenCache = make(map[string]cachedChildren)
 	c.unknownCache = make(map[string]time.Time)
 	c.continuationsCache = nil
+}
+
+// InvalidateUnknown evicts specific negative-cache entries so freshly-exited
+// sessions that were polled before AgentsView finished indexing them are
+// re-fetched immediately instead of waiting for cacheTTL.
+func (c *HTTPClient) InvalidateUnknown(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, raw := range ids {
+		if id := strings.TrimSpace(raw); id != "" {
+			delete(c.unknownCache, id)
+		}
+	}
 }
 
 // invalidateContinuation forgets what a continuation write can change: the

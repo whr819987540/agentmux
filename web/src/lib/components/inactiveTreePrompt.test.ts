@@ -357,4 +357,106 @@ describe('inactive workspace session trees and centered prompt modal', () => {
     );
     expect(appStore.filteredRoots).toHaveLength(0);
   });
+
+  it('prompts immediately for a root-only inactive tree even when frontend workspace cache still has a stale tmux-only member', async () => {
+    const root = makeNode({
+      node_key: 'av:antigravity-cli:solo-root',
+      av_session_id: 'antigravity-cli:solo-root',
+      raw_cid: 'solo-root',
+      title: 'Solo Root',
+      children: [],
+    });
+    // Frontend workspace cache has not yet received the server-side AV ID backfill.
+    const staleWs = makeWorkspace({
+      id: 'ws-solo',
+      name: 'Solo WS',
+      members: [
+        {
+          member_key: 'tmux:$1:101',
+          tmux_session_id: '$1',
+          tmux_created_at: 101,
+          lifecycle_state: 'active',
+        },
+      ],
+    });
+    const freshWs = makeWorkspace({
+      id: 'ws-solo',
+      name: 'Solo WS',
+      members: [
+        {
+          member_key: 'tmux:$1:101',
+          av_session_id: 'antigravity-cli:solo-root',
+          tmux_session_id: '$1',
+          tmux_created_at: 101,
+          lifecycle_state: 'pending',
+        },
+      ],
+    });
+    const entry: InactiveWorkspaceTree = {
+      workspace_id: 'ws-solo',
+      tree_key: root.node_key,
+      status: 'pending',
+      root,
+    };
+
+    appStore.workspaces = [staleWs];
+    appStore.activeWorkspaceId = 'ws-solo';
+
+    const fetchedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.includes('/api/tree')) {
+          return jsonResponse(makeTree([], [entry]));
+        }
+        if (url.includes('/api/workspaces')) {
+          return jsonResponse({ workspaces: [freshWs] });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    await appStore.refreshTree(true);
+
+    // Root-only ghost tree and prompt appear immediately without waiting on workspaces refresh.
+    expect(collectInactiveRootsForWorkspace(appStore.tree, staleWs, [])).toHaveLength(1);
+    expect(collectPendingInactiveWorkspaceTrees(appStore.tree, [staleWs], 'ws-solo')).toHaveLength(1);
+    expect(appStore.activeInactiveTreePrompt?.tree_key).toBe(root.node_key);
+    expect(appStore.filteredRoots).toHaveLength(1);
+
+    // Stale workspace cache self-heals via background /api/workspaces fetch.
+    await vi.waitFor(() =>
+      expect(appStore.workspaces[0]?.members[0]?.av_session_id).toBe('antigravity-cli:solo-root'),
+    );
+    expect(fetchedUrls.some((u) => u.includes('/api/workspaces'))).toBe(true);
+  });
+
+  it('prunes inactive workspace trees removed via saveUpdatedWorkspace', async () => {
+    const root = makeNode({
+      node_key: 'av:antigravity-cli:solo-root',
+      av_session_id: 'antigravity-cli:solo-root',
+      title: 'Solo Root',
+    });
+    const ws = makeWorkspace({
+      id: 'ws-1',
+      name: 'Alpha',
+      members: [{ member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'retained' }],
+    });
+    appStore.workspaces = [ws];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([], [
+      { workspace_id: 'ws-1', tree_key: root.node_key, status: 'retained', root },
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ ...ws, members: [] })),
+    );
+
+    await appStore.saveUpdatedWorkspace('ws-1', { name: 'Alpha', members: [] });
+    expect(appStore.tree.inactive_workspace_trees).toHaveLength(0);
+    expect(appStore.filteredRoots).toHaveLength(0);
+  });
 });

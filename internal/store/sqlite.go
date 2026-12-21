@@ -24,6 +24,11 @@ type Store struct {
 	// identity, so NotesAwaitingAVID can skip its query in the steady state and
 	// the poller keeps its statement budget (R3-L-23).
 	notesAwaitingAV atomic.Bool
+
+	// hasLegacyWorkspaceMembers is true while workspace_members may still hold
+	// pre-migration 'legacy' rows, so live-session promotion skips SQL once all
+	// legacy rows are gone.
+	hasLegacyWorkspaceMembers atomic.Bool
 }
 
 type PendingContinuation struct {
@@ -630,6 +635,11 @@ func (s *Store) migrateWorkspaceMembersColumns(ctx context.Context) error {
 			return fmt.Errorf("add workspace_members.lifecycle_state: %w", err)
 		}
 	}
+	var hasLegacy int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_members WHERE lifecycle_state = ?)`, WorkspaceMemberLifecycleLegacy).Scan(&hasLegacy); err != nil {
+		return fmt.Errorf("check legacy workspace_members: %w", err)
+	}
+	s.hasLegacyWorkspaceMembers.Store(hasLegacy != 0)
 	return nil
 }
 
