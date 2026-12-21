@@ -30,7 +30,8 @@ pub use sse::{
     StateChangedEvent, SummaryEntry,
 };
 pub use update::{
-    build_fallback_release_from_checksums, build_installer_update_ps1, build_portable_replace_ps1,
+    build_canonical_windows_fallback_release, build_fallback_release_from_checksums,
+    build_installer_update_ps1, build_portable_replace_ps1,
     detect_install_kind, evaluate_release, installer_launch, is_allowed_download_url,
     is_allowed_release_page_url, is_newer_version, normalize_tag,
     parse_release_tag_from_redirect_location, parse_semver, parse_sha256_sums,

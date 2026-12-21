@@ -600,6 +600,48 @@ pub fn build_fallback_release_from_checksums(
     }
 }
 
+/// Builds a synthetic `GitHubRelease` with the canonical Windows asset URLs when
+/// `SHA256SUMS.txt` suffered a transient network error during the web fallback check.
+/// The actual install step still downloads and strictly verifies `SHA256SUMS.txt`.
+pub fn build_canonical_windows_fallback_release(
+    web_base: &str,
+    repo: &str,
+    tag: &str,
+    release_url: &str,
+) -> GitHubRelease {
+    let norm_tag = normalize_tag(tag);
+    let ver_no_v = norm_tag.strip_prefix('v').unwrap_or(&norm_tag);
+    let clean_base = web_base.trim_end_matches('/');
+    let clean_repo = repo.trim_matches('/');
+    let download_base = format!("{clean_base}/{clean_repo}/releases/download/{norm_tag}");
+
+    let names = [
+        "SHA256SUMS.txt".to_string(),
+        format!("AgentMux_{ver_no_v}_x64_portable.exe"),
+        format!("AgentMux_{ver_no_v}_x64-setup.exe"),
+        format!("AgentMux_{ver_no_v}_x64_en-US.msi"),
+    ];
+    let assets = names
+        .into_iter()
+        .map(|name| GitHubAsset {
+            browser_download_url: format!("{download_base}/{name}"),
+            name,
+            size: 0,
+        })
+        .collect();
+
+    GitHubRelease {
+        tag_name: norm_tag.clone(),
+        name: Some(format!("AgentMux {norm_tag}")),
+        body: None,
+        html_url: Some(release_url.to_string()),
+        draft: false,
+        prerelease: false,
+        published_at: None,
+        assets,
+    }
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -1191,6 +1233,20 @@ mod tests {
             Some("https://github.com/whr819987540/agentmux/releases/download/v1.0.2/AgentMux_1.0.2_x64_portable.exe")
         );
         assert!(!release.assets.iter().any(|a| a.name.contains("evil")));
+
+        let canonical = build_canonical_windows_fallback_release(
+            DEFAULT_GITHUB_WEB_BASE,
+            DEFAULT_UPDATE_REPO,
+            "v1.0.5",
+            "https://github.com/whr819987540/agentmux/releases/tag/v1.0.5",
+        );
+        let eval_nsis = evaluate_release("v1.0.4", &canonical, InstallKind::Nsis, None);
+        assert!(eval_nsis.snapshot.update_available);
+        assert!(eval_nsis.snapshot.can_auto_install);
+        assert_eq!(
+            eval_nsis.selected.as_ref().map(|s| s.asset.name.as_str()),
+            Some("AgentMux_1.0.5_x64-setup.exe")
+        );
     }
 
     #[test]

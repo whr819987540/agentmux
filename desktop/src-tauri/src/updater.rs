@@ -1,5 +1,6 @@
 use agentmux_core::{
-    build_fallback_release_from_checksums, detect_install_kind, evaluate_release,
+    build_canonical_windows_fallback_release, build_fallback_release_from_checksums,
+    detect_install_kind, evaluate_release,
     is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
     parse_release_tag_from_redirect_location, parse_sha256_sums, sha256_file_hex,
     should_prompt_user, GitHubRelease, InstallKind, SelectedWindowsAssets, UpdatePhase,
@@ -844,6 +845,54 @@ async fn fetch_latest_release_from_api(current_version: &str) -> Result<GitHubRe
     serde_json::from_slice(&bytes).map_err(|e| format!("解析发布信息失败: {e}"))
 }
 
+enum ChecksumsFetchOutcome {
+    Loaded(String),
+    NotFound,
+    TransientError,
+}
+
+async fn fetch_checksums_once(
+    client: &reqwest::Client,
+    checksums_url: &str,
+    current_version: &str,
+) -> ChecksumsFetchOutcome {
+    let Ok(Ok(sums_resp)) = tokio::time::timeout(
+        CHECKSUMS_REQUEST_TIMEOUT,
+        client
+            .get(checksums_url)
+            .timeout(CHECKSUMS_REQUEST_TIMEOUT)
+            .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+            .send(),
+    )
+    .await
+    else {
+        return ChecksumsFetchOutcome::TransientError;
+    };
+
+    if sums_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return ChecksumsFetchOutcome::NotFound;
+    }
+    let len_ok = sums_resp
+        .content_length()
+        .is_none_or(|len| len <= MAX_CHECKSUMS_BYTES as u64);
+    if !sums_resp.status().is_success() || !len_ok {
+        return ChecksumsFetchOutcome::TransientError;
+    }
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(CHECKSUMS_REQUEST_TIMEOUT, sums_resp.bytes()).await
+    else {
+        return ChecksumsFetchOutcome::TransientError;
+    };
+    if bytes.len() > MAX_CHECKSUMS_BYTES {
+        return ChecksumsFetchOutcome::TransientError;
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if parse_sha256_sums(&text).is_empty() {
+        return ChecksumsFetchOutcome::TransientError;
+    }
+    ChecksumsFetchOutcome::Loaded(text)
+}
+
 /// Fallback version check via `https://github.com/<repo>/releases/latest` 302 redirect,
 /// which is not subject to the unauthenticated `api.github.com` 60 req/hr rate limit.
 async fn fetch_latest_release_from_web(current_version: &str) -> Result<GitHubRelease, String> {
@@ -880,38 +929,50 @@ async fn fetch_latest_release_from_web(current_version: &str) -> Result<GitHubRe
         return Err("GitHub Releases 跳转目标不在受信任域名内".to_string());
     }
 
-    let mut checksums_text: Option<String> = None;
     if is_newer_version(current_version, &tag) {
         let checksums_url = format!(
             "{DEFAULT_GITHUB_WEB_BASE}/{DEFAULT_UPDATE_REPO}/releases/download/{tag}/SHA256SUMS.txt"
         );
-        if is_allowed_download_url(&checksums_url) {
+        let outcome = if is_allowed_download_url(&checksums_url) {
             if let Ok(client) = build_github_client() {
-                if let Ok(Ok(sums_resp)) = tokio::time::timeout(
-                    CHECKSUMS_REQUEST_TIMEOUT,
-                    client
-                        .get(&checksums_url)
-                        .timeout(CHECKSUMS_REQUEST_TIMEOUT)
-                        .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
-                        .send(),
-                )
-                .await
-                {
-                    let len_ok = sums_resp
-                        .content_length()
-                        .is_none_or(|len| len <= MAX_CHECKSUMS_BYTES as u64);
-                    if sums_resp.status().is_success() && len_ok {
-                        if let Ok(Ok(bytes)) =
-                            tokio::time::timeout(CHECKSUMS_REQUEST_TIMEOUT, sums_resp.bytes()).await
-                        {
-                            if bytes.len() <= MAX_CHECKSUMS_BYTES {
-                                checksums_text = Some(String::from_utf8_lossy(&bytes).into_owned());
-                            }
-                        }
+                match fetch_checksums_once(&client, &checksums_url, current_version).await {
+                    ChecksumsFetchOutcome::TransientError => {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        fetch_checksums_once(&client, &checksums_url, current_version).await
                     }
+                    other => other,
                 }
+            } else {
+                ChecksumsFetchOutcome::TransientError
             }
-        }
+        } else {
+            ChecksumsFetchOutcome::NotFound
+        };
+
+        return match outcome {
+            ChecksumsFetchOutcome::Loaded(text) => Ok(build_fallback_release_from_checksums(
+                DEFAULT_GITHUB_WEB_BASE,
+                DEFAULT_UPDATE_REPO,
+                &tag,
+                &release_url,
+                Some(&text),
+            )),
+            ChecksumsFetchOutcome::NotFound => Ok(build_fallback_release_from_checksums(
+                DEFAULT_GITHUB_WEB_BASE,
+                DEFAULT_UPDATE_REPO,
+                &tag,
+                &release_url,
+                None,
+            )),
+            ChecksumsFetchOutcome::TransientError => {
+                Ok(build_canonical_windows_fallback_release(
+                    DEFAULT_GITHUB_WEB_BASE,
+                    DEFAULT_UPDATE_REPO,
+                    &tag,
+                    &release_url,
+                ))
+            }
+        };
     }
 
     Ok(build_fallback_release_from_checksums(
@@ -919,7 +980,7 @@ async fn fetch_latest_release_from_web(current_version: &str) -> Result<GitHubRe
         DEFAULT_UPDATE_REPO,
         &tag,
         &release_url,
-        checksums_text.as_deref(),
+        None,
     ))
 }
 
