@@ -48,6 +48,15 @@ export interface TreeNode {
   children: TreeNode[];
 }
 
+export type InactiveWorkspaceTreeStatus = 'pending' | 'retained';
+
+export interface InactiveWorkspaceTree {
+  workspace_id: string;
+  tree_key: string;
+  status: InactiveWorkspaceTreeStatus;
+  root: TreeNode;
+}
+
 export interface TreeResponse {
   roots: TreeNode[];
   collapsed: TreeNode[];
@@ -65,6 +74,11 @@ export interface TreeResponse {
   agentsview_error?: string;
   /** True when the server expanded exited historical descendants from AgentsView as ghost nodes. */
   include_exited_children?: boolean;
+  /**
+   * Pure-ghost session trees belonging to custom workspaces whose live sessions have all
+   * exited (either awaiting user confirmation to keep/remove or explicitly retained).
+   */
+  inactive_workspace_trees?: InactiveWorkspaceTree[];
 }
 
 /** How a restore brings a session back: resume the conversation, start the agent bare, or open a shell. */
@@ -123,11 +137,14 @@ export interface DismissArchiveResponse {
   dismissed: number;
 }
 
+export type WorkspaceMemberLifecycleState = 'legacy' | 'active' | 'pending' | 'retained';
+
 export interface WorkspaceMember {
   member_key: string;
   av_session_id?: string;
   tmux_session_id?: string;
   tmux_created_at?: number;
+  lifecycle_state?: WorkspaceMemberLifecycleState;
   added_at?: string;
 }
 
@@ -170,6 +187,11 @@ export interface RemoveWorkspaceMembersRequest {
   member_keys?: string[];
   av_session_ids?: string[];
   tmux_session_ids?: string[];
+}
+
+export interface KeepInactiveWorkspaceTreeRequest {
+  member_keys?: string[];
+  av_session_ids?: string[];
 }
 
 export interface Profile {

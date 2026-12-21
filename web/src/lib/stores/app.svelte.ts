@@ -20,6 +20,7 @@ import {
   fetchWorkspaces,
   getJumpNext,
   getNote,
+  keepInactiveWorkspaceTree,
   listNotes,
   NoteConflictError,
   killSession,
@@ -46,6 +47,7 @@ import type {
   CreateWorkspaceRequest,
   DeriveRequest,
   DeriveResponse,
+  InactiveWorkspaceTree,
   Note,
   NoteMeta,
   Preferences,
@@ -705,6 +707,95 @@ export function filterTreeNodes(
   return projectScoped.filter((root) => treeHasLiveNode(root) && treeHasTypeMatch(root, typeFilter));
 }
 
+/**
+ * Filters pure-ghost inactive workspace trees by agent type without pruning dead ghosts or
+ * requiring a live node (the entire tree is intentionally retained as a historical skeleton).
+ */
+export function filterInactiveTreeNodes(
+  nodes: TreeNode[],
+  typeFilter: AgentTypeFilter,
+  wholeTreeTypeFilter = true,
+): TreeNode[] {
+  if (nodes.length === 0 || typeFilter === 'all') {
+    return nodes;
+  }
+  if (!wholeTreeTypeFilter) {
+    return filterTreeNodesStrict(nodes, typeFilter, '', true);
+  }
+  return nodes.filter((root) => treeHasTypeMatch(root, typeFilter));
+}
+
+export function inactiveTreePromptKey(workspaceId: string, treeKey: string): string {
+  return `${workspaceId}:${treeKey}`;
+}
+
+/**
+ * Collects pure-ghost inactive roots belonging to `workspace` that are still backed by
+ * `workspace.members` and not already present among `activeRoots`.
+ */
+export function collectInactiveRootsForWorkspace(
+  tree: TreeResponse,
+  workspace: Workspace | null,
+  activeRoots: TreeNode[] = [],
+): TreeNode[] {
+  if (!workspace || !tree.inactive_workspace_trees?.length) return [];
+  const activeKeys = new Set(activeRoots.map((r) => r.node_key));
+  const out: TreeNode[] = [];
+  const seen = new Set<string>();
+  for (const entry of tree.inactive_workspace_trees) {
+    if (entry.workspace_id !== workspace.id || !entry.root) continue;
+    if (activeKeys.has(entry.root.node_key) || seen.has(entry.root.node_key)) continue;
+    if (!treeContainsMember(entry.root, workspace.members)) continue;
+    seen.add(entry.root.node_key);
+    out.push(entry.root);
+  }
+  return out;
+}
+
+/**
+ * Lists inactive workspace trees awaiting user confirmation (keep vs remove), ordered with
+ * the active workspace first, then workspace list order.
+ */
+export function collectPendingInactiveWorkspaceTrees(
+  tree: TreeResponse,
+  workspaces: Workspace[],
+  activeWorkspaceId: string,
+  deferredKeys: ReadonlySet<string> = new Set(),
+): InactiveWorkspaceTree[] {
+  const entries = tree.inactive_workspace_trees ?? [];
+  if (entries.length === 0 || workspaces.length === 0) return [];
+  const wsById = new Map<string, Workspace>();
+  const wsOrder = new Map<string, number>();
+  workspaces.forEach((ws, idx) => {
+    wsById.set(ws.id, ws);
+    wsOrder.set(ws.id, idx);
+  });
+
+  const pending: InactiveWorkspaceTree[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.status !== 'pending' || !entry.root) continue;
+    const ws = wsById.get(entry.workspace_id);
+    if (!ws) continue;
+    if (!treeContainsMember(entry.root, ws.members)) continue;
+    const promptKey = inactiveTreePromptKey(entry.workspace_id, entry.tree_key);
+    if (seen.has(promptKey) || deferredKeys.has(promptKey)) continue;
+    seen.add(promptKey);
+    pending.push(entry);
+  }
+
+  pending.sort((a, b) => {
+    const aActive = a.workspace_id === activeWorkspaceId ? 0 : 1;
+    const bActive = b.workspace_id === activeWorkspaceId ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
+    const aIdx = wsOrder.get(a.workspace_id) ?? Number.MAX_SAFE_INTEGER;
+    const bIdx = wsOrder.get(b.workspace_id) ?? Number.MAX_SAFE_INTEGER;
+    if (aIdx !== bIdx) return aIdx - bIdx;
+    return a.tree_key.localeCompare(b.tree_key);
+  });
+  return pending;
+}
+
 export function flattenTree(nodes: TreeNode[]): TreeNode[] {
   const result: TreeNode[] = [];
   const walk = (list: TreeNode[]) => {
@@ -1090,6 +1181,7 @@ export function resolveSelectedNode(
   selectedTmuxSessionID: string,
   selectedNodeKey: string,
   selectedTmuxCreatedAt = 0,
+  activeWorkspaceId = '',
 ): TreeNode | null {
   if (selectedTmuxSessionID) {
     // R3-M-04: a reused `$N` with another creation time is another session: fall back to the
@@ -1103,6 +1195,13 @@ export function resolveSelectedNode(
   if (selectedNodeKey) {
     const byKey = findNodeInTree(tree.roots, (n) => n.node_key === selectedNodeKey);
     if (byKey) return byKey;
+    if (activeWorkspaceId && tree.inactive_workspace_trees?.length) {
+      for (const entry of tree.inactive_workspace_trees) {
+        if (entry.workspace_id !== activeWorkspaceId || !entry.root) continue;
+        const inactiveMatch = findNodeInTree([entry.root], (n) => n.node_key === selectedNodeKey);
+        if (inactiveMatch) return inactiveMatch;
+      }
+    }
   }
   return null;
 }
@@ -1691,6 +1790,8 @@ export class AppStore {
   workspaceModalOpen = $state<boolean>(false);
   editingWorkspaceId = $state<string>('');
   workspacePreselectNode = $state<TreeNode | null>(null);
+  /** In-memory deferred prompt keys (`${workspaceId}:${treeKey}`) for this page session. */
+  deferredInactiveTreePromptKeys = $state<string[]>([]);
 
   /** Agent type filter per sidebar scope (workspace id, or the "全部" scope). */
   typeFilterByScope = $state<TypeFilterMap>(readStoredTypeFilters());
@@ -2043,18 +2144,67 @@ export class AppStore {
       this.attentionCounts.waiting > 0,
   );
 
+  activeWorkspaceInactiveRoots = $derived.by(() => {
+    const ws = this.activeWorkspace;
+    if (!ws) return [] as TreeNode[];
+    const active = this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
+    return collectInactiveRootsForWorkspace(this.tree, ws, active);
+  });
+
+  allInactiveWorkspaceRoots = $derived.by(() => {
+    const out: TreeNode[] = [];
+    const seen = new Set<string>();
+    const pushRoots = (roots: TreeNode[]) => {
+      for (const r of roots) {
+        if (seen.has(r.node_key)) continue;
+        seen.add(r.node_key);
+        out.push(r);
+      }
+    };
+    if (this.activeWorkspace) {
+      pushRoots(this.activeWorkspaceInactiveRoots);
+    }
+    for (const ws of this.workspaces) {
+      if (ws.id === this.activeWorkspaceId) continue;
+      const active = this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
+      pushRoots(collectInactiveRootsForWorkspace(this.tree, ws, active));
+    }
+    return out;
+  });
+
+  allSelectableRoots = $derived.by(() => {
+    if (this.allInactiveWorkspaceRoots.length === 0) return this.tree.roots;
+    return [...this.tree.roots, ...this.allInactiveWorkspaceRoots];
+  });
+
   workspaceScopedRoots = $derived.by(() => {
     const ws = this.activeWorkspace;
-    const roots = ws ? (this.workspaceIndex.byId.get(ws.id)?.roots ?? []) : this.tree.roots;
-    return this.showExitedChildren ? roots : pruneDeadGhostNodes(roots);
+    if (!ws) {
+      return this.showExitedChildren ? this.tree.roots : pruneDeadGhostNodes(this.tree.roots);
+    }
+    const active = this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
+    const activePruned = this.showExitedChildren ? active : pruneDeadGhostNodes(active);
+    const inactive = this.activeWorkspaceInactiveRoots;
+    return inactive.length > 0 ? [...activePruned, ...inactive] : activePruned;
   });
 
   filteredRoots = $derived.by(() => {
     const wholeTree = this.preferences.type_filter_whole_tree;
     const includeExited = this.showExitedChildren;
-    const scoped = this.activeWorkspace
-      ? filterTreeNodes(this.workspaceScopedRoots, this.typeFilter, '', wholeTree, includeExited)
-      : filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
+    let scoped: TreeNode[];
+    if (this.activeWorkspace) {
+      const active = this.workspaceIndex.byId.get(this.activeWorkspace.id)?.roots ?? [];
+      const activePruned = includeExited ? active : pruneDeadGhostNodes(active);
+      const filteredActive = filterTreeNodes(activePruned, this.typeFilter, '', wholeTree, includeExited);
+      const filteredInactive = filterInactiveTreeNodes(
+        this.activeWorkspaceInactiveRoots,
+        this.typeFilter,
+        wholeTree,
+      );
+      scoped = filteredInactive.length > 0 ? [...filteredActive, ...filteredInactive] : filteredActive;
+    } else {
+      scoped = filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
+    }
     // R3-M-13: the name filter keeps every match with its ancestors (a note title counts
     // for the session it hangs under).
     const byParent = this.noteAnchors.byParentKey;
@@ -2097,17 +2247,22 @@ export class AppStore {
       this.selectedTmuxSessionID,
       this.selectedNodeKey,
       this.selectedTmuxCreatedAt,
+      this.activeWorkspaceId,
     ),
   );
 
   /**
    * Notes by the tree node they hang under, and the notes whose session is not in the tree.
    * Resolved against the whole tree as the current scope would show it (dead ghosts pruned
-   * unless exited children are kept), so a workspace filter hides notes with their session
-   * instead of orphaning them.
+   * unless exited children are kept), plus retained/pending inactive workspace trees so notes
+   * attached to retained trees stay anchored instead of becoming orphans.
    */
   noteAnchors = $derived.by(() => {
-    const roots = this.showExitedChildren ? this.tree.roots : pruneDeadGhostNodes(this.tree.roots);
+    const activeRoots = this.showExitedChildren ? this.tree.roots : pruneDeadGhostNodes(this.tree.roots);
+    const roots =
+      this.allInactiveWorkspaceRoots.length > 0
+        ? [...activeRoots, ...this.allInactiveWorkspaceRoots]
+        : activeRoots;
     return resolveNoteAnchors({ ...this.tree, roots }, this.notes);
   });
 
@@ -2120,7 +2275,7 @@ export class AppStore {
     const id = this.selectedNoteId;
     if (!id) return null;
     const key = this.noteParentKey(id);
-    return key ? findNodeInTree(this.tree.roots, (n) => n.node_key === key) : null;
+    return key ? findNodeInTree(this.allSelectableRoots, (n) => n.node_key === key) : null;
   });
 
   /**
@@ -2155,7 +2310,7 @@ export class AppStore {
 
   breadcrumbs = $derived.by(() => {
     if (!this.selectedTmuxSessionID && !this.selectedNodeKey) return [] as TreeNode[];
-    return findNodePath(
+    const livePath = findNodePath(
       this.tree.roots,
       (n) =>
         (this.selectedTmuxSessionID &&
@@ -2163,6 +2318,10 @@ export class AppStore {
           n.tmux_session_id === this.selectedTmuxSessionID) ||
         (Boolean(this.selectedNodeKey) && n.node_key === this.selectedNodeKey),
     );
+    if (livePath.length > 0 || !this.selectedNodeKey || this.activeWorkspaceInactiveRoots.length === 0) {
+      return livePath;
+    }
+    return findNodePath(this.activeWorkspaceInactiveRoots, (n) => n.node_key === this.selectedNodeKey);
   });
 
   allProjects = $derived.by(() => {
@@ -2246,7 +2405,16 @@ export class AppStore {
       this.updateStatus?.state === 'restarting',
   );
 
-  hasBlockingModalOpen = $derived.by(
+  pendingInactiveWorkspaceTrees = $derived.by(() =>
+    collectPendingInactiveWorkspaceTrees(
+      this.tree,
+      this.workspaces,
+      this.activeWorkspaceId,
+      new Set(this.deferredInactiveTreePromptKeys),
+    ),
+  );
+
+  hasOtherBlockingModalOpen = $derived.by(
     () =>
       this.authLocked ||
       this.settingsModalOpen ||
@@ -2264,6 +2432,16 @@ export class AppStore {
       this.shortcutsHelpOpen ||
       this.quickSwitchOpen ||
       this.shortcutRecordingActive,
+  );
+
+  /** Active centered prompt for an all-exited workspace tree (queued behind other modals). */
+  activeInactiveTreePrompt = $derived.by<InactiveWorkspaceTree | null>(() => {
+    if (this.hasOtherBlockingModalOpen) return null;
+    return this.pendingInactiveWorkspaceTrees[0] ?? null;
+  });
+
+  hasBlockingModalOpen = $derived.by(
+    () => this.hasOtherBlockingModalOpen || Boolean(this.activeInactiveTreePrompt),
   );
 
   /**
@@ -3249,11 +3427,19 @@ export class AppStore {
   }
 
   async addTreeToWorkspace(workspaceId: string, node: TreeNode): Promise<boolean> {
-    const members = buildWorkspaceMembersForTree(this.tree.roots, node);
+    const candidateRoots = this.allSelectableRoots;
+    const root = findContainingRoot(candidateRoots, node) ?? node;
+    const isInactiveGhostTree = !treeHasLiveNode(root);
+    const members = buildWorkspaceMembersForTree(candidateRoots, node).map((m) =>
+      isInactiveGhostTree ? { ...m, lifecycle_state: 'retained' as const } : m,
+    );
     const ws = this.workspaces.find((w) => w.id === workspaceId);
     try {
       const updated = await addWorkspaceMembers(workspaceId, members);
       this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
+      if (isInactiveGhostTree) {
+        void this.refreshTree(false);
+      }
       this.showToast(`已将整棵会话树拉入「${ws?.name ?? updated.name}」`);
       return true;
     } catch (err) {
@@ -3263,11 +3449,28 @@ export class AppStore {
   }
 
   async removeTreeFromWorkspace(workspaceId: string, node: TreeNode): Promise<boolean> {
-    const payload = collectTreeRemovalPayload(this.tree.roots, node);
     const ws = this.workspaces.find((w) => w.id === workspaceId);
+    const wsInactive = ws
+      ? collectInactiveRootsForWorkspace(
+          this.tree,
+          ws,
+          this.workspaceIndex.byId.get(ws.id)?.roots ?? [],
+        )
+      : [];
+    const candidateRoots = [...this.tree.roots, ...wsInactive, ...this.allInactiveWorkspaceRoots];
+    const payload = collectTreeRemovalPayload(candidateRoots, node);
+    const targetRoot = findContainingRoot(candidateRoots, node) ?? node;
     try {
       const updated = await removeWorkspaceMembers(workspaceId, payload);
       this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
+      if (this.tree.inactive_workspace_trees?.length) {
+        const nextInactive = this.tree.inactive_workspace_trees.filter(
+          (entry) => !(entry.workspace_id === workspaceId && entry.tree_key === targetRoot.node_key),
+        );
+        if (nextInactive.length !== this.tree.inactive_workspace_trees.length) {
+          this.tree = { ...this.tree, inactive_workspace_trees: nextInactive };
+        }
+      }
       this.showToast(`已从「${ws?.name ?? updated.name}」移出该会话树`);
       return true;
     } catch (err) {
@@ -3276,8 +3479,46 @@ export class AppStore {
     }
   }
 
+  async keepInactiveWorkspaceTree(entry: InactiveWorkspaceTree): Promise<boolean> {
+    const payload = collectTreeRemovalPayload([entry.root], entry.root);
+    const ws = this.workspaces.find((w) => w.id === entry.workspace_id);
+    try {
+      const updated = await keepInactiveWorkspaceTree(entry.workspace_id, {
+        member_keys: payload.member_keys,
+        av_session_ids: payload.av_session_ids,
+      });
+      this.workspaces = this.workspaces.map((w) => (w.id === entry.workspace_id ? updated : w));
+      if (this.tree.inactive_workspace_trees?.length) {
+        this.tree = {
+          ...this.tree,
+          inactive_workspace_trees: this.tree.inactive_workspace_trees.map((item) =>
+            item.workspace_id === entry.workspace_id && item.tree_key === entry.tree_key
+              ? { ...item, status: 'retained' }
+              : item,
+          ),
+        };
+      }
+      this.showToast(`已将该不活跃会话树保留在「${ws?.name ?? updated.name}」中`);
+      return true;
+    } catch (err) {
+      this.reportActionError('保留会话树失败', err);
+      return false;
+    }
+  }
+
+  async removeInactiveWorkspaceTree(entry: InactiveWorkspaceTree): Promise<boolean> {
+    return this.removeTreeFromWorkspace(entry.workspace_id, entry.root);
+  }
+
+  deferInactiveTreePrompt(entry: InactiveWorkspaceTree): void {
+    const key = inactiveTreePromptKey(entry.workspace_id, entry.tree_key);
+    if (!this.deferredInactiveTreePromptKeys.includes(key)) {
+      this.deferredInactiveTreePromptKeys = [...this.deferredInactiveTreePromptKeys, key];
+    }
+  }
+
   isNodeInWorkspace(workspace: Workspace, node: TreeNode): boolean {
-    const root = findContainingRoot(this.tree.roots, node) ?? node;
+    const root = findContainingRoot(this.allSelectableRoots, node) ?? node;
     return treeContainsMember(root, workspace.members);
   }
 
@@ -3386,6 +3627,17 @@ export class AppStore {
     this.tree = nextTree;
     this.treeLoaded = true;
     this.treeLoadError = '';
+    if (this.deferredInactiveTreePromptKeys.length > 0) {
+      const livePendingKeys = new Set(
+        (nextTree.inactive_workspace_trees ?? [])
+          .filter((e) => e.status === 'pending')
+          .map((e) => inactiveTreePromptKey(e.workspace_id, e.tree_key)),
+      );
+      const nextDeferred = this.deferredInactiveTreePromptKeys.filter((k) => livePendingKeys.has(k));
+      if (nextDeferred.length !== this.deferredInactiveTreePromptKeys.length) {
+        this.deferredInactiveTreePromptKeys = nextDeferred;
+      }
+    }
     this.syncHistoryMetadata(nextTree);
     this.reportNewSyncFailures(nextTree);
 
@@ -3409,6 +3661,7 @@ export class AppStore {
       this.selectedTmuxSessionID,
       this.selectedNodeKey,
       this.selectedTmuxCreatedAt,
+      this.activeWorkspaceId,
     );
     if (resolved) {
       const hadLiveSelection = Boolean(this.selectedTmuxSessionID);

@@ -144,3 +144,54 @@ func TestWorkspacesAPI_And_DeriveAutoJoin(t *testing.T) {
 		t.Fatalf("DELETE workspace = %d", recDel.Code)
 	}
 }
+
+func TestWorkspacesAPI_KeepInactiveTree(t *testing.T) {
+	env := setupTestEnv(t)
+
+	recCreate := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces", env.token, map[string]any{
+		"name": "Inactive Keep WS",
+		"members": []map[string]any{
+			{"member_key": "av:antigravity-cli:root-1", "av_session_id": "antigravity-cli:root-1", "lifecycle_state": "pending"},
+			{"member_key": "av:antigravity-cli:child-1", "av_session_id": "antigravity-cli:child-1", "lifecycle_state": "pending"},
+		},
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces = %d %s", recCreate.Code, recCreate.Body.String())
+	}
+	var ws store.Workspace
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &ws); err != nil {
+		t.Fatalf("decode workspace: %v", err)
+	}
+
+	// Empty payload rejected with 400
+	recBad := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/"+ws.ID+"/inactive-trees/keep", env.token, map[string]any{})
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("POST empty keep = %d, want 400", recBad.Code)
+	}
+
+	// Missing workspace returns 404
+	recNotFound := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/ws_missing/inactive-trees/keep", env.token, map[string]any{
+		"av_session_ids": []string{"antigravity-cli:root-1"},
+	})
+	if recNotFound.Code != http.StatusNotFound {
+		t.Fatalf("POST missing ws keep = %d, want 404", recNotFound.Code)
+	}
+
+	// Keep transitions matching members to retained
+	recKeep := doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/"+ws.ID+"/inactive-trees/keep", env.token, map[string]any{
+		"member_keys":    []string{"av:antigravity-cli:root-1", "av:antigravity-cli:child-1"},
+		"av_session_ids": []string{"antigravity-cli:root-1", "antigravity-cli:child-1"},
+	})
+	if recKeep.Code != http.StatusOK {
+		t.Fatalf("POST keep = %d %s", recKeep.Code, recKeep.Body.String())
+	}
+	var updated store.Workspace
+	if err := json.Unmarshal(recKeep.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated workspace: %v", err)
+	}
+	for _, m := range updated.Members {
+		if m.LifecycleState != store.WorkspaceMemberLifecycleRetained {
+			t.Fatalf("member %s lifecycle = %q, want retained", m.MemberKey, m.LifecycleState)
+		}
+	}
+}

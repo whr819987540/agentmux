@@ -636,6 +636,17 @@
     {/await}
   {/if}
 
+  {#if appStore.activeInactiveTreePrompt}
+    {#await loadModals() then M}
+      <M.InactiveTreePromptModal
+        entry={appStore.activeInactiveTreePrompt}
+        totalPending={appStore.pendingInactiveWorkspaceTrees.length}
+      />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
+  {/if}
+
   {#if appStore.noteDeleteTarget}
     <div
       class="modal-backdrop"

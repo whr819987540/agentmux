@@ -1,0 +1,360 @@
+import { flushSync, mount, unmount, type Component } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_PREFERENCES,
+  appStore,
+  collectInactiveRootsForWorkspace,
+  collectPendingInactiveWorkspaceTrees,
+  filterInactiveTreeNodes,
+  resolveSelectedNode,
+} from '../stores/app.svelte';
+import type { InactiveWorkspaceTree, NoteMeta, TreeNode, TreeResponse, Workspace } from '../types';
+import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
+import InactiveTreePromptModal from './InactiveTreePromptModal.svelte';
+
+function makeNode(overrides: Partial<TreeNode> = {}): TreeNode {
+  return {
+    node_key: 'av:antigravity-cli:root',
+    kind: 'ghost',
+    agent_type: 'agy',
+    profile_id: 'agy',
+    profile_color: '#1565C0',
+    title: 'Root Task',
+    project: 'proj-a',
+    project_color: '#1565C0',
+    cwd: '/tmp/work',
+    av_session_id: 'antigravity-cli:root',
+    raw_cid: 'root',
+    state: 'ghost',
+    unread_done: false,
+    children: [],
+    ...overrides,
+  };
+}
+
+function makeWorkspace(overrides: Partial<Workspace> = {}): Workspace {
+  return {
+    id: 'ws-1',
+    name: 'Alpha',
+    color: '#6e8efb',
+    description: '',
+    sort_order: 0,
+    members: [],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeTree(
+  roots: TreeNode[] = [],
+  inactiveWorkspaceTrees: InactiveWorkspaceTree[] = [],
+): TreeResponse {
+  return {
+    roots,
+    collapsed: [],
+    unread_count: 0,
+    projects: [],
+    synced_at: '',
+    inactive_workspace_trees: inactiveWorkspaceTrees,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('inactive workspace session trees and centered prompt modal', () => {
+  let target: HTMLDivElement;
+  let mounted: Array<ReturnType<typeof mount>> = [];
+
+  function mountComponent<P extends Record<string, unknown>>(
+    component: Component<P>,
+    props: P,
+  ) {
+    const inst = mount(component, { target, props });
+    mounted.push(inst);
+    flushSync();
+    return inst;
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    target = document.createElement('div');
+    document.body.appendChild(target);
+    mounted = [];
+    appStore.authChecking = false;
+    appStore.authAuthenticated = true;
+    appStore.treeLoaded = true;
+    appStore.treeLoadError = '';
+    appStore.actionError = '';
+    appStore.tree = makeTree([]);
+    appStore.workspaces = [];
+    appStore.notes = [];
+    appStore.activeWorkspaceId = '';
+    appStore.typeFilterByScope = {};
+    appStore.exitedChildrenScopes = [];
+    appStore.projectFilter = '';
+    appStore.treeQuery = '';
+    appStore.selectedNodeKey = '';
+    appStore.selectedTmuxSessionID = '';
+    appStore.selectedTmuxCreatedAt = 0;
+    appStore.settingsModalOpen = false;
+    appStore.deferredInactiveTreePromptKeys = [];
+    appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
+  });
+
+  afterEach(() => {
+    for (const inst of mounted) {
+      unmount(inst);
+    }
+    target.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('shows inactive pure-ghost trees in their workspace without polluting All view, and anchors notes', () => {
+    const child = makeNode({
+      node_key: 'av:antigravity-cli:child',
+      av_session_id: 'antigravity-cli:child',
+      raw_cid: 'child',
+      parent_node_key: 'av:antigravity-cli:root',
+      title: 'Child Task',
+    });
+    const root = makeNode({ children: [child] });
+    const members = [
+      { member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'retained' as const },
+      { member_key: child.node_key, av_session_id: child.av_session_id, lifecycle_state: 'retained' as const },
+    ];
+    const ws = makeWorkspace({ id: 'ws-1', name: 'Alpha', members });
+    const entry: InactiveWorkspaceTree = {
+      workspace_id: 'ws-1',
+      tree_key: root.node_key,
+      status: 'retained',
+      root,
+    };
+
+    appStore.workspaces = [ws];
+    appStore.tree = makeTree([], [entry]);
+    const note: NoteMeta = {
+      id: 'n-1',
+      title: 'Summary note',
+      anchor: { av_session_id: 'antigravity-cli:child' },
+      revision: 1,
+      size: 24,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    appStore.notes = [note];
+
+    // All view does not show inactive workspace trees.
+    appStore.activeWorkspaceId = '';
+    expect(appStore.workspaceScopedRoots).toHaveLength(0);
+    expect(appStore.filteredRoots).toHaveLength(0);
+    expect(resolveSelectedNode(appStore.tree, '', child.node_key, 0, '')).toBeNull();
+
+    // Workspace view shows the retained ghost tree even when showExitedChildren is false.
+    appStore.activeWorkspaceId = 'ws-1';
+    expect(appStore.showExitedChildren).toBe(false);
+    expect(appStore.workspaceScopedRoots).toHaveLength(1);
+    expect(appStore.filteredRoots).toHaveLength(1);
+    expect(appStore.filteredRoots[0].children).toHaveLength(1);
+
+    // Selecting a ghost node inside the active workspace resolves cleanly.
+    expect(resolveSelectedNode(appStore.tree, '', child.node_key, 0, 'ws-1')?.node_key).toBe(child.node_key);
+
+    // Notes anchored to the retained tree stay attached rather than becoming orphans.
+    expect(appStore.noteAnchors.orphans).toHaveLength(0);
+    expect(appStore.noteAnchors.byParentKey.get(child.node_key)).toHaveLength(1);
+
+    // Type filter filters pure-ghost inactive trees cleanly.
+    expect(filterInactiveTreeNodes([root], 'agy', true)).toHaveLength(1);
+    expect(filterInactiveTreeNodes([root], 'claude', true)).toHaveLength(0);
+    expect(collectInactiveRootsForWorkspace(appStore.tree, ws, [])).toHaveLength(1);
+  });
+
+  it('prioritizes active workspace pending prompts and waits for other blocking modals', () => {
+    const rootA = makeNode({ node_key: 'av:antigravity-cli:a', av_session_id: 'antigravity-cli:a', title: 'Tree A' });
+    const rootB = makeNode({ node_key: 'av:antigravity-cli:b', av_session_id: 'antigravity-cli:b', title: 'Tree B' });
+    const wsA = makeWorkspace({
+      id: 'ws-a',
+      name: 'WS A',
+      members: [{ member_key: rootA.node_key, av_session_id: rootA.av_session_id, lifecycle_state: 'pending' }],
+    });
+    const wsB = makeWorkspace({
+      id: 'ws-b',
+      name: 'WS B',
+      members: [{ member_key: rootB.node_key, av_session_id: rootB.av_session_id, lifecycle_state: 'pending' }],
+    });
+    const tree = makeTree([], [
+      { workspace_id: 'ws-a', tree_key: rootA.node_key, status: 'pending', root: rootA },
+      { workspace_id: 'ws-b', tree_key: rootB.node_key, status: 'pending', root: rootB },
+    ]);
+
+    const ordered = collectPendingInactiveWorkspaceTrees(tree, [wsA, wsB], 'ws-b');
+    expect(ordered.map((e) => e.workspace_id)).toEqual(['ws-b', 'ws-a']);
+
+    appStore.workspaces = [wsA, wsB];
+    appStore.tree = tree;
+    appStore.activeWorkspaceId = 'ws-b';
+    expect(appStore.activeInactiveTreePrompt?.workspace_id).toBe('ws-b');
+    expect(appStore.hasBlockingModalOpen).toBe(true);
+
+    // Hidden while another blocking modal is open.
+    appStore.settingsModalOpen = true;
+    expect(appStore.activeInactiveTreePrompt).toBeNull();
+    appStore.settingsModalOpen = false;
+    expect(appStore.activeInactiveTreePrompt?.workspace_id).toBe('ws-b');
+  });
+
+  it('renders centered modal and keeps the inactive tree in the workspace when clicking Keep', async () => {
+    const child = makeNode({
+      node_key: 'av:antigravity-cli:child',
+      av_session_id: 'antigravity-cli:child',
+      parent_node_key: 'av:antigravity-cli:root',
+      title: 'Child Task',
+    });
+    const root = makeNode({ children: [child] });
+    const members = [
+      { member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'pending' as const },
+      { member_key: child.node_key, av_session_id: child.av_session_id, lifecycle_state: 'pending' as const },
+    ];
+    const ws = makeWorkspace({ id: 'ws-1', name: 'Sprint', members });
+    const entry: InactiveWorkspaceTree = {
+      workspace_id: 'ws-1',
+      tree_key: root.node_key,
+      status: 'pending',
+      root,
+    };
+
+    appStore.workspaces = [ws];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([], [entry]);
+
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        return jsonResponse({
+          ...ws,
+          members: members.map((m) => ({ ...m, lifecycle_state: 'retained' })),
+        });
+      }),
+    );
+
+    mountComponent(InactiveTreePromptModal, { entry, totalPending: 2 });
+
+    expect(target.querySelector('[data-testid="inactive-tree-ws-name"]')?.textContent).toContain('Sprint');
+    expect(target.querySelector('[data-testid="inactive-tree-pending-count"]')?.textContent).toBe('1 / 2');
+    expect(target.querySelector('[data-testid="inactive-tree-summary"]')?.textContent).toContain('共 2 个会话');
+
+    const keepBtn = target.querySelector<HTMLButtonElement>('[data-testid="inactive-tree-keep-btn"]')!;
+    keepBtn.click();
+    await vi.waitFor(() => expect(appStore.pendingInactiveWorkspaceTrees).toHaveLength(0));
+    flushSync();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('./api/workspaces/ws-1/inactive-trees/keep');
+    expect((calls[0].body as { av_session_ids: string[] }).av_session_ids).toEqual(
+      expect.arrayContaining(['antigravity-cli:root', 'antigravity-cli:child']),
+    );
+    // Retained tree stays visible in workspace.
+    expect(appStore.filteredRoots).toHaveLength(1);
+    expect(appStore.tree.inactive_workspace_trees?.[0].status).toBe('retained');
+  });
+
+  it('removes the entire inactive tree from the workspace when clicking Remove', async () => {
+    const child = makeNode({
+      node_key: 'av:antigravity-cli:child',
+      av_session_id: 'antigravity-cli:child',
+      parent_node_key: 'av:antigravity-cli:root',
+      title: 'Child Task',
+    });
+    const root = makeNode({ children: [child] });
+    const members = [
+      { member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'pending' as const },
+      { member_key: child.node_key, av_session_id: child.av_session_id, lifecycle_state: 'pending' as const },
+    ];
+    const ws = makeWorkspace({ id: 'ws-1', name: 'Sprint', members });
+    const entry: InactiveWorkspaceTree = {
+      workspace_id: 'ws-1',
+      tree_key: root.node_key,
+      status: 'pending',
+      root,
+    };
+
+    appStore.workspaces = [ws];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([], [entry]);
+
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        return jsonResponse({ ...ws, members: [] });
+      }),
+    );
+
+    mountComponent(InactiveTreePromptModal, { entry, totalPending: 1 });
+
+    const removeBtn = target.querySelector<HTMLButtonElement>('[data-testid="inactive-tree-remove-btn"]')!;
+    removeBtn.click();
+    await vi.waitFor(() => expect(appStore.pendingInactiveWorkspaceTrees).toHaveLength(0));
+    flushSync();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('./api/workspaces/ws-1/members/remove');
+    expect((calls[0].body as { av_session_ids: string[] }).av_session_ids).toEqual(
+      expect.arrayContaining(['antigravity-cli:root', 'antigravity-cli:child']),
+    );
+    expect(appStore.filteredRoots).toHaveLength(0);
+  });
+
+  it('removes a previously retained inactive tree cleanly when invoked from any child node', async () => {
+    const child = makeNode({
+      node_key: 'av:antigravity-cli:child',
+      av_session_id: 'antigravity-cli:child',
+      parent_node_key: 'av:antigravity-cli:root',
+      title: 'Child Task',
+    });
+    const root = makeNode({ children: [child] });
+    const members = [
+      { member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'retained' as const },
+      { member_key: child.node_key, av_session_id: child.av_session_id, lifecycle_state: 'retained' as const },
+    ];
+    const ws = makeWorkspace({ id: 'ws-1', name: 'Sprint', members });
+    appStore.workspaces = [ws];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([], [
+      { workspace_id: 'ws-1', tree_key: root.node_key, status: 'retained', root },
+    ]);
+
+    const bodies: Array<{ av_session_ids?: string[] }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: string, init?: RequestInit) => {
+        if (init?.body) {
+          bodies.push(JSON.parse(String(init.body)) as { av_session_ids?: string[] });
+        }
+        return jsonResponse({ ...ws, members: [] });
+      }),
+    );
+
+    const ok = await appStore.removeTreeFromWorkspace('ws-1', child);
+    expect(ok).toBe(true);
+    expect(bodies[0]?.av_session_ids).toEqual(
+      expect.arrayContaining(['antigravity-cli:root', 'antigravity-cli:child']),
+    );
+    expect(appStore.filteredRoots).toHaveLength(0);
+  });
+});

@@ -282,3 +282,112 @@ VALUES ('ws_legacy', 'fedlora', '#f472b6', 'Legacy row', 1);`); err != nil {
 		t.Fatalf("expected updated defaults after migration, got %+v", updated)
 	}
 }
+
+func TestWorkspaceMembersMigration_LegacyLifecycleAndSync(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-members.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+CREATE TABLE workspaces (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    color           TEXT NOT NULL DEFAULT '',
+    description     TEXT NOT NULL DEFAULT '',
+    default_project TEXT NOT NULL DEFAULT '',
+    default_cwd     TEXT NOT NULL DEFAULT '',
+    sort_order      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE workspace_members (
+    workspace_id    TEXT NOT NULL,
+    member_key      TEXT NOT NULL,
+    av_session_id   TEXT NOT NULL DEFAULT '',
+    tmux_session_id TEXT NOT NULL DEFAULT '',
+    tmux_created_at INTEGER NOT NULL DEFAULT 0,
+    added_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (workspace_id, member_key)
+);
+INSERT INTO workspaces (id, name, color, description, sort_order)
+VALUES ('ws_old', 'Legacy WS', '#6e8efb', '', 1);
+INSERT INTO workspace_members (workspace_id, member_key, av_session_id)
+VALUES ('ws_old', 'av:agy:old-1', 'agy:old-1');`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Migrated pre-existing member defaults to 'legacy'
+	ws, err := st.GetWorkspace(ctx, "ws_old")
+	if err != nil {
+		t.Fatalf("GetWorkspace: %v", err)
+	}
+	if len(ws.Members) != 1 || ws.Members[0].LifecycleState != WorkspaceMemberLifecycleLegacy {
+		t.Fatalf("expected migrated member lifecycle=legacy, got %+v", ws.Members)
+	}
+
+	// Newly added member defaults to 'active'
+	ws, err = st.AddWorkspaceMembers(ctx, "ws_old", []WorkspaceMember{
+		{MemberKey: "av:agy:new-1", AVSessionID: "agy:new-1"},
+	})
+	if err != nil {
+		t.Fatalf("AddWorkspaceMembers: %v", err)
+	}
+	states := map[string]string{}
+	for _, m := range ws.Members {
+		states[m.MemberKey] = m.LifecycleState
+	}
+	if states["av:agy:old-1"] != WorkspaceMemberLifecycleLegacy || states["av:agy:new-1"] != WorkspaceMemberLifecycleActive {
+		t.Fatalf("unexpected lifecycle states: %+v", states)
+	}
+
+	// Guarded SyncWorkspaceMemberLifecycles respects FromStates
+	changed, err := st.SyncWorkspaceMemberLifecycles(ctx, []WorkspaceLifecycleUpdate{
+		{
+			WorkspaceID:  "ws_old",
+			AVSessionIDs: []string{"agy:new-1"},
+			FromStates:   []string{WorkspaceMemberLifecycleActive},
+			ToState:      WorkspaceMemberLifecyclePending,
+		},
+		{
+			WorkspaceID:  "ws_old",
+			AVSessionIDs: []string{"agy:old-1"},
+			FromStates:   []string{WorkspaceMemberLifecycleActive}, // old-1 is legacy -> must not match
+			ToState:      WorkspaceMemberLifecyclePending,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspaceMemberLifecycles: %v", err)
+	}
+	if len(changed) != 1 || changed[0] != "ws_old" {
+		t.Fatalf("changed = %v, want [ws_old]", changed)
+	}
+	ws, _ = st.GetWorkspace(ctx, "ws_old")
+	for _, m := range ws.Members {
+		states[m.MemberKey] = m.LifecycleState
+	}
+	if states["av:agy:old-1"] != WorkspaceMemberLifecycleLegacy || states["av:agy:new-1"] != WorkspaceMemberLifecyclePending {
+		t.Fatalf("after sync states = %+v", states)
+	}
+
+	// SetWorkspaceMembersLifecycle transitions pending -> retained
+	ws, err = st.SetWorkspaceMembersLifecycle(ctx, "ws_old", nil, []string{"agy:new-1"}, WorkspaceMemberLifecycleRetained)
+	if err != nil {
+		t.Fatalf("SetWorkspaceMembersLifecycle: %v", err)
+	}
+	for _, m := range ws.Members {
+		if m.MemberKey == "av:agy:new-1" && m.LifecycleState != WorkspaceMemberLifecycleRetained {
+			t.Fatalf("expected retained, got %q", m.LifecycleState)
+		}
+	}
+}

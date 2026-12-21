@@ -57,6 +57,13 @@ type TreeNode struct {
 	Children        []*TreeNode `json:"children"`
 }
 
+type InactiveWorkspaceTree struct {
+	WorkspaceID string    `json:"workspace_id"`
+	TreeKey     string    `json:"tree_key"`
+	Status      string    `json:"status"` // "pending" | "retained"
+	Root        *TreeNode `json:"root"`
+}
+
 type TreeResponse struct {
 	Roots       []*TreeNode `json:"roots"`
 	Collapsed   []*TreeNode `json:"collapsed"`
@@ -77,6 +84,10 @@ type TreeResponse struct {
 	// IncludeExitedChildren reports whether this tree snapshot expanded exited
 	// historical descendants from AgentsView as ghost nodes.
 	IncludeExitedChildren bool `json:"include_exited_children,omitempty"`
+	// InactiveWorkspaceTrees holds pure-ghost session trees belonging to custom
+	// workspaces whose live sessions have all exited (either pending user
+	// confirmation to keep/remove or explicitly retained in that workspace).
+	InactiveWorkspaceTrees []*InactiveWorkspaceTree `json:"inactive_workspace_trees,omitempty"`
 }
 
 // BuildOptions controls how Builder constructs a projection tree.
@@ -1228,6 +1239,22 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		)
 	}
 
+	inactiveWorkspaceTrees := b.resolveInactiveWorkspaceTrees(
+		ctx,
+		roots,
+		collapsedLive,
+		avSessions,
+		fetchedIDs,
+		logicalParent,
+		primaryByAV,
+		hiddenByAV,
+		resolveParentAVID,
+		buildGhostNode,
+		noteAV,
+		avFetchFailed,
+		opts.IncludeExitedChildren,
+	)
+
 	var avOK *bool
 	var avErrText string
 	if b.av != nil {
@@ -1266,15 +1293,16 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 
 	return &BuildResult{
 		Tree: &TreeResponse{
-			Roots:                 roots,
-			Collapsed:             collapsedNodes,
-			UnreadCount:           unreadCount,
-			Projects:              projects,
-			SyncedAt:              time.Now().UTC().Format(time.RFC3339),
-			RecoverableSessions:   recoverable,
-			AgentsViewOK:          avOK,
-			AgentsViewError:       avErrText,
-			IncludeExitedChildren: opts.IncludeExitedChildren,
+			Roots:                  roots,
+			Collapsed:              collapsedNodes,
+			UnreadCount:            unreadCount,
+			Projects:               projects,
+			SyncedAt:               time.Now().UTC().Format(time.RFC3339),
+			RecoverableSessions:    recoverable,
+			AgentsViewOK:           avOK,
+			AgentsViewError:        avErrText,
+			IncludeExitedChildren:  opts.IncludeExitedChildren,
+			InactiveWorkspaceTrees: inactiveWorkspaceTrees,
 		},
 		LiveSessions: liveStateInfos,
 	}, nil

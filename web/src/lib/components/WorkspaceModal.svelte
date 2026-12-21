@@ -110,7 +110,7 @@
         lastAutoCwd = '';
         const next = new Set<string>();
         if (preselect) {
-          const root = findContainingRoot(appStore.tree.roots, preselect) ?? preselect;
+          const root = findContainingRoot(appStore.allSelectableRoots, preselect) ?? preselect;
           next.add(root.node_key);
         }
         selectedRootKeys = next;
