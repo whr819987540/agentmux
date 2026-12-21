@@ -487,6 +487,7 @@ describe('UpdateModal one-click button', () => {
     const guide = host.querySelector('[data-testid="update-manual-guide"]');
     expect(guide).not.toBeNull();
     expect(guide?.textContent).toContain('手动更新方法');
+    expect(guide?.textContent).toContain('chmod +x ~/.local/bin/agentmux');
     expect(guide?.textContent).toContain('systemctl --user restart agentmux');
     expect(guide?.querySelector('a')?.getAttribute('href')).toBe(
       'https://github.com/whr819987540/agentmux/releases/latest',
