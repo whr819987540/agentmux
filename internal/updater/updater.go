@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ const (
 	StateError       = "error"
 
 	defaultAPIBaseURL    = "https://api.github.com"
+	defaultWebBaseURL    = "https://github.com"
 	defaultCheckInterval = 6 * time.Hour
 	initialCheckDelay    = 5 * time.Second
 	maxAPIResponseBytes  = 2 << 20   // 2 MiB
@@ -282,6 +284,7 @@ type Options struct {
 	CurrentVersion        string
 	Repo                  string
 	APIBaseURL            string
+	WebBaseURL            string
 	HTTPClient            *http.Client
 	GOOS                  string
 	GOARCH                string
@@ -320,10 +323,19 @@ func NewManager(opts Options) *Manager {
 	if strings.TrimSpace(opts.Repo) == "" {
 		opts.Repo = version.DefaultGitHubRepo
 	}
-	if strings.TrimSpace(opts.APIBaseURL) == "" {
+	apiDefaulted := strings.TrimSpace(opts.APIBaseURL) == ""
+	if apiDefaulted {
 		opts.APIBaseURL = defaultAPIBaseURL
 	}
 	opts.APIBaseURL = strings.TrimRight(opts.APIBaseURL, "/")
+	if strings.TrimSpace(opts.WebBaseURL) == "" {
+		if apiDefaulted || strings.EqualFold(opts.APIBaseURL, defaultAPIBaseURL) {
+			opts.WebBaseURL = defaultWebBaseURL
+		} else {
+			opts.WebBaseURL = opts.APIBaseURL
+		}
+	}
+	opts.WebBaseURL = strings.TrimRight(opts.WebBaseURL, "/")
 	if opts.GOOS == "" {
 		opts.GOOS = runtime.GOOS
 	}
@@ -701,6 +713,21 @@ func (m *Manager) runApply(exePath, assetName, assetURL, checksumsURL string) {
 }
 
 func (m *Manager) fetchLatestRelease(ctx context.Context) (*githubRelease, error) {
+	rel, apiErr := m.fetchLatestReleaseFromAPI(ctx)
+	if apiErr == nil {
+		return rel, nil
+	}
+	if ctx.Err() != nil {
+		return nil, apiErr
+	}
+	webRel, webErr := m.fetchLatestReleaseFromWeb(ctx)
+	if webErr == nil {
+		return webRel, nil
+	}
+	return nil, apiErr
+}
+
+func (m *Manager) fetchLatestReleaseFromAPI(ctx context.Context) (*githubRelease, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", m.opts.APIBaseURL, m.opts.Repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -736,6 +763,121 @@ func (m *Manager) fetchLatestRelease(ctx context.Context) (*githubRelease, error
 		return nil, errors.New("GitHub release response missing tag_name")
 	}
 	return &rel, nil
+}
+
+// fetchLatestReleaseFromWeb resolves the latest release tag via the unauthenticated
+// github.com/<repo>/releases/latest 302 redirect (which is not counted against the
+// 60 req/hr api.github.com REST rate limit) and discovers release assets from
+// SHA256SUMS.txt when a newer version is detected.
+func (m *Manager) fetchLatestReleaseFromWeb(ctx context.Context) (*githubRelease, error) {
+	latestURL := fmt.Sprintf("%s/%s/releases/latest", m.opts.WebBaseURL, strings.Trim(m.opts.Repo, "/"))
+	if err := m.validateDownloadURL(latestURL); err != nil {
+		return nil, fmt.Errorf("untrusted releases fallback URL: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build releases fallback request: %w", err)
+	}
+	req.Header.Set("User-Agent", "agentmux/"+m.opts.CurrentVersion)
+
+	noRedirectClient := *m.opts.HTTPClient
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request GitHub releases latest redirect: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("GitHub releases latest redirect returned HTTP %d", resp.StatusCode)
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		return nil, errors.New("GitHub releases latest redirect missing Location header")
+	}
+
+	tag, resolvedURL, err := parseReleaseTagFromRedirectLocation(loc, latestURL, m.opts.Repo)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.validateDownloadURL(resolvedURL); err != nil {
+		return nil, fmt.Errorf("untrusted releases redirect target: %w", err)
+	}
+
+	rel := &githubRelease{
+		TagName: tag,
+		Name:    "AgentMux " + tag,
+		HTMLURL: resolvedURL,
+	}
+
+	if IsNewerVersion(m.opts.CurrentVersion, tag) {
+		downloadBase := fmt.Sprintf("%s/%s/releases/download/%s", m.opts.WebBaseURL, strings.Trim(m.opts.Repo, "/"), tag)
+		checksumsURL := downloadBase + "/SHA256SUMS.txt"
+		if sums, err := m.fetchChecksums(ctx, checksumsURL); err == nil && len(sums) > 0 {
+			names := make([]string, 0, len(sums))
+			for name := range sums {
+				if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) || strings.Contains(name, "..") {
+					continue
+				}
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			assets := make([]githubAsset, 0, len(names)+1)
+			assets = append(assets, githubAsset{
+				Name:               "SHA256SUMS.txt",
+				BrowserDownloadURL: checksumsURL,
+			})
+			for _, name := range names {
+				assets = append(assets, githubAsset{
+					Name:               name,
+					BrowserDownloadURL: downloadBase + "/" + url.PathEscape(name),
+				})
+			}
+			rel.Assets = assets
+		}
+	}
+
+	return rel, nil
+}
+
+func parseReleaseTagFromRedirectLocation(location, baseRaw, repo string) (string, string, error) {
+	base, err := url.Parse(baseRaw)
+	if err != nil {
+		return "", "", fmt.Errorf("parse base URL: %w", err)
+	}
+	target, err := base.Parse(strings.TrimSpace(location))
+	if err != nil {
+		return "", "", fmt.Errorf("parse redirect location: %w", err)
+	}
+	cleanRepo := strings.Trim(repo, "/")
+	prefix := "/" + strings.ToLower(cleanRepo) + "/releases/tag/"
+	pathLower := strings.ToLower(target.Path)
+	if !strings.HasPrefix(pathLower, prefix) {
+		return "", "", fmt.Errorf("unexpected redirect path %q", target.Path)
+	}
+	rawTag := strings.Trim(target.Path[len(prefix):], "/")
+	if rawTag == "" || strings.Contains(rawTag, "/") {
+		return "", "", fmt.Errorf("invalid release tag in redirect path %q", target.Path)
+	}
+	if unescaped, err := url.PathUnescape(rawTag); err == nil {
+		rawTag = strings.TrimSpace(unescaped)
+	}
+	if rawTag == "" || strings.Contains(rawTag, "/") {
+		return "", "", fmt.Errorf("invalid release tag %q", rawTag)
+	}
+	tag := NormalizeTag(rawTag)
+	if _, err := ParseSemVer(tag); err != nil {
+		return "", "", fmt.Errorf("non-semver release tag %q: %w", tag, err)
+	}
+	target.RawQuery = ""
+	target.Fragment = ""
+	return tag, target.String(), nil
 }
 
 func (m *Manager) fetchChecksums(ctx context.Context, rawURL string) (map[string]string, error) {

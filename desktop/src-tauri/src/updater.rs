@@ -1,11 +1,12 @@
 use agentmux_core::{
-    detect_install_kind, evaluate_release, is_allowed_download_url, is_allowed_release_page_url,
-    normalize_tag, parse_sha256_sums, sha256_file_hex, should_prompt_user, GitHubRelease,
-    InstallKind, SelectedWindowsAssets, UpdatePhase, UpdateStatusSnapshot,
-    DEFAULT_GITHUB_API_BASE, DEFAULT_UPDATE_REPO,
+    build_fallback_release_from_checksums, detect_install_kind, evaluate_release,
+    is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
+    parse_release_tag_from_redirect_location, parse_sha256_sums, sha256_file_hex,
+    should_prompt_user, GitHubRelease, InstallKind, SelectedWindowsAssets, UpdatePhase,
+    UpdateStatusSnapshot, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_UPDATE_REPO,
 };
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, USER_AGENT};
+use reqwest::header::{ACCEPT, LOCATION, USER_AGENT};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -729,6 +730,15 @@ fn build_github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
+fn build_github_no_redirect_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(GITHUB_CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(GITHUB_TCP_KEEPALIVE))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+}
+
 pub fn spawn_auto_update_checker(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(INITIAL_AUTO_CHECK_DELAY_SECS)).await;
@@ -761,6 +771,16 @@ pub fn spawn_auto_update_checker(app: AppHandle) {
 }
 
 async fn fetch_latest_release(current_version: &str) -> Result<GitHubRelease, String> {
+    match fetch_latest_release_from_api(current_version).await {
+        Ok(rel) => Ok(rel),
+        Err(api_err) => match fetch_latest_release_from_web(current_version).await {
+            Ok(web_rel) => Ok(web_rel),
+            Err(_) => Err(api_err),
+        },
+    }
+}
+
+async fn fetch_latest_release_from_api(current_version: &str) -> Result<GitHubRelease, String> {
     let client = build_github_client()?;
     let endpoint = format!(
         "{DEFAULT_GITHUB_API_BASE}/repos/{DEFAULT_UPDATE_REPO}/releases/latest"
@@ -822,6 +842,85 @@ async fn fetch_latest_release(current_version: &str) -> Result<GitHubRelease, St
     }
 
     serde_json::from_slice(&bytes).map_err(|e| format!("解析发布信息失败: {e}"))
+}
+
+/// Fallback version check via `https://github.com/<repo>/releases/latest` 302 redirect,
+/// which is not subject to the unauthenticated `api.github.com` 60 req/hr rate limit.
+async fn fetch_latest_release_from_web(current_version: &str) -> Result<GitHubRelease, String> {
+    let latest_url = format!("{DEFAULT_GITHUB_WEB_BASE}/{DEFAULT_UPDATE_REPO}/releases/latest");
+    let no_redirect_client = build_github_no_redirect_client()?;
+
+    let resp = tokio::time::timeout(
+        API_REQUEST_TIMEOUT,
+        no_redirect_client
+            .get(&latest_url)
+            .timeout(API_REQUEST_TIMEOUT)
+            .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+            .send(),
+    )
+    .await
+    .map_err(|_| "连接 GitHub Releases 跳转页超时".to_string())?
+    .map_err(|err| format!("连接 GitHub Releases 跳转页失败: {err}"))?;
+
+    if !resp.status().is_redirection() {
+        return Err(format!(
+            "GitHub Releases 跳转页返回 HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let location = resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "GitHub Releases 跳转页缺少 Location 响应头".to_string())?;
+
+    let (tag, release_url) =
+        parse_release_tag_from_redirect_location(location, &latest_url, DEFAULT_UPDATE_REPO)?;
+    if !is_allowed_download_url(&release_url) {
+        return Err("GitHub Releases 跳转目标不在受信任域名内".to_string());
+    }
+
+    let mut checksums_text: Option<String> = None;
+    if is_newer_version(current_version, &tag) {
+        let checksums_url = format!(
+            "{DEFAULT_GITHUB_WEB_BASE}/{DEFAULT_UPDATE_REPO}/releases/download/{tag}/SHA256SUMS.txt"
+        );
+        if is_allowed_download_url(&checksums_url) {
+            if let Ok(client) = build_github_client() {
+                if let Ok(Ok(sums_resp)) = tokio::time::timeout(
+                    CHECKSUMS_REQUEST_TIMEOUT,
+                    client
+                        .get(&checksums_url)
+                        .timeout(CHECKSUMS_REQUEST_TIMEOUT)
+                        .header(USER_AGENT, format!("agentmux-desktop/{current_version}"))
+                        .send(),
+                )
+                .await
+                {
+                    let len_ok = sums_resp
+                        .content_length()
+                        .is_none_or(|len| len <= MAX_CHECKSUMS_BYTES as u64);
+                    if sums_resp.status().is_success() && len_ok {
+                        if let Ok(Ok(bytes)) =
+                            tokio::time::timeout(CHECKSUMS_REQUEST_TIMEOUT, sums_resp.bytes()).await
+                        {
+                            if bytes.len() <= MAX_CHECKSUMS_BYTES {
+                                checksums_text = Some(String::from_utf8_lossy(&bytes).into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(build_fallback_release_from_checksums(
+        DEFAULT_GITHUB_WEB_BASE,
+        DEFAULT_UPDATE_REPO,
+        &tag,
+        &release_url,
+        checksums_text.as_deref(),
+    ))
 }
 
 pub async fn check_for_updates_impl(

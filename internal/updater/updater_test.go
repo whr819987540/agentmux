@@ -738,3 +738,138 @@ func TestDefaultHTTPClientBoundsResponseHeaders(t *testing.T) {
 		t.Fatalf("client-wide Timeout would cut large archive downloads short: %v", mgr.opts.HTTPClient.Timeout)
 	}
 }
+
+func TestManagerFallsBackToGitHubReleasesLatestOnRateLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "agentmux")
+	if err := os.WriteFile(exePath, []byte("\x7fELF-old"), 0o755); err != nil {
+		t.Fatalf("write old binary: %v", err)
+	}
+
+	newBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("-fallback-v1.0.2")...)
+	archiveBytes, sumHex := buildTestTarGz(t, "agentmux_1.0.2_linux_amd64/agentmux", newBin)
+
+	assetName := "agentmux_1.0.2_linux_amd64.tar.gz"
+	var tsURL string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/agentmux/releases/latest":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+		case "/owner/agentmux/releases/latest":
+			w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.2")
+			w.WriteHeader(http.StatusFound)
+		case "/owner/agentmux/releases/download/v1.0.2/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
+		case "/owner/agentmux/releases/download/v1.0.2/" + assetName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	tsURL = ts.URL
+
+	restarted := make(chan string, 1)
+	mgr := NewManager(Options{
+		CurrentVersion:        "v1.0.1",
+		Repo:                  "owner/agentmux",
+		APIBaseURL:            ts.URL,
+		WebBaseURL:            ts.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+		OnRestart: func(p string) {
+			restarted <- p
+		},
+	})
+
+	st, err := mgr.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check via web fallback failed: %v", err)
+	}
+	if !st.UpdateAvailable || st.LatestVersion != "v1.0.2" || st.State != StateAvailable {
+		t.Fatalf("unexpected fallback status: %+v", st)
+	}
+	if !st.CanSelfUpdate || st.AssetName != assetName {
+		t.Fatalf("expected self-update ready with %s, got %+v", assetName, st)
+	}
+	if st.ReleaseURL != ts.URL+"/owner/agentmux/releases/tag/v1.0.2" {
+		t.Fatalf("unexpected release_url: %q", st.ReleaseURL)
+	}
+
+	if _, err := mgr.StartApply("v1.0.2"); err != nil {
+		t.Fatalf("StartApply after web fallback failed: %v", err)
+	}
+	select {
+	case <-restarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for self-update restart")
+	}
+	got, err := os.ReadFile(exePath)
+	if err != nil || !bytes.Equal(got, newBin) {
+		t.Fatalf("replaced binary mismatch: err=%v", err)
+	}
+}
+
+func TestManagerWebFallbackUpToDateSkipsChecksumsAndRejectsUntrustedRedirect(t *testing.T) {
+	tmpDir := t.TempDir()
+	exePath := filepath.Join(tmpDir, "agentmux")
+	_ = os.WriteFile(exePath, []byte("\x7fELF"), 0o755)
+
+	checksumsRequested := false
+	var tsURL string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/agentmux/releases/latest":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			http.Error(w, "rate limited", http.StatusForbidden)
+		case "/owner/agentmux/releases/latest":
+			w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.1")
+			w.WriteHeader(http.StatusFound)
+		case "/owner/agentmux/releases/download/v1.0.1/SHA256SUMS.txt":
+			checksumsRequested = true
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	tsURL = ts.URL
+
+	mgr := NewManager(Options{
+		CurrentVersion:        "v1.0.1",
+		Repo:                  "owner/agentmux",
+		APIBaseURL:            ts.URL,
+		WebBaseURL:            ts.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+	})
+	st, err := mgr.Check(context.Background())
+	if err != nil {
+		t.Fatalf("up-to-date web fallback failed: %v", err)
+	}
+	if st.UpdateAvailable || st.State != StateUpToDate || st.LatestVersion != "v1.0.1" {
+		t.Fatalf("unexpected up-to-date status: %+v", st)
+	}
+	if checksumsRequested {
+		t.Fatal("up-to-date fallback should not fetch SHA256SUMS.txt")
+	}
+
+	// Untrusted redirect target must be rejected when AllowInsecureDownload is false.
+	tag, _, err := parseReleaseTagFromRedirectLocation(
+		"https://evil.example.com/owner/agentmux/releases/tag/v1.0.2",
+		"https://github.com/owner/agentmux/releases/latest",
+		"owner/agentmux",
+	)
+	if err != nil || tag != "v1.0.2" {
+		t.Fatalf("parseReleaseTagFromRedirectLocation = (%q, %v)", tag, err)
+	}
+	strictMgr := NewManager(Options{CurrentVersion: "v1.0.1", Repo: "owner/agentmux"})
+	if err := strictMgr.validateDownloadURL("https://evil.example.com/owner/agentmux/releases/tag/v1.0.2"); err == nil {
+		t.Fatal("expected strict validateDownloadURL to reject evil.example.com")
+	}
+}

@@ -330,7 +330,7 @@
       <div class="ver-pair">
         <div class="ver-item">
           <span class="ver-label">当前版本</span>
-          <span class="ver-num" id="currentVer">v1.0.1</span>
+          <span class="ver-num" id="currentVer">v1.0.2</span>
         </div>
         <span class="ver-arrow hidden" id="verArrow">→</span>
         <div class="ver-item hidden" id="latestWrap">
@@ -354,6 +354,9 @@
     </div>
     <div class="box warn hidden" id="warnBox"></div>
     <div class="box err hidden" id="errorBox"></div>
+    <div class="box info hidden" id="manualHintBox">
+      手动更新方法：点击下方「在 GitHub 查看」打开最新版本页下载对应包——安装版（<code>-setup.exe</code> / <code>.msi</code>）直接运行覆盖安装，便携版（<code>_portable.exe</code>）退出当前客户端后直接替换原文件即可。
+    </div>
 
     <div class="progress-wrap hidden" id="progressWrap">
       <div class="progress-label" id="progressLabel">正在检查更新...</div>
@@ -408,6 +411,7 @@
       installHintBox: document.getElementById('installHintBox'),
       warnBox: document.getElementById('warnBox'),
       errorBox: document.getElementById('errorBox'),
+      manualHintBox: document.getElementById('manualHintBox'),
       progressWrap: document.getElementById('progressWrap'),
       progressLabel: document.getElementById('progressLabel'),
       progressFill: document.getElementById('progressFill'),
@@ -419,7 +423,7 @@
       closeBtn: document.getElementById('closeBtn'),
     };
 
-    const DEFAULT_RELEASE_URL = 'https://github.com/whr819987540/agentmux/releases';
+    const DEFAULT_RELEASE_URL = 'https://github.com/whr819987540/agentmux/releases/latest';
     let currentSnapshot = null;
 
     function formatBytes(n) {
@@ -445,7 +449,7 @@
       const phase = snap.phase || 'idle';
       const busy = phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing';
 
-      els.currentVer.textContent = snap.current_version || 'v1.0.1';
+      els.currentVer.textContent = snap.current_version || 'v1.0.2';
       els.kindBadge.textContent = kindLabel(snap.install_kind);
 
       if (snap.latest_version) {
@@ -533,8 +537,10 @@
       if (snap.last_error) {
         els.errorBox.textContent = snap.last_error;
         setHidden(els.errorBox, false);
+        setHidden(els.manualHintBox, false);
       } else {
         setHidden(els.errorBox, true);
+        setHidden(els.manualHintBox, phase !== 'error');
       }
 
       // Progress indicator

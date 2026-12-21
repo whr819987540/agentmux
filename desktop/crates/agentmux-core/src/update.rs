@@ -9,6 +9,7 @@ use url::Url;
 
 pub const DEFAULT_UPDATE_REPO: &str = "whr819987540/agentmux";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+pub const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -509,6 +510,94 @@ pub fn parse_sha256_sums(content: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Parses the latest release tag and normalized release URL from a
+/// `github.com/<repo>/releases/latest` HTTP redirect `Location` header.
+pub fn parse_release_tag_from_redirect_location(
+    location: &str,
+    base_url: &str,
+    repo: &str,
+) -> Result<(String, String), String> {
+    let base = Url::parse(base_url).map_err(|e| format!("解析发布基础地址失败: {e}"))?;
+    let mut target = base
+        .join(location.trim())
+        .map_err(|e| format!("解析发布跳转地址失败: {e}"))?;
+
+    let clean_repo = repo.trim_matches('/');
+    let prefix = format!("/{}/releases/tag/", clean_repo.to_ascii_lowercase());
+    let path_lower = target.path().to_ascii_lowercase();
+    if !path_lower.starts_with(&prefix) {
+        return Err(format!("发布跳转路径不符合预期: {}", target.path()));
+    }
+    let raw_tag = target.path()[prefix.len()..].trim_matches('/');
+    if raw_tag.is_empty() || raw_tag.contains('/') {
+        return Err(format!("发布跳转路径中缺少有效版本标签: {}", target.path()));
+    }
+    let tag = normalize_tag(raw_tag);
+    if parse_semver(&tag).is_none() {
+        return Err(format!("发布跳转版本标签不是有效的 SemVer: {tag}"));
+    }
+
+    target.set_query(None);
+    target.set_fragment(None);
+    Ok((tag, target.to_string()))
+}
+
+/// Builds a synthetic `GitHubRelease` from the `github.com/<repo>/releases/latest`
+/// redirect tag and the release's `SHA256SUMS.txt` contents (used when `api.github.com`
+/// is rate-limited or unavailable).
+pub fn build_fallback_release_from_checksums(
+    web_base: &str,
+    repo: &str,
+    tag: &str,
+    release_url: &str,
+    checksums_text: Option<&str>,
+) -> GitHubRelease {
+    let norm_tag = normalize_tag(tag);
+    let clean_base = web_base.trim_end_matches('/');
+    let clean_repo = repo.trim_matches('/');
+    let download_base = format!("{clean_base}/{clean_repo}/releases/download/{norm_tag}");
+
+    let mut assets = Vec::new();
+    if let Some(text) = checksums_text {
+        let sums = parse_sha256_sums(text);
+        if !sums.is_empty() {
+            assets.push(GitHubAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                size: 0,
+                browser_download_url: format!("{download_base}/SHA256SUMS.txt"),
+            });
+            let mut names: Vec<String> = sums
+                .into_keys()
+                .filter(|name| {
+                    !name.is_empty()
+                        && !name.contains('/')
+                        && !name.contains('\\')
+                        && !name.contains("..")
+                })
+                .collect();
+            names.sort();
+            for name in names {
+                assets.push(GitHubAsset {
+                    browser_download_url: format!("{download_base}/{name}"),
+                    name,
+                    size: 0,
+                });
+            }
+        }
+    }
+
+    GitHubRelease {
+        tag_name: norm_tag.clone(),
+        name: Some(format!("AgentMux {norm_tag}")),
+        body: None,
+        html_url: Some(release_url.to_string()),
+        draft: false,
+        prerelease: false,
+        published_at: None,
+        assets,
+    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -1044,6 +1133,64 @@ mod tests {
         assert_eq!(encoded, "\"ready_to_install\"");
         let decoded: UpdatePhase = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, UpdatePhase::ReadyToInstall);
+    }
+
+    #[test]
+    fn parse_redirect_and_build_fallback_release_evaluates_windows_assets() {
+        let (tag, url) = parse_release_tag_from_redirect_location(
+            "https://github.com/whr819987540/agentmux/releases/tag/v1.0.2?foo=1",
+            "https://github.com/whr819987540/agentmux/releases/latest",
+            DEFAULT_UPDATE_REPO,
+        )
+        .unwrap();
+        assert_eq!(tag, "v1.0.2");
+        assert_eq!(
+            url,
+            "https://github.com/whr819987540/agentmux/releases/tag/v1.0.2"
+        );
+
+        let (rel_tag, rel_url) = parse_release_tag_from_redirect_location(
+            "/whr819987540/agentmux/releases/tag/v1.0.2",
+            "https://github.com/whr819987540/agentmux/releases/latest",
+            DEFAULT_UPDATE_REPO,
+        )
+        .unwrap();
+        assert_eq!(rel_tag, "v1.0.2");
+        assert_eq!(rel_url, url);
+
+        assert!(parse_release_tag_from_redirect_location(
+            "https://github.com/other/repo/releases/tag/v1.0.2",
+            "https://github.com/whr819987540/agentmux/releases/latest",
+            DEFAULT_UPDATE_REPO,
+        )
+        .is_err());
+
+        let sha = "a".repeat(64);
+        let sums = format!(
+            "{sha}  AgentMux_1.0.2_x64_portable.exe\n{sha}  AgentMux_1.0.2_x64-setup.exe\n{sha}  ..evil.exe\n"
+        );
+        let release = build_fallback_release_from_checksums(
+            DEFAULT_GITHUB_WEB_BASE,
+            DEFAULT_UPDATE_REPO,
+            &tag,
+            &url,
+            Some(&sums),
+        );
+        let eval = evaluate_release("v1.0.1", &release, InstallKind::Portable, None);
+        assert!(eval.snapshot.update_available);
+        assert!(eval.snapshot.can_auto_install);
+        assert_eq!(eval.snapshot.latest_version.as_deref(), Some("v1.0.2"));
+        assert_eq!(
+            eval.selected.as_ref().map(|s| s.asset.name.as_str()),
+            Some("AgentMux_1.0.2_x64_portable.exe")
+        );
+        assert_eq!(
+            eval.selected
+                .as_ref()
+                .map(|s| s.asset.browser_download_url.as_str()),
+            Some("https://github.com/whr819987540/agentmux/releases/download/v1.0.2/AgentMux_1.0.2_x64_portable.exe")
+        );
+        assert!(!release.assets.iter().any(|a| a.name.contains("evil")));
     }
 
     #[test]

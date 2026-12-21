@@ -565,7 +565,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v1.0.1'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v1.0.2'}</code>
                     {#if serverUpdateBadge}
                       <span
                         class="version-badge"
@@ -613,7 +613,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v1.0.1'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v1.0.2'}</code>
                       {#if desktopUpdateBadge}
                         <span
                           class="version-badge"
@@ -659,7 +659,7 @@
                     <div class="one-click-meta">
                       <span class="update-target">一键更新</span>
                       <span class="one-click-hint">
-                        同时更新服务端与桌面客户端：先更新服务端（会话不中断，页面自动刷新），再自动下载安装桌面客户端并重启客户端
+                        并行下载并校验服务端与桌面客户端更新包；服务端重启刷新后，客户端自动完成安装并重启（tmux 会话不中断）
                       </span>
                     </div>
                     <button
@@ -671,6 +671,30 @@
                       <Icon name="download" size={12} />
                       <span>{oneClickLabel}</span>
                     </button>
+                  </div>
+                {/if}
+
+                {#if serverUpdateBadge?.variant === 'error' || desktopUpdateBadge?.variant === 'error'}
+                  <div class="section-divider"></div>
+                  <div class="manual-update-hint" data-testid="settings-manual-update-hint">
+                    <div class="manual-update-title">
+                      检查更新失败？可手动更新：
+                      <a
+                        href="https://github.com/whr819987540/agentmux/releases/latest"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        打开 GitHub Releases 最新版本页
+                      </a>
+                    </div>
+                    <div class="manual-update-steps">
+                      <span>
+                        <strong>Linux 服务端</strong>：下载 <code>agentmux_&lt;版本&gt;_linux_&lt;amd64|arm64&gt;.tar.gz</code>，解压替换 <code>~/.local/bin/agentmux</code> 后运行 <code>systemctl --user restart agentmux</code>。
+                      </span>
+                      <span>
+                        <strong>Windows 客户端</strong>：下载 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。
+                      </span>
+                    </div>
                   </div>
                 {/if}
 
@@ -1287,6 +1311,44 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .manual-update-hint {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-secondary);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+  }
+
+  .manual-update-title {
+    color: var(--ink-primary);
+    font-weight: 500;
+  }
+
+  .manual-update-title a {
+    color: var(--accent);
+    text-decoration: underline;
+    margin-left: 4px;
+  }
+
+  .manual-update-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .manual-update-steps code {
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--surface-chip);
+    color: var(--ink-primary);
   }
 
   .shortcut-card {
