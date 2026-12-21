@@ -369,6 +369,7 @@ CREATE TABLE IF NOT EXISTS workspace_members (
     av_session_id   TEXT NOT NULL DEFAULT '',
     tmux_session_id TEXT NOT NULL DEFAULT '',
     tmux_created_at INTEGER NOT NULL DEFAULT 0,
+    lifecycle_state TEXT NOT NULL DEFAULT 'active',
     added_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (workspace_id, member_key),
     FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
@@ -389,6 +390,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateWorkspacesColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateWorkspaceMembersColumns(ctx); err != nil {
 		return err
 	}
 	if err := s.migrateSessionArchive(ctx); err != nil {
@@ -608,6 +612,22 @@ func (s *Store) migrateWorkspacesColumns(ctx context.Context) error {
 	if !cols["default_cwd"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE workspaces ADD COLUMN default_cwd TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add workspaces.default_cwd: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) migrateWorkspaceMembersColumns(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "workspace_members")
+	if err != nil {
+		return err
+	}
+	if !cols["lifecycle_state"] {
+		// Pre-existing workspace members from older databases start as 'legacy' so
+		// already-exited historical trees don't suddenly pop up prompts after upgrade;
+		// live trees are promoted to 'active' on the next build.
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE workspace_members ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'legacy'`); err != nil {
+			return fmt.Errorf("add workspace_members.lifecycle_state: %w", err)
 		}
 	}
 	return nil

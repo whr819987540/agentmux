@@ -122,6 +122,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/workspaces/{id}", s.handleDeleteWorkspace)
 	s.mux.HandleFunc("POST /api/workspaces/{id}/members", s.handleAddWorkspaceMembers)
 	s.mux.HandleFunc("POST /api/workspaces/{id}/members/remove", s.handleRemoveWorkspaceMembers)
+	s.mux.HandleFunc("POST /api/workspaces/{id}/inactive-trees/keep", s.handleKeepInactiveWorkspaceTree)
 
 	s.mux.HandleFunc("GET /api/notes", s.handleListNotes)
 	s.mux.HandleFunc("POST /api/notes", s.handleCreateNote)

@@ -308,3 +308,46 @@ func (s *Server) handleRemoveWorkspaceMembers(w http.ResponseWriter, r *http.Req
 	}
 	writeJSON(w, http.StatusOK, ws)
 }
+
+func (s *Server) handleKeepInactiveWorkspaceTree(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Store == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "workspace id is required")
+		return
+	}
+	var req struct {
+		MemberKeys   []string `json:"member_keys"`
+		AVSessionIDs []string `json:"av_session_ids"`
+	}
+	if err := decodeJSONBody(r, &req, 256<<10); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if len(req.MemberKeys) == 0 && len(req.AVSessionIDs) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "member_keys or av_session_ids is required")
+		return
+	}
+	ws, err := s.deps.Store.SetWorkspaceMembersLifecycle(
+		r.Context(),
+		id,
+		req.MemberKeys,
+		req.AVSessionIDs,
+		store.WorkspaceMemberLifecycleRetained,
+	)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.deps.StateMachine != nil {
+		s.deps.StateMachine.BroadcastTreeUpdated("workspace_inactive_updated")
+	}
+	writeJSON(w, http.StatusOK, ws)
+}

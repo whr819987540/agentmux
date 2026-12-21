@@ -13,12 +13,48 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
+const (
+	// WorkspaceMemberLifecycleLegacy marks rows migrated from databases predating
+	// inactive-tree retention; promoted to Active if seen live, ignored if already dead.
+	WorkspaceMemberLifecycleLegacy = "legacy"
+	// WorkspaceMemberLifecycleActive marks members of a workspace tree currently
+	// (or last) observed with at least one live session.
+	WorkspaceMemberLifecycleActive = "active"
+	// WorkspaceMemberLifecyclePending marks members of a workspace tree whose live
+	// sessions all exited and is awaiting the user's keep/remove decision.
+	WorkspaceMemberLifecyclePending = "pending"
+	// WorkspaceMemberLifecycleRetained marks members of an inactive workspace tree
+	// the user explicitly chose to keep in the workspace.
+	WorkspaceMemberLifecycleRetained = "retained"
+)
+
+func isValidWorkspaceMemberLifecycle(state string) bool {
+	switch state {
+	case WorkspaceMemberLifecycleLegacy,
+		WorkspaceMemberLifecycleActive,
+		WorkspaceMemberLifecyclePending,
+		WorkspaceMemberLifecycleRetained:
+		return true
+	default:
+		return false
+	}
+}
+
 type WorkspaceMember struct {
-	MemberKey     string `json:"member_key"`
-	AVSessionID   string `json:"av_session_id,omitempty"`
-	TmuxSessionID string `json:"tmux_session_id,omitempty"`
-	TmuxCreatedAt int64  `json:"tmux_created_at,omitempty"`
-	AddedAt       string `json:"added_at,omitempty"`
+	MemberKey      string `json:"member_key"`
+	AVSessionID    string `json:"av_session_id,omitempty"`
+	TmuxSessionID  string `json:"tmux_session_id,omitempty"`
+	TmuxCreatedAt  int64  `json:"tmux_created_at,omitempty"`
+	LifecycleState string `json:"lifecycle_state,omitempty"`
+	AddedAt        string `json:"added_at,omitempty"`
+}
+
+type WorkspaceLifecycleUpdate struct {
+	WorkspaceID  string
+	MemberKeys   []string
+	AVSessionIDs []string
+	FromStates   []string
+	ToState      string
 }
 
 type Workspace struct {
@@ -53,6 +89,10 @@ func normalizeWorkspaceMember(m WorkspaceMember) (WorkspaceMember, bool) {
 	m.MemberKey = strings.TrimSpace(m.MemberKey)
 	m.AVSessionID = strings.TrimSpace(m.AVSessionID)
 	m.TmuxSessionID = strings.TrimSpace(m.TmuxSessionID)
+	m.LifecycleState = strings.TrimSpace(m.LifecycleState)
+	if !isValidWorkspaceMemberLifecycle(m.LifecycleState) {
+		m.LifecycleState = WorkspaceMemberLifecycleActive
+	}
 	if m.MemberKey == "" {
 		if m.AVSessionID != "" {
 			m.MemberKey = "av:" + m.AVSessionID
@@ -99,7 +139,7 @@ ORDER BY sort_order ASC, created_at ASC, id ASC`)
 	}
 
 	mRows, err := s.db.QueryContext(ctx, `
-SELECT workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+SELECT workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, lifecycle_state, added_at
 FROM workspace_members
 ORDER BY added_at ASC, member_key ASC`)
 	if err != nil {
@@ -110,7 +150,7 @@ ORDER BY added_at ASC, member_key ASC`)
 	for mRows.Next() {
 		var wsID string
 		var m WorkspaceMember
-		if err := mRows.Scan(&wsID, &m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.AddedAt); err != nil {
+		if err := mRows.Scan(&wsID, &m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.LifecycleState, &m.AddedAt); err != nil {
 			return nil, fmt.Errorf("scan workspace_member: %w", err)
 		}
 		if idx, ok := indexByID[wsID]; ok {
@@ -150,7 +190,7 @@ FROM workspaces WHERE id = ?`, id).Scan(
 	ws.Members = []WorkspaceMember{}
 
 	mRows, err := q.QueryContext(ctx, `
-SELECT member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+SELECT member_key, av_session_id, tmux_session_id, tmux_created_at, lifecycle_state, added_at
 FROM workspace_members
 WHERE workspace_id = ?
 ORDER BY added_at ASC, member_key ASC`, id)
@@ -161,7 +201,7 @@ ORDER BY added_at ASC, member_key ASC`, id)
 
 	for mRows.Next() {
 		var m WorkspaceMember
-		if err := mRows.Scan(&m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.AddedAt); err != nil {
+		if err := mRows.Scan(&m.MemberKey, &m.AVSessionID, &m.TmuxSessionID, &m.TmuxCreatedAt, &m.LifecycleState, &m.AddedAt); err != nil {
 			return nil, fmt.Errorf("scan workspace_member: %w", err)
 		}
 		ws.Members = append(ws.Members, m)
@@ -651,18 +691,192 @@ ORDER BY workspace_id ASC, added_at ASC, member_key ASC`)
 }
 
 func upsertWorkspaceMemberTx(ctx context.Context, tx *sql.Tx, workspaceID string, m WorkspaceMember) error {
+	lifecycle := strings.TrimSpace(m.LifecycleState)
+	if !isValidWorkspaceMemberLifecycle(lifecycle) {
+		lifecycle = WorkspaceMemberLifecycleActive
+	}
 	const q = `
 INSERT INTO workspace_members (
-    workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, added_at
+    workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, lifecycle_state, added_at
 ) VALUES (
-    ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
 )
 ON CONFLICT(workspace_id, member_key) DO UPDATE SET
     av_session_id = CASE WHEN excluded.av_session_id <> '' THEN excluded.av_session_id ELSE workspace_members.av_session_id END,
     tmux_session_id = CASE WHEN excluded.tmux_session_id <> '' THEN excluded.tmux_session_id ELSE workspace_members.tmux_session_id END,
-    tmux_created_at = CASE WHEN excluded.tmux_created_at <> 0 THEN excluded.tmux_created_at ELSE workspace_members.tmux_created_at END;`
-	if _, err := tx.ExecContext(ctx, q, workspaceID, m.MemberKey, m.AVSessionID, m.TmuxSessionID, m.TmuxCreatedAt); err != nil {
+    tmux_created_at = CASE WHEN excluded.tmux_created_at <> 0 THEN excluded.tmux_created_at ELSE workspace_members.tmux_created_at END,
+    lifecycle_state = CASE WHEN excluded.lifecycle_state <> '' THEN excluded.lifecycle_state ELSE workspace_members.lifecycle_state END;`
+	if _, err := tx.ExecContext(ctx, q, workspaceID, m.MemberKey, m.AVSessionID, m.TmuxSessionID, m.TmuxCreatedAt, lifecycle); err != nil {
 		return fmt.Errorf("upsert workspace_member (%s, %s): %w", workspaceID, m.MemberKey, err)
 	}
 	return nil
+}
+
+// SetWorkspaceMembersLifecycle sets lifecycle_state on workspace members matching any
+// of memberKeys or avSessionIDs (explicit user action, e.g. keeping an inactive tree).
+func (s *Store) SetWorkspaceMembersLifecycle(
+	ctx context.Context,
+	workspaceID string,
+	memberKeys, avSessionIDs []string,
+	targetState string,
+) (*Workspace, error) {
+	if !isValidWorkspaceMemberLifecycle(targetState) || targetState == WorkspaceMemberLifecycleLegacy {
+		return nil, fmt.Errorf("invalid workspace member lifecycle state: %q", targetState)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin set workspace members lifecycle tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID); err != nil {
+		return nil, err
+	}
+
+	changed, err := updateWorkspaceMembersLifecycleTx(ctx, tx, WorkspaceLifecycleUpdate{
+		WorkspaceID:  workspaceID,
+		MemberKeys:   memberKeys,
+		AVSessionIDs: avSessionIDs,
+		ToState:      targetState,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, workspaceID); err != nil {
+			return nil, fmt.Errorf("touch workspace %s: %w", workspaceID, err)
+		}
+	}
+
+	updated, err := s.getWorkspaceWithQuerier(ctx, tx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit set workspace members lifecycle: %w", err)
+	}
+	return updated, nil
+}
+
+// SyncWorkspaceMemberLifecycles applies a batch of guarded lifecycle transitions in a
+// single transaction, returning the IDs of workspaces where at least one row changed.
+func (s *Store) SyncWorkspaceMemberLifecycles(ctx context.Context, updates []WorkspaceLifecycleUpdate) ([]string, error) {
+	if s == nil || len(updates) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin sync workspace member lifecycles tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	changedSet := make(map[string]bool)
+	var changedOrder []string
+	for _, u := range updates {
+		changed, err := updateWorkspaceMembersLifecycleTx(ctx, tx, u)
+		if err != nil {
+			return nil, err
+		}
+		if changed && !changedSet[u.WorkspaceID] {
+			changedSet[u.WorkspaceID] = true
+			changedOrder = append(changedOrder, u.WorkspaceID)
+		}
+	}
+	if len(changedOrder) == 0 {
+		return nil, nil
+	}
+	for _, wsID := range changedOrder {
+		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, wsID); err != nil {
+			return nil, fmt.Errorf("touch workspace %s: %w", wsID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit sync workspace member lifecycles: %w", err)
+	}
+	return changedOrder, nil
+}
+
+func updateWorkspaceMembersLifecycleTx(ctx context.Context, tx *sql.Tx, u WorkspaceLifecycleUpdate) (bool, error) {
+	wsID := strings.TrimSpace(u.WorkspaceID)
+	if wsID == "" || !isValidWorkspaceMemberLifecycle(u.ToState) {
+		return false, nil
+	}
+	keys := make([]string, 0, len(u.MemberKeys)+len(u.AVSessionIDs))
+	keySeen := make(map[string]struct{})
+	for _, raw := range u.MemberKeys {
+		if k := strings.TrimSpace(raw); k != "" {
+			if _, dup := keySeen[k]; !dup {
+				keySeen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
+	}
+	avIDs := make([]string, 0, len(u.AVSessionIDs))
+	avSeen := make(map[string]struct{})
+	for _, raw := range u.AVSessionIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			if _, dup := avSeen[id]; !dup {
+				avSeen[id] = struct{}{}
+				avIDs = append(avIDs, id)
+				avKey := "av:" + id
+				if _, dup := keySeen[avKey]; !dup {
+					keySeen[avKey] = struct{}{}
+					keys = append(keys, avKey)
+				}
+			}
+		}
+	}
+	if len(keys) == 0 && len(avIDs) == 0 {
+		return false, nil
+	}
+
+	var args []any
+	args = append(args, u.ToState, wsID)
+
+	var matchParts []string
+	if len(keys) > 0 {
+		matchParts = append(matchParts, "member_key IN ("+sqlPlaceholders(len(keys))+")")
+		for _, k := range keys {
+			args = append(args, k)
+		}
+	}
+	if len(avIDs) > 0 {
+		matchParts = append(matchParts, "(av_session_id <> '' AND av_session_id IN ("+sqlPlaceholders(len(avIDs))+"))")
+		for _, id := range avIDs {
+			args = append(args, id)
+		}
+	}
+
+	query := "UPDATE workspace_members SET lifecycle_state = ? WHERE workspace_id = ? AND (" + strings.Join(matchParts, " OR ") + ") AND lifecycle_state <> ?"
+	args = append(args, u.ToState)
+
+	if len(u.FromStates) > 0 {
+		validFrom := make([]string, 0, len(u.FromStates))
+		for _, fs := range u.FromStates {
+			if isValidWorkspaceMemberLifecycle(fs) {
+				validFrom = append(validFrom, fs)
+			}
+		}
+		if len(validFrom) == 0 {
+			return false, nil
+		}
+		query += " AND lifecycle_state IN (" + sqlPlaceholders(len(validFrom)) + ")"
+		for _, fs := range validFrom {
+			args = append(args, fs)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("update workspace_members lifecycle (%s -> %s): %w", wsID, u.ToState, err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
 }

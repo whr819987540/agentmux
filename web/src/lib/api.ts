@@ -10,6 +10,7 @@ import type {
   FsDirsResponse,
   HealthResponse,
   JumpNextResponse,
+  KeepInactiveWorkspaceTreeRequest,
   MarkUnreadResponse,
   Note,
   NotesResponse,
@@ -533,6 +534,16 @@ export function removeWorkspaceMembers(
   payload: RemoveWorkspaceMembersRequest,
 ): Promise<Workspace> {
   return request<Workspace>(`./api/workspaces/${encodeURIComponent(id)}/members/remove`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function keepInactiveWorkspaceTree(
+  id: string,
+  payload: KeepInactiveWorkspaceTreeRequest,
+): Promise<Workspace> {
+  return request<Workspace>(`./api/workspaces/${encodeURIComponent(id)}/inactive-trees/keep`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });
