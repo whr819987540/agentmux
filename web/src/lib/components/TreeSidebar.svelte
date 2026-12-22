@@ -592,7 +592,7 @@
       <div class="drag-hint-anchor">
         <div class="drag-hint" role="status">
           <Icon name="git-branch" size={12} />
-          <span>拖到另一个终端上，选择父子 / 同级关系</span>
+          <span>拖到同级行边缘排序，拖到行中间改父子关系</span>
         </div>
       </div>
     {/if}
@@ -709,6 +709,8 @@
               {openMenuKey}
               onToggleMenu={handleToggleMenu}
               {onRequestKill}
+              prevSiblingKey={appStore.filteredRoots[idx - 1]?.node_key ?? ''}
+              nextSiblingKey={appStore.filteredRoots[idx + 1]?.node_key ?? ''}
               posInSet={idx + 1}
               setSize={appStore.filteredRoots.length}
               {tabStopKey}

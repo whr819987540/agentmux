@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,12 @@ type Store struct {
 	// pre-migration 'legacy' rows, so live-session promotion skips SQL once all
 	// legacy rows are gone.
 	hasLegacyWorkspaceMembers atomic.Bool
+
+	// order and titles mirror session_order and session_titles (see session_order.go).
+	// orderMu is held across their writes, so memory never lags behind the database.
+	orderMu sync.RWMutex
+	order   SessionOrder
+	titles  map[string]SessionTitle
 }
 
 type PendingContinuation struct {
@@ -411,6 +418,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateNotes(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateSessionOrder(ctx); err != nil {
 		return err
 	}
 	return nil

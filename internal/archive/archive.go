@@ -359,6 +359,9 @@ func (a *Archiver) Observe(ctx context.Context, live []Observation) bool {
 		if _, err := a.store.PruneSessionArchive(ctx, now.Add(-a.retention)); err != nil {
 			a.logErr("prune: %v", err)
 		}
+		if err := a.store.PruneSessionOrder(ctx); err != nil {
+			a.logErr("prune session order: %v", err)
+		}
 	}
 	onChange, spawn := a.onChange, a.spawn
 	a.mu.Unlock()

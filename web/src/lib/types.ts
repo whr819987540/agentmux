@@ -45,6 +45,10 @@ export interface TreeNode {
   started_at?: string;
   ended_at?: string;
   message_count?: number;
+  /** The user arranged this node among its siblings by hand. */
+  manual_order?: boolean;
+  /** Roots only, from 1: place among all top-level trees, exited workspace trees included. */
+  order_index?: number;
   children: TreeNode[];
 }
 

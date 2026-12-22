@@ -54,6 +54,12 @@ type TreeNode struct {
 	StartedAt       string      `json:"started_at,omitempty"`
 	EndedAt         string      `json:"ended_at,omitempty"`
 	MessageCount    int         `json:"message_count,omitempty"`
+	// ManualOrder: the user arranged this node among its siblings by hand.
+	ManualOrder bool `json:"manual_order,omitempty"`
+	// OrderIndex (roots only, from 1) is the place among all top-level trees, the exited
+	// ones in InactiveWorkspaceTrees included.
+	OrderIndex int `json:"order_index,omitempty"`
+	manualPos  int // 1-based manual position, 0 when not arranged (see applyManualOrder)
 	Children        []*TreeNode `json:"children"`
 }
 
@@ -129,6 +135,9 @@ type Builder struct {
 	// IncludeExitedChildren mode that Build callers may share (R3-M-28).
 	buildMu   sync.Mutex
 	lastBuild [2]*sharedBuild
+
+	// reorderMu serializes changes to the manual sibling order (read, then write).
+	reorderMu sync.Mutex
 
 	// avHealth records the outcome of every AgentsView call (R3-M-20): failures
 	// used to fall back to cached data without a trace.
@@ -329,6 +338,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	b.backfillWorkspaceAVIDs(ctx, inspected)
 	b.promoteLiveLegacyWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected)
+	b.syncSessionOrder(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
@@ -346,7 +356,11 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 		// Last use of sessions / panes here: the syncer reads them from now on.
 		b.syncer.OfferSnapshot(listedAt, sessions, panes)
 	}
-	return toStateLiveSessions(inspected, avSessions, logicalParent), nil
+	live := toStateLiveSessions(inspected, avSessions, logicalParent)
+	if record {
+		b.recordLiveTitles(ctx, live, avSessions)
+	}
+	return live, nil
 }
 
 func (b *Builder) fetchLiveAVMetadata(ctx context.Context, inspected []inspectedLive) (map[string]agentsview.Session, map[string]string) {
@@ -643,6 +657,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 
 	b.backfillWorkspaceAVIDs(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected)
+	b.syncSessionOrder(ctx, inspected)
 
 	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
 	var activeLive []*inspectedLive
@@ -905,6 +920,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	// Pass the live-scoped AV snapshot so Build and PollLiveSessions compute
 	// identical AVParentChain values.
 	liveStateInfos := toStateLiveSessions(inspected, filterLiveAVSessions(inspected, avSessions), logicalParent)
+	b.recordLiveTitles(ctx, liveStateInfos, avSessions)
 	if b.stateMachine != nil {
 		b.stateMachine.SyncLiveSessionsAt(snapshotSeq, liveStateInfos)
 	}
@@ -1108,7 +1124,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 				title = resolved
 			}
 		} else if hasAV {
-			title = resolveGhostTitle(s, avID)
+			title = b.ghostTitle(s, avID)
 		}
 
 		return &TreeNode{
@@ -1276,7 +1292,11 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		collapsedNodes = append(collapsedNodes, buildLiveNode(it))
 	}
 
+	if b.store != nil {
+		applyManualOrder(roots, "", b.store.SessionOrder())
+	}
 	sortTreeRecursive(roots)
+	assignRootOrder(roots, inactiveWorkspaceTrees)
 	sortCollapsed(collapsedNodes)
 
 	// Unread count & project list
@@ -2401,27 +2421,16 @@ func collectProjects(reg *config.ProjectRegistry, roots, collapsed []*TreeNode) 
 	return out
 }
 
+// compareTreeNodes orders siblings: manually arranged nodes first, in that order, then
+// the others by Title / TmuxSessionName in natural order. A live and an exited node
+// compare the same way, so a session keeps its place when its terminal is destroyed.
 func compareTreeNodes(a, b *TreeNode) bool {
-	aGhost := a.Kind == "ghost"
-	bGhost := b.Kind == "ghost"
-	if aGhost != bGhost {
-		// Partition live nodes before ghost nodes so the comparator defines a
-		// strict weak order even when live and ghost siblings are mixed.
-		return !aGhost
-	}
-	if aGhost {
-		if a.StartedAt != b.StartedAt {
-			if a.StartedAt == "" {
-				return false
-			}
-			if b.StartedAt == "" {
-				return true
-			}
-			return a.StartedAt < b.StartedAt
+	if a.manualPos != b.manualPos {
+		if a.manualPos == 0 || b.manualPos == 0 {
+			return b.manualPos == 0
 		}
-		return NaturalLess(a.NodeKey, b.NodeKey)
+		return a.manualPos < b.manualPos
 	}
-	// Live nodes sort by Title / TmuxSessionName using natural ordering, then NodeKey.
 	aLabel := a.Title
 	if aLabel == "" {
 		aLabel = a.TmuxSessionName
