@@ -3,6 +3,7 @@
   import { appStore } from '../stores/app.svelte';
   import type { InactiveWorkspaceTree, TreeNode } from '../types';
   import { modalShell } from '../utils/modalShell';
+  import { badgeColor, badgeLabel } from '../utils/profileBadge';
 
   let {
     entry,
@@ -18,12 +19,14 @@
   const workspace = $derived(
     appStore.workspaces.find((w) => w.id === entry.workspace_id) ?? null,
   );
+  const workspaceName = $derived(workspace?.name || entry.workspace_id);
 
   interface PreviewRow {
     key: string;
     title: string;
     depth: number;
-    agentType: string;
+    badge: string;
+    badgeColor: string;
   }
 
   const allPreviewRows = $derived.by<PreviewRow[]>(() => {
@@ -33,7 +36,8 @@
         key: node.node_key,
         title: node.title || node.av_session_id || node.node_key,
         depth,
-        agentType: node.agent_type || 'other',
+        badge: badgeLabel(node),
+        badgeColor: badgeColor(node),
       });
       for (const child of node.children ?? []) {
         walk(child, depth + 1);
@@ -48,6 +52,7 @@
 
   function defer(): void {
     if (busyAction) return;
+    errorText = ''; // the next queued tree reuses this dialog
     appStore.deferInactiveTreePrompt(entry);
   }
 
@@ -104,19 +109,29 @@
     data-testid="inactive-tree-prompt-modal"
   >
     <div class="modal-header">
-      <div class="header-title-wrap">
-        <span class="header-icon">
-          <Icon name="history" size={16} />
-        </span>
-        <h3 id="inactive-tree-prompt-title">会话树已全部退出</h3>
-        {#if totalPending > 1}
-          <span class="pending-badge" data-testid="inactive-tree-pending-count">1 / {totalPending}</span>
-        {/if}
+      <span class="header-icon">
+        <Icon name="history" size={16} />
+      </span>
+      <div class="header-text">
+        <div class="title-line">
+          <h3 id="inactive-tree-prompt-title">会话树已全部退出</h3>
+          {#if totalPending > 1}
+            <span
+              class="pending-badge"
+              title="共 {totalPending} 棵会话树等待处理"
+              data-testid="inactive-tree-pending-count">1 / {totalPending}</span>
+          {/if}
+        </div>
+        <p class="header-subtitle" data-testid="inactive-tree-ws-name">
+          <span>工作区</span>
+          <span class="ws-dot" style="background: {workspace?.color || '#6e8efb'}"></span>
+          <span class="ws-name" title={workspaceName}>{workspaceName}</span>
+        </p>
       </div>
       <button
         type="button"
         class="close-btn"
-        aria-label="稍后决定"
+        aria-label="关闭"
         title="稍后决定（暂时保留在工作区）"
         disabled={Boolean(busyAction)}
         onclick={defer}
@@ -126,38 +141,33 @@
     </div>
 
     <div class="modal-body">
-      <div class="workspace-line">
-        <span class="ws-label">所属工作区</span>
-        <span class="ws-pill" data-testid="inactive-tree-ws-name">
-          <span
-            class="ws-dot"
-            style="background: {workspace?.color || '#6e8efb'}"
-          ></span>
-          <span>{workspace?.name || entry.workspace_id}</span>
-        </span>
-      </div>
-
       <div class="tree-summary" data-testid="inactive-tree-summary">
-        <div class="summary-head">
-          <span class="summary-root-title">{entry.root.title || entry.root.av_session_id || entry.root.node_key}</span>
-          <span class="summary-count">共 {allPreviewRows.length} 个会话</span>
-        </div>
         <ul class="preview-list">
           {#each visiblePreviewRows as row (row.key)}
-            <li class="preview-item" style="--depth: {Math.min(row.depth, 4)}">
-              <span class="preview-dot"></span>
-              <span class="preview-title">{row.title}</span>
+            <li
+              class="preview-item"
+              class:root={row.depth === 0}
+              style="--depth: {Math.min(row.depth, 4)}"
+            >
+              <span class="ghost-dot"></span>
+              <span class="profile-badge" style="--badge-color: {row.badgeColor}">{row.badge}</span>
+              <span class="preview-title" title={row.title}>{row.title}</span>
             </li>
           {/each}
-          {#if hiddenRowCount > 0}
-            <li class="preview-more">…以及其余 {hiddenRowCount} 个会话</li>
-          {/if}
         </ul>
+        {#if allPreviewRows.length > 1}
+          <div class="summary-count">
+            共 {allPreviewRows.length} 个会话{hiddenRowCount > 0 ? `，另有 ${hiddenRowCount} 个未列出` : ''}
+          </div>
+        {/if}
       </div>
 
-      <p class="prompt-desc">
-        该会话树中的所有会话均已退出。保留后将以历史骨架留在工作区「{workspace?.name || entry.workspace_id}」中，随时可查看对话记录或一键复活；如果之后复活并再次全部退出，会再次询问。
-      </p>
+      <dl class="choices">
+        <dt>保留</dt>
+        <dd>以历史骨架留在工作区，可随时查看对话记录或一键复活；复活后再次全部退出时会再询问。</dd>
+        <dt>移出</dt>
+        <dd>仅从该工作区移除，不会删除对话记录。</dd>
+      </dl>
 
       {#if errorText}
         <div class="error-box" role="alert">{errorText}</div>
@@ -167,13 +177,23 @@
     <div class="modal-footer">
       <button
         type="button"
-        class="btn danger-outline"
+        class="btn link-btn"
+        data-testid="inactive-tree-defer-btn"
+        disabled={Boolean(busyAction)}
+        onclick={defer}
+      >
+        稍后决定
+      </button>
+      <span class="spacer"></span>
+      <button
+        type="button"
+        class="btn danger"
         data-testid="inactive-tree-remove-btn"
         disabled={Boolean(busyAction)}
         onclick={() => void handleRemove()}
       >
         <Icon name="minus-circle" size={14} />
-        <span>{busyAction === 'remove' ? '正在移出...' : '移出工作区'}</span>
+        <span>{busyAction === 'remove' ? '正在移出…' : '移出工作区'}</span>
       </button>
       <button
         type="button"
@@ -183,7 +203,7 @@
         onclick={() => void handleKeep()}
       >
         <Icon name="check" size={14} />
-        <span>{busyAction === 'keep' ? '正在保留...' : '保留在工作区'}</span>
+        <span>{busyAction === 'keep' ? '正在保留…' : '保留在工作区'}</span>
       </button>
     </div>
   </div>
@@ -202,113 +222,84 @@
   }
 
   .modal-card {
-    width: min(460px, 100%);
-    max-height: calc(100vh - 32px);
+    width: 100%;
+    max-width: 480px;
+    max-height: 92vh;
+    max-height: 92dvh;
     display: flex;
     flex-direction: column;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    box-shadow: var(--shadow-lg);
-    overflow: hidden;
+    gap: 14px;
+    background: var(--surface-panel);
+    border-radius: var(--radius-lg);
+    padding: 20px 22px;
+    box-shadow: var(--shadow-modal);
+  }
+
+  .modal-card:focus {
+    outline: none;
   }
 
   .modal-header {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .header-title-wrap {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
+    align-items: flex-start;
+    gap: 10px;
   }
 
   .header-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: var(--accent-soft);
-    color: var(--accent);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .header-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
   }
 
   .modal-header h3 {
     margin: 0;
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 600;
-    color: var(--text);
+    color: var(--ink-primary);
   }
 
   .pending-badge {
-    padding: 2px 7px;
+    flex-shrink: 0;
+    padding: 1px 7px;
     border-radius: 999px;
-    background: var(--bg-soft);
-    border: 1px solid var(--border);
-    color: var(--text-muted);
+    background: var(--surface-chip);
+    color: var(--ink-secondary);
     font-size: 11px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .close-btn:hover:not(:disabled) {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-
-  .modal-body {
-    padding: 16px 18px;
+  .header-subtitle {
+    margin: 2px 0 0;
     display: flex;
-    flex-direction: column;
-    gap: 12px;
-    overflow-y: auto;
-  }
-
-  .workspace-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
-  }
-
-  .ws-label {
-    color: var(--text-muted);
-  }
-
-  .ws-pill {
-    display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: var(--bg-soft);
-    border: 1px solid var(--border);
-    color: var(--text);
-    font-weight: 600;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-muted);
+  }
+
+  .header-subtitle > span:first-child {
+    flex-shrink: 0;
   }
 
   .ws-dot {
@@ -318,36 +309,48 @@
     flex-shrink: 0;
   }
 
-  .tree-summary {
-    padding: 11px 13px;
-    border-radius: 10px;
-    background: var(--bg-soft);
-    border: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .summary-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .summary-root-title {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text);
+  .ws-name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    font-weight: 600;
+    color: var(--ink-secondary);
   }
 
-  .summary-count {
-    font-size: 11.5px;
-    color: var(--text-muted);
+  .close-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
     flex-shrink: 0;
+  }
+
+  .close-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink-primary);
+  }
+
+  .modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .tree-summary {
+    flex-shrink: 0;
+    background: var(--surface-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
   }
 
   .preview-list {
@@ -356,63 +359,99 @@
     list-style: none;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
 
   .preview-item {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding-left: calc(var(--depth, 0) * 14px);
-    font-size: 12px;
-    color: var(--text-secondary, var(--text-muted));
     min-width: 0;
+    padding-left: calc(var(--depth, 0) * 14px);
+    font-size: 12.5px;
+    color: var(--ink-secondary);
   }
 
-  .preview-dot {
-    width: 6px;
-    height: 6px;
+  .preview-item.root {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  /* Same marks as an exited session in the tree sidebar. */
+  .ghost-dot {
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    border: 1.5px solid var(--text-muted);
-    opacity: 0.7;
+    border: 1.4px dashed var(--ink-muted);
+    flex-shrink: 0;
+  }
+
+  .profile-badge {
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.25;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--badge-color) 16%, transparent);
+    color: var(--badge-color);
+    border: 1px dashed color-mix(in srgb, var(--badge-color) 32%, transparent);
     flex-shrink: 0;
   }
 
   .preview-title {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .preview-more {
+  .summary-count {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-hairline);
     font-size: 11.5px;
-    color: var(--text-muted);
-    padding-left: 13px;
+    color: var(--ink-muted);
   }
 
-  .prompt-desc {
+  .choices {
     margin: 0;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 10px;
     font-size: 12.5px;
     line-height: 1.55;
-    color: var(--text-muted);
+  }
+
+  .choices dt {
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .choices dd {
+    margin: 0;
+    color: var(--ink-secondary);
   }
 
   .error-box {
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--danger-soft, rgba(239, 68, 68, 0.12));
-    color: var(--danger, #ef4444);
     font-size: 12px;
+    color: var(--signal-danger);
+    background: var(--signal-danger-bg);
+    border: 1px solid var(--signal-danger-border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
   }
 
   .modal-footer {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
-    gap: 10px;
-    padding: 12px 18px;
-    border-top: 1px solid var(--border);
-    background: var(--bg-soft);
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .spacer {
+    flex: 1;
   }
 
   .btn {
@@ -420,38 +459,78 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-chip);
+    color: var(--ink-primary);
+    border-radius: var(--radius-sm);
     padding: 7px 14px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
-    border: 1px solid var(--border);
-    background: var(--bg-elevated);
-    color: var(--text);
-    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
   }
 
   .btn:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
-  .btn.danger-outline {
-    border-color: color-mix(in srgb, var(--danger, #ef4444) 45%, var(--border));
-    color: var(--danger, #ef4444);
-  }
-
-  .btn.danger-outline:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--danger, #ef4444) 10%, var(--bg-elevated));
+    opacity: 0.52;
+    cursor: default;
   }
 
   .btn.primary {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
+    font-weight: 600;
   }
 
   .btn.primary:hover:not(:disabled) {
-    filter: brightness(1.06);
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn.danger {
+    background: transparent;
+    border-color: var(--signal-danger-border);
+    color: var(--signal-danger);
+  }
+
+  .btn.danger:hover:not(:disabled) {
+    background: var(--signal-danger-bg);
+  }
+
+  .btn.link-btn {
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-secondary);
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+
+  .btn.link-btn:hover:not(:disabled) {
+    color: var(--ink-primary);
+    text-decoration: underline;
+  }
+
+  @media (max-width: 420px) {
+    .modal-card {
+      padding: 18px 16px;
+    }
+
+    .modal-footer {
+      flex-wrap: wrap;
+    }
+
+    .spacer {
+      display: none;
+    }
+
+    .btn.danger,
+    .btn.primary {
+      flex: 1;
+    }
+
+    .btn.link-btn {
+      order: 1;
+      flex-basis: 100%;
+    }
   }
 </style>
