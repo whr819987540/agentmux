@@ -713,8 +713,13 @@ func (m *Manager) runApply(exePath, assetName, assetURL, checksumsURL string) {
 	}
 }
 
+// fetchLatestRelease asks the GitHub API and falls back to github.com. The API gets only
+// part of the check's time (8 s of the default 20 s): a connection to it that hangs instead
+// of failing must leave enough for the fallback.
 func (m *Manager) fetchLatestRelease(ctx context.Context) (*githubRelease, error) {
-	rel, apiErr := m.fetchLatestReleaseFromAPI(ctx)
+	apiCtx, cancel := context.WithTimeout(ctx, m.opts.CheckTimeout*2/5)
+	rel, apiErr := m.fetchLatestReleaseFromAPI(apiCtx)
+	cancel()
 	if apiErr == nil {
 		return rel, nil
 	}
