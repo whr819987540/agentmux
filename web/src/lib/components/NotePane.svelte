@@ -1,11 +1,17 @@
+<script module lang="ts">
+  /** Notes left while their last save still runs; opening one again waits for it. */
+  const leaving = new Map<string, Promise<void>>();
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import Icon from './Icon.svelte';
   import TranscriptMarkdown from './TranscriptMarkdown.svelte';
   import { appStore } from '../stores/app.svelte';
-  import { getNote, NoteConflictError, updateNote } from '../api';
+  import { ApiError, getNote, NoteConflictError, updateNote } from '../api';
   import type { Note, UpdateNoteRequest } from '../types';
   import { copyTextToClipboard } from '../utils/clipboard';
+  import { clearNoteDraft, readNoteDraft, storeNoteDraft } from '../utils/noteDrafts';
   import { applyTextEdit, continueListEdit, indentEdit } from '../utils/noteEditing';
   import { countTaskItems, setTaskChecked } from '../utils/noteTasks';
   import { noteDisplayTitle, noteExportFileName } from '../utils/notesTree';
@@ -16,9 +22,13 @@
    * Markdown note editor: source (textarea) / split with live preview / rendered preview.
    * Saves on its own (debounced), on Ctrl+S, on blur, when the note is left and when the page
    * hides. Edits from another client either load silently (nothing unsaved here) or raise a
-   * conflict banner.
+   * conflict banner. Edits that cannot be saved when the note is left are kept in this
+   * browser and come back when it is opened again.
    */
   let { noteId }: { noteId: string } = $props();
+  // One instance per note ({#key} in App.svelte). Saves outlive the component, and the prop
+  // already names the next selection by then.
+  const id = untrack(() => noteId);
 
   type Mode = 'edit' | 'split' | 'preview';
   type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'conflict';
@@ -49,8 +59,8 @@
   let previewTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
   let destroyed = false;
+  let noteGone = false;
 
-  const dirty = $derived(draft !== savedContent || title !== savedTitle);
   const effectiveMode = $derived<Mode>(mode === 'split' && appStore.narrowLayout ? 'edit' : mode);
   const parent = $derived(appStore.selectedNoteParent);
   const meta = $derived(appStore.notes.find((n) => n.id === noteId) ?? null);
@@ -93,9 +103,11 @@
     loading = true;
     loadError = '';
     try {
-      const note = await getNote(noteId);
+      await leaving.get(id);
+      const note = await getNote(id);
       if (destroyed) return;
       applyLoaded(note);
+      restoreDraft(note);
       const editRequested = appStore.noteEditRequest === noteId;
       if (editRequested) appStore.noteEditRequest = '';
       if (editRequested || !note.content.trim()) {
@@ -108,6 +120,35 @@
     } finally {
       loading = false;
     }
+  }
+
+  /** Brings back edits that could not be saved when the note was last left. */
+  function restoreDraft(note: Note): void {
+    const kept = readNoteDraft(id);
+    if (!kept) return;
+    if (kept.content === note.content && kept.title === note.title) {
+      clearNoteDraft(id);
+      return;
+    }
+    draft = kept.content;
+    title = kept.title;
+    previewText = kept.content;
+    if (kept.baseRevision === note.revision) {
+      saveState = 'dirty';
+      scheduleSave();
+      appStore.showToast('已恢复上次未保存的修改', 2600);
+    } else {
+      remote = note;
+      saveState = 'conflict';
+    }
+  }
+
+  function hasUnsaved(): boolean {
+    return draft !== savedContent || title !== savedTitle;
+  }
+
+  function keepDraft(): boolean {
+    return storeNoteDraft(id, { content: draft, title, baseRevision });
   }
 
   function scheduleSave(delay = SAVE_DEBOUNCE_MS): void {
@@ -142,7 +183,7 @@
     if (saveState === 'conflict' || loading || loadError) return;
     if (inFlight) {
       await inFlight;
-      if (dirty) return save(options);
+      if (hasUnsaved()) return save(options);
       return;
     }
     const patch = buildPatch();
@@ -157,19 +198,21 @@
     saveState = 'saving';
     inFlight = (async () => {
       try {
-        const saved = await updateNote(noteId, patch, { keepalive });
+        const saved = await updateNote(id, patch, { keepalive });
         baseRevision = saved.revision;
         savedContent = sentContent;
         savedTitle = sentTitle;
         lastSavedAt = saved.updated_at;
         saveError = '';
         appStore.applyNoteSaved(saved);
-        saveState = draft !== savedContent || title !== savedTitle ? 'dirty' : 'saved';
+        saveState = hasUnsaved() ? 'dirty' : 'saved';
+        clearNoteDraft(id);
       } catch (err) {
         if (err instanceof NoteConflictError) {
           remote = err.current;
           saveState = 'conflict';
         } else {
+          noteGone = err instanceof ApiError && err.status === 404;
           saveError = err instanceof Error ? err.message : String(err);
           saveState = 'error';
         }
@@ -183,7 +226,31 @@
   }
 
   function flush(): void {
-    if (dirty && saveState !== 'conflict') void save({ keepalive: true });
+    if (!hasUnsaved()) return;
+    if (saveState === 'conflict') keepDraft();
+    else void save({ keepalive: true });
+  }
+
+  /**
+   * Leaving the note: waits for a save still in flight, then saves the rest from the revision
+   * it produced (saving from the old one would conflict with ourselves). What cannot be saved
+   * is kept as a draft.
+   */
+  async function saveBeforeLeaving(): Promise<void> {
+    while (inFlight) await inFlight;
+    if (hasUnsaved() && saveState !== 'conflict') await save({ keepalive: true });
+    while (inFlight) await inFlight;
+    if (!hasUnsaved()) return;
+    if (noteGone) {
+      clearNoteDraft(id);
+      appStore.showToast('笔记已被删除，未保存的修改没有保留', 4000);
+      return;
+    }
+    const why = saveState === 'conflict' ? '笔记已在其他窗口修改' : '离开笔记时保存失败';
+    appStore.showToast(
+      keepDraft() ? `${why}，你的修改已暂存，重新打开这篇笔记即可处理` : `${why}，你的修改未能保存`,
+      4000,
+    );
   }
 
   function onDraftInput(): void {
@@ -214,7 +281,7 @@
   let handledRemoteSeq = 0;
   $effect(() => {
     const change = appStore.remoteNoteChange;
-    if (!change || change.id !== noteId || change.seq === handledRemoteSeq) return;
+    if (!change || change.id !== id || change.seq === handledRemoteSeq) return;
     handledRemoteSeq = change.seq;
     untrack(() => void onRemoteChange(change.revision));
   });
@@ -224,9 +291,9 @@
     if (inFlight) await inFlight;
     if (revision <= baseRevision) return;
     try {
-      const current = await getNote(noteId);
+      const current = await getNote(id);
       if (destroyed || current.revision <= baseRevision) return;
-      if (!dirty && saveState !== 'saving') {
+      if (!hasUnsaved() && saveState !== 'saving') {
         applyLoaded(current);
       } else {
         remote = current;
@@ -238,7 +305,9 @@
   }
 
   function resolveLoadRemote(): void {
-    if (remote) applyLoaded(remote);
+    if (!remote) return;
+    applyLoaded(remote);
+    clearNoteDraft(id);
   }
 
   function resolveOverwrite(): void {
@@ -287,18 +356,20 @@
     }
   }
 
-  function handleToggleTask(taskIndex: number, checked: boolean): void {
-    if (saveState === 'conflict') return;
+  /** Returns false when the source was left as it is. */
+  function handleToggleTask(taskIndex: number, checked: boolean): boolean {
+    if (saveState === 'conflict') return false;
     const next = setTaskChecked(draft, taskIndex, checked, countTaskItems(parseTranscriptMarkdown(draft)));
     if (next === null) {
       appStore.showToast('无法在源码中定位这个任务项，请在编辑模式中修改', 2600);
-      return;
+      return false;
     }
-    if (next === draft) return;
-    draft = next;
     previewText = next;
+    if (next === draft) return true;
+    draft = next;
     saveState = 'dirty';
     scheduleSave(TASK_SAVE_DEBOUNCE_MS);
+    return true;
   }
 
   function handleEditorScroll(): void {
@@ -366,20 +437,13 @@
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleVisibility);
     if (typeof window !== 'undefined') window.removeEventListener('pagehide', flush);
     if (previewTimer) clearTimeout(previewTimer);
-    // Leaving the note: save what is left (keepalive so a closing page still sends it).
-    if (dirty && saveState !== 'conflict' && !loading) {
-      if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = null;
-      const patch = buildPatch();
-      if (patch) {
-        const keepalive = new Blob([JSON.stringify(patch)]).size <= KEEPALIVE_MAX_BYTES;
-        void updateNote(noteId, patch, { keepalive })
-          .then((saved) => appStore.applyNoteSaved(saved))
-          .catch(() => appStore.showToast('离开笔记时保存失败，请重新打开检查', 4000));
-      }
-    } else if (saveTimer) {
-      clearTimeout(saveTimer);
-    }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    if (loading || loadError || !(hasUnsaved() || inFlight)) return;
+    const done: Promise<void> = saveBeforeLeaving().finally(() => {
+      if (leaving.get(id) === done) leaving.delete(id);
+    });
+    leaving.set(id, done);
   });
 </script>
 

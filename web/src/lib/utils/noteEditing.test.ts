@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { continueListEdit, indentEdit, type TextEdit } from './noteEditing';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applyTextEdit, continueListEdit, indentEdit, type TextEdit } from './noteEditing';
 
 function apply(value: string, edit: TextEdit | null): { value: string; sel: [number, number] } | null {
   if (!edit) return null;
@@ -75,5 +75,38 @@ describe('indentEdit', () => {
     expect(tab('  - a|', true)).toBe('- a|');
     expect(tab('x\n«- a\n»y')).toBe('x\n«  - a\n»y');
     expect(tab('- a«b\n- c»d')).toBe('  - a«b\n  - c»d');
+  });
+});
+
+describe('applyTextEdit', () => {
+  const doc = document as unknown as { execCommand?: unknown };
+
+  afterEach(() => {
+    delete doc.execCommand;
+    document.body.replaceChildren();
+  });
+
+  it('leaves the text alone for Shift+Tab on an empty line', () => {
+    const ta = document.createElement('textarea');
+    document.body.appendChild(ta);
+    ta.value = '- a\n\n- b';
+    // Like a browser: `delete` with a collapsed caret removes the character before it.
+    const execCommand = vi.fn((cmd: string) => {
+      if (cmd !== 'delete') return false;
+      const start = ta.selectionStart === ta.selectionEnd ? ta.selectionStart - 1 : ta.selectionStart;
+      ta.setRangeText('', start, ta.selectionEnd, 'end');
+      return true;
+    });
+    doc.execCommand = execCommand;
+    ta.setSelectionRange(4, 4);
+
+    expect(applyTextEdit(ta, indentEdit(ta.value, 4, 4, true))).toBe('- a\n\n- b');
+    expect(ta.selectionStart).toBe(4);
+    expect(execCommand).not.toHaveBeenCalled();
+
+    // Ending a list still removes the empty item.
+    ta.value = '- a\n- ';
+    ta.setSelectionRange(6, 6);
+    expect(applyTextEdit(ta, continueListEdit(ta.value, 6, 6)!)).toBe('- a\n');
   });
 });

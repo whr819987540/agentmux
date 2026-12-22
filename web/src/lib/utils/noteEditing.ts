@@ -119,6 +119,9 @@ export function continueListEdit(value: string, selStart: number, selEnd: number
  */
 export function applyTextEdit(ta: HTMLTextAreaElement, edit: TextEdit): string {
   ta.focus();
+  // Nothing to replace (Shift+Tab on an empty line): `delete` on a collapsed caret would act
+  // as Backspace and join the line with the one above.
+  if (edit.start === edit.end && edit.text === '') return ta.value;
   ta.setSelectionRange(edit.start, edit.end);
   let inserted = false;
   try {

@@ -4,6 +4,7 @@ import { DEFAULT_PREFERENCES, appStore } from '../stores/app.svelte';
 import type { Note, NoteMeta, TreeNode } from '../types';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
 import { MemoryStorage } from '../testing/memoryStorage';
+import { readNoteDraft } from '../utils/noteDrafts';
 import NotePane from './NotePane.svelte';
 import TreeNodeItem from './TreeNodeItem.svelte';
 
@@ -67,6 +68,9 @@ function noteServer(initial: Note) {
   let note = { ...initial };
   const calls: Call[] = [];
   let conflictNext = false;
+  /** Set while PATCH answers are held back; calling it lets them through. */
+  let release: (() => void) | null = null;
+  let gate: Promise<void> = Promise.resolve();
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -76,6 +80,7 @@ function noteServer(initial: Note) {
       return new Response(JSON.stringify(note), { status: 200 });
     }
     if (url.includes('/api/notes/') && method === 'PATCH') {
+      await gate;
       if (conflictNext || body?.base_revision !== note.revision) {
         conflictNext = false;
         note = { ...note, revision: note.revision + 1, content: 'remote edit' };
@@ -107,6 +112,12 @@ function noteServer(initial: Note) {
     },
     conflictOnNextSave() {
       conflictNext = true;
+    },
+    holdSaves() {
+      gate = new Promise((resolve) => (release = resolve));
+    },
+    releaseSaves() {
+      release?.();
     },
   };
 }
@@ -317,6 +328,147 @@ describe('Markdown notes UI', () => {
     expect(server.patches()[0].body?.content).toBe('# Todo\n\n- [ ] first\n- [x] second\n');
     const after = target.querySelectorAll<HTMLInputElement>('[data-testid="note-preview"] input.md-task-box');
     expect(after[1].checked).toBe(true);
+  });
+
+  it('keeps a clicked checkbox checked, and unchecks it when the source cannot be changed', async () => {
+    const server = noteServer(makeNote({ content: '- [ ] first\n- [ ] second\n' }));
+    vi.stubGlobal('fetch', server.fetchMock);
+    appStore.notes = [meta(makeNote())];
+    appStore.selectedNoteId = 'nt_1';
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+    const box = () =>
+      target.querySelectorAll<HTMLInputElement>('[data-testid="note-preview"] input.md-task-box')[1];
+
+    // For a real click the browser runs microtasks (Svelte's render) between the listeners and
+    // its own handling of the click; `.click()` does not, so render at that point by hand.
+    const render = () => flushSync();
+    target.addEventListener('click', render);
+    box().click();
+    target.removeEventListener('click', render);
+    flushSync();
+    expect(box().checked).toBe(true);
+    await new Promise((r) => setTimeout(r, 350));
+    await flushPromises();
+    expect(server.note.content).toBe('- [ ] first\n- [x] second\n');
+
+    // With an unresolved conflict the note is not edited, so the checkbox must not move.
+    server.conflictOnNextSave();
+    box().click();
+    await new Promise((r) => setTimeout(r, 350));
+    await flushPromises();
+    expect(target.querySelector('[data-testid="note-conflict"]')).not.toBeNull();
+    const before = box().checked;
+    box().click();
+    flushSync();
+    expect(box().checked).toBe(before);
+  });
+
+  function openEditor(value: string): HTMLTextAreaElement {
+    const editor = target.querySelector<HTMLTextAreaElement>('[data-testid="note-editor"]')!;
+    type(editor, value);
+    return editor;
+  }
+
+  function type(editor: HTMLTextAreaElement, value: string): void {
+    editor.value = value;
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function pressSave(editor: HTMLTextAreaElement): void {
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+  }
+
+  it('saves the rest after the save in flight when the note is left', async () => {
+    const server = noteServer(makeNote({ content: 'start' }));
+    vi.stubGlobal('fetch', server.fetchMock);
+    const toast = vi.spyOn(appStore, 'showToast');
+    appStore.notes = [meta(makeNote())];
+    appStore.selectedNoteId = 'nt_1';
+    localStorage.setItem('agentmux:note-mode', 'edit');
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+
+    server.holdSaves();
+    const editor = openEditor('start one');
+    pressSave(editor);
+    type(editor, 'start one two');
+    unmount(mounted.pop()!);
+    // Reopened at once: it must not load the text from before the pending saves.
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+    expect(server.patches()).toHaveLength(1);
+    server.releaseSaves();
+    await flushPromises();
+    await flushPromises();
+
+    expect(server.patches().map((c) => c.body?.base_revision)).toEqual([1, 2]);
+    expect(server.note.content).toBe('start one two');
+    expect(toast).not.toHaveBeenCalled();
+    expect(target.querySelector<HTMLTextAreaElement>('[data-testid="note-editor"]')!.value).toBe('start one two');
+  });
+
+  it('keeps conflicting edits when the note is left and offers them again', async () => {
+    const server = noteServer(makeNote({ content: 'start' }));
+    vi.stubGlobal('fetch', server.fetchMock);
+    const toast = vi.spyOn(appStore, 'showToast');
+    appStore.notes = [meta(makeNote())];
+    appStore.selectedNoteId = 'nt_1';
+    localStorage.setItem('agentmux:note-mode', 'edit');
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+
+    server.conflictOnNextSave();
+    const editor = openEditor('mine');
+    pressSave(editor);
+    await flushPromises();
+    type(editor, 'mine, and more');
+    unmount(mounted.pop()!);
+    await flushPromises();
+    expect(toast.mock.calls.at(-1)?.[0]).toContain('已暂存');
+
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+    const banner = target.querySelector('[data-testid="note-conflict"]');
+    expect(banner).not.toBeNull();
+    expect(target.querySelector<HTMLTextAreaElement>('[data-testid="note-editor"]')!.value).toBe('mine, and more');
+
+    Array.from(banner!.querySelectorAll('button'))
+      .find((b) => b.textContent?.includes('用我的版本覆盖'))!
+      .click();
+    await flushPromises();
+    expect(server.note.content).toBe('mine, and more');
+    expect(readNoteDraft('nt_1')).toBeNull();
+  });
+
+  it('keeps edits whose save failed on leaving and saves them when the note is opened again', async () => {
+    const server = noteServer(makeNote({ content: 'start' }));
+    let offline = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (offline && init?.method === 'PATCH') throw new TypeError('Failed to fetch');
+        return server.fetchMock(input, init);
+      }),
+    );
+    appStore.notes = [meta(makeNote())];
+    appStore.selectedNoteId = 'nt_1';
+    localStorage.setItem('agentmux:note-mode', 'edit');
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+    offline = true;
+    openEditor('written offline');
+    unmount(mounted.pop()!);
+    await flushPromises();
+    expect(readNoteDraft('nt_1')?.content).toBe('written offline');
+
+    offline = false;
+    mountComponent(NotePane, { noteId: 'nt_1' });
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 900));
+    await flushPromises();
+    expect(server.note.content).toBe('written offline');
+    expect(readNoteDraft('nt_1')).toBeNull();
   });
 
   it('continues lists on Enter but leaves IME composition alone', async () => {

@@ -22,9 +22,10 @@
     note?: boolean;
     /**
      * Makes task checkboxes clickable (notes): called with the item's source-order task
-     * index and the requested state. The checkbox itself stays controlled by the source.
+     * index and the requested state. Returns false when the source was not changed: the
+     * checkbox then goes back to what the source says.
      */
-    onToggleTask?: (taskIndex: number, checked: boolean) => void;
+    onToggleTask?: (taskIndex: number, checked: boolean) => boolean;
   } = $props();
 
   const resolvedBlocks = $derived(blocks ?? parseTranscriptMarkdown(text));
@@ -33,11 +34,12 @@
     return Boolean(onToggleTask) && item.taskIndex !== undefined;
   }
 
-  function handleTaskClick(e: MouseEvent, item: MdListItem): void {
-    e.preventDefault();
-    e.stopPropagation();
+  // On `change`, not a cancelled `click`: after a cancelled click the browser puts the
+  // checkbox back to its old state, over the one just rendered from the updated source.
+  function handleTaskChange(e: Event, item: MdListItem): void {
     if (!onToggleTask || item.taskIndex === undefined) return;
-    onToggleTask(item.taskIndex, !item.checked);
+    const box = e.currentTarget as HTMLInputElement;
+    if (!onToggleTask(item.taskIndex, box.checked)) box.checked = Boolean(item.checked);
   }
 </script>
 
@@ -80,7 +82,7 @@
                   disabled={!canToggle(item)}
                   checked={item.checked}
                   aria-label={item.checked ? '已完成' : '未完成'}
-                  onclick={(e) => handleTaskClick(e, item)}
+                  onchange={(e) => handleTaskChange(e, item)}
                 />
                 <div class="li-body">
                   <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
@@ -103,7 +105,7 @@
                   disabled={!canToggle(item)}
                   checked={item.checked}
                   aria-label={item.checked ? '已完成' : '未完成'}
-                  onclick={(e) => handleTaskClick(e, item)}
+                  onchange={(e) => handleTaskChange(e, item)}
                 />
                 <div class="li-body">
                   <TranscriptMarkdown blocks={item.blocks} nested tight={!item.loose} {onToggleTask} />
