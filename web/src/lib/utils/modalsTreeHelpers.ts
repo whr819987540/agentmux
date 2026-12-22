@@ -283,6 +283,7 @@ const SCALAR_PREFERENCE_KEYS: readonly ScalarPreferenceKey[] = [
   'context_prompt_template',
   'theme',
   'terminal_theme',
+  'selected_row_style',
   'font_size',
   'notify_on_waiting',
   'notify_on_done',

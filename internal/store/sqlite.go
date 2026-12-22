@@ -92,6 +92,9 @@ type Preferences struct {
 	ContextPromptTemplate string            `json:"context_prompt_template"`
 	Theme                 string            `json:"theme"`
 	TerminalTheme         string            `json:"terminal_theme"`
+	// SelectedRowStyle controls how the currently open session row is highlighted in the
+	// sidebar ("solid" high-contrast default | "card" elevated border + left accent bar).
+	SelectedRowStyle      string            `json:"selected_row_style"`
 	FontSize              int               `json:"font_size"`
 	NotifyOnWaiting       bool              `json:"notify_on_waiting"`
 	NotifyOnDone          bool              `json:"notify_on_done"`
@@ -225,6 +228,7 @@ func DefaultPreferences() Preferences {
 		ContextPromptTemplate: "前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：",
 		Theme:                 "dark",
 		TerminalTheme:         "almond",
+		SelectedRowStyle:      "solid",
 		FontSize:              14,
 		NotifyOnWaiting:       true,
 		NotifyOnDone:          true,
@@ -1240,7 +1244,7 @@ func isAllowedPreferenceKey(k string) bool {
 	switch k {
 	case "launch_mode", "profile_strategy", "default_profile",
 		"inject_parent_context", "context_prompt_template",
-		"theme", "terminal_theme", "font_size", "notify_on_waiting", "notify_on_done",
+		"theme", "terminal_theme", "selected_row_style", "font_size", "notify_on_waiting", "notify_on_done",
 		"detach_other_clients", "auto_check_updates", "skipped_update_version",
 		"shortcuts", "auto_restore_sessions", "type_filter_whole_tree",
 		"upload_max_mb":
@@ -1459,6 +1463,17 @@ func applyPreferenceKV(p *Preferences, key string, raw []byte, strict bool) erro
 		default:
 			return fmt.Errorf("invalid terminal_theme %q", v)
 		}
+	case "selected_row_style":
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid selected_row_style: %w", err)
+		}
+		switch v {
+		case "solid", "card":
+			p.SelectedRowStyle = v
+		default:
+			return fmt.Errorf("invalid selected_row_style %q", v)
+		}
 	case "font_size":
 		var v int
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -1604,6 +1619,8 @@ func marshalNormalizedPreference(p *Preferences, key string) ([]byte, error) {
 		return json.Marshal(p.Theme)
 	case "terminal_theme":
 		return json.Marshal(p.TerminalTheme)
+	case "selected_row_style":
+		return json.Marshal(p.SelectedRowStyle)
 	case "font_size":
 		return json.Marshal(p.FontSize)
 	case "notify_on_waiting":

@@ -717,6 +717,40 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
     expect(savePrefsSpy).toHaveBeenCalledWith({ upload_max_mb: 250 });
   });
 
+  it('SettingsModal defaults selected_row_style to solid (Scheme B), allows switching to card (Scheme A), and syncs document dataset', async () => {
+    appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
+    appStore.applyThemeToDocument();
+    expect(document.documentElement.dataset.selectedRowStyle).toBe('solid');
+
+    appStore.settingsModalOpen = true;
+    const savePrefsSpy = vi
+      .spyOn(appStore, 'savePreferences')
+      .mockImplementation(async (patch) => {
+        appStore.preferences = { ...appStore.preferences, ...patch };
+        appStore.applyThemeToDocument();
+      });
+
+    mountComponent(SettingsModal);
+    const select = target.querySelector<HTMLSelectElement>('#pref-selected-row-style')!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe('solid');
+
+    select.value = 'card';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    const form = target.querySelector<HTMLFormElement>('form.modal-form')!;
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(appStore.settingsModalOpen).toBe(false);
+    });
+    expect(savePrefsSpy).toHaveBeenCalledTimes(1);
+    expect(savePrefsSpy).toHaveBeenCalledWith({ selected_row_style: 'card' });
+    expect(document.documentElement.dataset.selectedRowStyle).toBe('card');
+  });
+
   it('R2-M-02: SettingsModal logout expires the session cookie server-side before reloading, and stays put on failure', async () => {
     appStore.preferences = { ...DEFAULT_PREFERENCES, shortcuts: { ...DEFAULT_SHORTCUTS } };
     appStore.settingsModalOpen = true;

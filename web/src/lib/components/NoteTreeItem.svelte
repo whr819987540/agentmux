@@ -293,10 +293,47 @@
     outline-offset: -2px;
   }
 
-  .note-row.selected {
-    background: var(--surface-selected);
-    box-shadow: inset 2px 0 0 var(--accent);
-    color: var(--ink-primary);
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected,
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected:hover {
+    background: var(--selected-solid-bg);
+    color: var(--selected-solid-ink);
+    box-shadow: var(--selected-solid-shadow);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected:focus-visible {
+    outline: 2px solid var(--selected-solid-ink);
+    outline-offset: -3px;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected .note-title {
+    font-weight: 600;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected .note-icon {
+    color: var(--selected-solid-ink);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected .quick-btn {
+    color: rgba(255, 255, 255, 0.9);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected .quick-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+    color: var(--selected-solid-ink);
+  }
+
+  :global(:root[data-selected-row-style='card']) .note-row.selected,
+  :global(:root[data-selected-row-style='card']) .note-row.selected:hover {
+    background: var(--selected-card-bg);
+    color: var(--selected-card-title-ink);
+    box-shadow:
+      inset 3px 0 0 var(--accent),
+      inset 0 0 0 1px var(--selected-card-border),
+      var(--selected-card-shadow);
+  }
+
+  :global(:root[data-selected-row-style='card']) .note-row.selected .note-title {
+    font-weight: 600;
   }
 
   .note-icon {
