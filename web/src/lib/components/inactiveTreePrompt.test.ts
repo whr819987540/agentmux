@@ -321,6 +321,41 @@ describe('inactive workspace session trees and centered prompt modal', () => {
     expect(appStore.filteredRoots).toHaveLength(0);
   });
 
+  it('names a single-session tree once, and defers it without carrying its error to the next one', async () => {
+    const root = makeNode();
+    const next = makeNode({ node_key: 'av:next', av_session_id: 'next', title: 'Next Task' });
+    const members = [root, next].map((n) => ({
+      member_key: n.node_key,
+      av_session_id: n.av_session_id,
+      lifecycle_state: 'pending' as const,
+    }));
+    const entries: InactiveWorkspaceTree[] = [root, next].map((n) => ({
+      workspace_id: 'ws-1',
+      tree_key: n.node_key,
+      status: 'pending',
+      root: n,
+    }));
+    appStore.workspaces = [makeWorkspace({ members })];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([], entries);
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ error: 'boom' }, 500)));
+
+    mountComponent(InactiveTreePromptModal, { entry: entries[0], totalPending: 2 });
+    const summary = target.querySelector('[data-testid="inactive-tree-summary"]')!;
+    expect(summary.textContent?.match(/Root Task/g)).toHaveLength(1);
+
+    target.querySelector<HTMLButtonElement>('[data-testid="inactive-tree-keep-btn"]')!.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(target.querySelector('[role="alert"]')).not.toBeNull();
+    });
+
+    target.querySelector<HTMLButtonElement>('[data-testid="inactive-tree-defer-btn"]')!.click();
+    flushSync();
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(appStore.activeInactiveTreePrompt?.tree_key).toBe('av:next');
+  });
+
   it('removes a previously retained inactive tree cleanly when invoked from any child node', async () => {
     const child = makeNode({
       node_key: 'av:antigravity-cli:child',

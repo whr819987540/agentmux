@@ -23,6 +23,7 @@
     rowPaddingLeftPx as computeRowPaddingLeftPx,
     shouldShowProjectTag,
   } from '../utils/treeLayout';
+  import { badgeColor, badgeLabel } from '../utils/profileBadge';
 
   let {
     node,
@@ -151,23 +152,6 @@
       hasActiveWorkspace: Boolean(activeWs),
     }),
   );
-
-  function badgeColor(n: TreeNode): string {
-    if (n.profile_color) return n.profile_color;
-    if (n.agent_type === 'claude') return '#d98a36';
-    if (n.agent_type === 'codex') return '#10b981';
-    if (n.agent_type === 'shell') return '#748094';
-    if (n.agent_type === 'agy') return '#5b8def';
-    return '#748094';
-  }
-
-  function badgeLabel(n: TreeNode): string {
-    if (n.profile_id) return n.profile_id;
-    if (n.agent_type === 'claude') return 'claude';
-    if (n.agent_type === 'codex') return 'codex';
-    if (n.agent_type === 'shell') return 'sh';
-    return n.agent_type || 'term';
-  }
 
   function stateLabel(n: TreeNode): string {
     let base: string;
