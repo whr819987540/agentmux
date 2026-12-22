@@ -467,6 +467,9 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 	if _, err := s.deps.Store.RebindWorkspaceMembers(bctx, row.Identity(), newID); err != nil {
 		warn("move workspace membership to %s: %v", sess.ID, err)
 	}
+	if err := s.deps.Store.RebindSessionOrder(bctx, row.Identity(), newID); err != nil {
+		warn("move manual order to %s: %v", sess.ID, err)
+	}
 
 	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name)
 	if err != nil {
@@ -524,6 +527,9 @@ func (s *Server) resolveToRunningSession(ctx context.Context, row store.SessionA
 	}
 	if _, err := s.deps.Store.RebindWorkspaceMembers(ctx, row.Identity(), cur.id); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("move workspace membership to %s: %v", cur.id.TmuxSessionID, err))
+	}
+	if err := s.deps.Store.RebindSessionOrder(ctx, row.Identity(), cur.id); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("move manual order to %s: %v", cur.id.TmuxSessionID, err))
 	}
 	return res
 }

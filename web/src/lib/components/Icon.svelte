@@ -6,6 +6,7 @@
     | 'folder-open'
     | 'folder-plus'
     | 'arrow-up'
+    | 'arrow-down'
     | 'arrow-left'
     | 'arrow-right'
     | 'plus'
@@ -88,6 +89,9 @@
   {:else if name === 'arrow-up'}
     <path d="M12 19V5" />
     <path d="M5 12l7-7 7 7" />
+  {:else if name === 'arrow-down'}
+    <path d="M12 5v14" />
+    <path d="M19 12l-7 7-7-7" />
   {:else if name === 'arrow-left'}
     <path d="M19 12H5" />
     <path d="M12 19l-7-7 7-7" />

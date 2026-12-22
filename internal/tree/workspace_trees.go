@@ -666,6 +666,7 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 				)
 			}
 
+			applyManualOrder(treeRoots, "", b.store.SessionOrder())
 			sortTreeRecursive(treeRoots)
 			for _, r := range treeRoots {
 				result = append(result, &InactiveWorkspaceTree{

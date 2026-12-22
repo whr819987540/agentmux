@@ -1294,6 +1294,8 @@ func TestSortTreeRecursiveStrictWeakOrdering(t *testing.T) {
 		{NodeKey: "av:l6", Kind: "live", Title: "任务-2"},
 		{NodeKey: "av:l7", Kind: "live", Title: "任务-10"},
 		{NodeKey: "av:l8", Kind: "live", Title: "Éclair"},
+		{NodeKey: "av:m2", Kind: "live", Title: "Aardvark", manualPos: 2},
+		{NodeKey: "av:m1", Kind: "ghost", Title: "Zulu", manualPos: 1},
 	}
 
 	// Exhaustively check strict weak ordering axioms over all triples.
@@ -1324,26 +1326,23 @@ func TestSortTreeRecursiveStrictWeakOrdering(t *testing.T) {
 		}
 	}
 
-	// Verify sortTreeRecursive produces identical output across different input orderings,
-	// with all live nodes partitioned before ghost nodes.
+	// Verify sortTreeRecursive produces identical output across different input orderings:
+	// arranged nodes first, then the others by title whether they are live or not.
 	orderFrom := func(in []*TreeNode) []string {
 		cp := make([]*TreeNode, len(in))
 		copy(cp, in)
 		sortTreeRecursive(cp)
 		keys := make([]string, len(cp))
-		sawGhost := false
 		for idx, n := range cp {
-			if n.Kind == "ghost" {
-				sawGhost = true
-			} else if sawGhost {
-				t.Fatalf("live node %s appeared after ghost node in sorted output", n.NodeKey)
-			}
 			keys[idx] = n.NodeKey
 		}
 		return keys
 	}
 
 	baseline := orderFrom(nodes)
+	if got, want := strings.Join(baseline[:5], ","), "av:m1,av:m2,av:g2,av:l2,av:l3"; got != want {
+		t.Fatalf("sorted output starts with %s, want %s", got, want)
+	}
 	reversed := make([]*TreeNode, len(nodes))
 	for i := range nodes {
 		reversed[len(nodes)-1-i] = nodes[i]

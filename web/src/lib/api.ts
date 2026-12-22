@@ -458,6 +458,28 @@ export function setContinuation(childKey: string, previousSessionId: string): Pr
   });
 }
 
+export type SiblingPlacement = 'before' | 'after';
+
+/** Moves a session directly before / after one of its siblings; the group keeps that order. */
+export function reorderSession(
+  nodeKey: string,
+  targetKey: string,
+  placement: SiblingPlacement,
+): Promise<void> {
+  return request<void>('./api/tree/reorder', {
+    method: 'POST',
+    body: JSON.stringify({ node_key: nodeKey, target_key: targetKey, placement }),
+  });
+}
+
+/** Puts a session and its siblings back to the default order (by title). */
+export function resetSessionOrder(nodeKey: string): Promise<void> {
+  return request<void>('./api/tree/reorder/reset', {
+    method: 'POST',
+    body: JSON.stringify({ node_key: nodeKey }),
+  });
+}
+
 export function deleteContinuation(avId: string): Promise<void> {
   return request<void>(`./api/continuations/${encodeURIComponent(avId)}`, {
     method: 'DELETE',

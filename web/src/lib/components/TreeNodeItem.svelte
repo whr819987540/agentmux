@@ -7,6 +7,7 @@
   import { canReparentNode } from '../utils/modalsTreeHelpers';
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
   import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
+  import { rowDropZone, type RowDropZone } from '../utils/siblingOrder';
   import { revealTreeRow } from '../utils/listNavigation';
   import { countAttention, countHighlighted } from '../utils/attention';
   import { canAnchorToNode } from '../utils/notesTree';
@@ -41,6 +42,8 @@
     onRequestKill,
     posInSet = 1,
     setSize = 1,
+    prevSiblingKey = '',
+    nextSiblingKey = '',
     tabStopKey = '',
     onRowFocus,
   }: {
@@ -60,6 +63,9 @@
     /** R3-L-14: position among its siblings (aria-posinset / aria-setsize). */
     posInSet?: number;
     setSize?: number;
+    /** The sessions shown directly above / below among its siblings ('' at either end). */
+    prevSiblingKey?: string;
+    nextSiblingKey?: string;
     /** R3-L-14: the one row in the tree that Tab reaches (roving tabindex). */
     tabStopKey?: string;
     onRowFocus?: (nodeKey: string) => void;
@@ -277,13 +283,15 @@
     }
   }
 
-  // Drag a row onto another row to change their parent/child relation. R3-M-12: not on a touch
-  // screen, where a long press opens the menu instead (设为某节点的子会话 / 解除父子关系 do the
-  // same there) and a native touch drag would start on the same gesture.
-  const isDraggable = $derived(isRelationDragSource(node) && !touchInput);
+  // Drag a row onto another row to change their parent/child relation, or onto the top / bottom
+  // edge of a sibling to change their order. R3-M-12: not on a touch screen, where a long press
+  // opens the menu instead (设为某节点的子会话 / 解除父子关系 / 上移 / 下移 do the same there) and
+  // a native touch drag would start on the same gesture.
+  const hasSiblings = $derived(Boolean(prevSiblingKey || nextSiblingKey));
+  const isDraggable = $derived((isRelationDragSource(node) || hasSiblings) && !touchInput);
   const isDragging = $derived(appStore.dragSourceNode?.node_key === node.node_key);
-  const isDropTarget = $derived(
-    Boolean(appStore.dragSourceNode) && appStore.dropTargetNodeKey === node.node_key,
+  const dropZone = $derived<RowDropZone>(
+    appStore.dragSourceNode && appStore.dropTargetNodeKey === node.node_key ? appStore.dropZone : '',
   );
 
   function isNodeDrag(e: DragEvent): boolean {
@@ -305,29 +313,48 @@
     appStore.beginNodeDrag(node);
   }
 
+  function dropZoneAt(e: DragEvent): RowDropZone {
+    const rect = rowEl?.getBoundingClientRect();
+    const ratio = rect && rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+    const zone = rowDropZone(ratio, appStore.canReorderOn(node), appStore.canDropOn(node));
+    // Next to where the dragged row already is: nothing would move.
+    const sourceKey = appStore.dragSourceNode?.node_key;
+    if (zone === 'before' && sourceKey === prevSiblingKey) return '';
+    if (zone === 'after' && sourceKey === nextSiblingKey) return '';
+    return zone;
+  }
+
   function handleDragOver(e: DragEvent): void {
     if (!isNodeDrag(e)) return;
-    if (appStore.dropTargetNodeKey === node.node_key || appStore.canDropOn(node)) {
+    const zone = dropZoneAt(e);
+    if (zone) {
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-      appStore.dropTargetNodeKey = node.node_key;
+      appStore.setDropTarget(node.node_key, zone);
     } else if (appStore.dropTargetNodeKey === node.node_key) {
-      appStore.dropTargetNodeKey = '';
+      appStore.setDropTarget('', '');
     }
   }
 
   function handleDragLeave(e: DragEvent): void {
     if (appStore.dropTargetNodeKey !== node.node_key) return;
-    const row = e.currentTarget as HTMLElement | null;
+    const slot = e.currentTarget as HTMLElement | null;
     const next = e.relatedTarget as Node | null;
-    if (row && next && row.contains(next)) return;
-    appStore.dropTargetNodeKey = '';
+    if (slot && next && slot.contains(next)) return;
+    appStore.setDropTarget('', '');
   }
 
   function handleDrop(e: DragEvent): void {
     if (!isNodeDrag(e)) return;
     e.preventDefault();
     e.stopPropagation();
+    const source = appStore.dragSourceNode;
+    const zone = dropZoneAt(e);
+    if (source && (zone === 'before' || zone === 'after')) {
+      appStore.endNodeDrag();
+      void appStore.moveSibling(source.node_key, node.node_key, zone);
+      return;
+    }
     appStore.openRelationDrop(node);
   }
 </script>
@@ -337,7 +364,25 @@
   class:last-child={isLastChild}
   style={depth > 0 ? `--parent-guide-x: ${parentGuideX}px` : undefined}
 >
-  <div class="tree-row-slot">
+  {#if dropZone === 'before' || dropZone === 'after'}
+    <!-- After a row with visible children the line is below them: that is where it lands. -->
+    <span
+      class="insert-line {dropZone}"
+      data-testid="insert-line"
+      style="left: {rowPaddingLeftPx}px"
+      aria-hidden="true"
+    ></span>
+  {/if}
+  <!-- The slot, not the row, takes drops: its padding is the gap between two rows, which is
+       what one aims at to insert between them. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="tree-row-slot"
+    ondragenter={handleDragOver}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
     {#if depth > 0}
       <span
         class="guide-stem-upper"
@@ -369,16 +414,12 @@
       class:done={node.kind === 'live' && (node.state === 'done' || node.unread_done)}
       class:highlighted={node.kind === 'live' && Boolean(node.highlighted)}
       class:dragging={isDragging}
-      class:drop-target={isDropTarget}
+      class:drop-target={dropZone === 'on'}
       class:touch={touchInput}
       style="--depth: {depth}; padding-left: {rowPaddingLeftPx}px"
       draggable={isDraggable ? 'true' : 'false'}
       ondragstart={handleDragStart}
       ondragend={() => appStore.endNodeDrag()}
-      ondragenter={handleDragOver}
-      ondragover={handleDragOver}
-      ondragleave={handleDragLeave}
-      ondrop={handleDrop}
       onclick={handleSelect}
       oncontextmenu={handleContextMenu}
       use:longPress={{
@@ -765,6 +806,52 @@
           <span>新建工作区并拉入整棵树</span>
         </button>
 
+        {#if hasSiblings || node.manual_order}
+          <div class="menu-sep" role="separator"></div>
+          {#if prevSiblingKey}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="menu-item"
+              data-testid="move-up-item"
+              onclick={() =>
+                runAction(() => void appStore.moveSibling(node.node_key, prevSiblingKey, 'before'))}
+            >
+              <Icon name="arrow-up" size={13} />
+              <span>上移</span>
+            </button>
+          {/if}
+          {#if nextSiblingKey}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="menu-item"
+              data-testid="move-down-item"
+              onclick={() =>
+                runAction(() => void appStore.moveSibling(node.node_key, nextSiblingKey, 'after'))}
+            >
+              <Icon name="arrow-down" size={13} />
+              <span>下移</span>
+            </button>
+          {/if}
+          {#if node.manual_order}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="menu-item"
+              data-testid="reset-order-item"
+              title="同级会话重新按标题排序"
+              onclick={() => runAction(() => void appStore.resetSiblingOrder(node))}
+            >
+              <Icon name="rotate-ccw" size={13} />
+              <span>同级恢复默认排序</span>
+            </button>
+          {/if}
+        {/if}
+
         {#if canReparentNode(node) || node.parent_node_key || node.pending_sync || (node.kind === 'live' && node.tmux_session_id) || node.av_session_id}
           <div class="menu-sep" role="separator"></div>
         {/if}
@@ -920,6 +1007,8 @@
             {openMenuKey}
             {onToggleMenu}
             {onRequestKill}
+            prevSiblingKey={node.children?.[idx - 1]?.node_key ?? ''}
+            nextSiblingKey={node.children?.[idx + 1]?.node_key ?? ''}
             posInSet={notes.length + idx + 1}
             setSize={notes.length + childCount}
             {tabStopKey}
@@ -1195,6 +1284,24 @@
 
   .tree-row.dragging {
     opacity: 0.45;
+  }
+
+  .insert-line {
+    position: absolute;
+    right: 6px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .insert-line.before {
+    top: -1px;
+  }
+
+  .insert-line.after {
+    bottom: -1px;
   }
 
   :global(:root:not([data-selected-row-style='card'])) .tree-row.drop-target,

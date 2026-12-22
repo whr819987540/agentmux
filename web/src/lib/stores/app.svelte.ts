@@ -24,6 +24,8 @@ import {
   listNotes,
   NoteConflictError,
   killSession,
+  reorderSession,
+  resetSessionOrder,
   markUnreadSession,
   postFocus,
   removeWorkspaceMembers,
@@ -41,6 +43,7 @@ import {
   updateNote,
   updatePreferences,
   updateWorkspace,
+  type SiblingPlacement,
 } from '../api';
 import type {
   AgentTypeFilter,
@@ -118,6 +121,7 @@ import {
   writeStoredExitedChildrenScopes,
 } from '../utils/exitedChildrenScope';
 import { canDropRelation, type RelationDropOption } from '../utils/relationDrop';
+import { areSiblings, mergeRootsByOrder, type RowDropZone } from '../utils/siblingOrder';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
 import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
 import { copyTextToClipboard } from '../utils/clipboard';
@@ -1910,6 +1914,8 @@ export class AppStore {
   /** Tree node currently being dragged onto another node to change their relation. */
   dragSourceNode = $state<TreeNode | null>(null);
   dropTargetNodeKey = $state<string>('');
+  /** What dropping on that row does: insert before / after it, or relate ('on'). */
+  dropZone = $state<RowDropZone>('');
   relationDrop = $state<{ source: TreeNode; target: TreeNode } | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
   /** Live node whose owning project (@cc_project) is being edited. */
@@ -2184,7 +2190,7 @@ export class AppStore {
     const active = this.workspaceIndex.byId.get(ws.id)?.roots ?? [];
     const activePruned = this.showExitedChildren ? active : pruneDeadGhostNodes(active);
     const inactive = this.activeWorkspaceInactiveRoots;
-    return inactive.length > 0 ? [...activePruned, ...inactive] : activePruned;
+    return mergeRootsByOrder(activePruned, inactive);
   });
 
   filteredRoots = $derived.by(() => {
@@ -2200,7 +2206,7 @@ export class AppStore {
         this.typeFilter,
         wholeTree,
       );
-      scoped = filteredInactive.length > 0 ? [...filteredActive, ...filteredInactive] : filteredActive;
+      scoped = mergeRootsByOrder(filteredActive, filteredInactive);
     } else {
       scoped = filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
     }
@@ -5243,13 +5249,13 @@ export class AppStore {
 
   beginNodeDrag(node: TreeNode): void {
     this.dropCheckCache.clear();
-    this.dropTargetNodeKey = '';
+    this.setDropTarget('', '');
     this.dragSourceNode = node;
   }
 
   endNodeDrag(): void {
     this.dropCheckCache.clear();
-    this.dropTargetNodeKey = '';
+    this.setDropTarget('', '');
     this.dragSourceNode = null;
   }
 
@@ -5262,6 +5268,52 @@ export class AppStore {
     const ok = canDropRelation(this.tree.roots, source, target);
     this.dropCheckCache.set(target.node_key, ok);
     return ok;
+  }
+
+  /** Whether the node being dragged can be placed before / after `target`. */
+  canReorderOn(target: TreeNode): boolean {
+    return Boolean(this.dragSourceNode && areSiblings(this.dragSourceNode, target));
+  }
+
+  setDropTarget(nodeKey: string, zone: RowDropZone): void {
+    this.dropTargetNodeKey = nodeKey;
+    this.dropZone = zone;
+  }
+
+  /** Moves a session directly before / after a sibling; every window keeps the new order. */
+  async moveSibling(nodeKey: string, targetKey: string, placement: SiblingPlacement): Promise<boolean> {
+    return this.changeSiblingOrder(
+      () => reorderSession(nodeKey, targetKey, placement),
+      '已调整顺序',
+      '调整顺序失败',
+    );
+  }
+
+  async resetSiblingOrder(node: TreeNode): Promise<boolean> {
+    return this.changeSiblingOrder(
+      () => resetSessionOrder(node.node_key),
+      '已恢复默认排序',
+      '恢复默认排序失败',
+    );
+  }
+
+  private async changeSiblingOrder(
+    change: () => Promise<void>,
+    doneText: string,
+    failText: string,
+  ): Promise<boolean> {
+    try {
+      await change();
+      this.actionError = '';
+      await this.refreshTree(false);
+      this.showToast(doneText, 1600);
+      return true;
+    } catch (err) {
+      // Usually a tree that changed meanwhile: show the current one.
+      await this.refreshTree(false);
+      this.reportActionError(failText, err);
+      return false;
+    }
   }
 
   openRelationDrop(target: TreeNode): void {
