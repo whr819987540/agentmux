@@ -133,6 +133,7 @@ describe('workspace default directory and bound project configuration', () => {
         default_project: 'fedlora_sec',
         default_cwd: '~/projects/fedlora_sec',
       }),
+      [],
     );
 
     // Clear button resets both fields

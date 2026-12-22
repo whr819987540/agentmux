@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/whr-pc/agentmux/internal/agentsview"
+	"github.com/whr-pc/agentmux/internal/state"
 	"github.com/whr-pc/agentmux/internal/store"
 )
 
@@ -193,5 +195,61 @@ func TestWorkspacesAPI_KeepInactiveTree(t *testing.T) {
 		if m.LifecycleState != store.WorkspaceMemberLifecycleRetained {
 			t.Fatalf("member %s lifecycle = %q, want retained", m.MemberKey, m.LifecycleState)
 		}
+	}
+}
+
+// Removing a tree through the API removes its exited children as well (the client does not
+// show them), and tells every window to reload the tree, not just the workspaces: the tree
+// response lists the inactive trees and the "all exited" prompt comes from there.
+func TestWorkspacesAPI_RemoveWholeTreeReloadsTree(t *testing.T) {
+	env := setupTestEnv(t)
+	for _, s := range []agentsview.Session{
+		{ID: "claude:root"},
+		{ID: "claude:exited", ParentSessionID: "claude:root"},
+		{ID: "claude:other"},
+	} {
+		env.av.sessions[s.ID] = s
+	}
+	member := func(id string) store.WorkspaceMember {
+		return store.WorkspaceMember{MemberKey: "av:" + id, AVSessionID: id}
+	}
+	ws, err := env.st.CreateWorkspace(t.Context(), store.Workspace{Name: "W", Members: []store.WorkspaceMember{
+		member("claude:root"), member("claude:exited"), member("claude:other"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, events, unsubscribe := env.sm.Subscribe()
+	defer unsubscribe()
+	reasons := func() (out []string) {
+		for {
+			select {
+			case ev := <-events:
+				if p, ok := ev.Data.(state.TreeUpdatedPayload); ok {
+					out = append(out, p.Reason)
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	rec := doAuthReq(t, env.handler, http.MethodPatch, "/api/workspaces/"+ws.ID, env.token, map[string]any{"name": "W2"})
+	if got := reasons(); rec.Code != http.StatusOK || len(got) != 1 || got[0] != "workspaces_updated" {
+		t.Fatalf("rename = %d, reasons %v", rec.Code, got)
+	}
+
+	rec = doAuthReq(t, env.handler, http.MethodPost, "/api/workspaces/"+ws.ID+"/members/remove", env.token, map[string]any{
+		"member_keys": []string{"av:claude:root"}, "av_session_ids": []string{"claude:root"},
+	})
+	var got store.Workspace
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("remove = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(got.Members) != 1 || got.Members[0].AVSessionID != "claude:other" {
+		t.Fatalf("members after removing the tree = %+v", got.Members)
+	}
+	if r := reasons(); len(r) != 1 || r[0] != "workspace_inactive_updated" {
+		t.Fatalf("removal reasons = %v", r)
 	}
 }

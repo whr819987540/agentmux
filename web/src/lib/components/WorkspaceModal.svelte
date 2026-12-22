@@ -11,6 +11,7 @@
     flattenTree,
     pruneDeadGhostNodes,
     treeContainsMember,
+    treeHasLiveNode,
   } from '../stores/app.svelte';
   import type { ProjectInfo, TreeNode, WorkspaceMember } from '../types';
   import { areExitedChildrenShown } from '../utils/exitedChildrenScope';
@@ -38,6 +39,8 @@
   let browserOpen = $state(false);
   let browserRef: { loadDirectory: (targetPath?: string) => Promise<void> } | undefined = $state();
   let selectedRootKeys = $state<Set<string>>(new Set());
+  /** The exited tree a new workspace is created from: `tree.roots` does not contain it. */
+  let preselectedInactiveRoot = $state.raw<TreeNode | null>(null);
   let searchQuery = $state('');
   let pickerProject = $state('');
   let saving = $state(false);
@@ -85,6 +88,7 @@
         ? (appStore.workspaces.find((w) => w.id === targetWorkspaceId) ?? null)
         : null;
       const preselect = appStore.workspacePreselectNode;
+      preselectedInactiveRoot = null;
       if (ws) {
         name = ws.name;
         color = ws.color || WORKSPACE_COLORS[0];
@@ -112,6 +116,9 @@
         if (preselect) {
           const root = findContainingRoot(appStore.allSelectableRoots, preselect) ?? preselect;
           next.add(root.node_key);
+          if (!appStore.tree.roots.some((r) => r.node_key === root.node_key)) {
+            preselectedInactiveRoot = root;
+          }
         }
         selectedRootKeys = next;
       }
@@ -201,12 +208,17 @@
     projects: string[];
   }
 
+  function withPreselectedRoot(roots: TreeNode[]): TreeNode[] {
+    const extra = preselectedInactiveRoot;
+    return extra && !roots.some((r) => r.node_key === extra.node_key) ? [extra, ...roots] : roots;
+  }
+
   const allEntries = $derived.by<TreeEntry[]>(() => {
     const scopeId = editingWorkspace?.id ?? appStore.activeWorkspace?.id;
     const roots = areExitedChildrenShown(appStore.exitedChildrenScopes, scopeId)
       ? appStore.tree.roots
       : pruneDeadGhostNodes(appStore.tree.roots);
-    return roots.map((root) => {
+    return withPreselectedRoot(roots).map((root) => {
       const nodes = flattenTree([root]);
       const liveCount = nodes.filter((n) => n.kind === 'live').length;
       const projects = collectTreeProjects([root]);
@@ -269,16 +281,27 @@
       }
     }
 
-    for (const root of appStore.tree.roots) {
+    const roots = withPreselectedRoot(appStore.tree.roots);
+    for (const root of roots) {
       if (!selectedRootKeys.has(root.node_key)) continue;
-      for (const member of buildWorkspaceMembersForTree(appStore.tree.roots, root)) {
+      const live = treeHasLiveNode(root);
+      for (const member of buildWorkspaceMembersForTree(roots, root)) {
         if (!seen.has(member.member_key)) {
           seen.add(member.member_key);
-          members.push(member);
+          // An exited tree was put here on purpose: do not ask whether to keep it.
+          members.push(live ? member : { ...member, lifecycle_state: 'retained' });
         }
       }
     }
     return members;
+  }
+
+  /** Trees of the edited workspace that were deselected. */
+  function deselectedTrees(): TreeNode[] {
+    const current = editingWorkspace?.members ?? [];
+    return appStore.tree.roots.filter(
+      (root) => !selectedRootKeys.has(root.node_key) && treeContainsMember(root, current),
+    );
   }
 
   async function handleSubmit(e: Event): Promise<void> {
@@ -300,7 +323,7 @@
           default_project: defaultProject.trim(),
           default_cwd: defaultCwd.trim(),
           members,
-        });
+        }, deselectedTrees());
       } else {
         await appStore.saveNewWorkspace({
           name: trimmedName,
