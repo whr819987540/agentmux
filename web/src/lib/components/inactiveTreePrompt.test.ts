@@ -11,6 +11,7 @@ import {
 import type { InactiveWorkspaceTree, NoteMeta, TreeNode, TreeResponse, Workspace } from '../types';
 import { DEFAULT_SHORTCUTS } from '../utils/shortcuts';
 import InactiveTreePromptModal from './InactiveTreePromptModal.svelte';
+import WorkspaceModal from './WorkspaceModal.svelte';
 
 function makeNode(overrides: Partial<TreeNode> = {}): TreeNode {
   return {
@@ -458,5 +459,93 @@ describe('inactive workspace session trees and centered prompt modal', () => {
     await appStore.saveUpdatedWorkspace('ws-1', { name: 'Alpha', members: [] });
     expect(appStore.tree.inactive_workspace_trees).toHaveLength(0);
     expect(appStore.filteredRoots).toHaveLength(0);
+  });
+
+  async function submitWorkspaceModal(name?: string): Promise<void> {
+    if (name) {
+      const input = target.querySelector<HTMLInputElement>('#ws-name')!;
+      input.value = name;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    }
+    target.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(appStore.workspaceModalOpen).toBe(false));
+  }
+
+  it('creates a workspace from a kept inactive tree with all its members', async () => {
+    const child = makeNode({ node_key: 'av:child', av_session_id: 'child', title: 'Child Task' });
+    const root = makeNode({ children: [child] });
+    const other = makeNode({ node_key: 'av:other', av_session_id: 'other', kind: 'live', state: 'idle' });
+    appStore.workspaces = [
+      makeWorkspace({ members: [{ member_key: root.node_key, av_session_id: root.av_session_id, lifecycle_state: 'retained' }] }),
+    ];
+    appStore.activeWorkspaceId = 'ws-1';
+    appStore.tree = makeTree([other], [{ workspace_id: 'ws-1', tree_key: root.node_key, status: 'retained', root }]);
+
+    const posted: Array<{ members: Array<Record<string, unknown>> }> = [];
+    let treeRequests = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/tree')) treeRequests += 1;
+        if (url.endsWith('/api/workspaces') && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body));
+          posted.push(body);
+          return jsonResponse(makeWorkspace({ id: 'ws-2', name: body.name, members: body.members }), 201);
+        }
+        return jsonResponse(url.includes('/api/tree') ? appStore.tree : {});
+      }),
+    );
+
+    appStore.openCreateWorkspaceModal(child);
+    mountComponent(WorkspaceModal, {});
+    expect(target.querySelector('.picker-tree-card.checked')?.textContent).toContain('Root Task');
+    await submitWorkspaceModal('Copy');
+
+    expect(posted[0].members.map((m) => [m.member_key, m.lifecycle_state])).toEqual([
+      ['av:antigravity-cli:root', 'retained'],
+      ['av:child', 'retained'],
+    ]);
+    // The new workspace's inactive trees come with the tree, not with the workspace.
+    expect(treeRequests).toBe(1);
+  });
+
+  it('removes a tree deselected in the workspace dialog as a whole tree', async () => {
+    const root = makeNode({ kind: 'live', state: 'idle', tmux_session_id: '$1', tmux_created_at: 101 });
+    const kept = makeNode({ node_key: 'av:kept', av_session_id: 'kept', kind: 'live', state: 'idle', title: 'Kept' });
+    const ws = makeWorkspace({
+      members: [
+        { member_key: root.node_key, av_session_id: root.av_session_id },
+        { member_key: 'av:exited-child', av_session_id: 'exited-child' },
+        { member_key: 'av:kept', av_session_id: 'kept' },
+      ],
+    });
+    appStore.workspaces = [ws];
+    appStore.tree = makeTree([root, kept]);
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.body) calls.push({ url, body: JSON.parse(String(init.body)) });
+        return jsonResponse(url.includes('/api/workspaces/ws-1') ? { ...ws, members: [ws.members[2]] } : {});
+      }),
+    );
+
+    appStore.openEditWorkspaceModal('ws-1');
+    mountComponent(WorkspaceModal, {});
+    const card = Array.from(target.querySelectorAll<HTMLElement>('.picker-tree-card')).find((c) =>
+      c.textContent?.includes('Root Task'),
+    )!;
+    expect(card.classList.contains('checked')).toBe(true);
+    card.click();
+    flushSync();
+    await submitWorkspaceModal();
+
+    const removals = calls.filter((c) => c.url.endsWith('/members/remove'));
+    expect(removals).toHaveLength(1);
+    expect(removals[0].body.av_session_ids).toEqual([root.av_session_id]);
+    expect(calls.findIndex((c) => c === removals[0])).toBeGreaterThan(0); // after the save itself
   });
 });

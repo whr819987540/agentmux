@@ -391,3 +391,39 @@ VALUES ('ws_old', 'av:agy:old-1', 'agy:old-1');`); err != nil {
 		}
 	}
 }
+
+func TestSyncWorkspaceMemberAVID_MovesConversationKeyedMembers(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	member := func(id, tmuxID string, created int64) WorkspaceMember {
+		return WorkspaceMember{MemberKey: "av:" + id, AVSessionID: id, TmuxSessionID: tmuxID, TmuxCreatedAt: created}
+	}
+	a, err := st.CreateWorkspace(ctx, Workspace{Name: "A", Members: []WorkspaceMember{
+		member("x", "$5", 105),
+		member("y", "", 0),       // already a member: the two become one
+		member("older", "$5", 1), // an earlier session that had the same tmux ID
+		member("unknown", "$5", 0),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.SyncWorkspaceMemberAVID(ctx, "$5", 105, "y"); err != nil || n != 1 {
+		t.Fatalf("SyncWorkspaceMemberAVID = %d, %v, want 1 row", n, err)
+	}
+	got, _ := st.GetWorkspace(ctx, a.ID)
+	if keys := memberKeys(got); len(keys) != 3 || keys[0] != "av:older" || keys[1] != "av:unknown" || keys[2] != "av:y" {
+		t.Fatalf("members = %v", keys)
+	}
+	for _, m := range got.Members {
+		if m.MemberKey == "av:y" && (m.TmuxSessionID != "$5" || m.TmuxCreatedAt != 105) {
+			t.Fatalf("moved member lost its terminal: %+v", m)
+		}
+	}
+	if n, err := st.SyncWorkspaceMemberAVID(ctx, "$5", 105, "y"); err != nil || n != 0 {
+		t.Fatalf("second sync = %d, %v, want nothing to do", n, err)
+	}
+}

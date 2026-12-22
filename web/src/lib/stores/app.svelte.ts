@@ -657,7 +657,7 @@ function filterTreeNodesStrict(
   return changed ? out : nodes;
 }
 
-function treeHasLiveNode(root: TreeNode): boolean {
+export function treeHasLiveNode(root: TreeNode): boolean {
   if (root.kind === 'live') return true;
   for (const child of root.children ?? []) {
     if (treeHasLiveNode(child)) return true;
@@ -3392,12 +3392,26 @@ export class AppStore {
     this.workspaces = [...this.workspaces, created];
     this.selectWorkspace(created.id);
     this.closeWorkspaceModal();
+    // An exited tree is listed per workspace in the tree response.
+    if (payload.members?.some((m) => m.lifecycle_state === 'retained')) void this.refreshTree(false);
     this.showToast(`已创建工作区「${created.name}」`);
     return created;
   }
 
-  async saveUpdatedWorkspace(id: string, payload: UpdateWorkspaceRequest): Promise<Workspace> {
-    const updated = await updateWorkspace(id, payload);
+  /**
+   * Saves a workspace. `removedTrees` are the trees taken out of it: they are removed as whole
+   * trees as well, since `payload.members` keeps every member that is not shown right now,
+   * exited children of those trees included.
+   */
+  async saveUpdatedWorkspace(
+    id: string,
+    payload: UpdateWorkspaceRequest,
+    removedTrees: TreeNode[] = [],
+  ): Promise<Workspace> {
+    let updated = await updateWorkspace(id, payload);
+    for (const root of removedTrees) {
+      updated = await removeWorkspaceMembers(id, collectTreeRemovalPayload([root], root));
+    }
     this.workspaces = this.workspaces.map((w) => (w.id === id ? updated : w));
     if (this.tree.inactive_workspace_trees?.length) {
       const nextInactive = this.tree.inactive_workspace_trees.filter(

@@ -1,17 +1,23 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/whr-pc/agentmux/internal/store"
 )
 
 const maxWorkspaceCWDLen = 4096
+
+// treeMemberLookupTimeout bounds the AgentsView calls made while removing a tree.
+const treeMemberLookupTimeout = 5 * time.Second
 
 func validateWorkspaceDefaults(defaultProject, defaultCWD string) error {
 	project := strings.TrimSpace(defaultProject)
@@ -81,9 +87,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspaces_updated")
-	}
+	s.broadcastWorkspacesUpdated(hasRetainedMember(req.Members))
 	writeJSON(w, http.StatusCreated, ws)
 }
 
@@ -136,9 +140,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspaces_updated")
-	}
+	s.broadcastWorkspacesUpdated(req.Members != nil)
 	writeJSON(w, http.StatusOK, ws)
 }
 
@@ -160,9 +162,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspaces_updated")
-	}
+	s.broadcastWorkspacesUpdated(false)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -192,9 +192,7 @@ func (s *Server) handleAddWorkspaceMembers(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspaces_updated")
-	}
+	s.broadcastWorkspacesUpdated(hasRetainedMember(req.Members))
 	writeJSON(w, http.StatusOK, ws)
 }
 
@@ -294,7 +292,8 @@ func (s *Server) handleRemoveWorkspaceMembers(w http.ResponseWriter, r *http.Req
 		tmuxSpecs = append(tmuxSpecs, trimmed)
 	}
 
-	ws, err := s.deps.Store.RemoveWorkspaceMembers(r.Context(), id, req.MemberKeys, req.AVSessionIDs, tmuxSpecs)
+	avSessionIDs := append(req.AVSessionIDs, s.unlistedTreeMembers(r.Context(), id, req.MemberKeys, req.AVSessionIDs)...)
+	ws, err := s.deps.Store.RemoveWorkspaceMembers(r.Context(), id, req.MemberKeys, avSessionIDs, tmuxSpecs)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "workspace not found")
@@ -303,10 +302,58 @@ func (s *Server) handleRemoveWorkspaceMembers(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspaces_updated")
-	}
+	s.broadcastWorkspacesUpdated(true)
 	writeJSON(w, http.StatusOK, ws)
+}
+
+// unlistedTreeMembers returns the sessions recorded in the workspace that belong to the trees
+// being removed although the client did not name them (it does not show them). When
+// AgentsView cannot tell, only the named members are removed.
+func (s *Server) unlistedTreeMembers(ctx context.Context, workspaceID string, memberKeys, avSessionIDs []string) []string {
+	if s.deps.Builder == nil {
+		return nil
+	}
+	treeAVIDs := append([]string(nil), avSessionIDs...)
+	for _, key := range memberKeys {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(key), "av:"); ok {
+			treeAVIDs = append(treeAVIDs, id)
+		}
+	}
+	ws, err := s.deps.Store.GetWorkspace(ctx, workspaceID)
+	if err != nil {
+		return nil // reported by the removal itself
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, treeMemberLookupTimeout)
+	defer cancel()
+	ids, err := s.deps.Builder.MembersOfSameTrees(lookupCtx, ws.Members, treeAVIDs)
+	if err != nil {
+		log.Printf("workspaces: find the other members of the trees removed from %s: %v", workspaceID, err)
+		return nil
+	}
+	return ids
+}
+
+// broadcastWorkspacesUpdated tells the clients to reload the workspaces, and the session
+// tree too when inactive trees may have joined or left one: the tree response lists those,
+// and "workspaces_updated" alone does not reload it.
+func (s *Server) broadcastWorkspacesUpdated(inactiveTreesChanged bool) {
+	if s.deps.StateMachine == nil {
+		return
+	}
+	reason := "workspaces_updated"
+	if inactiveTreesChanged {
+		reason = "workspace_inactive_updated"
+	}
+	s.deps.StateMachine.BroadcastTreeUpdated(reason)
+}
+
+func hasRetainedMember(members []store.WorkspaceMember) bool {
+	for _, m := range members {
+		if m.LifecycleState == store.WorkspaceMemberLifecycleRetained {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleKeepInactiveWorkspaceTree(w http.ResponseWriter, r *http.Request) {
@@ -346,8 +393,6 @@ func (s *Server) handleKeepInactiveWorkspaceTree(w http.ResponseWriter, r *http.
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.deps.StateMachine != nil {
-		s.deps.StateMachine.BroadcastTreeUpdated("workspace_inactive_updated")
-	}
+	s.broadcastWorkspacesUpdated(true)
 	writeJSON(w, http.StatusOK, ws)
 }

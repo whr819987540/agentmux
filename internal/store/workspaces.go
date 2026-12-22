@@ -551,9 +551,10 @@ type WorkspaceMemberTmuxBinding struct {
 	AVSessionID   string
 }
 
-// WorkspaceMembersTrackableByTmux returns tmux-bound workspace members that
-// either still lack an AgentsView session ID or are keyed by tmux identity
-// (so conversation switches like /clear or /new in the same terminal stay synced).
+// WorkspaceMembersTrackableByTmux returns tmux-bound workspace members that still lack an
+// AgentsView session ID, are keyed by tmux identity, or are keyed by a conversation but
+// bound to a known tmux generation, so conversation switches like /clear or /new in the
+// same terminal stay synced (see SyncWorkspaceMemberAVID).
 func (s *Store) WorkspaceMembersTrackableByTmux(ctx context.Context) ([]WorkspaceMemberTmuxBinding, error) {
 	if s == nil {
 		return nil, nil
@@ -561,7 +562,8 @@ func (s *Store) WorkspaceMembersTrackableByTmux(ctx context.Context) ([]Workspac
 	rows, err := s.db.QueryContext(ctx, `
 SELECT DISTINCT tmux_session_id, tmux_created_at, av_session_id
 FROM workspace_members
-WHERE tmux_session_id <> '' AND (av_session_id = '' OR member_key LIKE 'tmux:%')`)
+WHERE tmux_session_id <> ''
+  AND (av_session_id = '' OR member_key LIKE 'tmux:%' OR (member_key LIKE 'av:%' AND tmux_created_at > 0))`)
 	if err != nil {
 		return nil, fmt.Errorf("list trackable tmux workspace members: %w", err)
 	}
@@ -606,6 +608,10 @@ WHERE av_session_id = '' AND tmux_session_id <> ''`)
 // SyncWorkspaceMemberAVID enriches transient tmux-only workspace memberships
 // (and keeps tmux-keyed rows aligned if the session switches conversations) with
 // the discovered av_session_id, returning the number of rows updated.
+//
+// Memberships keyed by a conversation ("av:<id>") move on with their terminal as well:
+// after /clear the workspace holds the conversation the session runs now, not the one it
+// left. They must match the exact tmux generation, because tmux reuses session IDs.
 func (s *Store) SyncWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) (int64, error) {
 	if s == nil || tmuxSessionID == "" || avSessionID == "" {
 		return 0, nil
@@ -623,6 +629,22 @@ WHERE tmux_session_id = ?
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if tmuxCreatedAt > 0 {
+		// OR REPLACE: the new conversation may already be a member of the workspace.
+		res, err := s.db.ExecContext(ctx, `
+UPDATE OR REPLACE workspace_members
+SET member_key = ?, av_session_id = ?, lifecycle_state = ?
+WHERE tmux_session_id = ? AND tmux_created_at = ?
+  AND member_key LIKE 'av:%' AND member_key <> ?`,
+			"av:"+avSessionID, avSessionID, WorkspaceMemberLifecycleActive,
+			tmuxSessionID, tmuxCreatedAt, "av:"+avSessionID,
+		)
+		if err != nil {
+			return n, fmt.Errorf("move workspace members to conversation %s: %w", avSessionID, err)
+		}
+		moved, _ := res.RowsAffected()
+		n += moved
+	}
 	if n > 0 {
 		_, _ = s.db.ExecContext(ctx, `
 UPDATE workspaces
