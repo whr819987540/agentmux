@@ -259,7 +259,7 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" || !prefs.TypeFilterWholeTree {
+	if prefs.LaunchMode != "direct" || prefs.FontSize != 14 || !prefs.InjectParentContext || prefs.TerminalTheme != "almond" || prefs.SelectedRowStyle != "solid" || !prefs.TypeFilterWholeTree {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
@@ -268,12 +268,13 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 		"font_size":              99,
 		"theme":                  "light",
 		"terminal_theme":         "follow",
+		"selected_row_style":     "card",
 		"type_filter_whole_tree": false,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" || updated.TypeFilterWholeTree {
+	if updated.LaunchMode != "shell" || updated.FontSize != 24 || updated.Theme != "light" || updated.TerminalTheme != "follow" || updated.SelectedRowStyle != "card" || updated.TypeFilterWholeTree {
 		t.Fatalf("unexpected updated prefs: %+v", updated)
 	}
 	reloaded, err := st.GetPreferences(ctx)
@@ -282,6 +283,15 @@ func TestRuntimeStatesAndPreferences(t *testing.T) {
 	}
 	if reloaded.TypeFilterWholeTree {
 		t.Fatalf("expected persisted type_filter_whole_tree=false, got true")
+	}
+	if reloaded.SelectedRowStyle != "card" {
+		t.Fatalf("expected persisted selected_row_style=card, got %q", reloaded.SelectedRowStyle)
+	}
+	if updatedSolid, err := st.UpdatePreferences(ctx, map[string]any{"selected_row_style": "solid"}); err != nil || updatedSolid.SelectedRowStyle != "solid" {
+		t.Fatalf("expected selected_row_style=solid, got %+v (err=%v)", updatedSolid, err)
+	}
+	if _, err := st.UpdatePreferences(ctx, map[string]any{"selected_row_style": "outline"}); err == nil {
+		t.Errorf("expected error for invalid selected_row_style")
 	}
 	if updatedTrue, err := st.UpdatePreferences(ctx, map[string]any{"type_filter_whole_tree": true}); err != nil || !updatedTrue.TypeFilterWholeTree {
 		t.Fatalf("expected type_filter_whole_tree=true, got %+v (err=%v)", updatedTrue, err)

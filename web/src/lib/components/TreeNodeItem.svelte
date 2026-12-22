@@ -1001,6 +1001,7 @@
   }
 
   .tree-row {
+    --row-bg: var(--surface-sidebar);
     position: relative;
     display: flex;
     align-items: center;
@@ -1018,6 +1019,7 @@
 
   .tree-row:hover {
     background: var(--surface-hover);
+    --row-bg: color-mix(in srgb, var(--ink-primary) 5.5%, var(--surface-sidebar));
   }
 
   /* R3-L-14: the arrow keys move this ring through the tree. */
@@ -1026,59 +1028,182 @@
     outline-offset: -2px;
   }
 
-  .tree-row.selected {
-    background: var(--surface-selected);
-    box-shadow: inset 2px 0 0 var(--accent);
-  }
-
-  .tree-row.waiting {
+  .tree-row.waiting:not(.selected) {
     background: var(--signal-waiting-bg);
-    box-shadow: inset 2px 0 0 var(--signal-waiting);
+    --row-bg: color-mix(in srgb, var(--signal-waiting) 10%, var(--surface-sidebar));
   }
 
-  .tree-row.waiting.selected {
-    background: color-mix(in srgb, var(--signal-waiting) 20%, transparent);
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.waiting:not(.selected) {
     box-shadow: inset 2px 0 0 var(--signal-waiting);
   }
 
   .tree-row.done:not(.selected) {
     background: var(--signal-done-bg);
-  }
-
-  .tree-row.done.selected {
-    background: color-mix(in srgb, var(--signal-done) 16%, transparent);
-    box-shadow: inset 2px 0 0 var(--signal-done);
+    --row-bg: color-mix(in srgb, var(--signal-done) 9%, var(--surface-sidebar));
   }
 
   .tree-row.highlighted:not(.selected):not(.waiting):not(.done) {
-    background: var(--signal-working-bg);
-    box-shadow: inset 2px 0 0 var(--signal-working);
+    background: color-mix(in srgb, var(--signal-working) 8.5%, transparent);
+    --row-bg: color-mix(in srgb, var(--signal-working) 8.5%, var(--surface-sidebar));
   }
 
-  .tree-row.highlighted.selected:not(.waiting):not(.done) {
-    background: color-mix(in srgb, var(--signal-working) 18%, transparent);
-    box-shadow: inset 2px 0 0 var(--signal-working);
-  }
-
-  .tree-row.ghost {
+  .tree-row.ghost:not(.selected) {
     color: var(--ink-muted);
   }
 
-  .tree-row.ghost .node-title {
+  .tree-row.ghost:not(.selected) .node-title {
     font-weight: 400;
   }
 
-  .tree-row.ghost:hover {
+  .tree-row.ghost:not(.selected):hover {
     color: var(--ink-secondary);
+  }
+
+  /* Selected row — Scheme B (solid, default): high-contrast solid accent pill + inverted ink */
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected:hover {
+    background: var(--selected-solid-bg);
+    --row-bg: var(--selected-solid-bg);
+    color: var(--selected-solid-ink);
+    box-shadow: var(--selected-solid-shadow);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected:focus-visible {
+    outline: 2px solid var(--selected-solid-ink);
+    outline-offset: -3px;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .node-title {
+    font-weight: 600;
+    color: var(--selected-solid-ink);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .chevron-btn {
+    color: rgba(255, 255, 255, 0.88);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .chevron-btn:hover {
+    color: var(--selected-solid-ink);
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot {
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot::after {
+    background: rgba(255, 255, 255, 0.55);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-working,
+  :global(:root:not([data-selected-row-style='card']))
+    .tree-row.selected
+    .state-dot.highlighted:not(.state-waiting_input):not(.state-done) {
+    background: #7dd3fc;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-waiting_input {
+    background: #fbbf24;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-done {
+    background: #6ee7b7;
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-idle,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-shell,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .state-dot.state-other {
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.88);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .ghost-dot {
+    border-color: rgba(255, 255, 255, 0.85);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .profile-badge {
+    background: rgba(255, 255, 255, 0.2);
+    color: var(--selected-solid-ink);
+    border-color: rgba(255, 255, 255, 0.38);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .urgent-tag,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .unread-tag,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .highlight-tag,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .fold-waiting,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .fold-unread,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .fold-highlighted {
+    background: rgba(255, 255, 255, 0.2);
+    color: var(--selected-solid-ink);
+    border-color: rgba(255, 255, 255, 0.4);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .fold-notes,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .pending-badge {
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .pending-badge.failed {
+    color: #fecaca;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .project-tag {
+    background: rgba(255, 255, 255, 0.16);
+    color: rgba(255, 255, 255, 0.92);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .quick-btn {
+    color: rgba(255, 255, 255, 0.9);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .quick-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+    color: var(--selected-solid-ink);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .quick-btn.highlight-quick.active {
+    background: rgba(255, 255, 255, 0.24);
+    color: var(--selected-solid-ink);
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .quick-btn.clear-pending-quick {
+    color: #fde68a;
+  }
+
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.selected .quick-btn.clear-pending-quick:hover {
+    background: rgba(255, 255, 255, 0.22);
+    color: var(--selected-solid-ink);
+  }
+
+  /* Selected row — Scheme A (card): elevated card + 1px accent outline + 3px accent left bar */
+  :global(:root[data-selected-row-style='card']) .tree-row.selected,
+  :global(:root[data-selected-row-style='card']) .tree-row.selected:hover {
+    background: var(--selected-card-bg);
+    --row-bg: var(--selected-card-bg);
+    color: var(--ink-primary);
+    box-shadow:
+      inset 3px 0 0 var(--accent),
+      inset 0 0 0 1px var(--selected-card-border),
+      var(--selected-card-shadow);
+  }
+
+  :global(:root[data-selected-row-style='card']) .tree-row.selected .node-title {
+    font-weight: 600;
+    color: var(--selected-card-title-ink);
   }
 
   .tree-row.dragging {
     opacity: 0.45;
   }
 
-  .tree-row.drop-target,
-  .tree-row.drop-target:hover {
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.drop-target,
+  :global(:root:not([data-selected-row-style='card'])) .tree-row.drop-target:hover,
+  :global(:root[data-selected-row-style='card']) .tree-row.drop-target,
+  :global(:root[data-selected-row-style='card']) .tree-row.drop-target:hover {
     background: var(--accent-soft);
+    --row-bg: color-mix(in srgb, var(--accent) 14%, var(--surface-sidebar));
+    color: var(--ink-primary);
     box-shadow: inset 0 0 0 1.5px var(--accent);
   }
 
@@ -1388,8 +1513,8 @@
     right: 0;
     margin-left: auto;
     border-radius: 5px;
-    background: var(--surface-sidebar);
-    box-shadow: -8px 0 6px -4px var(--surface-sidebar);
+    background: var(--row-bg);
+    box-shadow: -8px 0 6px -4px var(--row-bg);
   }
 
   .tree-row:hover .project-tag,

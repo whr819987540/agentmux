@@ -565,7 +565,7 @@
                 <div class="update-row">
                   <div class="update-meta">
                     <span class="update-target">Linux 服务端</span>
-                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v1.0.7'}</code>
+                    <code class="ver-chip">{appStore.updateStatus?.current_version || 'v1.0.8'}</code>
                     {#if serverUpdateBadge}
                       <span
                         class="version-badge"
@@ -613,7 +613,7 @@
                   <div class="update-row">
                     <div class="update-meta">
                       <span class="update-target">桌面客户端</span>
-                      <code class="ver-chip">{desktopUpdate?.current_version || 'v1.0.7'}</code>
+                      <code class="ver-chip">{desktopUpdate?.current_version || 'v1.0.8'}</code>
                       {#if desktopUpdateBadge}
                         <span
                           class="version-badge"
@@ -731,6 +731,19 @@
                       <option value="light">浅色纯白 (Light)</option>
                     </select>
                   </div>
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="pref-selected-row-style">当前会话选中样式</label>
+                    <select id="pref-selected-row-style" bind:value={form.selected_row_style}>
+                      <option value="solid">实心高反差（主色底 + 反白，默认）</option>
+                      <option value="card">浮起卡片（主色外框 + 3px 左条）</option>
+                    </select>
+                  </div>
+                  <p class="setting-note upload-note">
+                    用于清晰区分左侧当前打开的终端与手动「高亮」/ 等待输入 / 未读状态行；未选中高亮行仅保留轻底纹与标签。
+                  </p>
                 </div>
 
                 <div class="field">

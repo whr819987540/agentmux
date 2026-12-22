@@ -275,6 +275,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   context_prompt_template: '前序会话 ID: {{parent_cid}}，请结合该会话上下文继续后续任务：',
   theme: 'dark',
   terminal_theme: 'almond',
+  selected_row_style: 'solid',
   font_size: DEFAULT_FONT_SIZE,
   notify_on_waiting: true,
   notify_on_done: true,
@@ -2706,6 +2707,8 @@ export class AppStore {
   applyThemeToDocument(): void {
     if (typeof document === 'undefined') return;
     document.documentElement.dataset.theme = this.preferences.theme || 'dark';
+    document.documentElement.dataset.selectedRowStyle =
+      this.preferences.selected_row_style === 'card' ? 'card' : 'solid';
   }
 
   async bootstrap(): Promise<void> {

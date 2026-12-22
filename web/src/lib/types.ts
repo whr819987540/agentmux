@@ -238,6 +238,8 @@ export interface FsDirsResponse {
 
 export type TerminalThemeMode = 'almond' | 'follow' | 'light' | 'dark';
 
+export type SelectedRowStyle = 'solid' | 'card';
+
 export type ShortcutActionId =
   | 'font_zoom_in'
   | 'font_zoom_out'
@@ -261,6 +263,8 @@ export interface Preferences {
   context_prompt_template: string;
   theme: 'light' | 'dark';
   terminal_theme: TerminalThemeMode;
+  /** Sidebar style for the currently active session row ('solid' default | 'card'). */
+  selected_row_style: SelectedRowStyle;
   font_size: number;
   notify_on_waiting: boolean;
   notify_on_done: boolean;
