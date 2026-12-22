@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -871,6 +872,49 @@ func TestManagerWebFallbackUpToDateSkipsChecksumsAndRejectsUntrustedRedirect(t *
 	strictMgr := NewManager(Options{CurrentVersion: "v1.0.1", Repo: "owner/agentmux"})
 	if err := strictMgr.validateDownloadURL("https://evil.example.com/owner/agentmux/releases/tag/v1.0.2"); err == nil {
 		t.Fatal("expected strict validateDownloadURL to reject evil.example.com")
+	}
+}
+
+// An API connection that hangs (packets dropped, no answer) must not use up the whole check:
+// github.com may well be reachable.
+func TestManagerWebFallbackWhenAPIHangs(t *testing.T) {
+	assetName := "agentmux_1.0.6_linux_amd64.tar.gz"
+	var tsURL string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/agentmux/releases/latest":
+			<-r.Context().Done()
+		case "/owner/agentmux/releases/latest":
+			w.Header().Set("Location", tsURL+"/owner/agentmux/releases/tag/v1.0.6")
+			w.WriteHeader(http.StatusFound)
+		case "/owner/agentmux/releases/download/v1.0.6/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", strings.Repeat("a", 64), assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	tsURL = ts.URL
+
+	exePath := filepath.Join(t.TempDir(), "agentmux")
+	_ = os.WriteFile(exePath, []byte("\x7fELF"), 0o755)
+	mgr := NewManager(Options{
+		CurrentVersion:        "v1.0.5",
+		Repo:                  "owner/agentmux",
+		APIBaseURL:            ts.URL,
+		WebBaseURL:            ts.URL,
+		GOOS:                  "linux",
+		GOARCH:                "amd64",
+		ExecutablePath:        exePath,
+		AllowInsecureDownload: true,
+		CheckTimeout:          5 * time.Second,
+	})
+	st, err := mgr.Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check with a hanging API: %v", err)
+	}
+	if !st.UpdateAvailable || st.LatestVersion != "v1.0.6" || st.AssetName != assetName {
+		t.Fatalf("status = %+v, want v1.0.6 found through github.com", st)
 	}
 }
 
