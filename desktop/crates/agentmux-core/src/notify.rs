@@ -1,5 +1,5 @@
 use crate::config::DesktopConfig;
-use crate::sse::StateChangedEvent;
+use crate::sse::{attention_of, SnapshotEvent, StateChangedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -382,6 +382,20 @@ impl NotificationRouter {
         }
     }
 
+    /// [`Self::observe`] for everything missed while disconnected (R4-desktop-01): forgets the
+    /// sessions that no longer need what they were announced for, or no longer exist. Compares
+    /// what the user has to do, not the state names: a finished session is reported as `done`
+    /// first and as `idle` with `unread_done` later, which is still the same announcement.
+    pub fn sync_snapshot(&mut self, snap: &SnapshotEvent) {
+        self.last_notified.retain(|node, (state, _)| {
+            snap.states.get(node).is_some_and(|now| {
+                attention_of(&now.state, now.unread_done) == attention_of(state, false)
+            })
+        });
+        let live = &self.last_notified;
+        self.notified_order.retain(|node| live.contains_key(node));
+    }
+
     pub fn evaluate_at(
         &mut self,
         event: &StateChangedEvent,
@@ -651,6 +665,70 @@ mod tests {
         assert!(router
             .evaluate_at(&sample_event("waiting_input", "x"), &cfg, false, None, t0)
             .is_none());
+    }
+
+    /// Snapshot with the session of [`sample_event`] in `state`.
+    fn snapshot_with(state: &str, unread_done: bool) -> SnapshotEvent {
+        let session = crate::sse::SnapshotSessionState {
+            node_key: "av:antigravity-cli:abc".to_string(),
+            tmux_session_id: "$12".to_string(),
+            state: state.to_string(),
+            detail: String::new(),
+            unread_done,
+        };
+        SnapshotEvent {
+            states: [(session.node_key.clone(), session)].into(),
+            unread_count: None,
+        }
+    }
+
+    /// Announces the session in `state`, reconnects with `snap`, and tells whether the same
+    /// state is announced again a few seconds later.
+    fn announced_again_after(state: &str, snap: &SnapshotEvent) -> bool {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let t0 = Instant::now();
+        let ev = sample_event(state, "a");
+        assert!(router.evaluate_at(&ev, &cfg, false, None, t0).is_some());
+        router.sync_snapshot(snap);
+        router
+            .evaluate_at(&ev, &cfg, false, None, t0 + Duration::from_secs(5))
+            .is_some()
+    }
+
+    #[test]
+    fn a_state_change_missed_while_disconnected_re_arms_the_session() {
+        // R4-desktop-01: `working` was only in the snapshot, so the dedup entry of the first
+        // announcement survived and swallowed the next one for 10 minutes.
+        for state in ["waiting_input", "done"] {
+            assert!(announced_again_after(state, &snapshot_with("working", false)), "{state}");
+            assert!(announced_again_after(state, &snapshot_with("idle", false)), "{state}");
+            assert!(announced_again_after(state, &SnapshotEvent::default()), "{state}: gone");
+        }
+        assert!(announced_again_after("done", &snapshot_with("waiting_input", false)));
+        assert!(announced_again_after("waiting_input", &snapshot_with("done", true)));
+    }
+
+    #[test]
+    fn a_reconnect_without_a_change_does_not_announce_again() {
+        assert!(!announced_again_after("waiting_input", &snapshot_with("waiting_input", false)));
+        // The server keeps a finished session as `done` or as `idle` + `unread_done`.
+        assert!(!announced_again_after("done", &snapshot_with("done", true)));
+        assert!(!announced_again_after("done", &snapshot_with("idle", true)));
+    }
+
+    #[test]
+    fn a_session_summarised_after_a_reconnect_stays_summarised_on_the_next_one() {
+        let mut router = NotificationRouter::new();
+        let cfg = DesktopConfig::default();
+        let t0 = Instant::now();
+        let waiting = snapshot_with("waiting_input", false);
+        // Same order as the client: sync first, then record what the summary announced.
+        router.sync_snapshot(&waiting);
+        router.mark_notified("av:antigravity-cli:abc", "waiting_input", t0);
+        router.sync_snapshot(&waiting);
+        let ev = sample_event("waiting_input", "x");
+        assert!(router.evaluate_at(&ev, &cfg, false, None, t0).is_none());
     }
 
     #[test]

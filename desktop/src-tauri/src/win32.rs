@@ -936,7 +936,9 @@ pub use imp::{
 #[cfg(any(windows, target_os = "linux"))]
 pub use imp::{read_autostart, write_autostart};
 #[cfg(target_os = "linux")]
-pub use imp::{clear_attention, installed_program, relaunch_after_exit, system_command};
+pub use imp::{
+    clear_attention, installed_program, relaunch_after_exit, restorable_size, system_command,
+};
 
 #[cfg(all(test, windows))]
 mod tests {

@@ -8,7 +8,8 @@ use agentmux_core::shell::{
     autostart_command, autostart_needs_write, fit_logical_size, is_offline_page_url,
     launched_minimized, load_window_geometry, main_load_failure, offline_page_url,
     restore_main_geometry, save_window_geometry, HiddenSuspendTimer, MainLoadOutcome,
-    MainLoadState, WindowGeometry, WorkArea, MAIN_MIN_SIZE, SUSPEND_HIDDEN_AFTER,
+    MainLoadState, MainPlacement, MainWindowView, PageCrashRecovery, WindowGeometry, WorkArea,
+    MAIN_MIN_SIZE, SUSPEND_HIDDEN_AFTER, WEB_ERROR_PAGE_PROCESS_GONE,
 };
 use agentmux_core::{
     build_init_script, normalize_external_http_url, normalize_tag,
@@ -307,8 +308,8 @@ pub(crate) struct AppState {
     pub(crate) main_load: Mutex<MainLoadState>,
     /// Hidden/minimized tracking for WebView2 visibility and suspension (R3-M-27).
     pub(crate) main_hidden: Mutex<HiddenSuspendTimer>,
-    /// Last normal (not maximized or minimized) placement of `"main"` (R3-L-15).
-    pub(crate) main_geometry: Mutex<Option<WindowGeometry>>,
+    /// Last normal placement and the maximized state of `"main"` (R3-L-15).
+    pub(crate) main_placement: Mutex<MainPlacement>,
 }
 
 impl AppState {
@@ -427,6 +428,11 @@ fn build_remote_main_capability(identifier: String, origin_pattern: String) -> C
 /// so a stale origin can never be loaded into it (R2-L-17).
 fn grant_remote_origin_capability(app: &AppHandle, cfg: &DesktopConfig) -> Result<(), String> {
     let origin = cfg.allowed_origin().map_err(|e| e.to_string())?;
+    // `add_capability` does not return an error for a pattern it cannot parse but panics with
+    // the ACL locked, after which every IPC call aborts the process (R4-desktop-03).
+    origin
+        .parse::<tauri::utils::url::UrlPattern>()
+        .map_err(|e| format!("不支持的远端地址 {}: {e}", cfg.remote_url))?;
     let state = app_state(app)?;
     let seq = {
         let mut guard = state
@@ -709,6 +715,7 @@ pub(crate) async fn activate_existing_instance_async(app: AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        on_main_shown(&app, &win);
         return;
     }
 
@@ -777,7 +784,12 @@ fn main_window_placement(app: &AppHandle) -> Option<(WindowGeometry, f64)> {
     let primary = primary?;
     let saved = app
         .try_state::<AppState>()
-        .and_then(|st| *st.main_geometry.lock().unwrap_or_else(|p| p.into_inner()))
+        .and_then(|st| {
+            st.main_placement
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .geometry()
+        })
         .or_else(|| window_state_path().and_then(|p| load_window_geometry(&p)));
     let geometry = restore_main_geometry(saved.as_ref(), &areas, &primary);
     let center = (
@@ -797,29 +809,47 @@ fn main_window_placement(app: &AppHandle) -> Option<(WindowGeometry, f64)> {
     Some((geometry, if scale > 0.0 { scale } else { 1.0 }))
 }
 
-/// Remembers the current normal placement of `"main"` (R3-L-15).
+fn main_window_view(win: &tauri::Window) -> MainWindowView {
+    MainWindowView {
+        visible: win.is_visible().unwrap_or(false),
+        minimized: win.is_minimized().unwrap_or(true),
+        maximized: win.is_maximized().unwrap_or(false),
+    }
+}
+
+/// Size of the window in physical pixels, the way `set_size` takes it.
+fn restorable_size(win: &tauri::Window) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    return win32::restorable_size(win);
+    #[cfg(not(target_os = "linux"))]
+    win.inner_size().ok().map(|size| (size.width, size.height))
+}
+
+/// Remembers the current placement of `"main"` (R3-L-15). Main thread only.
 fn remember_main_geometry(app: &AppHandle, win: &tauri::Window) {
-    if win.is_minimized().unwrap_or(true)
-        || win.is_maximized().unwrap_or(true)
-        || !win.is_visible().unwrap_or(false)
-    {
-        return;
-    }
-    let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) else {
-        return;
-    };
-    if size.width == 0 || size.height == 0 {
-        return;
-    }
+    let view = main_window_view(win);
+    let normal = win
+        .outer_position()
+        .ok()
+        .zip(restorable_size(win))
+        .map(|(pos, (width, height))| (pos.x, pos.y, width, height));
     if let Some(state) = app.try_state::<AppState>() {
-        *state.main_geometry.lock().unwrap_or_else(|p| p.into_inner()) = Some(WindowGeometry {
-            x: pos.x,
-            y: pos.y,
-            width: size.width,
-            height: size.height,
-            maximized: false,
-        });
+        state
+            .main_placement
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(view, normal);
     }
+}
+
+/// Remembers only whether `"main"` is maximized. Callable from any thread.
+fn remember_main_maximized(state: &AppState, win: &tauri::WebviewWindow) {
+    let view = main_window_view(&win.as_ref().window());
+    state
+        .main_placement
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .observe(view, None);
 }
 
 /// Writes the last normal placement and the maximized state to `window-state.json`.
@@ -827,20 +857,15 @@ fn persist_main_geometry(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let maximized = app
-        .get_webview_window("main")
-        .and_then(|win| win.is_maximized().ok());
-    let geometry = {
-        let mut guard = state.main_geometry.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(geometry) = guard.as_mut() else {
-            return;
-        };
-        if let Some(maximized) = maximized {
-            geometry.maximized = maximized;
-        }
-        *geometry
-    };
-    if let Some(path) = window_state_path() {
+    if let Some(win) = app.get_webview_window("main") {
+        remember_main_maximized(&state, &win);
+    }
+    let geometry = state
+        .main_placement
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .geometry();
+    if let (Some(geometry), Some(path)) = (geometry, window_state_path()) {
         let _ = save_window_geometry(&path, &geometry);
     }
 }
@@ -888,12 +913,24 @@ fn on_main_shown(app: &AppHandle, win: &tauri::WebviewWindow) {
     if was_hidden {
         win32::set_webview_visible(win, true);
     }
+    // R4-desktop-05: a window built hidden or minimized could not be maximized then.
+    let maximize = app.try_state::<AppState>().is_some_and(|st| {
+        st.main_placement
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_maximize_on_show()
+    });
+    if maximize {
+        let _ = win.maximize();
+    }
 }
 
 /// Result of a top-level navigation in `"main"` (R3-M-16): on failure show the local offline
 /// page (retry / settings) instead of WebView2's error page; on success forget the failure.
+/// Also gets the death of the page process (R4-desktop-06), whatever page it was showing.
 fn handle_main_load_result(app: &AppHandle, url: String, outcome: MainLoadOutcome) {
-    if url::Url::parse(&url).is_ok_and(|u| is_offline_page_url(&u)) {
+    let process_gone = outcome.web_error_status == WEB_ERROR_PAGE_PROCESS_GONE;
+    if !process_gone && url::Url::parse(&url).is_ok_and(|u| is_offline_page_url(&u)) {
         return;
     }
     let Some(state) = app.try_state::<AppState>() else {
@@ -913,11 +950,17 @@ fn handle_main_load_result(app: &AppHandle, url: String, outcome: MainLoadOutcom
             }
         }
         Some(reason) => {
-            let attempt = state
-                .main_load
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .on_failure(reason.clone());
+            let (attempt, recovery) = {
+                let mut load = state.main_load.lock().unwrap_or_else(|p| p.into_inner());
+                if process_gone {
+                    load.on_page_crash(reason.clone(), Instant::now())
+                } else {
+                    (
+                        load.on_failure(reason.clone()),
+                        PageCrashRecovery::ShowOfflinePage,
+                    )
+                }
+            };
             let _ = update_notification_status(app, |st| {
                 st.main_window_error = Some(format!("工作台加载失败：{reason}"));
             });
@@ -925,6 +968,19 @@ fn handle_main_load_result(app: &AppHandle, url: String, outcome: MainLoadOutcom
             let handle = app.clone();
             // Not from inside the WebView2 event handler.
             tauri::async_runtime::spawn(async move {
+                if let PageCrashRecovery::ReloadAfter(delay) = recovery {
+                    tokio::time::sleep(delay).await;
+                    let still_down = handle.try_state::<AppState>().is_some_and(|st| {
+                        st.main_load
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .is_attempt(attempt)
+                    });
+                    if still_down {
+                        let _ = reload_main_window_async(handle, false).await;
+                    }
+                    return;
+                }
                 let Some(win) = handle.get_webview_window("main") else {
                     return;
                 };
@@ -1151,16 +1207,14 @@ fn build_main_window_blocking(
         // The builder took logical units; pin the exact physical placement (mixed DPI).
         let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
         let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
-        if let Some(state) = app.try_state::<AppState>() {
-            *state
-                .main_geometry
+        let maximize = app.try_state::<AppState>().is_some_and(|state| {
+            state
+                .main_placement
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(WindowGeometry {
-                maximized: false,
-                ..g
-            });
-        }
-        if g.maximized && visible && !minimized {
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .built(g, visible && !minimized)
+        });
+        if maximize {
             let _ = win.maximize();
         }
     }
@@ -1247,6 +1301,8 @@ async fn replace_main_window_locked(
         .webview_url_with_focus(focus_node.as_deref())
         .map_err(|e| e.to_string())?;
 
+    // R4-desktop-05: the replacement is maximized if this one is.
+    remember_main_maximized(state, &existing);
     let _recreate_guard = state.main_recreating.enter();
     let destroyed_rx = state.main_destroyed.subscribe();
 
@@ -2077,7 +2133,7 @@ pub fn run() {
                 notifications: notification_hub,
                 main_load: Mutex::new(MainLoadState::default()),
                 main_hidden: Mutex::new(HiddenSuspendTimer::default()),
-                main_geometry: Mutex::new(None),
+                main_placement: Mutex::new(MainPlacement::default()),
             });
 
             grant_remote_origin_capability(&handle, &initial_config)
@@ -2420,6 +2476,69 @@ mod tests {
                 .is_none(),
             "unrelated origin should remain denied"
         );
+    }
+
+    #[test]
+    fn dynamic_acl_supports_ipv6_and_takes_the_host_literally() {
+        // R4-desktop-03: an IPv6 literal made `add_capability` panic; a `*` host would have
+        // granted the bridge to other hosts.
+        for (remote_url, denied) in [
+            (
+                "http://[::1]:22180/",
+                ["http://[::2]:22180/", "http://[::1]:22181/", "https://[::1]:22180/"],
+            ),
+            (
+                "https://[FD7A:115C:A1E0::1]/term/",
+                [
+                    "https://[fd7a:115c:a1e0::2]/term/",
+                    "https://[fd7a:115c:a1e0::1]:8443/term/",
+                    "https://evil.example.com/",
+                ],
+            ),
+            (
+                "http://*.example.com/",
+                [
+                    "http://evil.example.com/",
+                    "http://a.b.example.com/",
+                    "http://example.com/",
+                ],
+            ),
+        ] {
+            let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+            let authority = ctx.runtime_authority_mut();
+            let cfg = DesktopConfig {
+                remote_url: remote_url.to_string(),
+                ..Default::default()
+            };
+            authority
+                .add_capability(build_remote_main_capability(
+                    "remote-main-dynamic-test".to_string(),
+                    cfg.allowed_origin().unwrap(),
+                ))
+                .unwrap();
+            let access = |url: &str, cmd: &str| {
+                let origin = Origin::Remote {
+                    url: Url::parse(url).unwrap(),
+                };
+                authority
+                    .resolve_access(cmd, "main", "main", &origin)
+                    .is_some()
+            };
+
+            // What Tauri sees: the page itself, and the bare origin of an IPC request.
+            let page = cfg.webview_url_with_focus(Some("tmux:$1:1")).unwrap();
+            for url in [page.as_str(), &cfg.remote_origin().unwrap()] {
+                for cmd in REMOTE_ALLOWED_COMMANDS {
+                    assert!(access(url, cmd), "'{cmd}' for {url}");
+                }
+                for cmd in REMOTE_DENIED_COMMANDS {
+                    assert!(!access(url, cmd), "'{cmd}' for {url}");
+                }
+            }
+            for url in denied {
+                assert!(!access(url, "check_for_updates"), "{remote_url} grants {url}");
+            }
+        }
     }
 
     #[test]

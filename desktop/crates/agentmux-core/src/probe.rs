@@ -214,6 +214,16 @@ pub fn classify_auth_check(status: u16, location: Option<&str>, request_url: &Ur
     }
 }
 
+/// How to make the notification channel trust a private CA, appended to its TLS errors
+/// (R4-desktop-07: Linux used to get the Windows instructions).
+pub fn notification_tls_hint(windows: bool) -> &'static str {
+    if windows {
+        "请确认局域网根证书已导入 Windows 受信任根证书颁发机构"
+    } else {
+        "请把局域网根证书（.crt）放入 /usr/local/share/ca-certificates/ 并运行 sudo update-ca-certificates，或在设置中填写自定义根证书 PEM 路径"
+    }
+}
+
 /// Classifies a transport error from its full text (source chain included).
 pub fn classify_transport_error(text: &str, is_timeout: bool) -> (ProbeVerdict, String) {
     let lower = text.to_ascii_lowercase();
@@ -284,6 +294,14 @@ mod tests {
             classify_health(502, None, &url, ""),
             HttpStep::Fail(ProbeVerdict::Http, _)
         ));
+    }
+
+    #[test]
+    fn notification_tls_hint_matches_the_platform() {
+        assert!(notification_tls_hint(true).contains("Windows"));
+        let linux = notification_tls_hint(false);
+        assert!(linux.contains("update-ca-certificates") && linux.contains("自定义根证书"));
+        assert!(!linux.contains("Windows"));
     }
 
     #[test]

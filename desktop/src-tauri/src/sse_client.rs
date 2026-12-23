@@ -1,7 +1,8 @@
 use agentmux_core::{
     parse_snapshot, parse_state_changed, remote_url_from_redirect, should_retract_toast,
     toast_tag_for_node, ChannelFailure, ChannelHealth, DesktopConfig, NotificationRouter,
-    NotificationStatusSnapshot, ReconnectBackoff, SessionTracker, SseParser, TOAST_TAG_SUMMARY,
+    NotificationStatusSnapshot, ReconnectBackoff, SessionTracker, SnapshotEvent,
+    SnapshotReconcile, SseParser, TOAST_TAG_SUMMARY,
 };
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -36,6 +37,13 @@ impl SseState {
             clear_channel_alert(app);
         }
         self.health.on_reconfigured();
+    }
+
+    /// Brings the known session states and the notification dedup in line with a `snapshot`.
+    fn reconcile_snapshot(&mut self, snap: &SnapshotEvent) -> SnapshotReconcile {
+        // R4-desktop-01: before the caller records what the offline summary announces.
+        self.router.sync_snapshot(snap);
+        self.tracker.reconcile_snapshot(snap)
     }
 }
 
@@ -308,7 +316,10 @@ fn classify_reqwest_error(err: &reqwest::Error) -> (ChannelFailure, String) {
     } else if is_tls_error_text(&lower) {
         (
             ChannelFailure::Tls,
-            format!("TLS/证书校验失败: {base}（请确认局域网根证书已导入 Windows 受信任根证书颁发机构）"),
+            format!(
+                "TLS/证书校验失败: {base}（{}）",
+                agentmux_core::probe::notification_tls_hint(cfg!(windows))
+            ),
         )
     } else {
         (ChannelFailure::Transient, format!("SSE 连接失败: {base}"))
@@ -577,7 +588,7 @@ fn handle_snapshot_frame(
             return;
         }
     };
-    let reconcile = sse.tracker.reconcile_snapshot(&snap);
+    let reconcile = sse.reconcile_snapshot(&snap);
     for tag in reconcile.resolved_tags {
         retract_toast(app, tag);
     }
@@ -668,6 +679,38 @@ mod tests {
         // Closing the channel reports `false` so the subscriber loop can exit.
         drop(tx);
         assert!(!wait_for_sse_reconfigure(&mut rx, &initial).await);
+    }
+
+    #[test]
+    fn a_reconnect_snapshot_updates_the_notification_dedup_too() {
+        // R4-desktop-01: waiting (announced) -> disconnected, approved -> waiting again.
+        let frame = |event: &str, data: &str| agentmux_core::SseFrame {
+            event: event.to_string(),
+            data: data.to_string(),
+            id: None,
+            retry_ms: None,
+        };
+        let waiting = parse_state_changed(&frame(
+            "state_changed",
+            r#"{"node_key":"tmux:$1:1","tmux_session_id":"$1","state":"waiting_input","should_notify":true}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        let snapshot = parse_snapshot(&frame(
+            "snapshot",
+            r#"{"states":{"tmux:$1:1":{"tmux_session_id":"$1","state":"working"}}}"#,
+        ))
+        .unwrap()
+        .unwrap();
+
+        let cfg = DesktopConfig::default();
+        let mut sse = SseState::default();
+        sse.tracker.observe_state_changed(&waiting);
+        assert!(sse.router.evaluate(&waiting, &cfg, false, None).is_some());
+        assert!(sse.router.evaluate(&waiting, &cfg, false, None).is_none());
+        let reconcile = sse.reconcile_snapshot(&snapshot);
+        assert_eq!(reconcile.resolved_tags, [toast_tag_for_node("tmux:$1:1")]);
+        assert!(sse.router.evaluate(&waiting, &cfg, false, None).is_some());
     }
 
     #[test]

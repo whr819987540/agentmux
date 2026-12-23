@@ -90,13 +90,13 @@ pub fn parse_snapshot(frame: &SseFrame) -> Result<Option<SnapshotEvent>, serde_j
 
 /// What a session needs from the user, as far as offline catch-up is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attention {
+pub(crate) enum Attention {
     None,
     Waiting,
     Done,
 }
 
-fn attention_of(state: &str, unread_done: bool) -> Attention {
+pub(crate) fn attention_of(state: &str, unread_done: bool) -> Attention {
     match state {
         "waiting_input" => Attention::Waiting,
         "done" => Attention::Done,

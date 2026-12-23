@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 // ---------------------------------------------------------------------------------------
@@ -26,6 +26,9 @@ pub const WEB_ERROR_TIMEOUT: i32 = 7;
 pub const WEB_ERROR_CONNECTION_ABORTED: i32 = 9;
 pub const WEB_ERROR_CANNOT_CONNECT: i32 = 12;
 pub const WEB_ERROR_HOST_NAME_NOT_RESOLVED: i32 = 13;
+/// Not a load error and not a WebView2 value: the process rendering the page is gone
+/// (R4-desktop-06), so the window shows a dead frame until something is loaded again.
+pub const WEB_ERROR_PAGE_PROCESS_GONE: i32 = -1;
 
 /// Browser engine that renders the workbench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub fn main_load_failure(outcome: &MainLoadOutcome) -> Option<String> {
         return None;
     }
     let reason = match outcome.web_error_status {
+        WEB_ERROR_PAGE_PROCESS_GONE => "页面进程意外退出（可能是内存不足或页面崩溃）",
         1..=5 => match outcome.engine {
             WebEngine::WebView2 => "证书校验失败（工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」）",
             WebEngine::WebKitGtk => "证书校验失败（工作台由 WebKitGTK 加载，只信任系统证书：请把根证书放入 /usr/local/share/ca-certificates/ 并运行 sudo update-ca-certificates）",
@@ -87,6 +91,23 @@ pub fn offline_retry_delay(consecutive_failures: u32) -> Duration {
         2 => Duration::from_secs(30),
         _ => Duration::from_secs(60),
     }
+}
+
+/// A page process that dies again this soon is not replaced right away: whatever is loaded
+/// next would most likely take it down again.
+const PAGE_CRASH_LOOP_WINDOW: Duration = Duration::from_secs(10);
+/// Crashes within this time of each other count as one series for the retry delay, even if
+/// the workbench loaded in between.
+const PAGE_CRASH_SERIES_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// What to do about a page process that is gone (R4-desktop-06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageCrashRecovery {
+    /// Show the offline page, which retries by itself after [`offline_retry_delay`].
+    ShowOfflinePage,
+    /// Load nothing for now, then reload the workbench if [`MainLoadState::is_attempt`] still
+    /// holds for the returned attempt.
+    ReloadAfter(Duration),
 }
 
 /// URL of the local offline page (`http://tauri.localhost/...` on Windows, the `tauri://`
@@ -130,6 +151,8 @@ pub struct MainLoadState {
     /// Set right before Rust itself navigates `"main"` to the offline page, consumed by the
     /// navigation guard: a page cannot send the window there on its own.
     offline_navigation_armed: bool,
+    /// Last crash of the page process and the length of the current series.
+    last_crash: Option<(Instant, u32)>,
 }
 
 impl MainLoadState {
@@ -138,6 +161,33 @@ impl MainLoadState {
         self.failure = Some(reason);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.consecutive_failures
+    }
+
+    /// Records that the page process is gone; returns the attempt for the offline page and how
+    /// to recover. A crashing page usually loads fine first, so unlike load failures the retry
+    /// delay keeps growing across successful loads.
+    pub fn on_page_crash(&mut self, reason: String, now: Instant) -> (u32, PageCrashRecovery) {
+        let previous = self
+            .last_crash
+            .map(|(at, series)| (now.saturating_duration_since(at), series))
+            .filter(|(elapsed, _)| *elapsed < PAGE_CRASH_SERIES_WINDOW);
+        let series = previous.map_or(1, |(_, series)| series.saturating_add(1));
+        self.last_crash = Some((now, series));
+
+        let attempt = self.on_failure(reason).max(series);
+        self.consecutive_failures = attempt;
+        let recovery = match previous {
+            Some((elapsed, _)) if elapsed < PAGE_CRASH_LOOP_WINDOW => {
+                PageCrashRecovery::ReloadAfter(offline_retry_delay(attempt))
+            }
+            _ => PageCrashRecovery::ShowOfflinePage,
+        };
+        (attempt, recovery)
+    }
+
+    /// `false` once the workbench loaded or failed again since failure number `attempt`.
+    pub fn is_attempt(&self, attempt: u32) -> bool {
+        self.failure.is_some() && self.consecutive_failures == attempt
     }
 
     /// The workbench loaded: forget the failure. Returns `true` if it had failed before.
@@ -393,6 +443,91 @@ pub fn restore_main_geometry(
     geometry
 }
 
+/// State of the `"main"` window at one moment, for [`MainPlacement::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainWindowView {
+    pub visible: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+}
+
+/// A window that is to be maximized but does not report it yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PendingMaximize {
+    #[default]
+    None,
+    /// Not on screen yet, where it cannot be maximized.
+    OnShow,
+    /// Asked for; the window manager has not answered yet.
+    Requested,
+}
+
+/// Placement of `"main"` while the app runs: what the next window (or the next start) gets.
+///
+/// R4-desktop-05: that includes the maximized state, which a window that is hidden, minimized
+/// or just being shown does not report correctly.
+#[derive(Debug, Default)]
+pub struct MainPlacement {
+    geometry: Option<WindowGeometry>,
+    pending_maximize: PendingMaximize,
+}
+
+impl MainPlacement {
+    pub fn geometry(&self) -> Option<WindowGeometry> {
+        self.geometry
+    }
+
+    /// A window was built at `geometry`. Returns `true` when it has to be maximized now;
+    /// otherwise that waits for [`Self::take_maximize_on_show`].
+    pub fn built(&mut self, geometry: WindowGeometry, on_screen: bool) -> bool {
+        self.geometry = Some(geometry);
+        self.pending_maximize = match (geometry.maximized, on_screen) {
+            (false, _) => PendingMaximize::None,
+            (true, false) => PendingMaximize::OnShow,
+            (true, true) => PendingMaximize::Requested,
+        };
+        self.pending_maximize == PendingMaximize::Requested
+    }
+
+    /// The window is on screen; returns `true` (once) when it still has to be maximized.
+    pub fn take_maximize_on_show(&mut self) -> bool {
+        let wanted = self.pending_maximize == PendingMaximize::OnShow;
+        if wanted {
+            self.pending_maximize = PendingMaximize::Requested;
+        }
+        wanted
+    }
+
+    /// Records the window's current state. `normal` is its placement `(x, y, width, height)`,
+    /// used only while it is not maximized. A window that is not on screen keeps what was
+    /// recorded before.
+    pub fn observe(&mut self, view: MainWindowView, normal: Option<(i32, i32, u32, u32)>) {
+        if !view.visible || view.minimized {
+            return;
+        }
+        if view.maximized {
+            self.pending_maximize = PendingMaximize::None;
+        }
+        let maximized = view.maximized || self.pending_maximize != PendingMaximize::None;
+        match normal {
+            Some((x, y, width, height)) if !view.maximized && width > 0 && height > 0 => {
+                self.geometry = Some(WindowGeometry {
+                    x,
+                    y,
+                    width,
+                    height,
+                    maximized,
+                });
+            }
+            _ => {
+                if let Some(geometry) = self.geometry.as_mut() {
+                    geometry.maximized = maximized;
+                }
+            }
+        }
+    }
+}
+
 /// Reads `window-state.json`; anything unreadable counts as "nothing saved".
 pub fn load_window_geometry(path: &Path) -> Option<WindowGeometry> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -521,6 +656,71 @@ mod tests {
             1,
             "counter restarts after a success"
         );
+    }
+
+    #[test]
+    fn a_dead_page_process_is_a_failure_with_its_own_reason() {
+        for engine in [WebEngine::WebKitGtk, WebEngine::WebView2] {
+            let reason = main_load_failure(&MainLoadOutcome {
+                engine,
+                ..outcome(false, WEB_ERROR_PAGE_PROCESS_GONE, None)
+            })
+            .unwrap();
+            assert!(reason.contains("页面进程意外退出"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn page_crashes_never_turn_into_a_tight_reload_loop() {
+        // R4-desktop-06. Worst case: every page dies one second after it is loaded, the
+        // workbench as well as the offline page.
+        let mut state = MainLoadState::default();
+        let start = Instant::now();
+        let mut now = start;
+        let mut loads = 0;
+        while now < start + Duration::from_secs(600) {
+            let (attempt, recovery) = state.on_page_crash("x".into(), now);
+            assert!(state.is_attempt(attempt));
+            match recovery {
+                // Dies before its own countdown is over.
+                PageCrashRecovery::ShowOfflinePage => {}
+                PageCrashRecovery::ReloadAfter(delay) => {
+                    assert!(delay >= Duration::from_secs(15), "{delay:?}");
+                    now += delay;
+                    state.on_loaded();
+                    assert!(!state.is_attempt(attempt));
+                }
+            }
+            loads += 1;
+            now += Duration::from_secs(1);
+        }
+        assert!(loads <= 24, "{loads} page loads in 10 minutes");
+    }
+
+    #[test]
+    fn a_single_page_crash_shows_the_offline_page_at_once() {
+        let mut state = MainLoadState::default();
+        let start = Instant::now();
+        assert_eq!(
+            state.on_page_crash("x".into(), start),
+            (1, PageCrashRecovery::ShowOfflinePage)
+        );
+        // The workbench works for a minute after each retry: the delay still grows.
+        for (minute, attempt) in [(1, 2), (2, 3)] {
+            assert!(state.on_loaded());
+            let now = start + Duration::from_secs(60 * minute);
+            assert_eq!(
+                state.on_page_crash("x".into(), now),
+                (attempt, PageCrashRecovery::ShowOfflinePage)
+            );
+        }
+        // Much later it is a new incident.
+        state.on_loaded();
+        let later = start + Duration::from_secs(3600);
+        assert_eq!(state.on_page_crash("x".into(), later).0, 1);
+        // Failed loads in between are counted as usual.
+        assert_eq!(state.on_failure("y".into()), 2);
+        assert!(!state.is_attempt(1) && state.is_attempt(2));
     }
 
     #[test]
@@ -656,6 +856,100 @@ mod tests {
             restore_main_geometry(None, &areas, &primary),
             default_main_geometry(&primary)
         );
+    }
+
+    const NORMAL: MainWindowView = MainWindowView {
+        visible: true,
+        minimized: false,
+        maximized: false,
+    };
+    const MAXIMIZED: MainWindowView = MainWindowView {
+        maximized: true,
+        ..NORMAL
+    };
+    /// Hidden windows report "not maximized", and so do minimized ones on Windows.
+    const HIDDEN: MainWindowView = MainWindowView {
+        visible: false,
+        ..NORMAL
+    };
+    const MINIMIZED: MainWindowView = MainWindowView {
+        minimized: true,
+        ..NORMAL
+    };
+
+    fn saved_maximized() -> WindowGeometry {
+        WindowGeometry {
+            x: 10,
+            y: 20,
+            width: 1300,
+            height: 800,
+            maximized: true,
+        }
+    }
+
+    #[test]
+    fn a_hidden_start_keeps_the_maximized_state_until_the_first_show() {
+        // R4-desktop-05 (a): `--minimized` start of a window that was maximized.
+        let mut placement = MainPlacement::default();
+        assert!(!placement.built(saved_maximized(), false), "cannot maximize while hidden");
+        placement.observe(HIDDEN, Some((0, 0, 1300, 800)));
+        assert_eq!(
+            placement.geometry(),
+            Some(saved_maximized()),
+            "quitting without ever opening the window must not lose it"
+        );
+
+        // Shown: the window reports its normal placement until it really is maximized.
+        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        assert!(placement.take_maximize_on_show());
+        assert!(!placement.take_maximize_on_show(), "only for the first show");
+        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        let shown = WindowGeometry {
+            x: 12,
+            y: 24,
+            ..saved_maximized()
+        };
+        assert_eq!(placement.geometry(), Some(shown));
+        placement.observe(MAXIMIZED, Some((0, 0, 1920, 1040)));
+        assert_eq!(
+            placement.geometry(),
+            Some(shown),
+            "the size to return to is not the maximized one"
+        );
+
+        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        assert!(!placement.geometry().unwrap().maximized, "restored by the user");
+    }
+
+    #[test]
+    fn a_rebuilt_window_gets_the_maximized_state_of_the_old_one() {
+        // R4-desktop-05 (b): address or token changed in the settings.
+        let normal = WindowGeometry {
+            maximized: false,
+            ..saved_maximized()
+        };
+        let mut placement = MainPlacement::default();
+        assert!(!placement.built(normal, true));
+        assert!(!placement.take_maximize_on_show());
+        placement.observe(MAXIMIZED, None);
+        assert_eq!(placement.geometry(), Some(saved_maximized()));
+        assert!(placement.built(saved_maximized(), true));
+
+        // Rebuilt while minimized or hidden: maximized once it is on screen again.
+        for off_screen in [MINIMIZED, HIDDEN] {
+            placement.observe(MAXIMIZED, None);
+            placement.observe(off_screen, None);
+            let kept = placement.geometry().unwrap();
+            assert_eq!(kept, saved_maximized());
+            assert!(!placement.built(kept, false));
+            assert!(placement.take_maximize_on_show());
+        }
+
+        // Restored by the user before the rebuild: stays normal.
+        placement.observe(MAXIMIZED, None);
+        placement.observe(NORMAL, None);
+        assert_eq!(placement.geometry(), Some(normal));
+        assert!(!placement.built(normal, true));
     }
 
     #[test]
