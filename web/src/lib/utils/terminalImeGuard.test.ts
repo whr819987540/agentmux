@@ -407,3 +407,57 @@ describe('terminalImeGuard', () => {
     h.cleanup();
   });
 });
+
+describe('commits without compositionstart (WebKitGTK)', () => {
+  function setup() {
+    const h = createMockHarness();
+    const input = vi.fn();
+    h.terminal.input = input;
+    // Registered before the guard, like xterm's own listener.
+    const xtermEnd = vi.fn();
+    h.textarea.addEventListener('compositionend', xtermEnd);
+    const guard = attachTerminalImeGuard(h.terminal, h.container);
+    const key229 = () =>
+      h.textarea.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 229 } as KeyboardEventInit));
+    const composition = (type: string, data = '') =>
+      h.textarea.dispatchEvent(new CompositionEvent(type, { data, bubbles: true }));
+    return { h, input, xtermEnd, guard, key229, composition };
+  }
+
+  it('hides the unpaired compositionend: xterm already sends the text for keydown 229', () => {
+    const { h, input, xtermEnd, guard, key229, composition } = setup();
+    key229();
+    composition('compositionend', '中文');
+    expect(xtermEnd).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+    guard.dispose();
+    h.cleanup();
+  });
+
+  it('sends a commit that no key announced exactly once', async () => {
+    const { h, input, xtermEnd, guard, key229, composition } = setup();
+    key229();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    composition('compositionend', '号');
+    expect(xtermEnd).not.toHaveBeenCalled();
+    expect(input.mock.calls).toEqual([['号', true]]);
+    guard.dispose();
+    h.cleanup();
+  });
+
+  it('leaves regular composition sessions to xterm, also when blur came first', () => {
+    const { h, input, xtermEnd, guard, composition } = setup();
+    composition('compositionstart');
+    composition('compositionupdate', 'ni');
+    composition('compositionend', '你');
+    expect(xtermEnd).toHaveBeenCalledTimes(1);
+
+    composition('compositionstart');
+    h.textarea.dispatchEvent(new FocusEvent('blur'));
+    composition('compositionend', '好');
+    expect(xtermEnd).toHaveBeenCalledTimes(2);
+    expect(input).not.toHaveBeenCalled();
+    guard.dispose();
+    h.cleanup();
+  });
+});

@@ -17,19 +17,37 @@ pub const OFFLINE_PAGE: &str = "offline.html";
 /// cancelled (e.g. by the navigation guard); not a load failure.
 pub const WEB_ERROR_OPERATION_CANCELED: i32 = 14;
 
-/// What WebView2 reported in `NavigationCompleted` for a top-level navigation of `"main"`.
+/// Error statuses used for WebKitGTK, which has no such enum: the equivalent
+/// `COREWEBVIEW2_WEB_ERROR_STATUS` values, so both engines share the classification below.
+pub const WEB_ERROR_UNKNOWN: i32 = 0;
+pub const WEB_ERROR_CERTIFICATE: i32 = 5;
+pub const WEB_ERROR_UNREACHABLE: i32 = 6;
+pub const WEB_ERROR_TIMEOUT: i32 = 7;
+pub const WEB_ERROR_CONNECTION_ABORTED: i32 = 9;
+pub const WEB_ERROR_CANNOT_CONNECT: i32 = 12;
+pub const WEB_ERROR_HOST_NAME_NOT_RESOLVED: i32 = 13;
+
+/// Browser engine that renders the workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebEngine {
+    WebView2,
+    WebKitGtk,
+}
+
+/// What the web engine reported for a top-level navigation of `"main"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MainLoadOutcome {
+    pub engine: WebEngine,
     pub is_success: bool,
-    /// `COREWEBVIEW2_WEB_ERROR_STATUS` value.
+    /// `COREWEBVIEW2_WEB_ERROR_STATUS` value (or its equivalent, see `WEB_ERROR_*`).
     pub web_error_status: i32,
-    /// HTTP status of the main document, when WebView2 knows it (0 / `None` otherwise).
+    /// HTTP status of the main document, when the engine knows it (0 / `None` otherwise).
     pub http_status: Option<i32>,
 }
 
 /// Describes why the workbench failed to load, or `None` when it loaded (or the navigation
 /// was merely cancelled). An HTTP 5xx document (e.g. the reverse proxy's 502 while the
-/// server restarts) counts as a failure even when WebView2 rendered it.
+/// server restarts) counts as a failure even when the engine rendered it.
 pub fn main_load_failure(outcome: &MainLoadOutcome) -> Option<String> {
     let http = outcome.http_status.filter(|code| *code > 0);
     if let Some(code) = http.filter(|code| *code >= 500) {
@@ -39,7 +57,10 @@ pub fn main_load_failure(outcome: &MainLoadOutcome) -> Option<String> {
         return None;
     }
     let reason = match outcome.web_error_status {
-        1..=5 => "证书校验失败（工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」）",
+        1..=5 => match outcome.engine {
+            WebEngine::WebView2 => "证书校验失败（工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」）",
+            WebEngine::WebKitGtk => "证书校验失败（工作台由 WebKitGTK 加载，只信任系统证书：请把根证书放入 /usr/local/share/ca-certificates/ 并运行 sudo update-ca-certificates）",
+        },
         6 => "服务器不可达",
         7 => "连接超时",
         8 => "服务端响应无效",
@@ -50,9 +71,12 @@ pub fn main_load_failure(outcome: &MainLoadOutcome) -> Option<String> {
         17 | 18 => "服务器要求身份验证",
         _ => "页面加载失败",
     };
-    Some(match http {
-        Some(code) => format!("{reason}（HTTP {code}）"),
-        None => format!("{reason}（WebView2 错误 {}）", outcome.web_error_status),
+    Some(match (http, outcome.engine) {
+        (Some(code), _) => format!("{reason}（HTTP {code}）"),
+        (None, WebEngine::WebView2) => {
+            format!("{reason}（WebView2 错误 {}）", outcome.web_error_status)
+        }
+        (None, WebEngine::WebKitGtk) => reason.to_string(),
     })
 }
 
@@ -173,6 +197,43 @@ pub fn autostart_needs_write(current: Option<&str>, desired: &str) -> bool {
         Some(existing) => !existing.trim().eq_ignore_ascii_case(desired.trim()),
         None => true,
     }
+}
+
+/// `Exec=` value of the XDG autostart entry (`~/.config/autostart/*.desktop`), the Linux
+/// counterpart of [`autostart_command`]. The path is quoted as the Desktop Entry
+/// Specification requires: `"`, `` ` ``, `$` and `\` are escaped inside the quotes, that
+/// backslash is escaped once more by the string value rules, and `%` starts a field code.
+pub fn autostart_desktop_exec(exe: &Path) -> String {
+    let mut quoted = String::new();
+    for c in exe.to_string_lossy().chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str(r"\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str(r"\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    format!("\"{quoted}\" {MINIMIZED_ARG}")
+}
+
+/// The whole autostart entry for `exec` (see [`autostart_desktop_exec`]).
+pub fn autostart_desktop_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName={AUTOSTART_VALUE_NAME}\n\
+         Comment=AgentMux desktop client\nExec={exec}\nIcon=agentmux-desktop\n\
+         Terminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// The `Exec=` value of a desktop entry, or `None` without one.
+pub fn desktop_entry_exec(entry: &str) -> Option<&str> {
+    entry
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Exec="))
+        .map(str::trim)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -350,6 +411,7 @@ mod tests {
 
     fn outcome(ok: bool, status: i32, http: Option<i32>) -> MainLoadOutcome {
         MainLoadOutcome {
+            engine: WebEngine::WebView2,
             is_success: ok,
             web_error_status: status,
             http_status: http,
@@ -382,6 +444,35 @@ mod tests {
             proxy.contains("HTTP 502"),
             "a rendered 502 page still counts"
         );
+    }
+
+    #[test]
+    fn webkitgtk_load_failures_use_linux_wording() {
+        let fail = |status| {
+            main_load_failure(&MainLoadOutcome {
+                engine: WebEngine::WebKitGtk,
+                ..outcome(false, status, None)
+            })
+        };
+        let tls = fail(WEB_ERROR_CERTIFICATE).unwrap();
+        assert!(tls.contains("update-ca-certificates") && !tls.contains("Windows"));
+        let dns = fail(WEB_ERROR_HOST_NAME_NOT_RESOLVED).unwrap();
+        assert!(dns.contains("DNS") && !dns.contains("WebView2"));
+        assert_eq!(fail(WEB_ERROR_OPERATION_CANCELED), None);
+    }
+
+    #[test]
+    fn autostart_desktop_entry_quotes_the_path_and_round_trips() {
+        let exec = autostart_desktop_exec(Path::new("/opt/My Apps/AgentMux 100%.AppImage"));
+        assert_eq!(exec, r#""/opt/My Apps/AgentMux 100%%.AppImage" --minimized"#);
+        assert_eq!(
+            autostart_desktop_exec(Path::new(r#"/a$b"c\d"#)),
+            r#""/a\\$b\\"c\\\\d" --minimized"#
+        );
+        let entry = autostart_desktop_entry(&exec);
+        assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
+        assert_eq!(desktop_entry_exec(&entry), Some(exec.as_str()));
+        assert_eq!(desktop_entry_exec("[Desktop Entry]\nName=x\n"), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@
  * positioning so browser/OS IME candidate popups do not jitter when tmux or
  * TUI apps refresh terminal output.
  *
- * Two complementary guards:
+ * Three complementary guards:
  * 1. Non-composing: coalesces `_syncTextArea()` onto `requestAnimationFrame`
  *    and ignores transient moves while the hardware cursor is hidden
  *    (`CSI ? 25 l`, `coreService.isCursorHidden`), catching up on `onRender`
@@ -12,6 +12,8 @@
  *    `(left, top)` for the duration of the composition session and suppresses
  *    redundant `onRender`-driven `updateCompositionElements()` reflows when
  *    preedit text has not changed.
+ * 3. Commits without a composition session (WebKitGTK, i.e. the Linux desktop client):
+ *    keeps an unpaired `compositionend` from xterm, which would send the text twice.
  */
 
 export interface XtermDisposableLike {
@@ -59,6 +61,7 @@ export interface XtermGuardTarget {
     fontFamily?: string;
     fontSize?: number;
   };
+  input?(data: string, wasUserInput?: boolean): void;
   onRender(listener: (ev: { start: number; end: number }) => void): XtermDisposableLike;
   onResize(listener: (ev: { cols: number; rows: number }) => void): XtermDisposableLike;
   _core?: XtermCoreLike;
@@ -122,6 +125,10 @@ export function attachTerminalImeGuard(
 
   let disposed = false;
   let composing = false;
+  /** Between `compositionstart` and its `compositionend`; unlike `composing`, blur keeps it. */
+  let compositionOpen = false;
+  /** A keydown 229 whose text xterm picks up from the textarea in its own 0 ms timer. */
+  let imeKeydownPending = false;
   let hasVisibleSync = false;
   let lastSyncedKey = '';
   let lastValidLeft = '';
@@ -378,7 +385,35 @@ export function attachTerminalImeGuard(
     };
   }
 
+  function handleImeKeydown(ev: KeyboardEvent): void {
+    if (ev.keyCode !== 229) return;
+    imeKeydownPending = true;
+    setTimeout(() => {
+      imeKeydownPending = false;
+    }, 0);
+  }
+
+  /**
+   * The Linux client's input methods commit text as keydown 229, `input`, `compositionend`,
+   * without any `compositionstart`. xterm sends the text because of the keydown and again on
+   * `compositionend`, cut at the offset of some earlier commit ("你好" + "中文" arrived as
+   * "你好中文中文"). A commit without a key (candidate picked with the mouse) is only
+   * announced by this event, so it is sent from here.
+   */
+  function handleUnpairedCompositionEnd(ev: CompositionEvent): void {
+    if (disposed) return;
+    if (compositionOpen) {
+      compositionOpen = false;
+      return;
+    }
+    ev.stopImmediatePropagation();
+    if (!imeKeydownPending && ev.data) {
+      terminal.input?.(ev.data, true);
+    }
+  }
+
   function handleCompositionStart(): void {
+    compositionOpen = true;
     if (disposed) return;
     cancelSyncFrame();
     clearPostPaintTimer();
@@ -419,6 +454,8 @@ export function attachTerminalImeGuard(
     // right before xterm's own CompositionHelper bubble listeners run.
     textarea.addEventListener('compositionstart', handleCompositionStart, true);
     textarea.addEventListener('compositionupdate', handleCompositionUpdate, true);
+    textarea.addEventListener('keydown', handleImeKeydown, true);
+    textarea.addEventListener('compositionend', handleUnpairedCompositionEnd, true);
     // Use bubble phase for end/blur so xterm finalizes composition before unlocking.
     textarea.addEventListener('compositionend', finishComposition);
     textarea.addEventListener('blur', finishComposition);
@@ -463,6 +500,8 @@ export function attachTerminalImeGuard(
       if (textarea) {
         textarea.removeEventListener('compositionstart', handleCompositionStart, true);
         textarea.removeEventListener('compositionupdate', handleCompositionUpdate, true);
+        textarea.removeEventListener('keydown', handleImeKeydown, true);
+        textarea.removeEventListener('compositionend', handleUnpairedCompositionEnd, true);
         textarea.removeEventListener('compositionend', finishComposition);
         textarea.removeEventListener('blur', finishComposition);
       }

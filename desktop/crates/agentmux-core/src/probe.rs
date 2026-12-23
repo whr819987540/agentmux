@@ -224,7 +224,11 @@ pub fn classify_transport_error(text: &str, is_timeout: bool) -> (ProbeVerdict, 
     {
         (
             ProbeVerdict::Tls,
-            format!("{text}（自定义 CA 只用于后台通知和测试连接；工作台由 WebView2 加载，需要把根证书导入 Windows「受信任的根证书颁发机构」）"),
+            if cfg!(windows) {
+                format!("{text}（自定义 CA 只用于后台通知和测试连接；工作台由 WebView2 加载，需要把根证书导入 Windows「受信任的根证书颁发机构」）")
+            } else {
+                format!("{text}（自定义 CA 只用于后台通知和测试连接；工作台由 WebKitGTK 加载，需要把根证书放入 /usr/local/share/ca-certificates/ 并运行 sudo update-ca-certificates）")
+            },
         )
     } else if is_timeout || lower.contains("timed out") {
         (ProbeVerdict::Timeout, text.to_string())

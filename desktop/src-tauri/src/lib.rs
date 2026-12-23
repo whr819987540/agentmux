@@ -1005,7 +1005,28 @@ fn sync_autostart(enabled: bool, force: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// Keeps the XDG autostart entry in line with `launch_at_login`. Only the command is
+/// compared: an entry the user disabled in the desktop's startup settings stays disabled.
+#[cfg(target_os = "linux")]
+fn sync_autostart(enabled: bool, force: bool) -> Result<(), String> {
+    // Keep the Windows helpers referenced on every platform.
+    let _ = (autostart_command, autostart_needs_write);
+    let current = win32::read_autostart();
+    if enabled {
+        let (_, program) = win32::installed_program()?;
+        let desired = agentmux_core::shell::autostart_desktop_exec(&program);
+        if current.as_deref() != Some(desired.as_str()) {
+            win32::write_autostart(Some(&desired))?;
+        }
+        Ok(())
+    } else if force {
+        win32::write_autostart(None)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn sync_autostart(_enabled: bool, _force: bool) -> Result<(), String> {
     // Keep the shared helpers referenced on every platform.
     let _ = (autostart_command, autostart_needs_write);
@@ -1070,6 +1091,11 @@ fn build_main_window_blocking(
             .position(f64::from(g.x) / scale, f64::from(g.y) / scale),
         None => builder.inner_size(1360.0, 860.0).center(),
     };
+
+    // The terminal writes the clipboard without a user gesture (OSC 52) and reads images from
+    // it; WebView2 asks the user for that instead.
+    #[cfg(target_os = "linux")]
+    let builder = builder.enable_clipboard_access();
 
     let win = builder
         .visible(visible)
@@ -1600,7 +1626,7 @@ async fn get_notification_status(app: AppHandle) -> NotificationStatusSnapshot {
 async fn send_test_notification(app: AppHandle) -> Result<NotificationStatusSnapshot, String> {
     let app_for_toast = app.clone();
     let title = "AgentMux 测试通知".to_string();
-    let body = "如果你看到这条 Windows Toast，说明桌面通知工作正常。点击可返回工作台。".to_string();
+    let body = "如果你看到这条系统通知，说明桌面通知工作正常。点击可返回工作台。".to_string();
     let summary = format!("{title} — {body}");
 
     let spec = win32::ToastSpec {
@@ -2124,6 +2150,8 @@ pub fn run() {
                     if *focused {
                         if let Some(win) = window.app_handle().get_webview_window("main") {
                             on_main_shown(window.app_handle(), &win);
+                            #[cfg(target_os = "linux")]
+                            win32::clear_attention(&win);
                         }
                     }
                 }

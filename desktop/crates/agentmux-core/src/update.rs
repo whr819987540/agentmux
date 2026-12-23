@@ -10,6 +10,8 @@ use url::Url;
 pub const DEFAULT_UPDATE_REPO: &str = "whr819987540/agentmux";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
+/// Architecture in the Linux package names; only x86_64 desktop packages are published.
+const LINUX_PACKAGE_ARCH: &str = "amd64";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -132,6 +134,13 @@ pub enum InstallKind {
     Portable,
     Nsis,
     Msi,
+    /// Linux AppImage, replaced in place.
+    #[serde(rename = "appimage")]
+    AppImage,
+    /// Linux `.deb` installed under `/usr`, updated through `pkexec apt-get`.
+    Deb,
+    /// Any other Linux binary (e.g. a local `cargo build`): never updated automatically.
+    Unmanaged,
 }
 
 impl InstallKind {
@@ -140,8 +149,39 @@ impl InstallKind {
             InstallKind::Portable => "绿色便携版",
             InstallKind::Nsis => "NSIS 安装版",
             InstallKind::Msi => "MSI 安装版",
+            InstallKind::AppImage => "AppImage 便携版",
+            InstallKind::Deb => "deb 安装版",
+            InstallKind::Unmanaged => "自行构建版",
         }
     }
+}
+
+/// How the running Linux client was installed. `appimage` / `appdir` are the `APPIMAGE` and
+/// `APPDIR` variables of the AppImage runtime. They only count when `exe` really runs from
+/// that mount: a terminal that is itself an AppImage leaks both to everything started in it,
+/// and an update would then overwrite *that* application.
+pub fn detect_linux_install_kind(
+    exe: &Path,
+    appimage: Option<&Path>,
+    appdir: Option<&Path>,
+) -> InstallKind {
+    if own_appimage(exe, appimage, appdir).is_some() {
+        InstallKind::AppImage
+    } else if exe.starts_with("/usr/bin") || exe.starts_with("/usr/lib") {
+        InstallKind::Deb
+    } else {
+        InstallKind::Unmanaged
+    }
+}
+
+/// The AppImage file `exe` runs from, if any (see [`detect_linux_install_kind`]).
+pub fn own_appimage<'a>(
+    exe: &Path,
+    appimage: Option<&'a Path>,
+    appdir: Option<&Path>,
+) -> Option<&'a Path> {
+    let appdir = appdir.filter(|dir| dir.is_absolute() && dir.parent().is_some())?;
+    appimage.filter(|file| file.is_absolute() && exe.starts_with(appdir))
 }
 
 pub fn detect_install_kind(exe_path: &Path, has_uninstaller: bool) -> InstallKind {
@@ -256,7 +296,7 @@ impl UpdateStatusSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedWindowsAssets {
+pub struct SelectedAssets {
     pub asset: GitHubAsset,
     pub checksums: GitHubAsset,
     pub effective_kind: InstallKind,
@@ -265,14 +305,14 @@ pub struct SelectedWindowsAssets {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedRelease {
     pub snapshot: UpdateStatusSnapshot,
-    pub selected: Option<SelectedWindowsAssets>,
+    pub selected: Option<SelectedAssets>,
 }
 
-pub fn select_windows_assets(
+pub fn select_release_assets(
     assets: &[GitHubAsset],
     tag: &str,
     preferred_kind: InstallKind,
-) -> Option<SelectedWindowsAssets> {
+) -> Option<SelectedAssets> {
     let checksums = assets.iter().find(|a| a.name == "SHA256SUMS.txt")?.clone();
     let ver = normalize_tag(tag);
     let ver_no_v = ver.strip_prefix('v').unwrap_or(&ver);
@@ -316,6 +356,12 @@ pub fn select_windows_assets(
             .cloned()
     };
 
+    // Names given by the Tauri bundler: `AgentMux_<version>_amd64.deb` / `.AppImage`.
+    let find_linux = |ext: &str| {
+        let exact = format!("AgentMux_{ver_no_v}_{LINUX_PACKAGE_ARCH}.{ext}");
+        assets.iter().find(|a| a.name == exact).cloned()
+    };
+
     let (asset, effective_kind) = match preferred_kind {
         InstallKind::Portable => find_portable()
             .map(|a| (a, InstallKind::Portable))
@@ -326,9 +372,14 @@ pub fn select_windows_assets(
         InstallKind::Msi => find_msi()
             .map(|a| (a, InstallKind::Msi))
             .or_else(|| find_nsis().map(|a| (a, InstallKind::Nsis)))?,
+        // No cross-over between the Linux packages: an AppImage cannot replace files owned
+        // by dpkg and the other way round.
+        InstallKind::AppImage => (find_linux("AppImage")?, InstallKind::AppImage),
+        InstallKind::Deb => (find_linux("deb")?, InstallKind::Deb),
+        InstallKind::Unmanaged => return None,
     };
 
-    Some(SelectedWindowsAssets {
+    Some(SelectedAssets {
         asset,
         checksums,
         effective_kind,
@@ -375,7 +426,7 @@ pub fn evaluate_release(
         !release.draft && !release.prerelease && !latest.is_empty() && is_newer_version(&cur, &latest);
 
     let mut selected = if update_available {
-        select_windows_assets(&release.assets, &latest, install_kind)
+        select_release_assets(&release.assets, &latest, install_kind)
     } else {
         None
     };
@@ -387,9 +438,11 @@ pub fn evaluate_release(
         match &selected {
             None => {
                 can_auto_install = false;
-                auto_install_reason = Some(format!(
-                    "发布版本 {latest} 缺少匹配的 Windows 安装包或 SHA256SUMS.txt"
-                ));
+                auto_install_reason = Some(if install_kind == InstallKind::Unmanaged {
+                    "当前程序不是通过 AppImage 或 deb 安装的，无法自动更新".to_string()
+                } else {
+                    format!("发布版本 {latest} 缺少匹配的安装包或 SHA256SUMS.txt")
+                });
             }
             Some(sel) => {
                 if !is_allowed_download_url(&sel.asset.browser_download_url)
@@ -600,10 +653,10 @@ pub fn build_fallback_release_from_checksums(
     }
 }
 
-/// Builds a synthetic `GitHubRelease` with the canonical Windows asset URLs when
+/// Builds a synthetic `GitHubRelease` with the canonical desktop asset URLs when
 /// `SHA256SUMS.txt` suffered a transient network error during the web fallback check.
 /// The actual install step still downloads and strictly verifies `SHA256SUMS.txt`.
-pub fn build_canonical_windows_fallback_release(
+pub fn build_canonical_fallback_release(
     web_base: &str,
     repo: &str,
     tag: &str,
@@ -620,6 +673,8 @@ pub fn build_canonical_windows_fallback_release(
         format!("AgentMux_{ver_no_v}_x64_portable.exe"),
         format!("AgentMux_{ver_no_v}_x64-setup.exe"),
         format!("AgentMux_{ver_no_v}_x64_en-US.msi"),
+        format!("AgentMux_{ver_no_v}_{LINUX_PACKAGE_ARCH}.AppImage"),
+        format!("AgentMux_{ver_no_v}_{LINUX_PACKAGE_ARCH}.deb"),
     ];
     let assets = names
         .into_iter()
@@ -792,7 +847,10 @@ pub fn installer_launch(
     system_root: Option<&str>,
 ) -> Option<InstallerLaunch> {
     match kind {
-        InstallKind::Portable => None,
+        InstallKind::Portable
+        | InstallKind::AppImage
+        | InstallKind::Deb
+        | InstallKind::Unmanaged => None,
         InstallKind::Nsis => Some(InstallerLaunch {
             program: package.to_path_buf(),
             parameters: "/P /UPDATE /R".to_string(),
@@ -824,7 +882,10 @@ fn installer_exit_codes(kind: InstallKind) -> (&'static [i64], &'static [i64]) {
         InstallKind::Nsis => (&[0], &[1]),
         // MSI: 3010 / 1641 = success, reboot required / initiated; 1602 = user cancelled.
         InstallKind::Msi => (&[0, 3010, 1641], &[1602]),
-        InstallKind::Portable => (&[0], &[]),
+        InstallKind::Portable
+        | InstallKind::AppImage
+        | InstallKind::Deb
+        | InstallKind::Unmanaged => (&[0], &[]),
     }
 }
 
@@ -855,6 +916,9 @@ pub fn build_installer_update_ps1(
         InstallKind::Nsis => "nsis",
         InstallKind::Msi => "msi",
         InstallKind::Portable => "portable",
+        InstallKind::AppImage => "appimage",
+        InstallKind::Deb => "deb",
+        InstallKind::Unmanaged => "unmanaged",
     };
     let marker_fn = ps_write_marker_fn(&ps_single_quote(&marker_path.to_string_lossy()), kind_label);
     let (ok_codes, cancel_codes) = installer_exit_codes(kind);
@@ -952,6 +1016,16 @@ pub fn parse_update_result_marker(raw: &str) -> Option<UpdateResultMarker> {
 }
 
 impl UpdateResultMarker {
+    /// The `key=value` text read back by [`parse_update_result_marker`].
+    pub fn to_file_text(&self) -> String {
+        let code = self.code.map(|c| c.to_string()).unwrap_or_default();
+        let message = self.message.replace(['\r', '\n'], " ");
+        format!(
+            "status={}\ncode={code}\nkind={}\nmessage={message}\n",
+            self.status, self.kind
+        )
+    }
+
     pub fn is_success(&self) -> bool {
         self.status == "ok"
     }
@@ -1125,6 +1199,91 @@ mod tests {
         assert!(eval_same.selected.is_none());
     }
 
+    // Unix paths are not absolute on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn detect_linux_install_kind_only_trusts_our_own_appimage_mount() {
+        let appimage = Path::new("/home/me/Apps/AgentMux.AppImage");
+        let mount = Path::new("/tmp/.mount_AgentMabc");
+        let inside = Path::new("/tmp/.mount_AgentMabc/usr/bin/agentmux-desktop");
+        assert_eq!(
+            detect_linux_install_kind(inside, Some(appimage), Some(mount)),
+            InstallKind::AppImage
+        );
+        assert_eq!(own_appimage(inside, Some(appimage), Some(mount)), Some(appimage));
+
+        // Started from a terminal that is an AppImage itself: APPIMAGE names the terminal.
+        let installed = Path::new("/usr/bin/agentmux-desktop");
+        let terminal = Path::new("/home/me/Apps/SomeTerminal.AppImage");
+        let terminal_mount = Path::new("/tmp/.mount_SomeTxyz");
+        assert_eq!(
+            detect_linux_install_kind(installed, Some(terminal), Some(terminal_mount)),
+            InstallKind::Deb
+        );
+        assert_eq!(own_appimage(installed, Some(terminal), Some(terminal_mount)), None);
+        assert_eq!(own_appimage(installed, Some(terminal), Some(Path::new("/"))), None);
+
+        assert_eq!(
+            detect_linux_install_kind(Path::new("/src/target/release/agentmux-desktop"), None, None),
+            InstallKind::Unmanaged
+        );
+    }
+
+    #[test]
+    fn linux_kinds_only_select_their_own_package() {
+        let release = build_canonical_fallback_release(
+            DEFAULT_GITHUB_WEB_BASE,
+            DEFAULT_UPDATE_REPO,
+            "v1.2.0",
+            "https://github.com/whr819987540/agentmux/releases/tag/v1.2.0",
+        );
+        let pick = |kind| evaluate_release("v1.1.0", &release, kind, None);
+
+        let appimage = pick(InstallKind::AppImage);
+        assert!(appimage.snapshot.can_auto_install);
+        assert_eq!(
+            appimage.snapshot.asset_name.as_deref(),
+            Some("AgentMux_1.2.0_amd64.AppImage")
+        );
+        let deb = pick(InstallKind::Deb);
+        assert_eq!(deb.snapshot.asset_name.as_deref(), Some("AgentMux_1.2.0_amd64.deb"));
+        assert_eq!(deb.snapshot.install_kind, InstallKind::Deb);
+
+        let unmanaged = pick(InstallKind::Unmanaged);
+        assert!(unmanaged.snapshot.update_available && !unmanaged.snapshot.can_auto_install);
+        assert!(unmanaged.selected.is_none());
+
+        // A release from before the Linux client existed offers nothing to install.
+        let mut windows_only = release.clone();
+        windows_only
+            .assets
+            .retain(|a| !a.name.ends_with(".deb") && !a.name.ends_with(".AppImage"));
+        let none = evaluate_release("v1.1.0", &windows_only, InstallKind::Deb, None);
+        assert!(!none.snapshot.can_auto_install && none.selected.is_none());
+        let windows = evaluate_release("v1.1.0", &release, InstallKind::Nsis, None);
+        assert_eq!(
+            windows.snapshot.asset_name.as_deref(),
+            Some("AgentMux_1.2.0_x64-setup.exe")
+        );
+        assert_eq!(
+            serde_json::to_string(&InstallKind::AppImage).unwrap(),
+            "\"appimage\""
+        );
+    }
+
+    #[test]
+    fn update_result_marker_text_round_trips() {
+        let marker = UpdateResultMarker {
+            status: "failed".to_string(),
+            code: Some(100),
+            kind: "deb".to_string(),
+            message: "line one\nline two".to_string(),
+        };
+        let parsed = parse_update_result_marker(&marker.to_file_text()).unwrap();
+        assert_eq!(parsed.message, "line one line two");
+        assert_eq!((parsed.status, parsed.code, parsed.kind), (marker.status, marker.code, marker.kind));
+    }
+
     #[test]
     fn evaluate_release_rejects_untrusted_download_host() {
         let rel = GitHubRelease {
@@ -1234,7 +1393,7 @@ mod tests {
         );
         assert!(!release.assets.iter().any(|a| a.name.contains("evil")));
 
-        let canonical = build_canonical_windows_fallback_release(
+        let canonical = build_canonical_fallback_release(
             DEFAULT_GITHUB_WEB_BASE,
             DEFAULT_UPDATE_REPO,
             "v1.0.5",

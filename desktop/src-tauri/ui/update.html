@@ -338,7 +338,7 @@
           <span class="ver-num accent" id="latestVer"></span>
         </div>
       </div>
-      <span class="kind-badge" id="kindBadge">Windows 客户端</span>
+      <span class="kind-badge" id="kindBadge" data-linux="Linux 客户端">Windows 客户端</span>
     </div>
 
     <div class="meta hidden" id="metaRow"></div>
@@ -354,7 +354,7 @@
     </div>
     <div class="box warn hidden" id="warnBox"></div>
     <div class="box err hidden" id="errorBox"></div>
-    <div class="box info hidden" id="manualHintBox">
+    <div class="box info hidden" id="manualHintBox" data-linux="手动更新方法：点击下方「在 GitHub 查看」打开最新版本页下载对应包——deb 安装版运行 sudo apt install ./AgentMux_<版本>_amd64.deb 覆盖安装；AppImage 版退出当前客户端后替换原文件，并确认有执行权限 (chmod +x)。">
       手动更新方法：点击下方「在 GitHub 查看」打开最新版本页下载对应包——安装版（<code>-setup.exe</code> / <code>.msi</code>）直接运行覆盖安装，便携版（<code>_portable.exe</code>）退出当前客户端后直接替换原文件即可。
     </div>
 
@@ -393,6 +393,14 @@
         return window.__TAURI__.event.listen(eventName, handler);
       }
       return Promise.resolve(() => {});
+    }
+
+    // Texts are written for Windows; `data-linux` holds the Linux wording of an element.
+    const IS_LINUX = /Linux/.test(navigator.userAgent);
+    if (IS_LINUX) {
+      document.querySelectorAll('[data-linux]').forEach((el) => {
+        el.textContent = el.dataset.linux;
+      });
     }
 
     const els = {
@@ -436,6 +444,9 @@
     function kindLabel(kind) {
       if (kind === 'nsis') return 'NSIS 安装版';
       if (kind === 'msi') return 'MSI 安装版';
+      if (kind === 'appimage') return 'AppImage 便携版';
+      if (kind === 'deb') return 'deb 安装版';
+      if (kind === 'unmanaged') return '自行构建版';
       return '绿色便携版';
     }
 

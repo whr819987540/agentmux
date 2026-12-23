@@ -403,7 +403,7 @@
     sendingTestNotif = true;
     try {
       await invoke('send_test_notification');
-      appStore.showToast('已发送 Windows 测试通知，请查看系统右下角/通知中心');
+      appStore.showToast('已发送测试通知，请查看系统通知/通知中心');
     } catch (err) {
       appStore.showToast(`测试通知失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -694,6 +694,9 @@
                       <span>
                         <strong>Windows 客户端</strong>：下载 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。
                       </span>
+                      <span>
+                        <strong>Linux 客户端</strong>：下载 <code>AgentMux_&lt;版本&gt;_amd64.deb</code> 后运行 <code>sudo apt install ./AgentMux_&lt;版本&gt;_amd64.deb</code>，或退出后替换 <code>.AppImage</code>。
+                      </span>
                     </div>
                   </div>
                 {/if}
@@ -834,7 +837,7 @@
 
                   <div class="field">
                     {#if hasDesktopBridge}
-                      <span class="field-caption">Windows 桌面通知</span>
+                      <span class="field-caption">系统桌面通知</span>
                       <div class="perm-inline">
                         <button
                           type="button"

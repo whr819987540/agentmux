@@ -299,9 +299,87 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux-desktop:
+    name: Build Linux Tauri Client (deb, AppImage)
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    # The oldest supported image: binaries and the libraries bundled into the AppImage need
+    # at least the glibc they were built with.
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      # linuxdeploy is an AppImage itself; do not depend on FUSE on the runner.
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install WebKitGTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libxdo-dev patchelf \
+            file xdg-utils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          shared-key: linux-desktop-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Build deb & AppImage
+        working-directory: desktop/src-tauri
+        env:
+          TAURI_VERSION: ${{ needs.prepare.outputs.tauri_version }}
+        run: |
+          set -euo pipefail
+          printf '{"version":"%s"}\n' "${TAURI_VERSION}" > tauri.release.conf.json
+          cargo tauri build --config ./tauri.release.conf.json --verbose
+
+      - name: Collect Linux desktop release artifacts
+        shell: bash
+        env:
+          TAURI_VERSION: ${{ needs.prepare.outputs.tauri_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist/linux-desktop
+          # The desktop updater looks these exact names up in the release.
+          for file in \
+            "deb/AgentMux_${TAURI_VERSION}_amd64.deb" \
+            "appimage/AgentMux_${TAURI_VERSION}_amd64.AppImage"; do
+            if [[ ! -f "desktop/target/release/bundle/${file}" ]]; then
+              echo "::error::${file} not found in desktop/target/release/bundle/"
+              ls -R desktop/target/release/bundle | head -50
+              exit 1
+            fi
+            cp "desktop/target/release/bundle/${file}" release-dist/linux-desktop/
+          done
+          ls -lh release-dist/linux-desktop/
+
+      - name: Upload Linux desktop release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-desktop
+          path: release-dist/linux-desktop/*
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: [prepare, build-linux, build-windows]
+    needs: [prepare, build-linux, build-windows, build-linux-desktop]
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -356,6 +434,8 @@ jobs:
           PORTABLE_FILE="$(require_single "Windows portable exe" release-assets/*_portable.exe)"
           NSIS_FILE="$(require_single "Windows NSIS installer" release-assets/*-setup.exe)"
           MSI_FILE="$(require_single "Windows MSI installer" release-assets/*.msi)"
+          DEB_FILE="$(require_single "Linux desktop deb" release-assets/AgentMux_*_amd64.deb)"
+          APPIMAGE_FILE="$(require_single "Linux desktop AppImage" release-assets/AgentMux_*_amd64.AppImage)"
           LINUX_AMD64_FILE="$(require_single "Linux amd64 archive" release-assets/*_linux_amd64.tar.gz)"
           LINUX_ARM64_FILE="$(require_single "Linux arm64 archive" release-assets/*_linux_arm64.tar.gz)"
 
@@ -365,6 +445,8 @@ jobs:
               "${PORTABLE_FILE}" \
               "${NSIS_FILE}" \
               "${MSI_FILE}" \
+              "${DEB_FILE}" \
+              "${APPIMAGE_FILE}" \
               "${LINUX_AMD64_FILE}" \
               "${LINUX_ARM64_FILE}" > SHA256SUMS.txt
           )
@@ -376,6 +458,9 @@ jobs:
             - \`${PORTABLE_FILE}\` — 绿色单文件版（免安装，直接运行）
             - \`${NSIS_FILE}\` — NSIS 安装包
             - \`${MSI_FILE}\` — MSI 安装包
+          - **Linux Client (x86_64)**
+            - \`${DEB_FILE}\` — Ubuntu 22.04+ / Debian 12+ 安装包（\`sudo apt install ./${DEB_FILE}\`）
+            - \`${APPIMAGE_FILE}\` — 免安装单文件版（\`chmod +x\` 后直接运行）
           - **Linux Server (embedded Web UI + deploy configs)**
             - \`${LINUX_AMD64_FILE}\` — Linux x86_64
             - \`${LINUX_ARM64_FILE}\` — Linux arm64

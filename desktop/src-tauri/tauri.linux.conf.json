@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "category": "Development",
+    "shortDescription": "AgentMux desktop client",
+    "longDescription": "Tree terminal cockpit for tmux sessions and coding agents running on an AgentMux server.",
+    "linux": {
+      "deb": {
+        "depends": ["libssl3", "xdg-utils"],
+        "recommends": ["pkexec"]
+      }
+    }
+  }
+}

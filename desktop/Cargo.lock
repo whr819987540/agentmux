@@ -29,6 +29,7 @@ version = "1.0.9"
 dependencies = [
  "agentmux-core",
  "futures-util",
+ "gtk",
  "reqwest",
  "serde",
  "serde_json",
@@ -36,6 +37,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "url",
+ "webkit2gtk",
  "webview2-com",
  "windows",
 ]
