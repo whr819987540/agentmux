@@ -19,6 +19,19 @@ func memberAVSessionID(m store.WorkspaceMember) string {
 	return ""
 }
 
+// unsyncedParents maps the known child sessions of rows (pending and failed relations, by
+// ascending ID) to their parents. It applies to live and exited children alike, so that
+// building a tree and removing one agree on what belongs together (R4-tree-04).
+func unsyncedParents(rows []store.PendingContinuation) map[string]string {
+	parents := make(map[string]string, len(rows))
+	for _, row := range rows {
+		if row.ChildAVSessionID != "" && row.ParentAVSessionID != "" && row.ChildAVSessionID != row.ParentAVSessionID {
+			parents[row.ChildAVSessionID] = row.ParentAVSessionID
+		}
+	}
+	return parents
+}
+
 // MembersOfSameTrees returns the AgentsView session IDs of the members that belong to the
 // session trees of the sessions treeAVIDs without being listed there.
 //
@@ -49,17 +62,13 @@ func (b *Builder) MembersOfSameTrees(ctx context.Context, members []store.Worksp
 
 	// Parents are resolved like in build(): a relation still being synced first, then
 	// AgentsView's own parent, then a logical continuation.
-	pendingParent := make(map[string]string)
+	var pendingParent map[string]string
 	if b.store != nil {
 		rows, err := b.store.ListPendingContinuations(ctx, "pending", "failed")
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range rows {
-			if row.ChildAVSessionID != "" {
-				pendingParent[row.ChildAVSessionID] = row.ParentAVSessionID
-			}
-		}
+		pendingParent = unsyncedParents(rows)
 	}
 	conts, err := b.av.GetContinuations(ctx)
 	if err != nil {

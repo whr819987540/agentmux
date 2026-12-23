@@ -4,7 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -39,8 +44,8 @@ func TestWorkspacesCRUD_And_Backfill(t *testing.T) {
 	}
 
 	// Backfill discovered AV ID for transient tmux member
-	if err := st.BackfillWorkspaceMemberAVID(ctx, "$25", 1700000025, "antigravity-cli:child-25"); err != nil {
-		t.Fatalf("BackfillWorkspaceMemberAVID: %v", err)
+	if _, err := st.SyncWorkspaceMembers(ctx, []LiveTerminal{liveTerminal("$25", 1700000025, "antigravity-cli:child-25")}); err != nil {
+		t.Fatalf("SyncWorkspaceMembers: %v", err)
 	}
 	loaded, err := st.GetWorkspace(ctx, ws.ID)
 	if err != nil {
@@ -392,7 +397,15 @@ VALUES ('ws_old', 'av:agy:old-1', 'agy:old-1');`); err != nil {
 	}
 }
 
-func TestSyncWorkspaceMemberAVID_MovesConversationKeyedMembers(t *testing.T) {
+func liveTerminal(tmuxID string, created int64, avID string, otherAVs ...string) LiveTerminal {
+	return LiveTerminal{
+		TmuxIdentity:      TmuxIdentity{TmuxSessionID: tmuxID, TmuxCreatedAt: created},
+		AVSessionID:       avID,
+		OtherAVSessionIDs: otherAVs,
+	}
+}
+
+func TestSyncWorkspaceMembers_MovesConversationKeyedMembers(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -404,26 +417,220 @@ func TestSyncWorkspaceMemberAVID_MovesConversationKeyedMembers(t *testing.T) {
 	}
 	a, err := st.CreateWorkspace(ctx, Workspace{Name: "A", Members: []WorkspaceMember{
 		member("x", "$5", 105),
-		member("y", "", 0),       // already a member: the two become one
+		member("y", "", 0),       // a member of its own: it outlasts the terminal's visit (R4-tree-01)
 		member("older", "$5", 1), // an earlier session that had the same tmux ID
 		member("unknown", "$5", 0),
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.SyncWorkspaceMemberAVID(ctx, "$5", 105, "y"); err != nil || n != 1 {
-		t.Fatalf("SyncWorkspaceMemberAVID = %d, %v, want 1 row", n, err)
+	if n, err := st.SyncWorkspaceMembers(ctx, []LiveTerminal{liveTerminal("$5", 105, "y")}); err != nil || n != 1 {
+		t.Fatalf("SyncWorkspaceMembers = %d, %v, want 1 row", n, err)
 	}
 	got, _ := st.GetWorkspace(ctx, a.ID)
-	if keys := memberKeys(got); len(keys) != 3 || keys[0] != "av:older" || keys[1] != "av:unknown" || keys[2] != "av:y" {
+	if keys := memberKeys(got); len(keys) != 4 || keys[0] != "av:older" || keys[1] != "av:unknown" || keys[2] != "av:y" || keys[3] != "tmux:$5:105" {
 		t.Fatalf("members = %v", keys)
 	}
 	for _, m := range got.Members {
-		if m.MemberKey == "av:y" && (m.TmuxSessionID != "$5" || m.TmuxCreatedAt != 105) {
+		if m.MemberKey == "tmux:$5:105" && (m.AVSessionID != "y" || m.TmuxSessionID != "$5" || m.TmuxCreatedAt != 105) {
 			t.Fatalf("moved member lost its terminal: %+v", m)
 		}
 	}
-	if n, err := st.SyncWorkspaceMemberAVID(ctx, "$5", 105, "y"); err != nil || n != 0 {
+	if n, err := st.SyncWorkspaceMembers(ctx, []LiveTerminal{liveTerminal("$5", 105, "y")}); err != nil || n != 0 {
 		t.Fatalf("second sync = %d, %v, want nothing to do", n, err)
+	}
+	if n, err := st.SyncWorkspaceMembers(ctx, []LiveTerminal{liveTerminal("$5", 105, "z")}); err != nil || n != 1 {
+		t.Fatalf("sync after leaving y = %d, %v, want 1 row", n, err)
+	}
+	got, _ = st.GetWorkspace(ctx, a.ID)
+	if keys := memberKeys(got); len(keys) != 4 || keys[2] != "av:y" {
+		t.Fatalf("members after leaving y = %v, want y still there", keys)
+	}
+}
+
+// R4-tree-01: which terminal a membership ends up with. Members and terminals are written
+// "key=conversation@terminal"; "$1" is alive, "$1old" an earlier session with that ID.
+func TestSyncMemberRows_Rebind(t *testing.T) {
+	tmuxOf := func(s string) (string, int64) {
+		if s == "" {
+			return "", 0
+		}
+		if id, old := strings.CutSuffix(s, "old"); old {
+			return id, 1
+		}
+		return s, 100
+	}
+	for _, tc := range []struct {
+		name    string
+		members []string
+		live    []LiveTerminal
+		want    []string
+	}{
+		{"revived in another terminal", []string{"av:x=x@$1old"},
+			[]LiveTerminal{liveTerminal("$2", 100, "x")}, []string{"av:x=x@$2"}},
+		{"revived, never had a terminal", []string{"av:x=x@"},
+			[]LiveTerminal{liveTerminal("$2", 100, "x")}, []string{"av:x=x@$2"}},
+		{"revived in the workspace: both rows become one", []string{"av:x=x@$1old", "tmux:$2:100=x@$2"},
+			[]LiveTerminal{liveTerminal("$2", 100, "x")}, []string{"tmux:$2:100=x@$2"}},
+		{"the same, keyed by the old terminal", []string{"tmux:$1:1=x@$1old", "tmux:$2:100=x@$2"},
+			[]LiveTerminal{liveTerminal("$2", 100, "x")}, []string{"tmux:$2:100=x@$2"}},
+		{"still runs in its own terminal too", []string{"av:x=x@$1"},
+			[]LiveTerminal{liveTerminal("$2", 100, "x"), liveTerminal("$1", 100, "x")}, []string{"av:x=x@$1"}},
+		{"runs in an inactive pane of its own terminal", []string{"av:x=x@$1"},
+			[]LiveTerminal{liveTerminal("$1", 100, "z", "x"), liveTerminal("$2", 100, "x")}, []string{"av:x=x@$1"}},
+		{"resumed elsewhere, the shell stays", []string{"av:x=x@$1"},
+			[]LiveTerminal{liveTerminal("$1", 100, ""), liveTerminal("$2", 100, "x")}, []string{"av:x=x@$2", "tmux:$1:100=@$1"}},
+		{"resumed elsewhere, its terminal runs z", []string{"av:x=x@$1"},
+			[]LiveTerminal{liveTerminal("$1", 100, "z"), liveTerminal("$2", 100, "x")}, []string{"av:x=x@$2", "tmux:$1:100=z@$1"}},
+		{"two members swap conversations", []string{"av:x=x@$1", "av:y=y@$2"},
+			[]LiveTerminal{liveTerminal("$1", 100, "y"), liveTerminal("$2", 100, "x")}, []string{"av:x=x@$2", "av:y=y@$1"}},
+		{"a member comes to an exited member", []string{"av:x=x@$1", "av:z=z@$3old"},
+			[]LiveTerminal{liveTerminal("$1", 100, "z")}, []string{"av:z=z@", "tmux:$1:100=z@$1"}},
+		{"the same, keyed by its terminal", []string{"av:x=x@$1", "tmux:$3:1=z@$3old"},
+			[]LiveTerminal{liveTerminal("$1", 100, "z")}, []string{"av:z=z@", "tmux:$1:100=z@$1"}},
+		{"nothing of it is live", []string{"av:x=x@$1old", "tmux:$3:1=@$3old"},
+			[]LiveTerminal{liveTerminal("$1", 100, "z")}, []string{"av:x=x@$1old", "tmux:$3:1=@$3old"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rows []*memberRow
+			for _, m := range tc.members {
+				key, rest, _ := strings.Cut(m, "=")
+				av, term, _ := strings.Cut(rest, "@")
+				id, created := tmuxOf(term)
+				rows = append(rows, &memberRow{workspaceID: "w", storedKey: key, WorkspaceMember: WorkspaceMember{
+					MemberKey: key, AVSessionID: av, TmuxSessionID: id, TmuxCreatedAt: created, LifecycleState: WorkspaceMemberLifecycleActive,
+				}})
+			}
+			after := applyMemberSync(rows, tc.live)
+			var got []string
+			for _, r := range after {
+				term := r.TmuxSessionID
+				if r.TmuxCreatedAt == 1 {
+					term += "old"
+				}
+				got = append(got, r.MemberKey+"="+r.AVSessionID+"@"+term)
+			}
+			sort.Strings(got)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("members = %v, want %v", got, tc.want)
+			}
+			if again := syncMemberRows(after, indexLiveTerminals(tc.live)); len(again) != 0 {
+				t.Fatalf("a second sync changed %d rows", len(again))
+			}
+		})
+	}
+}
+
+// applyMemberSync returns the rows as SyncWorkspaceMembers would store them.
+func applyMemberSync(rows []*memberRow, live []LiveTerminal) []*memberRow {
+	changed := syncMemberRows(rows, indexLiveTerminals(live))
+	var out []*memberRow
+	for _, r := range rows {
+		if !r.changed {
+			out = append(out, r)
+		}
+	}
+	for _, r := range changed {
+		if !r.dropped {
+			out = append(out, &memberRow{WorkspaceMember: r.WorkspaceMember, workspaceID: r.workspaceID, storedKey: r.MemberKey})
+		}
+	}
+	return out
+}
+
+// Whatever the rows and terminals, a sync settles at once (steady polls write nothing),
+// never produces a duplicate key, keeps every member terminal a member, and loses a
+// conversation only when the terminal it was bound to moved on to another one.
+func TestSyncMemberRows_Invariants(t *testing.T) {
+	rng := rand.New(rand.NewPCG(4, 1))
+	convs := []string{"a", "b", "c", "d"}
+	for i := 0; i < 20000; i++ {
+		var live []LiveTerminal
+		for n := 1; n <= 4; n++ {
+			if rng.IntN(3) == 0 {
+				continue
+			}
+			lt := liveTerminal(fmt.Sprintf("$%d", n), 100, "")
+			if rng.IntN(4) > 0 {
+				lt.AVSessionID = convs[rng.IntN(len(convs))]
+				if rng.IntN(6) == 0 {
+					lt.OtherAVSessionIDs = []string{convs[rng.IntN(len(convs))]}
+				}
+			}
+			live = append(live, lt)
+		}
+		var rows []*memberRow
+		seen := map[string]bool{}
+		for n := rng.IntN(6); n > 0; n-- {
+			m := WorkspaceMember{TmuxSessionID: fmt.Sprintf("$%d", 1+rng.IntN(4)), TmuxCreatedAt: 1 + 99*int64(rng.IntN(2)), LifecycleState: WorkspaceMemberLifecycleActive}
+			if rng.IntN(4) > 0 {
+				m.AVSessionID = convs[rng.IntN(len(convs))]
+			}
+			if m.AVSessionID != "" && rng.IntN(2) == 0 {
+				m.MemberKey = "av:" + m.AVSessionID
+				if rng.IntN(3) == 0 {
+					m.TmuxSessionID, m.TmuxCreatedAt = "", 0
+				}
+			} else {
+				m.MemberKey = fmt.Sprintf("tmux:%s:%d", m.TmuxSessionID, m.TmuxCreatedAt)
+			}
+			if !seen[m.MemberKey] {
+				seen[m.MemberKey] = true
+				rows = append(rows, &memberRow{WorkspaceMember: m, workspaceID: "w", storedKey: m.MemberKey})
+			}
+		}
+		describe := func(rows []*memberRow) string {
+			var sb strings.Builder
+			for _, r := range rows {
+				fmt.Fprintf(&sb, "%s=%s@%s:%d ", r.MemberKey, r.AVSessionID, r.TmuxSessionID, r.TmuxCreatedAt)
+			}
+			return sb.String()
+		}
+		before := describe(rows)
+		idx := indexLiveTerminals(live)
+		w := memberSync{live: idx}
+		mustStay := map[string]bool{}         // conversations no live terminal left
+		terminals := map[*LiveTerminal]bool{} // member terminals
+		for _, r := range rows {
+			from := w.terminal(r)
+			if from != nil {
+				terminals[from] = true
+			}
+			if r.AVSessionID != "" && (from == nil || from.AVSessionID == "" || from.runs(r.AVSessionID)) {
+				mustStay[r.AVSessionID] = true
+			}
+		}
+
+		after := applyMemberSync(rows, live)
+		fail := func(format string, args ...any) {
+			t.Helper()
+			t.Fatalf("case %d: %s\nlive   %+v\nbefore %s\nafter  %s", i, fmt.Sprintf(format, args...), live, before, describe(after))
+		}
+		w.rows = after
+		keys, held := map[string]bool{}, map[string]bool{}
+		for _, r := range after {
+			if keys[r.MemberKey] {
+				fail("duplicate key %s", r.MemberKey)
+			}
+			keys[r.MemberKey], held[r.AVSessionID] = true, true
+		}
+		for term := range terminals {
+			if !w.hasTerminal(term) {
+				fail("terminal %s is no longer a member", term.TmuxSessionID)
+			}
+		}
+		for id := range mustStay {
+			if !held[id] {
+				fail("conversation %s is no longer a member", id)
+			}
+		}
+		for id, term := range idx.byAV {
+			if held[id] && len(term.OtherAVSessionIDs) == 0 && !w.runningMember(id) {
+				fail("no member follows the terminal running %s", id)
+			}
+		}
+		if again := syncMemberRows(after, idx); len(again) != 0 {
+			fail("a second sync changed %s", describe(again))
+		}
 	}
 }

@@ -741,8 +741,9 @@ func (s *Server) handleKillSession(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.deps.Store.MarkSessionArchiveKilled(ctx, tmuxID, createdAt, time.Now())
 		_ = s.deps.Store.UnhideSession(ctx, tmuxID)
 		// Only this generation's continuation: a lost session of an earlier tmux
-		// server may share the ID and still wait for its restore (R3-M-04).
-		_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, tmuxID, createdAt)
+		// server may share the ID and still wait for its restore (R3-M-04). A relation
+		// whose child is known stays for the syncer to push (R4-tree-03).
+		_ = s.deps.Store.DeleteChildlessContinuationByTmuxIdentity(ctx, tmuxID, createdAt)
 		_ = s.deps.Store.DeleteRuntimeStateByTmux(ctx, tmuxID)
 	}
 	if s.deps.StateMachine != nil {
@@ -864,13 +865,24 @@ func (s *Server) handleDeleteContinuation(w http.ResponseWriter, r *http.Request
 	ctx := r.Context()
 	resolved := s.resolveChildTarget(ctx, targetKey)
 
-	if s.deps.Store != nil {
-		if resolved.tmuxID != "" {
-			// Only this generation (R3-M-04).
-			_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, resolved.tmuxID, resolved.tmuxCreatedAt)
+	unsynced, err := s.unsyncedRelationsOf(ctx, resolved)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(unsynced) == 0 {
+		// R4-tree-08: AgentsView removes only continuations and reports success when there
+		// is none, so the session would stay where it is while the UI says it is detached.
+		if parent := s.nativeParentAVID(ctx, resolved); parent != "" {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf(
+				"the agent itself recorded %s as the parent of this session (e.g. a fork); a native relation cannot be removed", parent))
+			return
 		}
-		if resolved.avID != "" {
-			_ = s.deps.Store.DeletePendingContinuationByAVID(ctx, resolved.avID)
+	}
+	for _, row := range unsynced {
+		if err := s.deps.Store.DeletePendingContinuationByID(ctx, row.ID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 	}
 
@@ -891,6 +903,62 @@ func (s *Server) handleDeleteContinuation(w http.ResponseWriter, r *http.Request
 		s.deps.StateMachine.BroadcastTreeUpdated("continuation_deleted")
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// unsyncedRelationsOf lists the stored relations AgentsView does not hold yet that make
+// target a child: those of its conversation and the one waiting on its terminal. A failed
+// relation of an earlier conversation of that terminal is not target's (R4-tree-05).
+func (s *Server) unsyncedRelationsOf(ctx context.Context, target childTargetInfo) ([]store.PendingContinuation, error) {
+	if s.deps.Store == nil {
+		return nil, nil
+	}
+	rows, err := s.deps.Store.ListPendingContinuations(ctx, "pending", "failed")
+	if err != nil {
+		return nil, err
+	}
+	var out []store.PendingContinuation
+	for _, row := range rows {
+		ownConversation := target.avID != "" && row.ChildAVSessionID == target.avID
+		// Only this generation (R3-M-04).
+		ownTerminal := target.tmuxID != "" && row.TmuxSessionID == target.tmuxID &&
+			(target.tmuxCreatedAt == 0 || row.TmuxCreatedAt == target.tmuxCreatedAt) &&
+			(target.avID == "" || row.ChildAVSessionID == "" || row.Status == "pending")
+		if ownConversation || ownTerminal {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+// nativeParentAVID returns the parent the agent itself recorded for target when that is the
+// relation the tree shows, and "" when there is none or AgentsView does not answer. The
+// parent AgentsView knows wins over a continuation, one only AgentMux has read does not.
+func (s *Server) nativeParentAVID(ctx context.Context, target childTargetInfo) string {
+	if target.avID == "" || s.deps.AV == nil {
+		return ""
+	}
+	sessions, err := s.deps.AV.GetSessionsByIDs(ctx, []string{target.avID})
+	if err != nil {
+		return ""
+	}
+	for _, sess := range sessions {
+		if sess.ID == target.avID && sess.ParentSessionID != "" && sess.ParentSessionID != target.avID {
+			return sess.ParentSessionID
+		}
+	}
+	if target.localParentAVID == "" || target.localParentAVID == target.avID {
+		return ""
+	}
+	conts, err := s.deps.AV.GetContinuations(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, c := range conts {
+		if c.SessionID == target.avID {
+			return ""
+		}
+	}
+	return target.localParentAVID
 }
 
 func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
@@ -958,6 +1026,8 @@ type childTargetInfo struct {
 	agentType     string
 	profileID     string
 	hasLiveTmux   bool
+	// localParentAVID is the parent the agent recorded, as AgentMux reads it locally.
+	localParentAVID string
 }
 
 func isContinuationAgentType(agentType string) bool {
@@ -1027,6 +1097,7 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 				info.rawCID = probe.rawCID
 				info.agentType = probe.agentType
 				info.profileID = probe.profileID
+				info.localParentAVID = probe.localParentAVID
 				return info
 			}
 		}
@@ -1107,6 +1178,7 @@ func (s *Server) inspectSessionIntoTarget(tmuxID string, panes []tmux.Pane, info
 	if best.AVSessionID != "" {
 		info.avID = best.AVSessionID
 		info.rawCID = best.RawCID
+		info.localParentAVID = strings.TrimSpace(best.ParentAVSessionID)
 	}
 }
 

@@ -3,6 +3,7 @@ package tree
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -66,7 +67,7 @@ type TreeNode struct {
 type InactiveWorkspaceTree struct {
 	WorkspaceID string    `json:"workspace_id"`
 	TreeKey     string    `json:"tree_key"`
-	Status      string    `json:"status"` // "pending" | "retained"
+	Status      string    `json:"status"` // "pending" (asks the user) | "retained" (kept, or not known to have ended)
 	Root        *TreeNode `json:"root"`
 }
 
@@ -119,9 +120,9 @@ type Builder struct {
 	syncer       *ContinuationSyncer
 
 	// avMemo remembers the last agent detection that carried an AV session ID per
-	// tmux session, to bridge transient detection misses (see bridgeTransientAVMiss).
+	// pane, to bridge transient detection misses (see bridgeTransientAVMiss).
 	avMemoMu sync.Mutex
-	avMemo   map[store.TmuxIdentity]avDetectionMemo
+	avMemo   map[avMemoKey]avDetectionMemo
 
 	// lastLiveAV and lastLiveConts cache the most recently fetched AgentsView
 	// metadata and logical continuations for live sessions so PollLiveSessions
@@ -173,8 +174,12 @@ type sharedBuild struct {
 // type/profile, or another agent pane.
 const transientAVMissGrace = 6 * time.Second
 
+type avMemoKey struct {
+	session store.TmuxIdentity
+	paneID  string
+}
+
 type avDetectionMemo struct {
-	paneID        string
 	agentType     string
 	profile       *provider.Profile
 	rawCID        string
@@ -200,7 +205,7 @@ func NewBuilder(
 		registry:      reg,
 		projects:      proj,
 		stateMachine:  sm,
-		avMemo:        make(map[store.TmuxIdentity]avDetectionMemo),
+		avMemo:        make(map[avMemoKey]avDetectionMemo),
 		lastLiveAV:    make(map[string]agentsview.Session),
 		lastLiveConts: make(map[string]string),
 		avHealth:      health.NewProbe("agentsview"),
@@ -222,20 +227,20 @@ func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, de
 	b.avMemoMu.Lock()
 	defer b.avMemoMu.Unlock()
 	if b.avMemo == nil {
-		b.avMemo = make(map[store.TmuxIdentity]avDetectionMemo)
+		b.avMemo = make(map[avMemoKey]avDetectionMemo)
 	}
+	key := avMemoKey{session: id, paneID: paneID}
 	for key, memo := range b.avMemo {
 		if now.Sub(memo.seenAt) > 10*transientAVMissGrace {
 			delete(b.avMemo, key)
 		}
 	}
 	if det == nil || (det.AgentType != "agy" && det.AgentType != "claude" && det.AgentType != "codex") {
-		delete(b.avMemo, id)
+		delete(b.avMemo, key)
 		return det
 	}
 	if det.AVSessionID != "" {
-		b.avMemo[id] = avDetectionMemo{
-			paneID:        paneID,
+		b.avMemo[key] = avDetectionMemo{
 			agentType:     det.AgentType,
 			profile:       det.Profile,
 			rawCID:        det.RawCID,
@@ -247,13 +252,13 @@ func (b *Builder) bridgeTransientAVMiss(id store.TmuxIdentity, paneID string, de
 		}
 		return det
 	}
-	memo, ok := b.avMemo[id]
+	memo, ok := b.avMemo[key]
 	if !ok {
 		return det
 	}
 	sameProfile := det.Profile == nil || memo.profile == nil || det.Profile.ID == memo.profile.ID
-	if memo.paneID != paneID || memo.agentType != det.AgentType || !sameProfile {
-		delete(b.avMemo, id)
+	if memo.agentType != det.AgentType || !sameProfile {
+		delete(b.avMemo, key)
 		return det
 	}
 	if now.Sub(memo.seenAt) >= transientAVMissGrace {
@@ -302,6 +307,8 @@ type inspectedLive struct {
 	projectColor string
 	hidden       bool
 	nodeKey      string
+	// otherAVs are the conversations running in the session's other panes (R4-tree-02).
+	otherAVs []string
 }
 
 const pollAVFetchTimeout = 2 * time.Second
@@ -335,7 +342,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
 	assignLiveNodeKeys(inspected)
 
-	b.backfillWorkspaceAVIDs(ctx, inspected)
+	b.syncWorkspaceMembers(ctx, inspected)
 	b.promoteLiveLegacyWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected)
 	b.syncSessionOrder(ctx, inspected)
@@ -655,7 +662,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	inspected := b.inspectAllSessions(sessions, panes, hiddenSet)
 	primaryByAV, hiddenByAV := assignLiveNodeKeys(inspected)
 
-	b.backfillWorkspaceAVIDs(ctx, inspected)
+	b.syncWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected)
 	b.syncSessionOrder(ctx, inspected)
 
@@ -677,17 +684,21 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		return compareInspectedLiveOrder(collapsedLive[i], collapsedLive[j])
 	})
 
-	// Load pending continuations for live sessions
+	// Load the relations AgentsView does not hold yet. pendingByTmux has the ones that
+	// apply to what a live session runs now.
 	pendingByTmux := make(map[string]store.PendingContinuation)
+	var unsynced []store.PendingContinuation
 	if b.store != nil {
 		rows, err := b.store.ListPendingContinuations(ctx, "pending", "failed")
 		if err == nil {
+			unsynced = rows
 			liveLookup := make(map[store.TmuxIdentity]*inspectedLive, len(inspected))
 			for i := range inspected {
 				it := &inspected[i]
 				liveLookup[store.TmuxIdentity{TmuxSessionID: it.tmuxSess.ID, TmuxCreatedAt: it.tmuxSess.CreatedAt}] = it
 			}
-			for _, row := range rows {
+			for i := range rows {
+				row := &rows[i]
 				id := store.TmuxIdentity{TmuxSessionID: row.TmuxSessionID, TmuxCreatedAt: row.TmuxCreatedAt}
 				liveMatch, ok := liveLookup[id]
 				if !ok {
@@ -720,7 +731,14 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 						}
 					}
 				}
-				pendingByTmux[row.TmuxSessionID] = row
+				// A pending row follows its terminal's conversation (above). A failed one
+				// is about the child it failed for: after /clear the terminal runs
+				// another conversation, which has no such relation (R4-tree-05).
+				if row.Status == "failed" && row.ChildAVSessionID != "" &&
+					(liveMatch.detected == nil || liveMatch.detected.AVSessionID != row.ChildAVSessionID) {
+					continue
+				}
+				pendingByTmux[row.TmuxSessionID] = *row
 			}
 		}
 	}
@@ -737,21 +755,15 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		}
 	}
 
-	// Local pending continuation overrides by canonical AV session ID.
-	// Active primary sessions take precedence; hiddenByAV only contains AV IDs
-	// not claimed by any active session.
-	pendingParentByAV := make(map[string]string)
-	for avID, it := range primaryByAV {
-		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" && pending.ParentAVSessionID != avID {
-			pendingParentByAV[avID] = pending.ParentAVSessionID
-		}
-	}
-	for avID, it := range hiddenByAV {
-		if _, exists := pendingParentByAV[avID]; exists {
-			continue
-		}
-		if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" && pending.ParentAVSessionID != avID {
-			pendingParentByAV[avID] = pending.ParentAVSessionID
+	// Local pending continuation overrides by canonical AV session ID: those of all known
+	// children, exited ones included (R4-tree-04), then those of the live sessions, which
+	// take precedence. No AV ID is in both live maps.
+	pendingParentByAV := unsyncedParents(unsynced)
+	for _, byAV := range []map[string]*inspectedLive{primaryByAV, hiddenByAV} {
+		for avID, it := range byAV {
+			if pending, ok := pendingByTmux[it.tmuxSess.ID]; ok && pending.ParentAVSessionID != "" && pending.ParentAVSessionID != avID {
+				pendingParentByAV[avID] = pending.ParentAVSessionID
+			}
 		}
 	}
 
@@ -804,11 +816,15 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	}
 	fetchedIDs := make(map[string]struct{})
 	avFetchFailed := false
+	contsFetchFailed := false
 	if b.av != nil {
 		if conts, err := b.av.GetContinuations(ctx); err == nil {
 			logicalParent = continuationsToMap(conts)
 			b.replaceLiveContsCache(logicalParent)
 		} else {
+			// The links of the last successful request, like the poller (R4-tree-06).
+			logicalParent = b.cachedLiveContsSnapshot()
+			contsFetchFailed = true
 			noteAV(err)
 		}
 
@@ -1241,13 +1257,20 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	// Before exited children are attached: only nodes of the active tree become members.
 	b.expandWorkspaceTrees(ctx, roots)
 
+	// Exited children AgentsView does not know the parent of yet belong there too.
+	childLinks := maps.Clone(pendingParentByAV)
+	for child, parent := range logicalParent {
+		if _, pending := childLinks[child]; !pending {
+			childLinks[child] = parent
+		}
+	}
 	if opts.IncludeExitedChildren && b.av != nil && !avFetchFailed {
 		b.expandExitedChildren(
 			ctx,
 			roots,
 			avSessions,
 			fetchedIDs,
-			logicalParent,
+			childLinks,
 			primaryByAV,
 			hiddenByAV,
 			resolveParentAVID,
@@ -1259,16 +1282,18 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	inactiveWorkspaceTrees := b.resolveInactiveWorkspaceTrees(
 		ctx,
 		roots,
+		inspected,
 		collapsedLive,
 		avSessions,
 		fetchedIDs,
-		logicalParent,
+		childLinks,
 		primaryByAV,
 		hiddenByAV,
 		resolveParentAVID,
 		buildGhostNode,
 		noteAV,
 		avFetchFailed,
+		contsFetchFailed,
 		opts.IncludeExitedChildren,
 	)
 
@@ -1338,7 +1363,7 @@ const (
 // expandExitedChildren walks downward from every canonical AgentsView node already
 // in the active projection tree, pulling historical child branches (both native
 // forks/continuations via ChildSessionsReader and logical continuations from
-// logicalParent) and attaching them as ghost nodes.
+// childLinks) and attaching them as ghost nodes.
 //
 // Internal subagent runs (relationship_type == "subagent"), soft-deleted sessions,
 // and live collapsed sessions (still running in "已收起") are skipped.
@@ -1347,7 +1372,7 @@ func (b *Builder) expandExitedChildren(
 	roots []*TreeNode,
 	avSessions map[string]agentsview.Session,
 	fetchedIDs map[string]struct{},
-	logicalParent map[string]string,
+	childLinks map[string]string,
 	primaryByAV map[string]*inspectedLive,
 	hiddenByAV map[string]*inspectedLive,
 	resolveParentAVID func(string) string,
@@ -1372,7 +1397,7 @@ func (b *Builder) expandExitedChildren(
 	}
 
 	logicalChildren := make(map[string][]string)
-	for childID, parentID := range logicalParent {
+	for childID, parentID := range childLinks {
 		if childID == "" || parentID == "" || childID == parentID {
 			continue
 		}
@@ -1596,44 +1621,33 @@ func listTmuxSnapshot(ctx context.Context, c tmux.Client) ([]tmux.Session, []tmu
 	return sessions, panes, nil
 }
 
-// backfillWorkspaceAVIDs writes discovered av_session_ids into workspace_members, so
-// transient tmux-only workspace anchors remain stable once the session upgrades to
-// av:<id> or switches conversations (/clear, /new, /resume). When any row changes,
-// it broadcasts workspaces_updated so clients with root-only trees don't stay stuck
-// on stale tmux-only members.
-func (b *Builder) backfillWorkspaceAVIDs(ctx context.Context, inspected []inspectedLive) {
+// syncWorkspaceMembers keeps workspace memberships attached to the live sessions while
+// their conversations and terminals change (see store.SyncWorkspaceMembers). When any row
+// changes, it broadcasts workspaces_updated so clients don't stay stuck on stale members.
+func (b *Builder) syncWorkspaceMembers(ctx context.Context, inspected []inspectedLive) {
 	if b.store == nil {
 		return
 	}
-	trackable, err := b.store.WorkspaceMembersTrackableByTmux(ctx)
-	if err != nil || len(trackable) == 0 {
-		return
-	}
-	byTmux := make(map[string][]store.WorkspaceMemberTmuxBinding, len(trackable))
-	for _, row := range trackable {
-		byTmux[row.TmuxSessionID] = append(byTmux[row.TmuxSessionID], row)
-	}
-	var totalChanged int64
-	for i := range inspected {
-		it := &inspected[i]
-		if it.detected == nil || it.detected.AVSessionID == "" {
-			continue
-		}
-		needsSync := false
-		for _, row := range byTmux[it.tmuxSess.ID] {
-			if (row.TmuxCreatedAt == it.tmuxSess.CreatedAt || row.TmuxCreatedAt == 0) && row.AVSessionID != it.detected.AVSessionID {
-				needsSync = true
-				break
+	live := make([]store.LiveTerminal, 0, len(inspected))
+	// The terminal whose node stands for the conversation first (see assignLiveNodeKeys).
+	for _, primary := range []bool{true, false} {
+		for i := range inspected {
+			it := &inspected[i]
+			if strings.HasPrefix(it.nodeKey, "av:") != primary {
+				continue
 			}
-		}
-		if !needsSync {
-			continue
-		}
-		if n, err := b.store.SyncWorkspaceMemberAVID(ctx, it.tmuxSess.ID, it.tmuxSess.CreatedAt, it.detected.AVSessionID); err == nil && n > 0 {
-			totalChanged += n
+			t := store.LiveTerminal{
+				TmuxIdentity:      store.TmuxIdentity{TmuxSessionID: it.tmuxSess.ID, TmuxCreatedAt: it.tmuxSess.CreatedAt},
+				OtherAVSessionIDs: it.otherAVs,
+			}
+			if it.detected != nil {
+				t.AVSessionID = it.detected.AVSessionID
+			}
+			live = append(live, t)
 		}
 	}
-	if totalChanged > 0 && b.stateMachine != nil {
+	// On an error the next poll tries again.
+	if n, err := b.store.SyncWorkspaceMembers(ctx, live); err == nil && n > 0 && b.stateMachine != nil {
 		b.stateMachine.BroadcastTreeUpdated("workspaces_updated")
 	}
 }
@@ -1859,8 +1873,7 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 	out := make([]inspectedLive, 0, len(sessions))
 	for _, s := range sessions {
 		sessPanes := panesBySess[s.ID]
-		selectedPane, detected := b.selectBestPane(sessPanes)
-		detected = b.bridgeTransientAVMiss(store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}, selectedPane.PaneID, detected, now)
+		selectedPane, detected, otherAVs := b.selectBestPane(store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}, sessPanes, now)
 		bellFlag := selectedWindowBellFlag(sessPanes, selectedPane)
 		projName, projColor := b.projects.InferProject(s.CCProject, selectedPane.CWD, s.Name)
 
@@ -1873,6 +1886,7 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 			projectColor: projColor,
 			hidden:       hiddenSet[store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}],
 			nodeKey:      fmt.Sprintf("tmux:%s:%d", s.ID, s.CreatedAt),
+			otherAVs:     otherAVs,
 		})
 	}
 	return out
@@ -1941,12 +1955,22 @@ func rankSessionPanes(reg *provider.Registry, sessPanes []tmux.Pane) []paneCandi
 	return cands
 }
 
-func (b *Builder) selectBestPane(sessPanes []tmux.Pane) (tmux.Pane, *provider.DetectedSession) {
+// selectBestPane returns the pane that stands for a tmux session, what runs in it, and the
+// conversations running in the session's other panes.
+func (b *Builder) selectBestPane(id store.TmuxIdentity, sessPanes []tmux.Pane, now time.Time) (tmux.Pane, *provider.DetectedSession, []string) {
 	cands := rankSessionPanes(b.registry, sessPanes)
 	if len(cands) == 0 {
-		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}
+		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}, nil
 	}
-	return cands[0].pane, cands[0].detected
+	var otherAVs []string
+	for i := range cands {
+		det := b.bridgeTransientAVMiss(id, cands[i].pane.PaneID, cands[i].detected, now)
+		cands[i].detected = det
+		if i > 0 && det != nil && det.AVSessionID != "" {
+			otherAVs = append(otherAVs, det.AVSessionID)
+		}
+	}
+	return cands[0].pane, cands[0].detected, otherAVs
 }
 
 func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session, logicalParent map[string]string) []state.LiveSessionInfo {
