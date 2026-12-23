@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ type Store struct {
 	// identity, so NotesAwaitingAVID can skip its query in the steady state and
 	// the poller keeps its statement budget (R3-L-23).
 	notesAwaitingAV atomic.Bool
+	// notesRebound is set by RebindNotes and cleared by the next NotesAwaitingAVID, so
+	// a poll that listed the notes before the rebind cannot settle the flag above.
+	notesRebound atomic.Bool
 
 	// hasLegacyWorkspaceMembers is true while workspace_members may still hold
 	// pre-migration 'legacy' rows, so live-session promotion skips SQL once all
@@ -283,6 +287,8 @@ func OpenWithDriver(dbPath, driverName string) (*Store, error) {
 	dsn := u.String() + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(1048576)" +
 		"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 
+	restrictDBFiles(absPath)
+
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
@@ -303,6 +309,27 @@ func OpenWithDriver(dbPath, driverName string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// restrictDBFiles makes the database readable by its owner only: it holds note texts,
+// launch commands and session titles (R4-server-08). A new database is created here, so
+// it never exists with wider permissions, and SQLite gives -wal and -shm the mode of
+// the database. The directory is left alone: data_dir may be shared. Failures are only
+// logged.
+func restrictDBFiles(dbPath string) {
+	// O_EXCL: closing a descriptor of an existing database would drop the POSIX locks
+	// another connection of this process holds on it.
+	if f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		_ = f.Close()
+	}
+	if resolved, err := filepath.EvalSymlinks(dbPath); err == nil {
+		dbPath = resolved // SQLite keeps -wal and -shm next to the real file
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Chmod(dbPath+suffix, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("store: restrict permissions of %s: %v", dbPath+suffix, err)
+		}
+	}
 }
 
 func (s *Store) Close() error {

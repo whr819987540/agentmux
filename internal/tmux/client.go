@@ -270,16 +270,33 @@ func SanitizedEnviron(environ []string) []string {
 	return out
 }
 
+// GlobalArgs returns the tmux options that precede the command of every tmux process
+// AgentMux starts (including the PTY attach client).
+//
+// -u marks the client as UTF-8 whatever the locale. Without it, a service started
+// with LANG=C gets every tab and non-ASCII character of tmux's output replaced by
+// "_", so no listing can be parsed (R4-state-04). It sets the same client flag a
+// UTF-8 locale sets, so it changes nothing there.
+//
+// A socket with a "/" is a socket path (-S); anything else is the name of a socket in
+// tmux's own socket directory (-L); empty is the default server (R4-server-02).
+func GlobalArgs(socket string) []string {
+	switch {
+	case socket == "":
+		return []string{"-u"}
+	case strings.Contains(socket, "/"):
+		return []string{"-u", "-S", socket}
+	default:
+		return []string{"-u", "-L", socket}
+	}
+}
+
 func (r *ExecRunner) Run(ctx context.Context, args ...string) (string, error) {
 	bin := r.TmuxBin
 	if bin == "" {
 		bin = ResolveTmuxBinary()
 	}
-	fullArgs := make([]string, 0, len(args)+2)
-	if r.Socket != "" {
-		fullArgs = append(fullArgs, "-L", r.Socket)
-	}
-	fullArgs = append(fullArgs, args...)
+	fullArgs := append(GlobalArgs(r.Socket), args...)
 
 	timeout := r.Timeout
 	if timeout <= 0 {
@@ -363,6 +380,18 @@ func isNoServerError(err error) bool {
 	return false
 }
 
+// unparsedError reports a listing that has output but no line AgentMux understands.
+// It must not pass for "no sessions": callers would drop the state of every live
+// session (R4-state-04). Only the start of the output is quoted.
+func unparsedError(command, out string) error {
+	const maxQuoted = 120
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	if r := []rune(line); len(r) > maxQuoted {
+		line = string(r[:maxQuoted]) + "..."
+	}
+	return fmt.Errorf("tmux %s: cannot parse output starting with %q", command, line)
+}
+
 func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 	const format = "#{session_id}\t#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{@cc_project}\t#{@agentmux_name_origin}"
 	out, err := c.runner.Run(ctx, "list-sessions", "-F", format)
@@ -402,6 +431,9 @@ func (c *ExecClient) ListSessions(ctx context.Context) ([]Session, error) {
 			CCProject:  ccProj,
 			NameOrigin: nameOrigin,
 		})
+	}
+	if len(sessions) == 0 && strings.TrimSpace(out) != "" {
+		return nil, unparsedError("list-sessions", out)
 	}
 	return sessions, nil
 }
@@ -446,6 +478,9 @@ func (c *ExecClient) ListPanes(ctx context.Context) ([]Pane, error) {
 			CWD:            parts[8],
 			Title:          parts[12],
 		})
+	}
+	if len(panes) == 0 && strings.TrimSpace(out) != "" {
+		return nil, unparsedError("list-panes", out)
 	}
 	return panes, nil
 }
@@ -519,6 +554,9 @@ func (c *ExecClient) ListSessionsAndPanes(ctx context.Context) ([]Session, []Pan
 			CCProject:  strings.TrimSpace(parts[16]),
 			NameOrigin: strings.TrimSpace(parts[17]),
 		})
+	}
+	if len(panes) == 0 && strings.TrimSpace(out) != "" {
+		return nil, nil, unparsedError("list-panes", out)
 	}
 	return sessions, panes, nil
 }
@@ -754,10 +792,16 @@ func (c *ExecClient) ProbeServer(ctx context.Context) (ServerProbe, error) {
 		if line == "" {
 			continue
 		}
-		id, rest, _ := strings.Cut(line, "\t")
+		id, rest, ok := strings.Cut(line, "\t")
+		if !ok || ValidateTmuxID(id) != nil {
+			// The columns hold only IDs and numbers, so any other line means the listing
+			// is unreadable. A probe with made-up or missing sessions would mark live
+			// sessions as lost (R4-state-04).
+			return ServerProbe{}, unparsedError("list-sessions", line)
+		}
 		createdRaw, startRaw, _ := strings.Cut(rest, "\t")
 		created, _ := strconv.ParseInt(strings.TrimSpace(createdRaw), 10, 64)
-		probe.Sessions = append(probe.Sessions, SessionIdentity{ID: strings.TrimSpace(id), CreatedAt: created})
+		probe.Sessions = append(probe.Sessions, SessionIdentity{ID: id, CreatedAt: created})
 		if started, err := strconv.ParseInt(strings.TrimSpace(startRaw), 10, 64); err == nil && started > 0 {
 			probe.ServerStarted = started
 		}

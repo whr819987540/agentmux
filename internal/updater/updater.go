@@ -607,9 +607,43 @@ func (m *Manager) StartApply(targetVersion string) (Status, error) {
 	return snap, nil
 }
 
+// Temporary files of an update in the executable's directory (os.CreateTemp patterns:
+// the "*" stands for the random part).
+const (
+	archiveTempPattern = ".agentmux-update-*.tar.gz"
+	stagedTempPattern  = ".agentmux-staged-*"
+	// staleTempAge is far beyond the 10 minutes an update may take, so a file this old
+	// belongs to no running update, not even to another AgentMux's.
+	staleTempAge = time.Hour
+)
+
+// removeStaleTemps deletes the temporary files in dir that updates left behind when the
+// server was stopped or crashed in the middle of one (R4-server-07).
+func removeStaleTemps(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return // the update itself reports an unusable directory
+	}
+	for _, e := range entries {
+		archive, _ := filepath.Match(archiveTempPattern, e.Name())
+		staged, _ := filepath.Match(stagedTempPattern, e.Name())
+		if !archive && !staged {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= staleTempAge {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			log.Printf("updater: remove leftover %s: %v", e.Name(), err)
+		}
+	}
+}
+
 func (m *Manager) runApply(exePath, assetName, assetURL, checksumsURL string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	removeStaleTemps(filepath.Dir(exePath), time.Now())
 
 	fail := func(err error) {
 		m.mu.Lock()
@@ -635,7 +669,7 @@ func (m *Manager) runApply(exePath, assetName, assetURL, checksumsURL string) {
 
 	// 2. Download tarball to a temporary file inside exePath's directory (same filesystem).
 	targetDir := filepath.Dir(exePath)
-	archiveFile, err := os.CreateTemp(targetDir, ".agentmux-update-*.tar.gz")
+	archiveFile, err := os.CreateTemp(targetDir, archiveTempPattern)
 	if err != nil {
 		fail(fmt.Errorf("create temp archive in %s: %w", targetDir, err))
 		return
@@ -1154,7 +1188,7 @@ func extractAgentMuxBinary(archivePath, targetDir string, verifyELF bool) (strin
 			return "", fmt.Errorf("unexpected agentmux binary size %d", hdr.Size)
 		}
 
-		staged, err := os.CreateTemp(targetDir, ".agentmux-staged-*")
+		staged, err := os.CreateTemp(targetDir, stagedTempPattern)
 		if err != nil {
 			return "", fmt.Errorf("create staged binary: %w", err)
 		}

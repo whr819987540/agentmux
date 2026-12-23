@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/whr-pc/agentmux/internal/config"
@@ -134,6 +135,20 @@ Restart running agent sessions to pick the hooks up.
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
 	}
+	// Agents run the hook command from their own working directory, where a relative
+	// script does not exist: python3 then exits with 2, which blocks Claude Code's
+	// prompts and tools (R4-server-01).
+	var err error
+	if action != "print" || !strings.HasPrefix(*script, "$HOME/") { // print keeps the portable form
+		if *script, err = absUserPath(*script, home); err != nil {
+			fmt.Fprintf(stderr, "agentmux hooks %s: --script: %v\n", action, err)
+			return 1
+		}
+	}
+	if *settings, err = absUserPath(*settings, home); err != nil {
+		fmt.Fprintf(stderr, "agentmux hooks %s: --settings: %v\n", action, err)
+		return 1
+	}
 	if action == "print" {
 		out, err := hooks.Snippet(agent, *script)
 		if err != nil {
@@ -184,6 +199,36 @@ Restart running agent sessions to pick the hooks up.
 		fmt.Fprintln(stdout, "Restart running agent sessions to pick the hooks up; `agentmux doctor` shows whether hooks arrive.")
 	}
 	return 0
+}
+
+// absUserPath makes a path from the command line absolute. It expands a leading ~ or
+// $HOME itself: the shell leaves both alone in --script=~/x and in quotes.
+func absUserPath(p, home string) (string, error) {
+	if p == "" {
+		return "", nil
+	}
+	for _, prefix := range []string{"~/", "$HOME/", "${HOME}/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			return filepath.Join(home, rest), nil
+		}
+	}
+	return filepath.Abs(p)
+}
+
+// rejectExtraArg reports an argument left over after the server's flags (R4-server-04).
+// Such arguments used to be ignored, so a misspelt subcommand, or one written after a
+// flag, started a second server.
+func rejectExtraArg(stderr io.Writer, arg string, fs *flag.FlagSet) int {
+	switch {
+	case arg == "doctor" || arg == "hooks" || arg == "help":
+		fmt.Fprintf(stderr, "agentmux: the %s subcommand must come first: agentmux %s [flags]\n", arg, arg)
+	case fs.Lookup(arg) != nil:
+		fmt.Fprintf(stderr, "agentmux: unknown command %q (did you mean agentmux --%s?)\n", arg, arg)
+	default:
+		fmt.Fprintf(stderr, "agentmux: unknown command or argument %q\n", arg)
+	}
+	fmt.Fprintln(stderr, "Run agentmux --help for usage.")
+	return 2
 }
 
 // homeDir is os.UserHomeDir with a readable error.

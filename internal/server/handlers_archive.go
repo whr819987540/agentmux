@@ -470,6 +470,9 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 	if err := s.deps.Store.RebindSessionOrder(bctx, row.Identity(), newID); err != nil {
 		warn("move manual order to %s: %v", sess.ID, err)
 	}
+	if err := s.rebindNotes(bctx, row.Identity(), newID); err != nil {
+		warn("move notes to %s: %v", sess.ID, err)
+	}
 
 	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name)
 	if err != nil {
@@ -531,7 +534,23 @@ func (s *Server) resolveToRunningSession(ctx context.Context, row store.SessionA
 	if err := s.deps.Store.RebindSessionOrder(ctx, row.Identity(), cur.id); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("move manual order to %s: %v", cur.id.TmuxSessionID, err))
 	}
+	if err := s.rebindNotes(ctx, row.Identity(), cur.id); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("move notes to %s: %v", cur.id.TmuxSessionID, err))
+	}
 	return res
+}
+
+// rebindNotes moves a lost session's notes to the session that replaces it and tells
+// clients to reload the note list (R4-server-03).
+func (s *Server) rebindNotes(ctx context.Context, from, to store.TmuxIdentity) error {
+	moved, err := s.deps.Store.RebindNotes(ctx, from, to)
+	if err != nil {
+		return err
+	}
+	if moved > 0 {
+		s.broadcastNotesUpdated("reanchored", "", 0, "")
+	}
+	return nil
 }
 
 // resolveRestoreCWD returns the recorded working directory when it still exists,

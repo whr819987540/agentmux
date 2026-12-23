@@ -194,6 +194,11 @@ func (s *Server) handleSetHighlightSession(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// maxHookPayloadBytes bounds one hook event. PostToolUse carries the tool's whole
+// output, e.g. an image as base64, so events over the former 1 MiB limit are normal
+// (R4-server-06). Only loopback requests get here (authMiddleware).
+const maxHookPayloadBytes = 16 << 20
+
 func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 	agent := strings.TrimSpace(r.PathValue("agent"))
 	if agent == "" || s.deps.Registry == nil {
@@ -214,7 +219,11 @@ func (s *Server) handlePostHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHookPayloadBytes))
+	if isBodyTooLarge(err) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "hook payload too large (max 16 MiB)")
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "failed to read hook payload")
 		return

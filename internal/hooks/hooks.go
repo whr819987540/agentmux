@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/whr-pc/agentmux/deploy"
+	"github.com/whr-pc/agentmux/internal/config"
 )
 
 const (
@@ -287,20 +289,24 @@ func mergeAGY(root *object, cmd string) ([]string, error) {
 
 // runsForwarder reports whether a list of hook entries (plain command hooks,
 // or matcher groups with a "hooks" list) already calls an AgentMux forwarder.
-func runsForwarder(list []any) bool {
+func runsForwarder(list []any) bool { return len(forwarderCommands(list)) > 0 }
+
+// forwarderCommands returns the commands in list that call an AgentMux forwarder.
+func forwarderCommands(list []any) []string {
+	var out []string
 	for _, e := range list {
 		obj, ok := e.(*object)
 		if !ok {
 			continue
 		}
 		if c, ok := obj.vals["command"].(string); ok && mentionsForwarder(c) {
-			return true
+			out = append(out, c)
 		}
-		if inner, ok := obj.vals["hooks"].([]any); ok && runsForwarder(inner) {
-			return true
+		if inner, ok := obj.vals["hooks"].([]any); ok {
+			out = append(out, forwarderCommands(inner)...)
 		}
 	}
-	return false
+	return out
 }
 
 func mentionsForwarder(cmd string) bool {
@@ -320,6 +326,87 @@ type Status struct {
 	Missing []string
 	// Disabled is true when the Antigravity block exists with "enabled": false.
 	Disabled bool
+	// Commands lists the distinct forwarder commands of the registered events.
+	Commands []string
+}
+
+// ForwarderPath returns the forwarder script a hook command runs, with a leading ~,
+// $HOME or ${HOME} expanded to home. ok is false when the path cannot be told without
+// running the command (another variable, a wrapper that may change directory).
+func ForwarderPath(command, home string) (path string, ok bool) {
+	for _, w := range shellWords(command) {
+		if !mentionsForwarder(w.text) {
+			continue
+		}
+		p := w.text
+		if !w.literal {
+			for _, prefix := range []string{"~/", "$HOME/", "${HOME}/"} {
+				if rest, found := strings.CutPrefix(p, prefix); found {
+					p = filepath.Join(home, rest)
+					break
+				}
+			}
+			if strings.ContainsAny(p, "$`") {
+				return "", false
+			}
+		}
+		if !slices.Contains(forwarderNames, filepath.Base(p)) {
+			return "", false
+		}
+		// A relative path is only certain to be one in the form Command generates.
+		return p, filepath.IsAbs(p) || strings.HasPrefix(command, "python3 -I ")
+	}
+	return "", false
+}
+
+type shellWord struct {
+	text string
+	// literal is true when the word is single-quoted: the shell expands nothing in it.
+	literal bool
+}
+
+// shellWords splits a hook command into words, removing quotes and backslashes. It
+// covers what hook commands use, not the whole shell grammar.
+func shellWords(command string) []shellWord {
+	var (
+		words []shellWord
+		cur   strings.Builder
+		in    bool // inside a word
+		lit   bool
+		quote rune
+		esc   bool
+	)
+	for _, r := range command {
+		switch {
+		case esc:
+			cur.WriteRune(r)
+			esc = false
+		case r == '\\' && quote != '\'':
+			esc, in = true, true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote, in = r, true
+			lit = lit || r == '\''
+		case strings.ContainsRune(" \t\n;&|", r):
+			if in {
+				words = append(words, shellWord{cur.String(), lit})
+			}
+			cur.Reset()
+			in, lit = false, false
+		default:
+			cur.WriteRune(r)
+			in = true
+		}
+	}
+	if in {
+		words = append(words, shellWord{cur.String(), lit})
+	}
+	return words
 }
 
 // Inspect reports which of agent's events a settings file routes to AgentMux.
@@ -359,8 +446,13 @@ func Inspect(agent string, content []byte) (Status, error) {
 		if container != nil {
 			list, _ = container.vals[ev.Name].([]any)
 		}
-		if runsForwarder(list) {
+		if cmds := forwarderCommands(list); len(cmds) > 0 {
 			st.Registered = append(st.Registered, ev.Name)
+			for _, c := range cmds {
+				if !slices.Contains(st.Commands, c) {
+					st.Commands = append(st.Commands, c)
+				}
+			}
 		} else {
 			st.Missing = append(st.Missing, ev.Name)
 		}
@@ -461,6 +553,10 @@ func Install(opts InstallOptions) (InstallResult, error) {
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	path, err := config.ResolveWritePath(path)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

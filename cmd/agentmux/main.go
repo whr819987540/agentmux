@@ -61,6 +61,9 @@ func main() {
 	)
 	flag.Usage = func() { printUsage(flag.CommandLine.Output(), flag.CommandLine) }
 	flag.Parse()
+	if flag.NArg() > 0 {
+		os.Exit(rejectExtraArg(os.Stderr, flag.Arg(0), flag.CommandLine))
+	}
 
 	if *showVersion {
 		fmt.Printf("agentmux %s\n", version.Normalized())

@@ -195,17 +195,17 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps doctorDeps) int {
 	if claudePath == "" {
 		claudePath = hooks.DefaultSettingsPath(deps.home, hooks.AgentClaude, deps.claudeDir)
 	}
-	doctorHooks(r, stdout, hooks.AgentClaude, claudePath, *claudeSettings != "")
+	doctorHooks(r, stdout, hooks.AgentClaude, claudePath, deps.home, *claudeSettings != "")
 	agyPath := *agyHooks
 	if agyPath == "" {
 		agyPath = hooks.DefaultSettingsPath(deps.home, hooks.AgentAGY, "")
 	}
-	doctorHooks(r, stdout, hooks.AgentAGY, agyPath, *agyHooks != "")
+	doctorHooks(r, stdout, hooks.AgentAGY, agyPath, deps.home, *agyHooks != "")
 	codexPath := *codexHooks
 	if codexPath == "" {
 		codexPath = hooks.DefaultSettingsPath(deps.home, hooks.AgentCodex, deps.codexHome)
 	}
-	doctorHooks(r, stdout, hooks.AgentCodex, codexPath, *codexHooks != "")
+	doctorHooks(r, stdout, hooks.AgentCodex, codexPath, deps.home, *codexHooks != "")
 
 	fmt.Fprintf(stdout, "\n%d failure(s), %d warning(s).\n", r.fails, r.warns)
 	if r.fails > 0 {
@@ -317,7 +317,7 @@ func doctorServer(ctx context.Context, r *doctorReport, deps doctorDeps, cfg *co
 	}
 }
 
-func doctorHooks(r *doctorReport, w io.Writer, agent, path string, explicit bool) {
+func doctorHooks(r *doctorReport, w io.Writer, agent, path, home string, explicit bool) {
 	name := "hooks/" + agent
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -347,6 +347,28 @@ func doctorHooks(r *doctorReport, w io.Writer, agent, path string, explicit bool
 		r.line("WARN", name, "%s has no AgentMux hooks (sessions rely on screen heuristics); install with: agentmux hooks install %s%s", path, agent, settingsFlag(path, explicit))
 	default:
 		r.line("WARN", name, "%s does not forward %s; fix with: agentmux hooks install %s%s", path, strings.Join(st.Missing, ", "), agent, settingsFlag(path, explicit))
+	}
+	if !st.Disabled {
+		doctorForwarders(r, name, path, home, st.Commands)
+	}
+}
+
+// doctorForwarders checks that the forwarder each registered hook runs is there: without
+// it python3 exits with 2, which blocks Claude Code's prompts and tools (R4-server-01).
+// `hooks install` leaves registered hooks alone, so the entries have to be removed first.
+func doctorForwarders(r *doctorReport, name, settings, home string, commands []string) {
+	for _, c := range commands {
+		p, ok := hooks.ForwarderPath(c, home)
+		if !ok {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			r.line("WARN", name, "hooks run the relative path %s, which fails in every other directory; remove them from %s and run hooks install again", p, settings)
+			continue
+		}
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			r.line("WARN", name, "hooks run %s, which does not exist, so every hook fails; remove them from %s and run hooks install again", p, settings)
+		}
 	}
 }
 
