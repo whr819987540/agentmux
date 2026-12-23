@@ -16,12 +16,12 @@ import (
 
 func TestBuildDetachOnDestroyArgs(t *testing.T) {
 	got := BuildDetachOnDestroyArgs("", "$12")
-	want := []string{"set-option", "-t", "$12", "detach-on-destroy", "on"}
+	want := []string{"-u", "set-option", "-t", "$12", "detach-on-destroy", "on"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("detach-on-destroy args = %v, want %v", got, want)
 	}
 	gotSock := BuildDetachOnDestroyArgs("custom", "$12")
-	wantSock := []string{"-L", "custom", "set-option", "-t", "$12", "detach-on-destroy", "on"}
+	wantSock := []string{"-u", "-L", "custom", "set-option", "-t", "$12", "detach-on-destroy", "on"}
 	if !reflect.DeepEqual(gotSock, wantSock) {
 		t.Fatalf("detach-on-destroy socket args = %v, want %v", gotSock, wantSock)
 	}

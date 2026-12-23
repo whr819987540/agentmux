@@ -18,19 +18,19 @@ import (
 
 func TestBuildAttachArgs_SharedAndDetach(t *testing.T) {
 	shared := BuildAttachArgs("", "$12", false)
-	wantShared := []string{"attach-session", "-t", "$12"}
+	wantShared := []string{"-u", "attach-session", "-t", "$12"}
 	if !reflect.DeepEqual(shared, wantShared) {
 		t.Fatalf("shared args = %v, want %v", shared, wantShared)
 	}
 
 	sharedSock := BuildAttachArgs("custom", "$12", false)
-	wantSharedSock := []string{"-L", "custom", "attach-session", "-t", "$12"}
+	wantSharedSock := []string{"-u", "-L", "custom", "attach-session", "-t", "$12"}
 	if !reflect.DeepEqual(sharedSock, wantSharedSock) {
 		t.Fatalf("shared socket args = %v, want %v", sharedSock, wantSharedSock)
 	}
 
 	detach := BuildAttachArgs("", "$12", true)
-	wantDetach := []string{"attach-session", "-d", "-t", "$12"}
+	wantDetach := []string{"-u", "attach-session", "-d", "-t", "$12"}
 	if !reflect.DeepEqual(detach, wantDetach) {
 		t.Fatalf("detach args = %v, want %v", detach, wantDetach)
 	}
@@ -38,13 +38,13 @@ func TestBuildAttachArgs_SharedAndDetach(t *testing.T) {
 
 func TestBuildHasSessionArgs(t *testing.T) {
 	got := BuildHasSessionArgs("", "$12")
-	want := []string{"has-session", "-t", "$12"}
+	want := []string{"-u", "has-session", "-t", "$12"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("has-session args = %v, want %v", got, want)
 	}
 
 	gotSock := BuildHasSessionArgs("custom", "$12")
-	wantSock := []string{"-L", "custom", "has-session", "-t", "$12"}
+	wantSock := []string{"-u", "-L", "custom", "has-session", "-t", "$12"}
 	if !reflect.DeepEqual(gotSock, wantSock) {
 		t.Fatalf("has-session socket args = %v, want %v", gotSock, wantSock)
 	}

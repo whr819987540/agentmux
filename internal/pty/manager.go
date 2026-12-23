@@ -67,11 +67,7 @@ type Manager struct {
 
 // BuildAttachArgs constructs the tmux CLI arguments for attaching to tmuxID.
 func BuildAttachArgs(tmuxSocket, tmuxID string, detachOthers bool) []string {
-	args := make([]string, 0, 7)
-	if tmuxSocket != "" {
-		args = append(args, "-L", tmuxSocket)
-	}
-	args = append(args, "attach-session")
+	args := append(tmux.GlobalArgs(tmuxSocket), "attach-session")
 	if detachOthers {
 		args = append(args, "-d")
 	}
@@ -81,26 +77,16 @@ func BuildAttachArgs(tmuxSocket, tmuxID string, detachOthers bool) []string {
 
 // BuildHasSessionArgs constructs the tmux CLI arguments for probing whether tmuxID is still alive.
 func BuildHasSessionArgs(tmuxSocket, tmuxID string) []string {
-	args := make([]string, 0, 5)
-	if tmuxSocket != "" {
-		args = append(args, "-L", tmuxSocket)
-	}
-	args = append(args, "has-session", "-t", tmuxID)
-	return args
+	return append(tmux.GlobalArgs(tmuxSocket), "has-session", "-t", tmuxID)
 }
 
 // BuildDetachOnDestroyArgs constructs the tmux CLI arguments that force the
 // session-scoped `detach-on-destroy on` option on tmuxID before attaching.
 func BuildDetachOnDestroyArgs(tmuxSocket, tmuxID string) []string {
-	args := make([]string, 0, 7)
-	if tmuxSocket != "" {
-		args = append(args, "-L", tmuxSocket)
-	}
-	args = append(args, "set-option", "-t", tmuxID, "detach-on-destroy", "on")
-	return args
+	return append(tmux.GlobalArgs(tmuxSocket), "set-option", "-t", tmuxID, "detach-on-destroy", "on")
 }
 
-// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> [-L <socket>] attach-session [-d] -t <tmuxID>`.
+// NewManager creates a Manager backed by `creack/pty` running `<tmuxBin> -u [-L|-S <socket>] attach-session [-d] -t <tmuxID>`.
 // By default `-d` is omitted so AgentMux and external terminals (e.g. Windows Terminal) can co-attach simultaneously.
 func NewManager(tmuxBin, tmuxSocket string) *Manager {
 	if tmuxBin == "" {
