@@ -110,6 +110,61 @@ class ForwarderTest(unittest.TestCase):
         self.assertEqual(json.loads(res.stdout), {})
         self.assertEqual([r[0] for r in _Recorder.received], ["/api/hooks/agy", "/api/hooks/agy"])
 
+    def test_listen_addr_from_a_toml_literal_string(self):
+        cfg = self.home / "agentmux.toml"
+        cfg.write_text(f"listen_addr = '127.0.0.1:{self.port}'  # comment\n", encoding="utf-8")
+        for script, agent in ((FORWARDER, "claude"), (AGY_LINK, "agy")):
+            _Recorder.received = []
+            self.run_hook(script, ["--agent", agent], {"hook_event_name": "Stop"}, AGENTMUX_CONFIG=str(cfg))
+            self.assertEqual([r[0] for r in _Recorder.received], [f"/api/hooks/{agent}"])
+
+    def run_hook_under(self, chain, agent="codex"):
+        """Runs the forwarder below nested fake processes with the given argvs (outermost
+        first), through a shell as the agents do, and returns the pane it sent."""
+        _Recorder.received = []
+        spawn = (
+            "import json, os, subprocess, sys\n"
+            "chain = json.loads(os.environ['CHAIN'])\n"
+            "if not chain: sys.exit(subprocess.call(['/bin/sh', '-c', os.environ['HOOK'] + '; true']))\n"
+            "argv = chain.pop(0)\n"
+            "env = dict(os.environ, CHAIN=json.dumps(chain))\n"
+            "sys.exit(subprocess.call([argv[0], '-c', os.environ['SPAWN'], *argv[1:]], executable=os.environ['PYTHON'], env=env))\n"
+        )
+        hook = f"'{sys.executable}' -I '{FORWARDER}' --agent {agent} --url http://127.0.0.1:{self.port}"
+        res = subprocess.run([sys.executable, "-c", spawn], input=b'{"hook_event_name":"Stop"}', capture_output=True, timeout=30,
+                             env=self.env(CHAIN=json.dumps(chain), SPAWN=spawn, HOOK=hook, PYTHON=sys.executable))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(_Recorder.received), 1)
+        return _Recorder.received[0][1].get("X-Tmux-Pane")
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "needs /proc")
+    def test_codex_daemon_does_not_send_its_own_pane(self):
+        """R4-state-01: the daemon's TMUX_PANE is the pane that started it."""
+        codex = "/nonexistent/bin/codex"  # a path: Python would look a bare name up in PATH
+        daemon = [codex, "app-server", "--managed-daemon"]
+        self.assertIsNone(self.run_hook_under([daemon]))
+        # The TUI that started the daemon may still be its parent.
+        self.assertIsNone(self.run_hook_under([[codex], daemon]))
+        # An app-server nobody's TUI owns (an editor started from a pane).
+        self.assertIsNone(self.run_hook_under([[codex, "app-server"]]))
+        # A TUI running its hooks itself, or through its own app-server.
+        self.assertEqual(self.run_hook_under([[codex]]), "%42")
+        self.assertEqual(self.run_hook_under([[codex], [codex, "app-server"]]), "%42")
+        self.assertEqual(self.run_hook_under([[codex, "--", "app-server"]]), "%42")
+        # Only Codex has such a daemon.
+        self.assertEqual(self.run_hook_under([daemon], agent="claude"), "%42")
+
+    def test_codex_keeps_the_pane_when_proc_is_unreadable(self):
+        code = (
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('hook', {str(FORWARDER)!r})\n"
+            "hook = importlib.util.module_from_spec(spec); sys.dont_write_bytecode = True; spec.loader.exec_module(hook)\n"
+            "hook.PROC = '/nonexistent'\n"
+            "print(hook.run_by_codex_daemon())\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.stdout.strip(), "False", res.stderr)
+
     def test_url_flag_and_invalid_pane(self):
         res, _ = self.run_hook(FORWARDER, ["--agent=claude", f"--url=http://127.0.0.1:{self.port}/api/hooks/claude"], {"hook_event_name": "Stop"},
                                TMUX_PANE="not-a-pane")

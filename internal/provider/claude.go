@@ -49,6 +49,10 @@ var (
 		"auth":        {},
 		"update":      {},
 		"upgrade":     {},
+		// reclaude's own auxiliary processes. The generic `rec` wrapper runs `reclaude
+		// _helper` next to whichever agent it wraps.
+		"_helper": {},
+		"_daemon": {},
 	}
 )
 
@@ -143,6 +147,13 @@ func (p *ClaudeProvider) matchCommandIn(v *procView, paneCmd string, panePID int
 		}
 	}
 	return false
+}
+
+func (p *ClaudeProvider) classifyProcIn(v *procView, pid int) (agent, helper bool) {
+	if !isClaudeProcess(v, pid) {
+		return false, false
+	}
+	return true, isClaudeHelperProcess(v, pid)
 }
 
 func (p *ClaudeProvider) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
@@ -328,20 +339,34 @@ func (p *ClaudeProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) 
 			prefill = req.InitialPrompt
 		}
 		if prefill != "" {
-			return LaunchPlan{PrefillText: binCmd + " " + tmux.ShellQuote(prefill)}, nil
+			return LaunchPlan{PrefillText: formatClaudePromptCmd(binCmd, prefill)}, nil
 		}
 		return LaunchPlan{}, nil
 	}
 
 	inner := binCmd
 	if req.InitialPrompt != "" {
-		inner = binCmd + " " + tmux.ShellQuote(req.InitialPrompt)
+		inner = formatClaudePromptCmd(binCmd, req.InitialPrompt)
 	}
 	plan := LaunchPlan{ShellCommand: WrapResilientShell(inner)}
 	if req.InitialPrompt == "" && req.PrefillText != "" {
 		plan.PrefillText = req.PrefillText
 	}
 	return plan, nil
+}
+
+// claudeSubcommandLikeRe matches a prompt that could be the name of a claude subcommand.
+var claudeSubcommandLikeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
+
+// formatClaudePromptCmd passes prompt as the initial prompt whatever it looks like:
+// "--" keeps a leading "-" from being read as an option. Claude Code still runs a
+// subcommand named right after "--" (`claude -- update`), so such a word gets a trailing
+// space: it then names no subcommand and reads the same as a prompt.
+func formatClaudePromptCmd(binCmd, prompt string) string {
+	if claudeSubcommandLikeRe.MatchString(prompt) {
+		prompt += " "
+	}
+	return binCmd + " -- " + tmux.ShellQuote(prompt)
 }
 
 func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
@@ -356,6 +381,7 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		TranscriptPath       string         `json:"transcript_path"`
 		TranscriptPathCamel  string         `json:"transcriptPath"`
 		CWD                  string         `json:"cwd"`
+		Source               string         `json:"source"`
 		ToolName             string         `json:"tool_name"`
 		ToolNameCamel        string         `json:"toolName"`
 		ToolInput            map[string]any `json:"tool_input"`
@@ -409,7 +435,11 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 
 	switch ev {
 	case "SessionStart", "session_start":
-		sig.EventName = "session_start"
+		// source "compact" follows a context compaction, usually in the middle of a turn:
+		// it says nothing about whether the session is working (R4-state-06).
+		if raw.Source != "compact" {
+			sig.EventName = "session_start"
+		}
 	case "UserPromptSubmit", "user_prompt_submit":
 		sig.EventName = "pre_invocation"
 	case "PreToolUse", "pre_tool":

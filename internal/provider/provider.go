@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -234,6 +235,49 @@ func AgentPriority(agentType string) int {
 	}
 }
 
+// paneMatchRank orders the providers matching one pane: matches on an interactive agent
+// process before those on auxiliary processes only (`codex app-server`, a wrapper's
+// `reclaude _helper`), then by the process's depth below the pane's root process.
+type paneMatchRank struct {
+	helper bool
+	depth  int
+}
+
+func (r paneMatchRank) before(o paneMatchRank) bool {
+	if r.helper != o.helper {
+		return !r.helper
+	}
+	return r.depth < o.depth
+}
+
+// rankPaneMatch reports whether pv matches the pane and how near its best process is. The
+// search ends at the depth where it could no longer beat nearest, the best match of the
+// providers before (nil = none), which spares reading the rest of the process tree. The
+// pane's current command alone, without a process to back it, is the weakest match.
+func rankPaneMatch(pv procViewInspector, v *procView, paneCmd string, panePID int, nearest *paneMatchRank) (paneMatchRank, bool) {
+	best := paneMatchRank{helper: true, depth: procMaxDepth + 1}
+	found := false
+	if panePID > 0 {
+		for _, pid := range v.Descendants(panePID) { // breadth-first
+			depth := v.Depth(panePID, pid)
+			if nearest != nil && !nearest.helper && depth >= nearest.depth {
+				break
+			}
+			agent, helper := pv.classifyProcIn(v, pid)
+			if !agent {
+				continue
+			}
+			if rank := (paneMatchRank{helper: helper, depth: depth}); !found || rank.before(best) {
+				best, found = rank, true
+			}
+			if !helper {
+				break
+			}
+		}
+	}
+	return best, found || pv.matchCommandIn(v, paneCmd, 0)
+}
+
 func (r *Registry) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
 	r.mu.RLock()
 	providers := append([]AgentProvider(nil), r.providers...)
@@ -242,29 +286,41 @@ func (r *Registry) InspectPane(paneCmd string, panePID int, paneTitle string) (*
 	// One procView per call: the match + inspect steps of all providers share the
 	// pane's /proc reads instead of each walking the process tree again.
 	views := procViewSet{}
+	type match struct {
+		p       AgentProvider
+		rank    paneMatchRank
+		inspect func() (*DetectedSession, error)
+	}
+	var (
+		matches []match
+		nearest *paneMatchRank
+	)
 	for _, p := range providers {
-		var (
-			matched bool
-			inspect func() (*DetectedSession, error)
-		)
 		if pv, ok := p.(procViewInspector); ok {
 			v := views.get(pv.procRootDir())
-			matched = pv.matchCommandIn(v, paneCmd, panePID)
-			inspect = func() (*DetectedSession, error) { return pv.inspectPaneIn(v, paneCmd, panePID, paneTitle) }
-		} else {
-			matched = p.MatchCommand(paneCmd, panePID)
-			inspect = func() (*DetectedSession, error) { return p.InspectPane(paneCmd, panePID, paneTitle) }
-		}
-		if matched {
-			det, err := inspect()
-			if err == nil && det != nil {
-				if det.Profile != nil && strings.TrimSpace(det.Profile.AgentType) == "" {
-					cp := *det.Profile
-					cp.AgentType = p.Type()
-					det.Profile = &cp
+			if rank, ok := rankPaneMatch(pv, v, paneCmd, panePID, nearest); ok {
+				if nearest == nil || rank.before(*nearest) {
+					nearest = &rank
 				}
-				return det, nil
+				matches = append(matches, match{p, rank, func() (*DetectedSession, error) { return pv.inspectPaneIn(v, paneCmd, panePID, paneTitle) }})
 			}
+		} else if p.MatchCommand(paneCmd, panePID) {
+			matches = append(matches, match{p, paneMatchRank{}, func() (*DetectedSession, error) { return p.InspectPane(paneCmd, panePID, paneTitle) }})
+		}
+	}
+	// R4-state-07: an agent may run another agent's CLI as a tool (`claude -p` inside
+	// Codex), so the pane belongs to the match nearest to its root process. Equally near
+	// matches keep the registration order.
+	sort.SliceStable(matches, func(i, j int) bool { return matches[i].rank.before(matches[j].rank) })
+	for _, m := range matches {
+		det, err := m.inspect()
+		if err == nil && det != nil {
+			if det.Profile != nil && strings.TrimSpace(det.Profile.AgentType) == "" {
+				cp := *det.Profile
+				cp.AgentType = m.p.Type()
+				det.Profile = &cp
+			}
+			return det, nil
 		}
 	}
 
