@@ -303,6 +303,7 @@ func (s *Store) NotesAwaitingAVID(ctx context.Context) ([]TmuxIdentity, error) {
 	if s == nil || !s.notesAwaitingAV.Load() {
 		return nil, nil
 	}
+	s.notesRebound.Store(false) // before the query: a later rebind must survive Settle
 	rows, err := s.db.QueryContext(ctx, `
 SELECT DISTINCT anchor_tmux_session_id, anchor_tmux_created_at FROM notes
 WHERE anchor_av_session_id = '' AND anchor_tmux_session_id <> ''`)
@@ -322,7 +323,7 @@ WHERE anchor_av_session_id = '' AND anchor_tmux_session_id <> ''`)
 		return nil, err
 	}
 	if len(out) == 0 {
-		s.notesAwaitingAV.Store(false)
+		s.SettleNotesAVBackfill()
 	}
 	return out, nil
 }
@@ -330,11 +331,41 @@ WHERE anchor_av_session_id = '' AND anchor_tmux_session_id <> ''`)
 // SettleNotesAVBackfill tells the store that none of the identities returned by
 // NotesAwaitingAVID can still gain an AgentsView ID (they were backfilled or their
 // tmux session is gone), so later polls skip the query until a note is anchored by
-// tmux identity again.
+// tmux identity again. Notes rebound since that listing keep the next poll looking.
 func (s *Store) SettleNotesAVBackfill() {
-	if s != nil {
-		s.notesAwaitingAV.Store(false)
+	if s == nil {
+		return
 	}
+	s.notesAwaitingAV.Store(false)
+	if s.notesRebound.Load() {
+		s.notesAwaitingAV.Store(true)
+	}
+}
+
+// RebindNotes moves the notes anchored to tmux session generation from onto generation
+// to (after a restore), and reports how many moved. Like BackfillNoteAVID it follows
+// the session without touching the note itself, so the revision stays: an open editor
+// can still save.
+func (s *Store) RebindNotes(ctx context.Context, from, to TmuxIdentity) (int64, error) {
+	if s == nil || from.TmuxSessionID == "" || to.TmuxSessionID == "" || from == to {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE notes SET anchor_tmux_session_id = ?, anchor_tmux_created_at = ?
+WHERE anchor_tmux_session_id = ? AND anchor_tmux_created_at = ?`,
+		to.TmuxSessionID, to.TmuxCreatedAt, from.TmuxSessionID, from.TmuxCreatedAt,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("rebind notes: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		// The old session's disappearance settled the backfill, but the new one can still
+		// gain an AgentsView ID. If every moved note has one, the next poll settles it again.
+		s.notesRebound.Store(true)
+		s.notesAwaitingAV.Store(true)
+	}
+	return n, nil
 }
 
 // BackfillNoteAVID writes the discovered AgentsView session ID into notes anchored
