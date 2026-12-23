@@ -149,10 +149,12 @@ import {
   clampSidebarWidth,
   readStoredFoldedKeys,
   readStoredSelection,
+  readWindowValue,
   readStoredSidebarCollapsed,
   readStoredSidebarWidth,
   writeStoredFoldedKeys,
   writeStoredSelection,
+  writeWindowValue,
   writeStoredSidebarCollapsed,
   writeStoredSidebarWidth,
 } from '../utils/sidebarMemory';
@@ -1638,44 +1640,26 @@ export function applySnapshotStatesToTree(
   return { ...tree, roots, collapsed, unread_count: unread };
 }
 
+/**
+ * R4-webstore-07: names this page load (focus lease, own note events, note drafts). Never
+ * stored: duplicating a tab copies sessionStorage, and two pages with one ID ignore each
+ * other's note edits and drop each other's focus. A reload clears its lease on pagehide.
+ */
 function createClientId(): string {
-  try {
-    const existing = sessionStorage.getItem('agentmux_client_id');
-    if (existing) return existing;
-    const id =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `web-${Math.random().toString(36).slice(2, 10)}`;
-    sessionStorage.setItem('agentmux_client_id', id);
-    return id;
-  } catch {
-    return `web-${Math.random().toString(36).slice(2, 10)}`;
+  // randomUUID only exists in secure contexts (https, localhost).
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
   }
+  const part = () => Math.random().toString(36).slice(2, 12);
+  return `web-${part()}${part()}`;
 }
 
 function readStoredActiveWorkspace(): string {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
-      return localStorage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY) || '';
-    }
-  } catch {
-    // ignore
-  }
-  return '';
+  return readWindowValue(ACTIVE_WORKSPACE_STORAGE_KEY);
 }
 
 function writeStoredActiveWorkspace(id: string): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (id && typeof localStorage.setItem === 'function') {
-        localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, id);
-      } else if (!id && typeof localStorage.removeItem === 'function') {
-        localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE_KEY);
-      }
-    }
-  } catch {
-    // ignore
-  }
+  writeWindowValue(ACTIVE_WORKSPACE_STORAGE_KEY, id);
 }
 
 const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
@@ -1850,7 +1834,9 @@ export class AppStore {
   }
   /** R3-L-11: why the last tree load failed (mapped for people); '' after a success. */
   treeLoadError = $state<string>('');
+  /** The error strip: stays until the user closes it or the next action succeeds (R4-webstore-05). */
   actionError = $state<string>('');
+  private preferencesLoadError = '';
   toastMessage = $state<string>('');
   /** R3-M-11: an action offered next to the toast message (e.g. 撤销). */
   toastAction = $state.raw<{ label: string; run: () => void } | null>(null);
@@ -2015,8 +2001,15 @@ export class AppStore {
   private desktopHasActiveSession = false;
   private hasAutoSelectedInitial = false;
   private treeRefreshSeq = 0;
+  /**
+   * The /api/tree requests in flight, by `treeRefreshSeq`. R4-webstore-02: a snapshot gives up
+   * on them. It is newer, so their answers are ignored anyway, and one stuck on the connection
+   * the stream just lost would hold back every later refresh.
+   */
+  private pendingTreeRequests = new Set<number>();
+  /** The event stream (`sseConnectionSeq`) that was current when /api/tree was last requested. */
+  private treeRequestConnSeq = 0;
   private dropCheckCache = new Map<string, boolean>();
-  private activeTreeRefreshes = 0;
   /** The former global switch hid project names: hide them in every workspace once known. */
   private legacyProjectTagsHidden =
     readStoredHiddenProjectTagScopes() === null && readLegacyProjectTagsHidden();
@@ -3398,6 +3391,7 @@ export class AppStore {
 
   async saveNewWorkspace(payload: CreateWorkspaceRequest): Promise<Workspace> {
     const created = await createWorkspace(payload);
+    this.actionError = '';
     this.workspaces = [...this.workspaces, created];
     this.selectWorkspace(created.id);
     this.closeWorkspaceModal();
@@ -3421,6 +3415,7 @@ export class AppStore {
     for (const root of removedTrees) {
       updated = await removeWorkspaceMembers(id, collectTreeRemovalPayload([root], root));
     }
+    this.actionError = '';
     this.workspaces = this.workspaces.map((w) => (w.id === id ? updated : w));
     if (this.tree.inactive_workspace_trees?.length) {
       const nextInactive = this.tree.inactive_workspace_trees.filter(
@@ -3441,6 +3436,7 @@ export class AppStore {
     const target = this.workspaces.find((w) => w.id === id);
     try {
       await deleteWorkspace(id);
+      this.actionError = '';
       this.workspaces = this.workspaces.filter((w) => w.id !== id);
       if (this.activeWorkspaceId === id) {
         this.selectAllScope('');
@@ -3467,6 +3463,7 @@ export class AppStore {
     const ws = this.workspaces.find((w) => w.id === workspaceId);
     try {
       const updated = await addWorkspaceMembers(workspaceId, members);
+      this.actionError = '';
       this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
       if (isInactiveGhostTree) {
         void this.refreshTree(false);
@@ -3493,6 +3490,7 @@ export class AppStore {
     const targetRoot = findContainingRoot(candidateRoots, node) ?? node;
     try {
       const updated = await removeWorkspaceMembers(workspaceId, payload);
+      this.actionError = '';
       this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
       if (this.tree.inactive_workspace_trees?.length) {
         const nextInactive = this.tree.inactive_workspace_trees.filter(
@@ -3518,6 +3516,7 @@ export class AppStore {
         member_keys: payload.member_keys,
         av_session_ids: payload.av_session_ids,
       });
+      this.actionError = '';
       this.workspaces = this.workspaces.map((w) => (w.id === entry.workspace_id ? updated : w));
       if (this.tree.inactive_workspace_trees?.length) {
         this.tree = {
@@ -3556,6 +3555,8 @@ export class AppStore {
   async loadPreferences(): Promise<void> {
     try {
       const res = await fetchPreferences();
+      if (this.actionError === this.preferencesLoadError) this.actionError = '';
+      this.preferencesLoadError = '';
       if (res.preferences) {
         this.preferences = {
           ...DEFAULT_PREFERENCES,
@@ -3577,7 +3578,8 @@ export class AppStore {
       }
       this.applyThemeToDocument();
     } catch (err) {
-      this.actionError = describeLoadError(err, '设置');
+      this.preferencesLoadError = describeLoadError(err, '设置');
+      this.actionError = this.preferencesLoadError;
     }
   }
 
@@ -3590,7 +3592,8 @@ export class AppStore {
     this.treeStale = false;
     const seq = ++this.treeRefreshSeq;
     const replayFrom = this.stateEventsDuringRefresh.length;
-    this.activeTreeRefreshes += 1;
+    this.pendingTreeRequests.add(seq);
+    this.treeRequestConnSeq = this.sseConnectionSeq;
     this.loadingTree = true;
     try {
       let nextTree = await fetchTree(forceRefresh, this.showExitedChildren);
@@ -3603,7 +3606,6 @@ export class AppStore {
           if (patched.matched) nextTree = patched.tree;
         }
         this.applyTreeSnapshot(nextTree);
-        this.actionError = '';
       }
     } catch (err) {
       if (seq === this.treeRefreshSeq) {
@@ -3614,10 +3616,8 @@ export class AppStore {
         if (this.treeReady) this.actionError = msg;
       }
     } finally {
-      this.activeTreeRefreshes = Math.max(0, this.activeTreeRefreshes - 1);
-      if (this.activeTreeRefreshes === 0) {
-        this.loadingTree = false;
-        this.stateEventsDuringRefresh = [];
+      if (this.pendingTreeRequests.delete(seq) && this.pendingTreeRequests.size === 0) {
+        this.endTreeRequests();
         // R3-M-28 single-flight: catch up once on tree_updated events that arrived while the
         // request(s) were in flight, unless the coalescing timer is about to do it anyway.
         if (this.treeStale && !this.treeResyncTimer && this.authAuthenticated) {
@@ -3625,6 +3625,13 @@ export class AppStore {
         }
       }
     }
+  }
+
+  /** No /api/tree answer is awaited any more: all arrived, or what they say no longer matters. */
+  private endTreeRequests(): void {
+    this.pendingTreeRequests.clear();
+    this.loadingTree = false;
+    this.stateEventsDuringRefresh = [];
   }
 
   /**
@@ -3648,7 +3655,7 @@ export class AppStore {
       this.workspacesStale = false;
       void this.loadWorkspaces();
     }
-    if (this.treeStale && this.activeTreeRefreshes === 0) {
+    if (this.treeStale && this.pendingTreeRequests.size === 0) {
       void this.refreshTree(false);
     }
   }
@@ -3657,8 +3664,13 @@ export class AppStore {
     this.clearInitialTreeFallback();
     this.tree = nextTree;
     this.treeLoaded = true;
+    // R4-webstore-05: a refresh only takes back its own error, not what an action reported.
+    if (this.actionError === this.treeLoadError) this.actionError = '';
     this.treeLoadError = '';
-    if (this.deferredInactiveTreePromptKeys.length > 0) {
+    // R4-webstore-04: without AgentsView the server cannot list exited sessions at all, so one
+    // missing from this tree is not gone.
+    const historyListed = nextTree.agentsview_ok !== false;
+    if (historyListed && this.deferredInactiveTreePromptKeys.length > 0) {
       const livePendingKeys = new Set(
         (nextTree.inactive_workspace_trees ?? [])
           .filter((e) => e.status === 'pending')
@@ -3723,6 +3735,8 @@ export class AppStore {
       return;
     }
 
+    if (!historyListed && this.selectedNodeKey && !this.selectedTmuxSessionID) return;
+
     if (this.selectedNodeKey || this.selectedTmuxSessionID || this.desktopHasActiveSession) {
       this.setSelectedSession('', '');
       this.clearManualUnreadSelectionGuard();
@@ -3767,6 +3781,13 @@ export class AppStore {
         this.selectAllScope('');
         changes.push(`离开工作区「${from}」，切换到「全部」视图`);
       }
+    } else if (!this.activeWorkspace) {
+      // R4-webstore-09: an exited tree kept in a workspace is only listed inside it.
+      const keptIn = this.workspaceKeepingExitedNode(node);
+      if (keptIn) {
+        this.selectWorkspace(keptIn.id);
+        changes.push(`切换到工作区「${keptIn.name}」`);
+      }
     }
     if (!this.activeWorkspace && this.projectFilter && node.project !== this.projectFilter) {
       changes.push(`清除了项目筛选「${this.projectFilter}」`);
@@ -3795,6 +3816,18 @@ export class AppStore {
       const label = node.title || node.tmux_session_name || node.tmux_session_id || '该会话';
       this.showToast(`为显示「${label}」，${changes.join('，')}`, 5000);
     }
+  }
+
+  /** The workspace listing `node` as part of an exited tree; null when the tree itself has it. */
+  private workspaceKeepingExitedNode(node: TreeNode): Workspace | null {
+    const isNode = (n: TreeNode) => n.node_key === node.node_key;
+    if (findNodeInTree(this.tree.roots, isNode)) return null;
+    for (const entry of this.tree.inactive_workspace_trees ?? []) {
+      if (!entry.root || !findNodeInTree([entry.root], isNode)) continue;
+      const ws = this.workspaces.find((w) => w.id === entry.workspace_id);
+      if (ws) return ws;
+    }
+    return null;
   }
 
   private isWindowForegroundFocused(): boolean {
@@ -4310,11 +4343,15 @@ export class AppStore {
             );
             if (merged !== this.tree) this.tree = merged;
             this.scheduleTreeResync(true);
+          } else if (this.snapshotMissesSelection(payload.tree, connSeq)) {
+            // R4-webstore-08: keep the tree and the session shown, and ask again.
+            this.scheduleTreeResync(true);
           } else {
             // Built after this stream subscribed: newer than any tree_updated of an older stream.
             this.treeStale = false;
             // R3-L-01: a /api/tree response still in flight may predate this snapshot.
             this.treeRefreshSeq += 1;
+            this.endTreeRequests();
             this.applyTreeSnapshot(payload.tree);
             if (needsExited) {
               void this.refreshTree(false);
@@ -4346,7 +4383,7 @@ export class AppStore {
       this.noteSseFrame();
       try {
         const payload = JSON.parse(ev.data) as SseStateChangedEvent;
-        if (this.activeTreeRefreshes > 0) {
+        if (this.pendingTreeRequests.size > 0) {
           // R3-L-01: replayed onto the /api/tree response(s) still in flight.
           this.stateEventsDuringRefresh.push(payload);
         }
@@ -4420,6 +4457,22 @@ export class AppStore {
       }
       this.dropSseStream(connSeq);
     };
+  }
+
+  /**
+   * R4-webstore-08: the server may take seconds to build a stream's snapshot. When /api/tree was
+   * requested since that stream opened (creating a session does) and the snapshot lacks the
+   * selected session, the snapshot may simply be the older of the two.
+   */
+  private snapshotMissesSelection(snapshot: TreeResponse, connSeq: number): boolean {
+    if (this.treeRequestConnSeq !== connSeq || !this.selectedTmuxSessionID) return false;
+    return !resolveSelectedNode(
+      snapshot,
+      this.selectedTmuxSessionID,
+      this.selectedNodeKey,
+      this.selectedTmuxCreatedAt,
+      this.activeWorkspaceId,
+    );
   }
 
   disconnectSSE(): void {
@@ -4578,6 +4631,7 @@ export class AppStore {
   ): Promise<DeriveResponse> {
     const payload = buildDerivePayload(values);
     const res = await deriveSession(payload);
+    this.actionError = '';
     this.closeDeriveModal();
     this.clearManualUnreadSelectionGuard();
     this.setSelectedSession(res.tmux_session_id, res.node_key);
@@ -4785,6 +4839,7 @@ export class AppStore {
     this.recoveryBusy = true;
     try {
       const res = await dismissArchivedSessions(ids === 'all' ? { all: true } : { ids });
+      this.actionError = '';
       this.showToast(`已忽略 ${res?.dismissed ?? 0} 个会话`);
       await this.refreshTree(false);
       return true;
@@ -5004,6 +5059,7 @@ export class AppStore {
     }
     this.renameTargetNode = null;
     if (!plan.tmux && !plan.agent) return;
+    this.actionError = '';
     await this.refreshTree(true);
     this.showToast(renameToast(plan));
   }
@@ -5016,6 +5072,7 @@ export class AppStore {
     if (!node.tmux_session_id) return;
     const res = await setSessionProject(node.tmux_session_id, project.trim(), renameAutoName);
     this.projectTargetNode = null;
+    this.actionError = '';
     await this.refreshTree(true);
     const label = res.project ? `「${res.project}」` : '按目录自动推断';
     const suffix = res.renamed ? `，会话名改为 ${res.tmux_session_name}` : '';
@@ -5026,6 +5083,7 @@ export class AppStore {
     const childKey = child.av_session_id || child.node_key;
     await setContinuation(childKey, previousSessionId);
     this.reparentTargetNode = null;
+    this.actionError = '';
     await this.refreshTree(true);
     this.showToast('已更新父子关系');
   }
@@ -5037,9 +5095,16 @@ export class AppStore {
     try {
       const res = await listNotes();
       const next = res?.notes ?? [];
+      const isOpen = (n: NoteMeta) => n.id === this.selectedNoteId;
+      const knownRevision = this.notes.find(isOpen)?.revision ?? 0;
       if (!sameNoteList(this.notes, next)) this.notes = next;
-      if (this.selectedNoteId && !next.some((n) => n.id === this.selectedNoteId)) {
+      if (!this.selectedNoteId) return;
+      const open = next.find(isOpen);
+      if (!open) {
         this.selectedNoteId = '';
+      } else if (open.revision > knownRevision) {
+        // R4-webstore-06: its notes_updated event may have been missed (stream down).
+        this.announceRemoteNoteChange(open.id, open.revision);
       }
     } catch {
       // keep the current notes when the endpoint transiently fails
@@ -5054,6 +5119,12 @@ export class AppStore {
     }, delayMs);
   }
 
+  /** Tells the open editor that its note is now at `revision` (it ignores what it already has). */
+  private announceRemoteNoteChange(id: string, revision: number): void {
+    this.remoteNoteSeq += 1;
+    this.remoteNoteChange = { id, revision, seq: this.remoteNoteSeq };
+  }
+
   private handleNotesUpdated(evt: SseNotesUpdatedEvent): void {
     const own = Boolean(evt.client_id) && evt.client_id === this.clientId;
     if (
@@ -5063,8 +5134,7 @@ export class AppStore {
       (evt.reason === 'updated' || evt.reason === 'reanchored') &&
       typeof evt.revision === 'number'
     ) {
-      this.remoteNoteSeq += 1;
-      this.remoteNoteChange = { id: evt.note_id, revision: evt.revision, seq: this.remoteNoteSeq };
+      this.announceRemoteNoteChange(evt.note_id, evt.revision);
     }
     // The sender already applied its own change; everyone else reloads the list.
     if (!own || evt.reason === 'deleted' || evt.reason === 'created') this.scheduleNotesReload();
@@ -5121,6 +5191,7 @@ export class AppStore {
     }
     try {
       const note = await createNote({ anchor: anchorFromNode(node), client_id: this.clientId });
+      this.actionError = '';
       this.applyNoteSaved(note);
       if (this.treeFoldedKeys.has(node.node_key)) this.toggleTreeFold(node.node_key);
       await this.selectNote(note.id, { edit: true });
@@ -5171,6 +5242,7 @@ export class AppStore {
         return false;
       }
     }
+    this.actionError = '';
     this.noteDeleteTarget = null;
     this.notes = this.notes.filter((n) => n.id !== target.id);
     if (this.selectedNoteId === target.id) this.selectedNoteId = '';
@@ -5193,6 +5265,7 @@ export class AppStore {
         if (!(err instanceof NoteConflictError)) throw err;
         saved = await attempt(err.current.revision);
       }
+      this.actionError = '';
       this.applyNoteSaved(saved);
       this.showToast(`已将笔记挂到「${node.title || node.tmux_session_name || '会话'}」`, 2200);
       return true;
@@ -5206,6 +5279,7 @@ export class AppStore {
   async copyNoteMarkdown(noteId: string): Promise<void> {
     try {
       const note = await getNote(noteId);
+      this.actionError = '';
       const ok = await copyTextToClipboard(note.content);
       this.showToast(ok ? '已复制 Markdown' : '复制失败', 1600);
     } catch (err) {
@@ -5217,6 +5291,7 @@ export class AppStore {
   async exportNote(noteId: string): Promise<void> {
     try {
       const note = await getNote(noteId);
+      this.actionError = '';
       downloadMarkdown(noteExportFileName(note.title), note.content);
     } catch (err) {
       this.actionError = `导出笔记失败：${errorText(err)}`;
@@ -5237,7 +5312,7 @@ export class AppStore {
   /** R3-M-07: unfolds every folded ancestor of `node` so its row is rendered (and revealed). */
   private revealNodeInTree(node: TreeNode): void {
     const tmux = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
-    const hidden = foldedAncestorKeys(this.tree.roots, this.treeFoldedKeys, (n) =>
+    const hidden = foldedAncestorKeys(this.allSelectableRoots, this.treeFoldedKeys, (n) =>
       tmux ? n.kind === 'live' && n.tmux_session_id === tmux : n.node_key === node.node_key,
     );
     if (hidden.length === 0) return;

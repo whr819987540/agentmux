@@ -494,6 +494,8 @@ describe('Round 3 Batch C: R3-H-03 / R3-L-18 SSE watchdog and backoff, R3-M-05 r
   it('R3-L-18: offline pauses SSE retries (no probes); probeRealtimeChannel reconnects at once', async () => {
     vi.useFakeTimers();
     let online = false;
+    // R4-webstore-10: only for a server on another machine.
+    vi.stubGlobal('location', new URL('http://mux.example.com/'));
     vi.stubGlobal('navigator', {
       get onLine() {
         return online;

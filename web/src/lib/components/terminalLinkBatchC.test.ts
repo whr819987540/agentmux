@@ -205,6 +205,8 @@ describe('Round 3 Batch C: TerminalPane link liveness (R3-H-03) and reconnect pa
   it('R3-L-18: no retries while offline; `online` reconnects at once', async () => {
     vi.useFakeTimers();
     let online = false;
+    // R4-webstore-10: only for a server on another machine.
+    vi.stubGlobal('location', new URL('http://mux.example.com/'));
     vi.stubGlobal('navigator', {
       get onLine() {
         return online;

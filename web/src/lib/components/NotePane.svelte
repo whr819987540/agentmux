@@ -1,6 +1,8 @@
 <script module lang="ts">
   /** Notes left while their last save still runs; opening one again waits for it. */
   const leaving = new Map<string, Promise<void>>();
+  /** Numbers the editors of this page: each one stores its own drafts. */
+  let editors = 0;
 </script>
 
 <script lang="ts">
@@ -11,7 +13,14 @@
   import { ApiError, getNote, NoteConflictError, updateNote } from '../api';
   import type { Note, UpdateNoteRequest } from '../types';
   import { copyTextToClipboard } from '../utils/clipboard';
-  import { clearNoteDraft, readNoteDraft, storeNoteDraft } from '../utils/noteDrafts';
+  import {
+    dropNoteDraft,
+    readNoteDrafts,
+    sameNoteText,
+    storeNoteDraft,
+    type NoteText,
+    type StoredNoteDraft,
+  } from '../utils/noteDrafts';
   import { applyTextEdit, continueListEdit, indentEdit } from '../utils/noteEditing';
   import { countTaskItems, setTaskChecked } from '../utils/noteTasks';
   import { noteDisplayTitle, noteExportFileName } from '../utils/notesTree';
@@ -22,13 +31,19 @@
    * Markdown note editor: source (textarea) / split with live preview / rendered preview.
    * Saves on its own (debounced), on Ctrl+S, on blur, when the note is left and when the page
    * hides. Edits from another client either load silently (nothing unsaved here) or raise a
-   * conflict banner. Edits that cannot be saved when the note is left are kept in this
-   * browser and come back when it is opened again.
+   * conflict banner.
+   *
+   * Drafts (R4-webui-01/02/03): edits the server has not confirmed are kept in this browser
+   * whenever a save fails or conflicts, the note is left, or the page hides or goes away. The
+   * draft is dropped once they are saved (or given up for the remote version) and otherwise
+   * comes back when the note is opened again. It always names the revision its edits started
+   * from: saved silently on top of that one only, a conflict on top of any other.
    */
   let { noteId }: { noteId: string } = $props();
   // One instance per note ({#key} in App.svelte). Saves outlive the component, and the prop
   // already names the next selection by then.
   const id = untrack(() => noteId);
+  const draftOwner = `${appStore.clientId}.${++editors}`;
 
   type Mode = 'edit' | 'split' | 'preview';
   type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'conflict';
@@ -60,6 +75,10 @@
   let inFlight: Promise<void> | null = null;
   let destroyed = false;
   let noteGone = false;
+  /** The stored draft holding (an earlier state of) this editor's text. */
+  let kept: StoredNoteDraft | null = null;
+  /** What the last save sent while nobody knows whether it arrived (in flight, or no answer). */
+  let unconfirmed: NoteText | null = null;
 
   const effectiveMode = $derived<Mode>(mode === 'split' && appStore.narrowLayout ? 'edit' : mode);
   const parent = $derived(appStore.selectedNoteParent);
@@ -96,6 +115,8 @@
     lastSavedAt = note.updated_at;
     saveState = 'saved';
     remote = null;
+    unconfirmed = null;
+    dropDraft();
     appStore.applyNoteSaved(note);
   }
 
@@ -122,24 +143,33 @@
     }
   }
 
-  /** Brings back edits that could not be saved when the note was last left. */
+  /** Brings back edits the server did not get when the note was last open. */
   function restoreDraft(note: Note): void {
-    const kept = readNoteDraft(id);
-    if (!kept) return;
-    if (kept.content === note.content && kept.title === note.title) {
-      clearNoteDraft(id);
-      return;
-    }
-    draft = kept.content;
-    title = kept.title;
-    previewText = kept.content;
-    if (kept.baseRevision === note.revision) {
+    const drafts = readNoteDrafts(id).filter((d) => {
+      if (!sameNoteText(d, note)) return true;
+      // Saved after all: the request outlived the page that sent it.
+      dropNoteDraft(d);
+      return false;
+    });
+    const latest = drafts[0];
+    if (!latest) return;
+    kept = latest;
+    draft = latest.content;
+    title = latest.title;
+    previewText = latest.content;
+    const more =
+      drafts.length > 1 ? `另有 ${drafts.length - 1} 份暂存的修改，处理完这份后重新打开笔记即可看到` : '';
+    if (latest.baseRevision === note.revision || (latest.sent && sameNoteText(latest.sent, note))) {
       saveState = 'dirty';
       scheduleSave();
-      appStore.showToast('已恢复上次未保存的修改', 2600);
+      appStore.showToast(['已恢复上次未保存的修改', more].filter(Boolean).join('；'), more ? 6000 : 2600);
     } else {
+      // Still edits of the older revision: kept again with the new one, they would be saved
+      // over the other side's version without asking the next time.
+      baseRevision = latest.baseRevision;
       remote = note;
       saveState = 'conflict';
+      if (more) appStore.showToast(more, 6000);
     }
   }
 
@@ -147,16 +177,30 @@
     return draft !== savedContent || title !== savedTitle;
   }
 
+  /** Stores the current text as this editor's draft; false when the browser cannot keep it. */
   function keepDraft(): boolean {
-    return storeNoteDraft(id, { content: draft, title, baseRevision });
+    if (noteGone) return false;
+    const sent = unconfirmed && !sameNoteText(unconfirmed, { content: draft, title }) ? unconfirmed : undefined;
+    const next = storeNoteDraft(id, draftOwner, { content: draft, title, baseRevision, sent });
+    if (!next) return false;
+    // Restored from an earlier editor's draft: this one continues it.
+    if (kept && kept.key !== next.key) dropNoteDraft(kept);
+    kept = next;
+    return true;
   }
 
+  function dropDraft(): void {
+    if (kept) dropNoteDraft(kept);
+    kept = null;
+  }
+
+  /** Saves after a pause. While a conflict is open nothing is sent, only kept. */
   function scheduleSave(delay = SAVE_DEBOUNCE_MS): void {
-    if (saveState === 'conflict') return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      void save();
+      if (saveState === 'conflict') keepDraft();
+      else void save();
     }, delay);
   }
 
@@ -174,13 +218,43 @@
     return changed ? patch : null;
   }
 
+  /** The server holds `text` at `note`'s revision: what is typed beyond it starts from there. */
+  function markSaved(note: Note, text: NoteText): void {
+    baseRevision = note.revision;
+    savedContent = text.content;
+    savedTitle = text.title;
+    lastSavedAt = note.updated_at;
+    saveError = '';
+    unconfirmed = null;
+    appStore.applyNoteSaved(note);
+    saveState = hasUnsaved() ? 'dirty' : 'saved';
+    if (saveState === 'saved') dropDraft();
+    else if (kept) keepDraft();
+  }
+
+  function openConflict(current: Note): void {
+    remote = current;
+    saveState = 'conflict';
+    unconfirmed = null;
+    keepDraft();
+  }
+
+  /**
+   * The text of `current` when it is only what this editor already had: one of its own saves
+   * whose answer got lost, or a new revision without a text change (the note was moved).
+   */
+  function knownText(current: Note, ...own: (NoteText | null)[]): NoteText | null {
+    const known = [{ content: savedContent, title: savedTitle }, ...own];
+    return known.find((t) => t !== null && sameNoteText(t, current)) ?? null;
+  }
+
   /** Saves the draft once; a save requested while one is in flight runs after it. */
   async function save(options: { keepalive?: boolean } = {}): Promise<void> {
+    if (saveState === 'conflict' || loading || loadError) return;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    if (saveState === 'conflict' || loading || loadError) return;
     if (inFlight) {
       await inFlight;
       if (hasUnsaved()) return save(options);
@@ -188,61 +262,78 @@
     }
     const patch = buildPatch();
     if (!patch) {
+      dropDraft();
       if (saveState !== 'error') saveState = 'saved';
       return;
     }
-    const sentContent = patch.content ?? savedContent;
-    const sentTitle = patch.title ?? savedTitle;
+    const sent: NoteText = { content: patch.content ?? savedContent, title: patch.title ?? savedTitle };
+    const earlier = unconfirmed;
     const keepalive =
       Boolean(options.keepalive) && new Blob([JSON.stringify(patch)]).size <= KEEPALIVE_MAX_BYTES;
+    let moved = false;
     saveState = 'saving';
+    unconfirmed = sent;
     inFlight = (async () => {
       try {
-        const saved = await updateNote(id, patch, { keepalive });
-        baseRevision = saved.revision;
-        savedContent = sentContent;
-        savedTitle = sentTitle;
-        lastSavedAt = saved.updated_at;
-        saveError = '';
-        appStore.applyNoteSaved(saved);
-        saveState = hasUnsaved() ? 'dirty' : 'saved';
-        clearNoteDraft(id);
+        markSaved(await updateNote(id, patch, { keepalive }), sent);
       } catch (err) {
         if (err instanceof NoteConflictError) {
-          remote = err.current;
-          saveState = 'conflict';
+          const known = knownText(err.current, earlier, sent);
+          if (known) {
+            markSaved(err.current, known);
+            moved = true;
+          } else {
+            openConflict(err.current);
+          }
         } else {
           noteGone = err instanceof ApiError && err.status === 404;
           saveError = err instanceof Error ? err.message : String(err);
           saveState = 'error';
+          keepDraft();
         }
       } finally {
         inFlight = null;
       }
     })();
     await inFlight;
+    if (moved && hasUnsaved()) return save(options);
     // A save in flight while the user kept typing leaves the draft dirty.
     if ((saveState as SaveState) === 'dirty' && !destroyed) scheduleSave();
   }
 
+  /** The page hides or goes away: nothing may run after this, so the draft is stored first. */
   function flush(): void {
-    if (!hasUnsaved()) return;
-    if (saveState === 'conflict') keepDraft();
-    else void save({ keepalive: true });
+    if (!hasUnsaved() && !inFlight) {
+      dropDraft();
+      return;
+    }
+    keepDraft();
+    if (saveState !== 'conflict') void save({ keepalive: true });
+  }
+
+  /** The browser cannot keep the edits (storage full): let it ask before the page goes away. */
+  function handleBeforeUnload(e: BeforeUnloadEvent): void {
+    if (!hasUnsaved() || keepDraft()) return;
+    e.preventDefault();
+    e.returnValue = true; // older WebKit only looks at this
   }
 
   /**
    * Leaving the note: waits for a save still in flight, then saves the rest from the revision
-   * it produced (saving from the old one would conflict with ourselves). What cannot be saved
-   * is kept as a draft.
+   * it produced (saving from the old one would conflict with ourselves). The draft is stored
+   * first and stays when that fails, or when the page goes away before there is an answer.
    */
   async function saveBeforeLeaving(): Promise<void> {
+    keepDraft();
     while (inFlight) await inFlight;
     if (hasUnsaved() && saveState !== 'conflict') await save({ keepalive: true });
     while (inFlight) await inFlight;
-    if (!hasUnsaved()) return;
+    if (!hasUnsaved()) {
+      dropDraft();
+      return;
+    }
     if (noteGone) {
-      clearNoteDraft(id);
+      dropDraft();
       appStore.showToast('笔记已被删除，未保存的修改没有保留', 4000);
       return;
     }
@@ -292,12 +383,19 @@
     if (revision <= baseRevision) return;
     try {
       const current = await getNote(id);
+      while (inFlight) await inFlight;
       if (destroyed || current.revision <= baseRevision) return;
-      if (!hasUnsaved() && saveState !== 'saving') {
+      if (!hasUnsaved() || sameNoteText({ content: draft, title }, current)) {
         applyLoaded(current);
+        return;
+      }
+      // With a conflict open, savedContent may be the other side's text: only the user decides.
+      const known = saveState === 'conflict' ? null : knownText(current, unconfirmed);
+      if (known) {
+        markSaved(current, known);
+        scheduleSave();
       } else {
-        remote = current;
-        saveState = 'conflict';
+        openConflict(current);
       }
     } catch {
       // the next change or a save will tell
@@ -305,9 +403,7 @@
   }
 
   function resolveLoadRemote(): void {
-    if (!remote) return;
-    applyLoaded(remote);
-    clearNoteDraft(id);
+    if (remote) applyLoaded(remote);
   }
 
   function resolveOverwrite(): void {
@@ -366,10 +462,35 @@
     }
     previewText = next;
     if (next === draft) return true;
+    const focused = document.activeElement;
+    // (A textarea shows CRLF as LF: its offsets do not fit such a source.)
+    if (textareaEl?.value === draft) replaceTaskMark(textareaEl, next);
     draft = next;
     saveState = 'dirty';
     scheduleSave(TASK_SAVE_DEBOUNCE_MS);
+    // The edit moved the focus into the text; a checkbox toggled with Space keeps it.
+    if (focused instanceof HTMLElement && focused !== document.activeElement) {
+      focused.focus({ preventScroll: true });
+    }
     return true;
+  }
+
+  /**
+   * R4-webui-11: turns the textarea's text into `next` (one character differs) as an edit of
+   * its own. Assigning the whole value would drop the undo history and move the caret.
+   */
+  function replaceTaskMark(ta: HTMLTextAreaElement, next: string): void {
+    let at = 0;
+    while (at < next.length && next[at] === ta.value[at]) at++;
+    const { selectionStart, selectionEnd, scrollTop } = ta;
+    applyTextEdit(ta, {
+      start: at,
+      end: at + 1,
+      text: next.slice(at, at + 1),
+      selStart: selectionStart,
+      selEnd: selectionEnd,
+    });
+    ta.scrollTop = scrollTop;
   }
 
   function handleEditorScroll(): void {
@@ -387,7 +508,8 @@
   }
 
   function openParent(): void {
-    if (parent) void appStore.selectNode(parent);
+    // R4-webstore-09: it may be in another workspace (an exited tree kept there).
+    if (parent) void appStore.switchToNode(parent);
   }
 
   async function copyMarkdown(): Promise<void> {
@@ -430,16 +552,24 @@
     void load();
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', handleBeforeUnload);
   });
 
   onDestroy(() => {
     destroyed = true;
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleVisibility);
-    if (typeof window !== 'undefined') window.removeEventListener('pagehide', flush);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    }
     if (previewTimer) clearTimeout(previewTimer);
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
-    if (loading || loadError || !(hasUnsaved() || inFlight)) return;
+    if (loading || loadError) return;
+    if (!hasUnsaved() && !inFlight) {
+      dropDraft();
+      return;
+    }
     const done: Promise<void> = saveBeforeLeaving().finally(() => {
       if (leaving.get(id) === done) leaving.delete(id);
     });

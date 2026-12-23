@@ -27,12 +27,25 @@ describe('R3-L-18: isBrowserOffline', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('is true only when the browser says it is offline', () => {
+    vi.stubGlobal('location', { hostname: 'mux.example.com' });
     vi.stubGlobal('navigator', { onLine: false });
     expect(isBrowserOffline()).toBe(true);
     vi.stubGlobal('navigator', { onLine: true });
     expect(isBrowserOffline()).toBe(false);
     vi.stubGlobal('navigator', {});
     expect(isBrowserOffline()).toBe(false);
+  });
+
+  it('R4-webstore-10: does not count for a server on this machine', () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    for (const hostname of ['localhost', 'mux.localhost', '127.0.0.1', '127.8.0.1', '[::1]']) {
+      vi.stubGlobal('location', { hostname });
+      expect(isBrowserOffline(), hostname).toBe(false);
+    }
+    for (const hostname of ['192.168.1.7', 'localhost.example.com', '127.0.0.1.example.com', '']) {
+      vi.stubGlobal('location', { hostname });
+      expect(isBrowserOffline(), hostname).toBe(true);
+    }
   });
 });
 
