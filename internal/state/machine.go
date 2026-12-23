@@ -330,6 +330,21 @@ type sessionRecord struct {
 	waitingSince time.Time
 	waitingSum   string
 
+	// R4-state-03, see claude_screen.go. waitingOnDialog: a hook reported a permission or
+	// question dialog; waitingPromptSeen: one was on screen since waitingSince;
+	// dialogAnswered: it went away, and no hook has come since.
+	// turnInBackground: the last turn ended with background tasks or crons pending, so the
+	// session is working by design (#16) although its screen is quiet. turnOver*: the
+	// screen that says the turn is over, since when, and its last output (tmux seconds).
+	waitingOnDialog   bool
+	waitingPromptSeen bool
+	dialogAnswered    bool
+	turnInBackground  bool
+	claudeHintSeen    bool
+	turnOverBody      string
+	turnOverSince     time.Time
+	turnOverOutputAt  int64
+
 	// l3TurnFromSum / l3TurnFromState: the capture and state a Layer 3 turn started from,
 	// recorded when pane activity took the session to working. Agent TUIs flash transient
 	// notices on their own (Claude Code's periodic "Checking for updates…" for about a
@@ -374,6 +389,7 @@ func (r *sessionRecord) dropCaptureBaseline() {
 	r.lastCaptureSum = ""
 	r.lastCaptureText = ""
 	r.lastCaptureWall = 0
+	r.turnOverBody = ""
 	r.l3TurnFromSum = ""
 	r.l3TurnFromState = ""
 	r.l3RevertSum = ""
@@ -1189,6 +1205,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				recTmux.unreadDone = recAV.unreadDone
 				recTmux.updatedAt = recAV.updatedAt
 				recTmux.hasHooks = recAV.hasHooks
+				recTmux.turnInBackground = recAV.turnInBackground
 				recTmux.lastStopAt = recAV.lastStopAt
 				recTmux.lastBellAt = recAV.lastBellAt
 				recTmux.bellFlagActive = recAV.bellFlagActive
@@ -1212,6 +1229,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 					}
 				}
 				recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
+				recTmux.turnInBackground = recTmux.turnInBackground || recAV.turnInBackground
 				recTmux.highlighted = recTmux.highlighted || recAV.highlighted
 				if recAV.lastStopAt.After(recTmux.lastStopAt) {
 					recTmux.lastStopAt = recAV.lastStopAt
@@ -1220,6 +1238,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 					recTmux.lastBellAt = recAV.lastBellAt
 				}
 			}
+			recTmux.waitingOnDialog, recTmux.waitingPromptSeen, recTmux.turnOverBody = recAV.waitingOnDialog, false, ""
 			adoptedAVState = true
 			shouldPersist = true
 			mergedAVNodeKey = recAV.nodeKey
@@ -1279,6 +1298,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 		rec.dropCaptureBaseline()
 		rec.restoredWorking = false
 		rec.restoreInferredDone = false
+		rec.turnInBackground = false
 		rec.avMissCount = 0
 		rec.avMissSince = time.Time{}
 		shouldPersist = true
@@ -1333,6 +1353,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.bellFlagActive = false
 			rec.restoredWorking = false
 			rec.restoreInferredDone = false
+			rec.turnInBackground = false
+			rec.turnOverBody = ""
 			rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
 			rec.l3RevertSum, rec.l3RevertState = "", ""
 			shouldPersist = true
@@ -1347,6 +1369,8 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 			rec.bellFlagActive = false
 			rec.restoredWorking = false
 			rec.restoreInferredDone = false
+			rec.turnInBackground = false
+			rec.turnOverBody = ""
 			rec.l3TurnFromSum, rec.l3TurnFromState = "", ""
 			rec.l3RevertSum, rec.l3RevertState = "", ""
 			shouldPersist = true
@@ -1665,6 +1689,29 @@ func (m *Machine) resolveRecordByPaneLocked(paneID string) *sessionRecord {
 	return fallback
 }
 
+// trustPaneHintLocked reports whether a hook for a conversation no live session is known
+// to run may be bound to hinted, the session of the pane it names.
+//
+// R4-state-01: Codex runs hooks in a daemon shared by all its TUIs, and forwarders
+// installed before that was handled send the pane the daemon was started from. So a Codex
+// hook is bound only to a pane running Codex, and only when no other session could be the
+// one meant. Otherwise the event waits on a record of its own, which is merged into its
+// session as soon as the poller detects the conversation there.
+func (m *Machine) trustPaneHintLocked(sig *provider.HookSignal, hinted *sessionRecord) bool {
+	if sig.AgentType != "codex" {
+		return true
+	}
+	if hinted.agentType != "codex" {
+		return false
+	}
+	for _, r := range m.records {
+		if r != hinted && r.agentType == "codex" && r.avSessionID == "" && r.tmuxSessionID != "" && m.byTmux[r.tmuxSessionID] == r {
+			return false
+		}
+	}
+	return true
+}
+
 // HandleHook ingests a normalized HookSignal (Layer 1) in <1ms without blocking on SQLite.
 func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error {
 	if sig == nil || strings.TrimSpace(sig.EventName) == "" {
@@ -1681,6 +1728,9 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 		}
 		if hinted == nil && sig.TmuxPaneID != "" {
 			hinted = m.resolveRecordByPaneLocked(sig.TmuxPaneID)
+			if hinted != nil && !m.trustPaneHintLocked(sig, hinted) {
+				hinted = nil
+			}
 		}
 		if hinted != nil && (sig.AVSessionID == "" || hinted.avSessionID == "" || hinted.avSessionID == sig.AVSessionID) {
 			if rec != nil && rec != hinted && rec.tmuxSessionID == "" {
@@ -1761,6 +1811,14 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	rec.restoredWorking = false
 	rec.restoreInferredDone = false
 	rec.l3RevertSum, rec.l3RevertState = "", ""
+	rec.turnOverBody = ""
+	rec.dialogAnswered = false
+	switch sig.EventName {
+	case "stop":
+		rec.turnInBackground = sig.NotFullyIdle && !sig.Canceled && sig.ErrorText == "" && !sig.WaitingHint
+	case "session_start", "session_end":
+		rec.turnInBackground = false
+	}
 
 	var newState, newDetail string
 	var newUnread bool
@@ -1824,6 +1882,11 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 
 	if newState != "" {
 		evt = m.applyTransitionLocked(rec, newState, newDetail, newUnread, true)
+		rec.waitingOnDialog = newState == StateWaitingInput && sig.EventName == "pre_tool"
+		if newState == StateWaitingInput && !rec.waitingOnDialog {
+			// An error, possibly right after a dialog: only a dialog from now on counts.
+			rec.waitingSince, rec.waitingPromptSeen = m.now(), false
+		}
 	}
 	if evt == nil && hooksNewlySeen && rec.tmuxSessionID != "" && m.store != nil {
 		// Persist has_hooks even when this hook did not change the visible state, so a
@@ -2267,8 +2330,11 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// without activity, to record the screen it waits on (R3-M-02).
 		waitingBaseline := rec.state == StateWaitingInput && rec.waitingSum == "" && rec.layer3Eligible()
 		working := info.AgentPaneID != "" && rec.state == StateWorking
+		// A hooked Claude session waiting on a dialog is followed too, to see it go away
+		// (R4-state-03); the dialog itself prints nothing while it waits.
+		hookedWaiting := rec.state == StateWaitingInput && rec.hookedClaude()
 		needCapture := info.AgentPaneID != "" &&
-			((working && rec.captureMayBeStale(info.ActivityAt)) || waitingBaseline || (activityChanged && rec.layer3Eligible()))
+			(((working || hookedWaiting) && rec.captureMayBeStale(info.ActivityAt)) || waitingBaseline || (activityChanged && rec.layer3Eligible()))
 		if !needCapture && !bellRising && activityChanged {
 			rec.tmuxActivityAt = info.ActivityAt
 			rec.dropCaptureBaseline()
@@ -2371,6 +2437,7 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 					events = append(events, *evt)
 				}
 				rec.waitingSum = res.captureSum
+				rec.waitingPromptSeen = true
 				continue
 			}
 		}
@@ -2480,6 +2547,13 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 			continue
 		}
 
+		if rec.hookedClaude() {
+			if evt := m.pollHookedClaudeLocked(rec, res.captureText, !res.req.reuse, tickStart, res.req.activityAt, res.req.inputAt); evt != nil {
+				events = append(events, *evt)
+				continue
+			}
+		}
+
 		// Restored "working" without Layer 3 coverage and without any hook since the
 		// restart: a static pane means the turn ended while AgentMux was down and its
 		// Stop hook was lost (R2-L-10). Surface it passively like Layer 3 does.
@@ -2560,7 +2634,10 @@ func (m *Machine) applyTransitionLocked(rec *sessionRecord, newState, newDetail 
 		// R3-M-02: the screen it waits on is the next capture (see waitingSum).
 		rec.waitingSince = now
 		rec.waitingSum = ""
+		rec.waitingOnDialog = false
+		rec.waitingPromptSeen = false
 	}
+	rec.turnOverBody = ""
 	rec.state = newState
 	rec.detail = newDetail
 	rec.unreadDone = newUnread
