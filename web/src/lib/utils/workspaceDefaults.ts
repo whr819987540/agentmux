@@ -27,6 +27,35 @@ export function findConfiguredProject(
   );
 }
 
+/** The directory field of a form that fills it in from the project name. */
+export interface ProjectCwdField {
+  cwd: string;
+  /** What the form filled in last; any other directory is the user's own and stays. */
+  autoCwd: string;
+  /** The directory a typed project name replaced; null when it replaced none. */
+  replacedCwd: string | null;
+}
+
+/**
+ * The directory field after the project name was typed: a known project fills in its directory.
+ * R4-webui-12: typing on ("agentmux" -> "agentmux-docs") leaves that project again, and the
+ * field gets back what it held before.
+ */
+export function fillCwdFromProject(
+  field: ProjectCwdField,
+  projName: string,
+  configuredProjects: ProjectInfo[],
+): ProjectCwdField {
+  if (field.cwd.trim() && field.cwd !== field.autoCwd) return field;
+  const found = findConfiguredProject(projName, configuredProjects);
+  const target = found?.path || found?.expanded_path || '';
+  if (target) {
+    return { cwd: target, autoCwd: target, replacedCwd: field.replacedCwd ?? field.cwd };
+  }
+  if (field.replacedCwd === null) return field;
+  return { cwd: field.replacedCwd, autoCwd: field.replacedCwd, replacedCwd: null };
+}
+
 /**
  * Matches a working directory against known configured/discovered projects:
  * 1. Exact directory match against `path` or `expanded_path`.

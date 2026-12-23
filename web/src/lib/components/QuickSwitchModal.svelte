@@ -1,7 +1,7 @@
 <script lang="ts">
   // R3-M-13: switch to any terminal by name, project or $ID (quick_switch, Ctrl+Shift+K).
   // Waiting sessions come first, then unread ones, then the most recently visited.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { appStore, flattenTree } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { isImeComposingKey } from '../utils/modalKeys';
@@ -9,7 +9,9 @@
   import { rankQuickSwitchNodes } from '../utils/treeSearch';
 
   let query = $state('');
-  let active = $state(0);
+  // R4-webui-09: the highlighted session, not its position: events re-rank the list while it is
+  // open. By tmux id, which a session keeps when its node_key changes.
+  let activeKey = $state('');
   let listEl = $state<HTMLElement | null>(null);
 
   // Most recently visited first.
@@ -21,9 +23,14 @@
   );
   const results = $derived(rankQuickSwitchNodes(flattenTree(appStore.tree.roots), query, recentKeys));
 
+  const rowKey = (node: TreeNode | undefined) => node?.tmux_session_id || node?.node_key || '';
+  const active = $derived(Math.max(0, results.findIndex((node) => rowKey(node) === activeKey)));
+
   $effect(() => {
     void query;
-    active = 0;
+    untrack(() => {
+      activeKey = rowKey(results[0]);
+    });
   });
 
   $effect(() => {
@@ -36,11 +43,11 @@
   // Chromium sends a mousemove when the list changes under a still pointer: only a real move
   // of the pointer picks the row under it.
   let lastPointer = '';
-  function handleMouseMove(e: MouseEvent, index: number): void {
+  function handleMouseMove(e: MouseEvent, node: TreeNode): void {
     const at = `${e.clientX},${e.clientY}`;
     if (at === lastPointer) return;
     lastPointer = at;
-    active = index;
+    activeKey = rowKey(node);
   }
 
   function close(): void {
@@ -58,10 +65,10 @@
     const n = results.length;
     switch (e.key) {
       case 'ArrowDown':
-        if (n) active = (active + 1) % n;
+        if (n) activeKey = rowKey(results[(active + 1) % n]);
         break;
       case 'ArrowUp':
-        if (n) active = (active - 1 + n) % n;
+        if (n) activeKey = rowKey(results[(active - 1 + n) % n]);
         break;
       case 'Enter':
         pick(results[active]);
@@ -124,7 +131,7 @@
             role="option"
             aria-selected={i === active}
             data-index={i}
-            onmousemove={(e) => handleMouseMove(e, i)}
+            onmousemove={(e) => handleMouseMove(e, node)}
             onclick={() => pick(node)}
           >
             <span

@@ -13,6 +13,7 @@
   import { canAnchorToNode } from '../utils/notesTree';
   import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
   import { longPress } from '../utils/longPress';
+  import { terminalInput } from '../utils/terminalFocus';
   import {
     collectActivePathKeys,
     elbowLeftPx as computeElbowLeftPx,
@@ -195,6 +196,19 @@
 
   function handleSelect(): void {
     void appStore.selectNode(node);
+  }
+
+  /**
+   * R4-webui-10: a new pane takes the focus when it connects; the row of the terminal already
+   * open mounts none, so a mouse click on it hands the focus over here. Not for a tap (it would
+   * open the soft keyboard) nor for Enter / Space (the focus stays for the arrow keys).
+   */
+  function handleRowClick(e: MouseEvent): void {
+    const pointerType = (e as PointerEvent).pointerType || 'mouse';
+    const byMouse = e.detail > 0 && pointerType === 'mouse' && !touchInput;
+    const alreadyOpen = isSelected && node.kind === 'live';
+    handleSelect();
+    if (byMouse && alreadyOpen) terminalInput()?.focus({ preventScroll: true });
   }
 
   // R3-L-09: where the menu opens, in window coordinates (the ⋯ button, the pointer, or the
@@ -420,7 +434,7 @@
       draggable={isDraggable ? 'true' : 'false'}
       ondragstart={handleDragStart}
       ondragend={() => appStore.endNodeDrag()}
-      onclick={handleSelect}
+      onclick={handleRowClick}
       oncontextmenu={handleContextMenu}
       use:longPress={{
         enabled: touchInput,

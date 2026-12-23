@@ -96,6 +96,7 @@
   use:modalShell={{
     onClose: defer,
     canClose: () => !busyAction,
+    unsolicited: true,
   }}
 >
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -106,6 +107,7 @@
     aria-modal="true"
     aria-labelledby="inactive-tree-prompt-title"
     tabindex="-1"
+    data-autofocus
     data-testid="inactive-tree-prompt-modal"
   >
     <div class="modal-header">

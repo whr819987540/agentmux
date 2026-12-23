@@ -7,10 +7,13 @@
  *   when the press also started on the backdrop (a text selection dragged out of the
  *   dialog is not a click outside);
  * - Tab stays inside the topmost dialog; focus moves into it when it opens, and back to
- *   where it was (or the terminal) when it closes.
+ *   where it was (or the terminal) when it closes;
+ * - R4-webui-06: a dialog that opened on its own (`unsolicited`) does not take the focus from the
+ *   terminal or field the user is typing in; Tab then moves into it, Esc closes it.
  */
 import { appStore } from '../stores/app.svelte';
-import { isModalEscapeKey } from './modalKeys';
+import { isImeComposingKey, isModalEscapeKey } from './modalKeys';
+import { isEditableElement, terminalInput } from './terminalFocus';
 
 export interface ModalShellOptions {
   /** Closes the dialog (Esc, backdrop click). */
@@ -31,6 +34,8 @@ export interface ModalShellOptions {
   dirty?: () => boolean;
   /** Called when a backdrop click was refused because of unsaved input. */
   onBackdropRefused?: () => void;
+  /** True for a dialog the app opens by itself, possibly in the middle of the user's typing. */
+  unsolicited?: boolean;
   /**
    * True while the dialog must leave keys and focus alone. Default: while the page is locked
    * behind the sign-in overlay (AuthGate).
@@ -80,11 +85,6 @@ export function initialFocusTarget(root: HTMLElement): HTMLElement | null {
   const first = focusableIn(root)[0];
   if (first) return first;
   return root.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]');
-}
-
-function terminalInput(): HTMLElement | null {
-  if (typeof document === 'undefined') return null;
-  return document.querySelector<HTMLElement>('.xterm-helper-textarea');
 }
 
 function readFlag(value: boolean | (() => boolean) | undefined, fallback: boolean): boolean {
@@ -150,12 +150,34 @@ export function modalShell(node: HTMLElement, initial: ModalShellOptions) {
     if (!inside) {
       ev.preventDefault();
       (ev.shiftKey ? last : first).focus();
-    } else if (ev.shiftKey && active === first) {
+    } else if (ev.shiftKey && (active === first || active?.contains(first))) {
+      // `contains`: the dialog card itself has the focus.
       ev.preventDefault();
       last.focus();
     } else if (!ev.shiftKey && active === last) {
       ev.preventDefault();
       first.focus();
+    }
+  };
+
+  /** The terminal or field outside an unsolicited dialog that the user is typing in. */
+  const isTypingOutside = () => {
+    const active = document.activeElement;
+    return Boolean(options.unsolicited) && isEditableElement(active) && !node.contains(active);
+  };
+
+  // xterm consumes every key it gets, so Esc and Tab are taken before they reach it.
+  const onKeyDownCapture = (ev: KeyboardEvent) => {
+    if (!isTop() || suspended() || isImeComposingKey(ev) || !isTypingOutside()) return;
+    if (ev.key === 'Escape') {
+      if (!readFlag(options.escape, true)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (canClose()) options.onClose();
+    } else if (ev.key === 'Tab' && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      initialFocusTarget(node)?.focus({ preventScroll: true });
     }
   };
 
@@ -165,10 +187,11 @@ export function modalShell(node: HTMLElement, initial: ModalShellOptions) {
   node.addEventListener('mousedown', onPointerDown);
   node.addEventListener('click', onClick);
   window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keydown', onKeyDownCapture, true);
 
   // Let the dialog's own autofocus (if any) run first.
   queueMicrotask(() => {
-    if (!node.isConnected || suspended()) return;
+    if (!node.isConnected || suspended() || isTypingOutside()) return;
     const active = document.activeElement;
     if (active && active !== document.body && node.contains(active)) return;
     initialFocusTarget(node)?.focus({ preventScroll: true });
@@ -187,6 +210,7 @@ export function modalShell(node: HTMLElement, initial: ModalShellOptions) {
       node.removeEventListener('mousedown', onPointerDown);
       node.removeEventListener('click', onClick);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDownCapture, true);
       if (typeof document === 'undefined') return;
       // Give focus back only if it is still in the closing dialog (or nowhere): the user may
       // have moved it on purpose, e.g. by clicking into the terminal.

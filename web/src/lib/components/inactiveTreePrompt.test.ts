@@ -270,6 +270,33 @@ describe('inactive workspace session trees and centered prompt modal', () => {
     expect(appStore.tree.inactive_workspace_trees?.[0].status).toBe('retained');
   });
 
+  it('R4-webui-06: the prompt opens on its card, not on a button, and never under the hands of someone typing', async () => {
+    const root = makeNode();
+    const entry: InactiveWorkspaceTree = { workspace_id: 'ws-1', tree_key: root.node_key, status: 'pending', root };
+    appStore.workspaces = [makeWorkspace({ members: [{ member_key: root.node_key, av_session_id: root.av_session_id }] })];
+    appStore.tree = makeTree([], [entry]);
+    const terminal = document.createElement('textarea');
+    terminal.className = 'xterm-helper-textarea';
+    document.body.appendChild(terminal);
+    try {
+      const idle = mountComponent(InactiveTreePromptModal, { entry });
+      await Promise.resolve();
+      expect(document.activeElement).toBe(target.querySelector('[data-testid="inactive-tree-prompt-modal"]'));
+      unmount(idle);
+      mounted.pop();
+      flushSync();
+
+      terminal.focus();
+      mountComponent(InactiveTreePromptModal, { entry });
+      await Promise.resolve();
+      expect(document.activeElement).toBe(terminal);
+      terminal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(appStore.pendingInactiveWorkspaceTrees).toHaveLength(0); // 稍后决定
+    } finally {
+      terminal.remove();
+    }
+  });
+
   it('removes the entire inactive tree from the workspace when clicking Remove', async () => {
     const child = makeNode({
       node_key: 'av:antigravity-cli:child',

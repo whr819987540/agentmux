@@ -1059,4 +1059,57 @@ describe('Batch 4 Svelte 5 component integration tests (modals & tree)', () => {
 
     authInput.remove();
   });
+
+  it('R4-webui-09: ReparentModal submits the highlighted parent after a tree refresh moved it, and none when it is gone', async () => {
+    const node = (n: number, title: string) =>
+      makeNode({ node_key: `av:claude-code:${n}`, av_session_id: `claude-code:${n}`, tmux_session_id: `$${n}`, title });
+    const child = node(1, 'child');
+    const setRoots = (...roots: TreeNode[]) => {
+      appStore.tree = { ...appStore.tree, roots };
+      flushSync();
+    };
+    setRoots(child, node(2, 'two'), node(3, 'three'));
+    const reparent = vi.spyOn(appStore, 'reparentNode').mockResolvedValue();
+    mountComponent(ReparentModal, { childNode: child });
+    const input = target.querySelector<HTMLInputElement>('#reparent-search')!;
+    const press = (k: string) => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      flushSync();
+    };
+    const highlighted = () => target.querySelector('.result-item.active .result-label')?.textContent?.trim();
+    const moveOver = (el: Element, x: number) => {
+      el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x, clientY: 5 }));
+      flushSync();
+    };
+
+    press('ArrowDown');
+    press('ArrowDown');
+    expect(highlighted()).toBe('three');
+    setRoots(child, node(3, 'three'), node(4, 'four'), node(2, 'two'));
+    expect(highlighted()).toBe('three');
+
+    // The pointer moves the highlight, but not when the list moves under a still pointer.
+    moveOver(target.querySelectorAll('.result-item')[2], 10);
+    expect(highlighted()).toBe('two');
+    setRoots(child, node(2, 'two'), node(3, 'three'), node(4, 'four'));
+    moveOver(target.querySelectorAll('.result-item')[2], 10);
+    expect(highlighted()).toBe('two');
+
+    // Gone from the list: the only remaining match is not submitted in its place.
+    input.value = 't';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+    press('ArrowDown');
+    expect(highlighted()).toBe('two');
+    setRoots(child, node(3, 'three'));
+    press('Enter');
+    expect(reparent).not.toHaveBeenCalled();
+    expect(target.querySelector('.error-box')?.textContent).toContain('请重新选择');
+
+    press('ArrowDown');
+    setRoots(child, node(5, 'ten'), node(3, 'three'));
+    press('Enter');
+    await Promise.resolve();
+    expect(reparent).toHaveBeenCalledWith(child, 'claude-code:3');
+  });
 });

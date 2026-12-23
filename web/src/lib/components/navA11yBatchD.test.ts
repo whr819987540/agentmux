@@ -280,4 +280,91 @@ describe('Round 3 Batch D: navigation, layout and accessibility', () => {
     expect(switchTo).toHaveBeenCalledWith(expect.objectContaining({ title: 'omega5' }));
     expect(appStore.quickSwitchOpen).toBe(false);
   });
+
+  it('R4-webui-09: the quick switcher keeps its highlight on the same session when the list is re-ranked', async () => {
+    const switchTo = vi.spyOn(appStore, 'switchToNode').mockResolvedValue();
+    appStore.tree = tree([makeNode('alpha1'), makeNode('beta2'), makeNode('gamma3')]);
+    appStore.quickSwitchOpen = true;
+    render(QuickSwitchModal);
+    await flushAsync(1);
+    const input = host.querySelector<HTMLInputElement>('[data-testid="quick-switch"] input')!;
+    const highlighted = () =>
+      host.querySelector('[role="option"][aria-selected="true"] .qs-title')?.textContent?.trim();
+    expect(highlighted()).toBe('alpha1');
+
+    // The default highlight stays too: gamma goes on top.
+    const waiting = makeNode('gamma3', { state: 'waiting_input' });
+    appStore.tree = tree([makeNode('alpha1'), makeNode('beta2'), waiting]);
+    flushSync();
+    expect(highlighted()).toBe('alpha1');
+
+    key(input, 'ArrowDown');
+    expect(highlighted()).toBe('beta2');
+    // alpha is done, and beta gets its AgentsView id: other positions, another node_key.
+    appStore.tree = tree([
+      makeNode('alpha1', { state: 'done' }),
+      waiting,
+      makeNode('beta2', { node_key: 'av:claude-code:2', av_session_id: 'claude-code:2' }),
+    ]);
+    flushSync();
+    expect(highlighted()).toBe('beta2');
+
+    // Another query starts from the top again.
+    const query = (value: string) => {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    };
+    query('a');
+    expect(highlighted()).toBe('gamma3');
+    query('');
+    key(input, 'ArrowDown');
+    key(input, 'ArrowDown');
+    key(input, 'Enter');
+    await flushAsync();
+    expect(switchTo).toHaveBeenCalledWith(expect.objectContaining({ title: 'beta2' }));
+  });
+
+  it('R4-webui-10: a mouse click on the row of the open terminal puts the focus into it', () => {
+    vi.spyOn(appStore, 'selectNode').mockResolvedValue();
+    const terminal = document.createElement('textarea');
+    terminal.className = 'xterm-helper-textarea';
+    document.body.appendChild(terminal);
+    renderSidebar();
+    const click = (el: HTMLElement, init: MouseEventInit & { pointerType?: string } = {}) => {
+      const rowEl = el.closest<HTMLElement>('[role="treeitem"]')!;
+      rowEl.focus(); // what the browser does on mousedown
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...init });
+      if (init.pointerType) Object.defineProperty(ev, 'pointerType', { value: init.pointerType });
+      el.dispatchEvent(ev);
+      flushSync();
+      return document.activeElement === terminal;
+    };
+    try {
+      expect(click(row('delta4'), { pointerType: 'mouse' })).toBe(true);
+      expect(click(row('delta4').querySelector<HTMLElement>('.node-title')!)).toBe(true);
+      // Another session: its own pane takes the focus once it is connected.
+      expect(click(row('omega5'), { pointerType: 'mouse' })).toBe(false);
+      // A tap would open the soft keyboard; Enter, Space and scripted clicks keep the row focused.
+      expect(click(row('delta4'), { pointerType: 'touch' })).toBe(false);
+      expect(click(row('delta4'), { detail: 0 })).toBe(false);
+      row('delta4').focus();
+      key(row('delta4'), 'Enter');
+      expect(document.activeElement).toBe(row('delta4'));
+      // Inline buttons of the row do their own thing.
+      expect(click(row('delta4').querySelector<HTMLElement>('.mark-unread-quick')!)).toBe(false);
+      appStore.touchInput = true;
+      flushSync();
+      expect(click(row('delta4'))).toBe(false);
+
+      appStore.touchInput = false;
+      appStore.selectedTmuxSessionID = '$1';
+      appStore.selectedNodeKey = 'tmux:$1:100';
+      flushSync();
+      expect(click(row('alpha1').querySelector<HTMLElement>('.chevron-btn')!)).toBe(false);
+    } finally {
+      appStore.touchInput = false;
+      terminal.remove();
+    }
+  });
 });

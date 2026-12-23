@@ -18,10 +18,8 @@
   let { childNode }: { childNode: TreeNode } = $props();
 
   let query = $state('');
-  let activeIndex = $state(0);
-  // R2-L-24: the default highlight is only a cursor; Enter submits it only after the
-  // user moved it with the arrow keys (or clicked an item).
-  let navigated = $state(false);
+  // R4-webui-09: the highlighted item, not its position: a tree refresh reorders the list.
+  let activeKey = $state('');
   let selectedItem = $state<ReparentSearchItem | null>(null);
   let submitting = $state(false);
   let errorText = $state('');
@@ -43,12 +41,18 @@
     }),
   );
 
+  // R2-L-24: Enter submits the highlighted item only after the user moved to it with the arrow
+  // keys. An item that left the list takes the highlight with it.
+  const activeIndex = $derived(
+    activeKey ? search.items.findIndex((item) => item.key === activeKey) : -1,
+  );
+  const navigated = $derived(activeIndex >= 0);
+
   const currentParentKey = $derived(childNode.parent_node_key ?? '');
 
   function onQueryInput(): void {
     selectedItem = null;
-    activeIndex = 0;
-    navigated = false;
+    activeKey = '';
     errorText = '';
   }
 
@@ -67,21 +71,29 @@
     el?.scrollIntoView?.({ block: 'nearest' });
   }
 
+  // Chromium sends mouse events when the list changes under a still pointer: only a real move of
+  // the pointer moves an arrow-key cursor that is already showing.
+  let lastPointer = '';
+  function handleMouseMove(e: MouseEvent, item: ReparentSearchItem): void {
+    const at = `${e.clientX},${e.clientY}`;
+    if (at === lastPointer) return;
+    lastPointer = at;
+    if (navigated) activeKey = item.key;
+  }
+
   function handleInputKeydown(e: KeyboardEvent): void {
     const count = search.items.length;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (count > 0) {
         // The first press reveals the cursor on the top item instead of skipping it.
-        activeIndex = navigated ? (activeIndex + 1) % count : 0;
-        navigated = true;
+        activeKey = search.items[navigated ? (activeIndex + 1) % count : 0].key;
       }
       void scrollActiveIntoView();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (count > 0) {
-        activeIndex = navigated ? (activeIndex - 1 + count) % count : count - 1;
-        navigated = true;
+        activeKey = search.items[navigated ? (activeIndex - 1 + count) % count : count - 1].key;
       }
       void scrollActiveIntoView();
     } else if (e.key === 'Enter') {
@@ -102,8 +114,16 @@
           selectedItem = search.items[action.index];
           void submit();
           return;
-        case 'submit-selected':
         case 'submit-query':
+          if (activeKey) {
+            // Resolving the query now could submit another match than the one highlighted.
+            activeKey = '';
+            errorText = '刚才高亮的会话已不在列表中，请重新选择';
+            return;
+          }
+          void submit();
+          return;
+        case 'submit-selected':
           void submit();
           return;
         default:
@@ -235,7 +255,7 @@
               <div
                 id="reparent-opt-{i}"
                 class="result-item"
-                class:active={navigated && i === activeIndex}
+                class:active={i === activeIndex}
                 class:selected={selectedItem?.key === item.key}
                 class:disabled={Boolean(item.disabledReason)}
                 class:manual={item.source === 'manual'}
@@ -246,10 +266,7 @@
                 data-index={i}
                 title={item.disabledReason || item.avId}
                 onmousedown={(e) => e.preventDefault()}
-                onmouseenter={() => {
-                  // Hover only moves an arrow-key cursor that is already showing.
-                  if (navigated) activeIndex = i;
-                }}
+                onmousemove={(e) => handleMouseMove(e, item)}
                 onclick={() => chooseItem(item)}
                 onkeydown={() => {}}
               >

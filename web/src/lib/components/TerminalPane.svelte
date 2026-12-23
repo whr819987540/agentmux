@@ -94,6 +94,9 @@
   let fileDragWatchdog: ReturnType<typeof setTimeout> | null = null;
   // Uploads run one batch at a time so paths from separate drops/pastes never interleave.
   let uploadQueue: Promise<void> = Promise.resolve();
+  let queuedUploadBatches = 0;
+  // R4-webui-05: what became of files whose pane was gone before their paths could be typed.
+  const orphanedUploads = { paths: [] as string[], skipped: [] as string[], problems: [] as string[] };
   let closedKind = $state<TerminalClosedKind>('none');
   let term: Terminal | null = null;
   let fitAddon: FitAddon | null = null;
@@ -280,7 +283,29 @@
 
   function enqueueUploads(files: File[]): void {
     if (files.length === 0) return;
-    uploadQueue = uploadQueue.then(() => uploadAndInsertFiles(files)).catch(() => {});
+    queuedUploadBatches += 1;
+    uploadQueue = uploadQueue
+      .then(() => uploadAndInsertFiles(files))
+      .catch(() => {})
+      .then(() => {
+        queuedUploadBatches -= 1;
+        if (destroyed && queuedUploadBatches === 0) reportOrphanedUploads();
+      });
+  }
+
+  /**
+   * R4-webui-05: the user switched sessions while files were uploading. Nothing is typed into
+   * any terminal, but where the uploaded files are, and which ones never went up, is said once.
+   * (Leaving the page ends the script: there is nobody left to tell.)
+   */
+  function reportOrphanedUploads(): void {
+    const { paths, skipped, problems } = orphanedUploads;
+    const parts = [...problems];
+    if (skipped.length > 0) parts.unshift(`未上传: ${joinNamesForToast(skipped)}`);
+    if (paths.length > 0) parts.unshift(`已上传，路径未插入终端: ${paths.join(' ')}`);
+    if (parts.length > 0) {
+      appStore.showToast(`上传期间已离开该终端。${parts.join('；')}`, 12_000);
+    }
   }
 
   /**
@@ -288,7 +313,10 @@
    * server paths at the cursor in one go. Files over the configured limit are skipped.
    */
   async function uploadAndInsertFiles(files: File[]): Promise<void> {
-    if (destroyed) return;
+    if (destroyed) {
+      orphanedUploads.skipped.push(...files.map(uploadFileName));
+      return;
+    }
     const limitMb = uploadMaxMb;
     const { accepted, oversized } = splitBySizeLimit(files, limitMb * 1024 * 1024);
     const problems: string[] = [];
@@ -320,7 +348,16 @@
     } finally {
       uploadStatus = null;
     }
-    if (destroyed) return;
+    if (failed.length > 0) {
+      problems.push(`${joinNamesForToast(failed)} 上传失败: ${failReason}`);
+    }
+    if (destroyed) {
+      const attempted = paths.length + failed.length;
+      orphanedUploads.paths.push(...paths);
+      orphanedUploads.skipped.push(...accepted.slice(attempted).map(uploadFileName));
+      orphanedUploads.problems.push(...problems);
+      return;
+    }
 
     const notes: string[] = [];
     if (paths.length > 0) {
@@ -333,9 +370,6 @@
       } else {
         notes.push(`已上传 ${paths.length} 个文件，路径已插入终端`);
       }
-    }
-    if (failed.length > 0) {
-      problems.push(`${joinNamesForToast(failed)} 上传失败: ${failReason}`);
     }
     if (notes.length > 0 || problems.length > 0) {
       appStore.showToast([...notes, ...problems].join('；'), problems.length > 0 ? 6000 : 2500);

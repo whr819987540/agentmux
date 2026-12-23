@@ -177,6 +177,95 @@ describe('R3-M-10 / R3-L-12: modal shell', () => {
     expect(document.activeElement).toBe(terminalInput);
   });
 
+  describe('R4-webui-06: a dialog that opens on its own', () => {
+    /** A stand-in for xterm: it consumes every key it gets. */
+    function typeInTerminal(): { terminal: HTMLTextAreaElement; got: string[] } {
+      const terminal = document.createElement('textarea');
+      terminal.className = 'xterm-helper-textarea';
+      const got: string[] = [];
+      terminal.addEventListener('keydown', (ev) => {
+        got.push(ev.key);
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      document.body.appendChild(terminal);
+      terminal.focus();
+      return { terminal, got };
+    }
+
+    function press(k: string, init: KeyboardEventInit = {}): void {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }),
+      );
+    }
+
+    function buildPrompt() {
+      const dialog = buildDialog('<button id="x">×</button><button id="ok">保留</button>');
+      dialog.card.setAttribute('data-autofocus', '');
+      return dialog;
+    }
+
+    it('leaves the terminal its focus and keys; Tab moves into the dialog, onto the card', async () => {
+      const { terminal, got } = typeInTerminal();
+      const { backdrop, card } = buildPrompt();
+      const { onClose } = open(backdrop, { unsolicited: true });
+      await flushMicrotasks();
+      expect(document.activeElement).toBe(terminal);
+      for (const k of ['a', ' ', 'Enter']) press(k);
+      expect(got).toEqual(['a', ' ', 'Enter']);
+      expect(onClose).not.toHaveBeenCalled();
+
+      press('Tab');
+      expect(document.activeElement).toBe(card);
+      expect(got).toHaveLength(3);
+      // Inside, the usual trap applies: Shift+Tab from the card does not leave the dialog.
+      press('Tab', { shiftKey: true });
+      expect(document.activeElement?.id).toBe('ok');
+      press('Tab');
+      expect(document.activeElement?.id).toBe('x');
+    });
+
+    it('Esc closes it without reaching the terminal, except during an IME composition', async () => {
+      const { terminal, got } = typeInTerminal();
+      const { backdrop } = buildPrompt();
+      let busy = true;
+      const { onClose, shell } = open(backdrop, { unsolicited: true, canClose: () => !busy });
+      await flushMicrotasks();
+      press('Escape', { isComposing: true });
+      expect(got).toEqual(['Escape']);
+      press('Escape');
+      expect(onClose).not.toHaveBeenCalled();
+      busy = false;
+      press('Escape');
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(got).toHaveLength(1);
+      shell.destroy();
+      shells.pop();
+      expect(document.activeElement).toBe(terminal);
+      press('Escape');
+      expect(got).toHaveLength(2);
+    });
+
+    it('takes the focus when nobody is typing; other dialogs always do', async () => {
+      const row = document.createElement('button');
+      document.body.appendChild(row);
+      row.focus();
+      const prompt = buildPrompt();
+      const { shell } = open(prompt.backdrop, { unsolicited: true });
+      await flushMicrotasks();
+      expect(document.activeElement).toBe(prompt.card);
+      shell.destroy();
+      shells.pop();
+
+      const { got } = typeInTerminal();
+      const { backdrop } = buildDialog();
+      open(backdrop);
+      await flushMicrotasks();
+      expect(document.activeElement?.id).toBe('name');
+      expect(got).toEqual([]);
+    });
+  });
+
   it('only the topmost dialog handles Esc', () => {
     const lower = buildDialog();
     const upper = buildDialog();
