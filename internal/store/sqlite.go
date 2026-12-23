@@ -1006,6 +1006,18 @@ func (s *Store) DeletePendingContinuationByTmuxIdentity(ctx context.Context, tmu
 	return err
 }
 
+// DeleteChildlessContinuationByTmuxIdentity is DeletePendingContinuationByTmuxIdentity for
+// a destroyed session: only a relation whose child never got a conversation ID ends with
+// it. The others are still to be pushed to AgentsView, like those of a session that ended
+// by itself (R4-tree-03).
+func (s *Store) DeleteChildlessContinuationByTmuxIdentity(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64) error {
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM pending_continuations
+WHERE tmux_session_id = ? AND (tmux_created_at = ? OR ? <= 0) AND child_av_session_id = ''`,
+		tmuxSessionID, tmuxCreatedAt, tmuxCreatedAt)
+	return err
+}
+
 func (s *Store) DeletePendingContinuationByAVID(ctx context.Context, avSessionID string) error {
 	if avSessionID == "" {
 		return nil

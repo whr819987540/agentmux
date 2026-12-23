@@ -129,19 +129,25 @@ func collectFlatTreeNodes(root *TreeNode) []*TreeNode {
 //     - members in pending -> stay pending
 //     - members in retained -> stay retained (shown as ghost tree without prompting)
 //     - members in legacy -> ignored (avoids prompting on historical pre-feature rows)
+//
+// While it is unknown whether a tree has ended (a link to a live session may be missing, or
+// the archiver has yet to classify a session of it that is gone), its members stay active;
+// the tree is shown as if retained, without a prompt.
 func (b *Builder) resolveInactiveWorkspaceTrees(
 	ctx context.Context,
 	roots []*TreeNode,
+	inspected []inspectedLive,
 	collapsedLive []*inspectedLive,
 	avSessions map[string]agentsview.Session,
 	fetchedIDs map[string]struct{},
-	logicalParent map[string]string,
+	childLinks map[string]string,
 	primaryByAV map[string]*inspectedLive,
 	hiddenByAV map[string]*inspectedLive,
 	resolveParentAVID func(string) string,
 	buildGhostNode func(string) *TreeNode,
 	noteAV func(error),
 	avFetchFailed bool,
+	contsFetchFailed bool,
 	includeExitedChildren bool,
 ) []*InactiveWorkspaceTree {
 	if b.store == nil {
@@ -320,8 +326,32 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 	lostMaxIDByAV := make(map[string]int64)
 	lostTmux := make(map[store.TmuxIdentity]struct{})
 	supersededLostAVs := make(map[string]bool)
-	if archived, err := b.store.ListSessionArchive(ctx, store.ArchiveLost, store.ArchiveRestoring); err == nil {
+	// Right after the crash the rows are still 'active': the PTY bridges report the end of
+	// their sessions at once, the archiver learns why on the next poll. An active row whose
+	// session is not in this build's listing is unclassified until then (R4-tree-07). A
+	// session destroyed in the UI is 'killed' before the tree is rebuilt.
+	unclassifiedAVs := make(map[string]bool)
+	unclassifiedTmux := make(map[store.TmuxIdentity]bool)
+	goneStatuses := []string{store.ArchiveLost, store.ArchiveRestoring}
+	if b.archiver != nil {
+		goneStatuses = append(goneStatuses, store.ArchiveActive)
+	}
+	listed := make(map[store.TmuxIdentity]bool, len(inspected))
+	for i := range inspected {
+		s := &inspected[i].tmuxSess
+		listed[store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}] = true
+	}
+	if archived, err := b.store.ListSessionArchive(ctx, goneStatuses...); err == nil {
 		for _, row := range archived {
+			if row.Status == store.ArchiveActive {
+				if !listed[row.Identity()] {
+					unclassifiedTmux[row.Identity()] = true
+					if row.AVSessionID != "" {
+						unclassifiedAVs[row.AVSessionID] = true
+					}
+				}
+				continue
+			}
 			if row.AVSessionID != "" {
 				lostAVs[row.AVSessionID] = struct{}{}
 				if row.ID > lostMaxIDByAV[row.AVSessionID] {
@@ -408,6 +438,22 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 	for id := range lostAVs {
 		enqueueWithParents(id)
 	}
+	for id := range unclassifiedAVs {
+		enqueueWithParents(id)
+	}
+	// Conversations in the other panes of live sessions have no node, but they run.
+	otherPaneAVs := make(map[string]bool)
+	for i := range inspected {
+		for _, id := range inspected[i].otherAVs {
+			otherPaneAVs[id] = true
+			enqueueWithParents(id)
+		}
+	}
+	running := func(id string) bool {
+		_, isLive := primaryByAV[id]
+		_, isCollapsed := hiddenByAV[id]
+		return isLive || isCollapsed || otherPaneAVs[id]
+	}
 
 	const maxDepth = 64
 	fetchFailed := false
@@ -439,12 +485,8 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 			avSessions[s.ID] = s
 		}
 		for _, id := range toFetch {
-			if _, ok := avSessions[id]; !ok {
-				if _, isLive := primaryByAV[id]; !isLive {
-					if _, isCol := hiddenByAV[id]; !isCol {
-						continue
-					}
-				}
+			if _, ok := avSessions[id]; !ok && !running(id) {
+				continue
 			}
 			if p := resolveParentAVID(id); p != "" && p != id {
 				enqueue(p)
@@ -466,10 +508,7 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 				break
 			}
 			// Stop if parent metadata doesn't exist anywhere (deleted or unknown).
-			_, isLive := primaryByAV[p]
-			_, isCol := hiddenByAV[p]
-			_, isAV := avSessions[p]
-			if !isLive && !isCol && !isAV {
+			if _, isAV := avSessions[p]; !isAV && !running(p) {
 				break
 			}
 			visited[p] = true
@@ -478,8 +517,8 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 		return cur
 	}
 
-	// Build sets of canonical root AV IDs that are still live (active or collapsed)
-	// or lost/restoring in a tmux server crash.
+	// Build sets of canonical root AV IDs that are still live (active, collapsed or in
+	// another pane) or lost/restoring in a tmux server crash.
 	liveRootAVs := make(map[string]struct{})
 	for avID := range primaryByAV {
 		liveRootAVs[canonicalRootAV(avID)] = struct{}{}
@@ -494,10 +533,17 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 	for avID := range hiddenByAV {
 		liveRootAVs[canonicalRootAV(avID)] = struct{}{}
 	}
+	for avID := range otherPaneAVs {
+		liveRootAVs[canonicalRootAV(avID)] = struct{}{}
+	}
 
 	lostRootAVs := make(map[string]struct{})
 	for avID := range lostAVs {
 		lostRootAVs[canonicalRootAV(avID)] = struct{}{}
+	}
+	unclassifiedRootAVs := make(map[string]bool)
+	for avID := range unclassifiedAVs {
+		unclassifiedRootAVs[canonicalRootAV(avID)] = true
 	}
 
 	// Step 3: Per workspace, group inactive candidates by canonical root AV ID and
@@ -559,7 +605,11 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 			// Determine tree status in this workspace.
 			hasActive := false
 			hasPending := false
+			undecided := contsFetchFailed || unclassifiedRootAVs[rootAV] // R4-tree-06, R4-tree-07
 			for _, m := range members {
+				if unclassifiedTmux[store.TmuxIdentity{TmuxSessionID: m.TmuxSessionID, TmuxCreatedAt: m.TmuxCreatedAt}] {
+					undecided = true
+				}
 				switch m.LifecycleState {
 				case store.WorkspaceMemberLifecycleActive:
 					hasActive = true
@@ -568,10 +618,10 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 				}
 			}
 			status := store.WorkspaceMemberLifecycleRetained
-			if hasActive || hasPending {
+			if hasActive && !undecided || hasPending {
 				status = store.WorkspaceMemberLifecyclePending
 			}
-			if hasActive {
+			if hasActive && !undecided {
 				var keys, avs []string
 				for _, m := range members {
 					if m.MemberKey != "" {
@@ -657,7 +707,7 @@ func (b *Builder) resolveInactiveWorkspaceTrees(
 					treeRoots,
 					avSessions,
 					fetchedIDs,
-					logicalParent,
+					childLinks,
 					primaryByAV,
 					hiddenByAV,
 					resolveParentAVID,

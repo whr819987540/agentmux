@@ -944,18 +944,26 @@ func TestBuildUpdatesPendingCIDOnSwitchButLeavesFailedUntouched(t *testing.T) {
 		t.Fatalf("expected failed row untouched, got %+v", failedRows)
 	}
 
-	// Verify $1 (cid-new) is attached under Parent in the projected tree.
-	if len(res.Tree.Roots) != 1 || res.Tree.Roots[0].AVSessionID != "antigravity-cli:parent" {
-		t.Fatalf("expected Parent root with switched child attached, got %+v", res.Tree.Roots)
+	// Verify $1 (cid-new) is attached under Parent in the projected tree. $2 has left the
+	// child its relation failed for, so cid-after-fail is a root of its own (R4-tree-05).
+	if len(res.Tree.Roots) != 2 {
+		t.Fatalf("expected Parent and cid-after-fail as roots, got %+v", res.Tree.Roots)
+	}
+	parent, other := res.Tree.Roots[0], res.Tree.Roots[1]
+	if parent.AVSessionID != "antigravity-cli:parent" {
+		parent, other = other, parent
+	}
+	if parent.AVSessionID != "antigravity-cli:parent" || other.AVSessionID != "antigravity-cli:cid-after-fail" || other.PendingSync {
+		t.Fatalf("expected Parent and an unmarked cid-after-fail as roots, got %+v and %+v", parent, other)
 	}
 	foundNewChild := false
-	for _, ch := range res.Tree.Roots[0].Children {
+	for _, ch := range parent.Children {
 		if ch.AVSessionID == "antigravity-cli:cid-new" && ch.PendingSync {
 			foundNewChild = true
 		}
 	}
 	if !foundNewChild {
-		t.Fatalf("expected cid-new attached as pending child under parent, children = %+v", res.Tree.Roots[0].Children)
+		t.Fatalf("expected cid-new attached as pending child under parent, children = %+v", parent.Children)
 	}
 }
 

@@ -503,18 +503,9 @@ func (s *ContinuationSyncer) retryFailedLocked(ctx context.Context) {
 		if !failedRowRetryable(row) {
 			continue
 		}
-		err := s.av.PutContinuation(ctx, row.ChildAVSessionID, row.ParentAVSessionID)
-		switch {
-		case err == nil:
-			if ok, markErr := s.store.MarkFailedContinuationSyncedIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID); markErr == nil && ok {
-				changed = true
-				reason = "continuation_synced"
-			}
-		case agentsview.IsBadRequest(err):
-			if ok, markErr := s.store.SetFailedContinuationErrorIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID, err.Error()); markErr == nil && ok {
-				changed = true
-				reason = "continuation_failed"
-			}
+		if why := s.pushFailedRowLocked(ctx, row); why != "" {
+			changed = true
+			reason = why
 		}
 	}
 	if changed && s.onUpdate != nil {
@@ -522,12 +513,54 @@ func (s *ContinuationSyncer) retryFailedLocked(ctx context.Context) {
 	}
 }
 
+// pushFailedRowLocked pushes a failed row's own pair once and records a success or a 400.
+// It returns why the row changed ("" if it did not).
+func (s *ContinuationSyncer) pushFailedRowLocked(ctx context.Context, row store.PendingContinuation) string {
+	err := s.av.PutContinuation(ctx, row.ChildAVSessionID, row.ParentAVSessionID)
+	switch {
+	case err == nil:
+		if ok, markErr := s.store.MarkFailedContinuationSyncedIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID); markErr == nil && ok {
+			return "continuation_synced"
+		}
+	case agentsview.IsBadRequest(err):
+		if ok, markErr := s.store.SetFailedContinuationErrorIf(ctx, row.ID, row.ChildAVSessionID, row.ParentAVSessionID, err.Error()); markErr == nil && ok {
+			return "continuation_failed"
+		}
+	}
+	return ""
+}
+
+// terminalMovedOn reports whether row's terminal runs a conversation other than the pair's
+// by now (/clear, /new).
+func (s *ContinuationSyncer) terminalMovedOn(ctx context.Context, row store.PendingContinuation) bool {
+	if s.registry == nil {
+		return false
+	}
+	listCtx, cancel := context.WithTimeout(ctx, syncTmuxCallTimeout)
+	defer cancel()
+	panes, err := s.tmux.ListPanes(listCtx)
+	if err != nil {
+		tmux.LogIfTimeout("continuation sync", err)
+		return false
+	}
+	var sessPanes []tmux.Pane
+	for _, p := range panes {
+		if p.SessionID == row.TmuxSessionID {
+			sessPanes = append(sessPanes, p)
+		}
+	}
+	det := detectLiveChildSession(s.registry, sessPanes)
+	return det != nil && det.AVSessionID != row.ChildAVSessionID && det.AVSessionID != row.ParentAVSessionID
+}
+
 // SyncSessionNow is the manual "sync the relation now" for the live tmux session
 // tmuxID (tmuxCreatedAt 0 matches any incarnation). A failed row that has its child
 // is made pending again with a fresh ingestion timeout, then a cycle pushes every
 // pending row at once (a failed row still waiting for its child gets the child the
-// pane shows now). It returns the row as it is afterwards; found is false when the
-// session has no unsynced row (or the cycle dropped it).
+// pane shows now). When the terminal has left that child for another conversation, the
+// failed row is only pushed as it is: a pending row would follow the terminal and make
+// the other conversation the child (R4-tree-05). It returns the row as it is afterwards;
+// found is false when the session has no unsynced row (or the cycle dropped it).
 func (s *ContinuationSyncer) SyncSessionNow(ctx context.Context, tmuxID string, tmuxCreatedAt int64) (row store.PendingContinuation, found bool, err error) {
 	if s.store == nil {
 		return store.PendingContinuation{}, false, nil
@@ -548,6 +581,15 @@ func (s *ContinuationSyncer) SyncSessionNow(ctx context.Context, tmuxID string, 
 	if err != nil || !found {
 		return row, found, err
 	}
+	if row.Status == "failed" && row.ChildAVSessionID != "" && s.av != nil && s.terminalMovedOn(ctx, row) {
+		s.mu.Lock()
+		why := s.pushFailedRowLocked(ctx, row)
+		s.mu.Unlock()
+		if why != "" && s.onUpdate != nil {
+			s.onUpdate(why)
+		}
+		return s.reread(ctx, row)
+	}
 	if row.Status == "failed" && row.ChildAVSessionID != "" {
 		requeued, err := s.store.RequeueFailedContinuation(ctx, row.ID, s.nowFn().UTC())
 		if err != nil {
@@ -564,6 +606,11 @@ func (s *ContinuationSyncer) SyncSessionNow(ctx context.Context, tmuxID string, 
 	if err := s.SyncOnce(ctx); err != nil {
 		return row, true, err
 	}
+	return s.reread(ctx, row)
+}
+
+// reread returns row as it is now; found is false when it was deleted.
+func (s *ContinuationSyncer) reread(ctx context.Context, row store.PendingContinuation) (_ store.PendingContinuation, found bool, err error) {
 	rows, err := s.store.ListPendingContinuations(ctx)
 	if err != nil {
 		return row, true, err

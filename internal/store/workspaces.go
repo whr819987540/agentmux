@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -543,125 +544,318 @@ func (s *Store) RemoveWorkspaceMembers(ctx context.Context, workspaceID string, 
 	return updated, nil
 }
 
-// WorkspaceMemberTmuxBinding describes a workspace_members row whose live
-// tmux session can backfill or update its AgentsView session ID.
-type WorkspaceMemberTmuxBinding struct {
-	TmuxSessionID string
-	TmuxCreatedAt int64
-	AVSessionID   string
+// LiveTerminal is a live tmux session and the conversations running in it.
+type LiveTerminal struct {
+	TmuxIdentity
+	// AVSessionID is the conversation of the pane the session tree shows ("" if none).
+	AVSessionID string
+	// OtherAVSessionIDs are the conversations running in the session's other panes.
+	OtherAVSessionIDs []string
 }
 
-// WorkspaceMembersTrackableByTmux returns tmux-bound workspace members that still lack an
-// AgentsView session ID, are keyed by tmux identity, or are keyed by a conversation but
-// bound to a known tmux generation, so conversation switches like /clear or /new in the
-// same terminal stay synced (see SyncWorkspaceMemberAVID).
-func (s *Store) WorkspaceMembersTrackableByTmux(ctx context.Context) ([]WorkspaceMemberTmuxBinding, error) {
-	if s == nil {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT tmux_session_id, tmux_created_at, av_session_id
-FROM workspace_members
-WHERE tmux_session_id <> ''
-  AND (av_session_id = '' OR member_key LIKE 'tmux:%' OR (member_key LIKE 'av:%' AND tmux_created_at > 0))`)
-	if err != nil {
-		return nil, fmt.Errorf("list trackable tmux workspace members: %w", err)
-	}
-	defer rows.Close()
-	var out []WorkspaceMemberTmuxBinding
-	for rows.Next() {
-		var b WorkspaceMemberTmuxBinding
-		if err := rows.Scan(&b.TmuxSessionID, &b.TmuxCreatedAt, &b.AVSessionID); err != nil {
-			return nil, fmt.Errorf("scan trackable tmux workspace member: %w", err)
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
+// runs reports whether the conversation runs in t, in whichever pane.
+func (t *LiveTerminal) runs(avSessionID string) bool {
+	return t != nil && avSessionID != "" &&
+		(t.AVSessionID == avSessionID || slices.Contains(t.OtherAVSessionIDs, avSessionID))
 }
 
-// WorkspaceMembersAwaitingAVID returns the tmux identities of workspace members still
-// without an AgentsView session ID, the only ones BackfillWorkspaceMemberAVID can
-// change (R3-L-23: the poller used to send one UPDATE per live agent every tick,
-// almost always matching nothing). A created-at of 0 matches any generation.
-func (s *Store) WorkspaceMembersAwaitingAVID(ctx context.Context) ([]TmuxIdentity, error) {
-	if s == nil {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT tmux_session_id, tmux_created_at FROM workspace_members
-WHERE av_session_id = '' AND tmux_session_id <> ''`)
-	if err != nil {
-		return nil, fmt.Errorf("list workspace members awaiting av id: %w", err)
-	}
-	defer rows.Close()
-	var out []TmuxIdentity
-	for rows.Next() {
-		var id TmuxIdentity
-		if err := rows.Scan(&id.TmuxSessionID, &id.TmuxCreatedAt); err != nil {
-			return nil, fmt.Errorf("scan workspace member awaiting av id: %w", err)
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
-}
-
-// SyncWorkspaceMemberAVID enriches transient tmux-only workspace memberships
-// (and keeps tmux-keyed rows aligned if the session switches conversations) with
-// the discovered av_session_id, returning the number of rows updated.
+// SyncWorkspaceMembers keeps the workspace memberships attached to the live terminals
+// and returns the number of rows it changed:
 //
-// Memberships keyed by a conversation ("av:<id>") move on with their terminal as well:
-// after /clear the workspace holds the conversation the session runs now, not the one it
-// left. They must match the exact tmux generation, because tmux reuses session IDs.
-func (s *Store) SyncWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) (int64, error) {
-	if s == nil || tmuxSessionID == "" || avSessionID == "" {
+//   - A membership bound to a terminal follows the conversation the terminal shows: the
+//     first one, when the membership is older than it, and each later one (/clear, /new,
+//     /resume), unless the one it holds still runs in another pane of that terminal.
+//   - A membership whose conversation runs in another terminal by now (revived after its
+//     terminal was destroyed, or resumed elsewhere) is bound to that one and follows it
+//     from there (R4-tree-01). It is not taken from a terminal still running the
+//     conversation, and a terminal that lives on without it stays a member.
+//   - A terminal that comes to a conversation with a membership of its own does not absorb
+//     it: the conversation is still a member after the terminal has left it.
+//
+// live must be the complete listing. When several terminals run one conversation, the one
+// the tree shows as its node comes first. A steady poll costs one SELECT (R3-L-23).
+func (s *Store) SyncWorkspaceMembers(ctx context.Context, live []LiveTerminal) (int, error) {
+	if s == nil {
 		return 0, nil
 	}
-	res, err := s.db.ExecContext(ctx, `
-UPDATE workspace_members
-SET av_session_id = ?
-WHERE tmux_session_id = ?
-  AND (tmux_created_at = ? OR tmux_created_at = 0)
-  AND (av_session_id = '' OR member_key LIKE 'tmux:%')
-  AND av_session_id <> ?`,
-		avSessionID, tmuxSessionID, tmuxCreatedAt, avSessionID,
-	)
+	idx := indexLiveTerminals(live)
+	if len(idx.byAV) == 0 {
+		return 0, nil // no conversation to follow
+	}
+	rows, err := listMemberRows(ctx, s.db)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	if tmuxCreatedAt > 0 {
-		// OR REPLACE: the new conversation may already be a member of the workspace.
-		res, err := s.db.ExecContext(ctx, `
-UPDATE OR REPLACE workspace_members
-SET member_key = ?, av_session_id = ?, lifecycle_state = ?
-WHERE tmux_session_id = ? AND tmux_created_at = ?
-  AND member_key LIKE 'av:%' AND member_key <> ?`,
-			"av:"+avSessionID, avSessionID, WorkspaceMemberLifecycleActive,
-			tmuxSessionID, tmuxCreatedAt, "av:"+avSessionID,
-		)
-		if err != nil {
-			return n, fmt.Errorf("move workspace members to conversation %s: %w", avSessionID, err)
+	if len(syncMemberRows(rows, idx)) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin sync workspace members tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Decide on the rows as they are now: a removal may have committed meanwhile.
+	if rows, err = listMemberRows(ctx, tx); err != nil {
+		return 0, err
+	}
+	changed := syncMemberRows(rows, idx)
+	touched := make(map[string]bool)
+	for _, r := range changed {
+		touched[r.workspaceID] = true
+		if r.storedKey == "" {
+			continue
 		}
-		moved, _ := res.RowsAffected()
-		n += moved
+		if _, err := tx.ExecContext(ctx, `DELETE FROM workspace_members WHERE workspace_id = ? AND member_key = ?`, r.workspaceID, r.storedKey); err != nil {
+			return 0, fmt.Errorf("replace workspace member %s/%s: %w", r.workspaceID, r.storedKey, err)
+		}
 	}
-	if n > 0 {
-		_, _ = s.db.ExecContext(ctx, `
-UPDATE workspaces
-SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id IN (
-    SELECT DISTINCT workspace_id FROM workspace_members
-    WHERE tmux_session_id = ? AND (tmux_created_at = ? OR tmux_created_at = 0) AND av_session_id = ?
-)`, tmuxSessionID, tmuxCreatedAt, avSessionID)
+	for _, r := range changed {
+		if r.dropped {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO workspace_members (
+    workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, lifecycle_state, added_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			r.workspaceID, r.MemberKey, r.AVSessionID, r.TmuxSessionID, r.TmuxCreatedAt, r.LifecycleState, r.AddedAt); err != nil {
+			return 0, fmt.Errorf("write workspace member %s/%s: %w", r.workspaceID, r.MemberKey, err)
+		}
 	}
-	return n, nil
+	for wsID := range touched {
+		if _, err := tx.ExecContext(ctx, `UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`, wsID); err != nil {
+			return 0, fmt.Errorf("touch workspace %s: %w", wsID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit sync workspace members: %w", err)
+	}
+	return len(changed), nil
 }
 
-// BackfillWorkspaceMemberAVID enriches transient tmux-only workspace memberships
-// with their discovered av_session_id so membership persists across node_key upgrades.
-func (s *Store) BackfillWorkspaceMemberAVID(ctx context.Context, tmuxSessionID string, tmuxCreatedAt int64, avSessionID string) error {
-	_, err := s.SyncWorkspaceMemberAVID(ctx, tmuxSessionID, tmuxCreatedAt, avSessionID)
-	return err
+// liveTerminals finds live terminals by tmux session ID and by the conversation they show.
+type liveTerminals struct {
+	byTmuxID map[string]*LiveTerminal
+	byAV     map[string]*LiveTerminal
+}
+
+func indexLiveTerminals(live []LiveTerminal) liveTerminals {
+	idx := liveTerminals{
+		byTmuxID: make(map[string]*LiveTerminal, len(live)),
+		byAV:     make(map[string]*LiveTerminal, len(live)),
+	}
+	for i := range live {
+		t := &live[i]
+		if t.TmuxSessionID == "" {
+			continue
+		}
+		idx.byTmuxID[t.TmuxSessionID] = t
+		if _, taken := idx.byAV[t.AVSessionID]; t.AVSessionID != "" && !taken {
+			idx.byAV[t.AVSessionID] = t
+		}
+	}
+	return idx
+}
+
+// memberRow is a workspace_members row being synced.
+type memberRow struct {
+	WorkspaceMember
+	workspaceID string
+	storedKey   string // its member_key in the database, "" for a new row
+	changed     bool
+	dropped     bool
+}
+
+func (r *memberRow) keyedByConversation() bool { return strings.HasPrefix(r.MemberKey, "av:") }
+
+func listMemberRows(ctx context.Context, q wsQuerier) ([]*memberRow, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT workspace_id, member_key, av_session_id, tmux_session_id, tmux_created_at, lifecycle_state, added_at
+FROM workspace_members
+ORDER BY workspace_id ASC, added_at ASC, member_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace members: %w", err)
+	}
+	defer rows.Close()
+	var out []*memberRow
+	for rows.Next() {
+		r := &memberRow{}
+		if err := rows.Scan(&r.workspaceID, &r.MemberKey, &r.AVSessionID, &r.TmuxSessionID, &r.TmuxCreatedAt, &r.LifecycleState, &r.AddedAt); err != nil {
+			return nil, fmt.Errorf("scan workspace member: %w", err)
+		}
+		r.storedKey = r.MemberKey
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// syncMemberRows applies the rules of SyncWorkspaceMembers to rows (grouped by workspace)
+// in memory and returns the changed ones.
+func syncMemberRows(rows []*memberRow, live liveTerminals) []*memberRow {
+	var changed []*memberRow
+	for len(rows) > 0 {
+		n := 1
+		for n < len(rows) && rows[n].workspaceID == rows[0].workspaceID {
+			n++
+		}
+		w := memberSync{live: live, rows: slices.Clone(rows[:n])}
+		w.rebind()
+		w.follow()
+		for _, r := range w.rows {
+			if r.changed && !(r.dropped && r.storedKey == "") {
+				changed = append(changed, r)
+			}
+		}
+		rows = rows[n:]
+	}
+	return changed
+}
+
+// memberSync syncs the rows of one workspace.
+type memberSync struct {
+	live liveTerminals
+	rows []*memberRow
+}
+
+// terminal returns the live terminal r is bound to. An unknown creation time (0) matches
+// any generation only for rows keyed by their terminal: tmux reuses session IDs.
+func (w *memberSync) terminal(r *memberRow) *LiveTerminal {
+	if r.TmuxSessionID == "" {
+		return nil
+	}
+	t := w.live.byTmuxID[r.TmuxSessionID]
+	if t == nil || t.TmuxCreatedAt != r.TmuxCreatedAt && (r.TmuxCreatedAt != 0 || r.keyedByConversation()) {
+		return nil
+	}
+	return t
+}
+
+func (w *memberSync) hasTerminal(t *LiveTerminal) bool {
+	return slices.ContainsFunc(w.rows, func(r *memberRow) bool { return !r.dropped && w.terminal(r) == t })
+}
+
+// runningMember reports whether a member is bound to a terminal running its conversation id.
+func (w *memberSync) runningMember(id string) bool {
+	return slices.ContainsFunc(w.rows, func(r *memberRow) bool {
+		return !r.dropped && r.AVSessionID == id && w.terminal(r).runs(id)
+	})
+}
+
+func (w *memberSync) keyFree(key string) bool {
+	return !slices.ContainsFunc(w.rows, func(r *memberRow) bool { return !r.dropped && r.MemberKey == key })
+}
+
+func terminalKey(t *LiveTerminal) string {
+	return fmt.Sprintf("tmux:%s:%d", t.TmuxSessionID, t.TmuxCreatedAt)
+}
+
+// rekey names r after its conversation, or after t when another row has that key. A row
+// left without a key is dropped: both its conversation and t have a membership already.
+func (w *memberSync) rekey(r *memberRow, t *LiveTerminal) {
+	r.changed = true
+	r.MemberKey = ""
+	if key := "av:" + r.AVSessionID; w.keyFree(key) {
+		r.MemberKey = key
+	} else if t != nil && w.keyFree(terminalKey(t)) {
+		r.MemberKey = terminalKey(t)
+	} else {
+		r.dropped = true
+	}
+}
+
+// keepTerminal gives t, which a membership was just taken from, one of its own if it is
+// live and has no other: a shell left behind by its agent does not leave the workspace.
+func (w *memberSync) keepTerminal(t *LiveTerminal, addedAt string) {
+	if t == nil || w.hasTerminal(t) || !w.keyFree(terminalKey(t)) {
+		return
+	}
+	w.rows = append(w.rows, &memberRow{
+		workspaceID: w.rows[0].workspaceID,
+		changed:     true,
+		WorkspaceMember: WorkspaceMember{
+			MemberKey:      terminalKey(t),
+			TmuxSessionID:  t.TmuxSessionID,
+			TmuxCreatedAt:  t.TmuxCreatedAt,
+			LifecycleState: WorkspaceMemberLifecycleActive,
+			AddedAt:        addedAt,
+		},
+	})
+}
+
+// rebind binds the memberships whose conversation runs in another terminal by now to it.
+func (w *memberSync) rebind() {
+	// Rows keyed by their conversation go first: a second row of it then finds them bound.
+	for _, byConversation := range []bool{true, false} {
+		for i := 0; i < len(w.rows); i++ {
+			r := w.rows[i]
+			from := w.terminal(r)
+			if r.dropped || r.keyedByConversation() != byConversation || from.runs(r.AVSessionID) {
+				continue
+			}
+			to := w.live.byAV[r.AVSessionID]
+			if to == nil {
+				continue
+			}
+			switch {
+			case w.runningMember(r.AVSessionID):
+				if r.TmuxSessionID == "" {
+					continue // detached: see follow
+				}
+				r.changed, r.dropped = true, true // the terminal it runs in is a member
+			case w.hasTerminal(to):
+				continue // a member that has just come to the conversation: see follow
+			default:
+				r.TmuxSessionID, r.TmuxCreatedAt = to.TmuxSessionID, to.TmuxCreatedAt
+				r.LifecycleState = WorkspaceMemberLifecycleActive
+				w.rekey(r, to)
+			}
+			w.keepTerminal(from, r.AddedAt)
+		}
+	}
+}
+
+// follow moves the memberships bound to a terminal on to the conversation it shows now.
+func (w *memberSync) follow() {
+	var moving []*memberRow
+	for _, r := range w.rows {
+		t := w.terminal(r)
+		if r.dropped || t == nil || t.AVSessionID == "" || t.runs(r.AVSessionID) {
+			continue
+		}
+		moving = append(moving, r)
+		if r.keyedByConversation() {
+			r.MemberKey = "" // free for another row, wherever that one is in the list
+		}
+	}
+	for _, r := range moving {
+		t := w.terminal(r)
+		for i := 0; i < len(w.rows); i++ {
+			if q := w.rows[i]; q != r && !q.dropped && q.AVSessionID == t.AVSessionID {
+				w.detach(q)
+			}
+		}
+		r.AVSessionID = t.AVSessionID
+		r.LifecycleState = WorkspaceMemberLifecycleActive
+		if r.MemberKey == "" {
+			w.rekey(r, t)
+		} else {
+			r.changed = true
+		}
+	}
+}
+
+// detach unbinds r from its former terminal because another member terminal comes to its
+// conversation. Without a terminal it neither moves on nor merges with that one, so the
+// conversation stays a member when the other terminal leaves it. A membership whose
+// terminal runs a conversation stays bound to it: it is moving on itself, or runs this one.
+func (w *memberSync) detach(r *memberRow) {
+	from := w.terminal(r)
+	if r.TmuxSessionID == "" || from.runs(r.AVSessionID) || from != nil && from.AVSessionID != "" {
+		return
+	}
+	r.TmuxSessionID, r.TmuxCreatedAt = "", 0
+	w.rekey(r, nil)
+	w.keepTerminal(from, r.AddedAt)
 }
 
 // PromoteLiveLegacyWorkspaceMembers upgrades migrated 'legacy' workspace members
