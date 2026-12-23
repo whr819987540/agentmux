@@ -32,9 +32,15 @@ export function reconnectDelayMs(
   return Math.round(raw * (1 - jitter * random()));
 }
 
-/** Whether the browser is sure it has no network (navigator.onLine === false). */
+const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
+
+/**
+ * Whether the browser is sure it has no network (navigator.onLine === false), so a retry can
+ * only fail. R4-webstore-10: a server on this machine stays reachable without a network.
+ */
 export function isBrowserOffline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) return false;
+  return !(typeof location !== 'undefined' && LOOPBACK_HOST.test(location.hostname ?? ''));
 }
 
 /** Whether the page is hidden (background tab, minimized window). */

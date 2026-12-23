@@ -157,6 +157,14 @@ function errorMessageFromBody(status: number, text: string): string {
  */
 export const AUTH_REQUEST_TIMEOUT_MS = 10_000;
 
+/**
+ * R4-webstore-02: a tree request on a dead connection ends instead of holding back every later
+ * refresh. Well above the slowest tree build (AgentsView calls time out after 10 s each).
+ */
+export const TREE_REQUEST_TIMEOUT_MS = 60_000;
+/** A note save without an answer counts as failed: the edits are kept and can be sent again. */
+export const NOTE_SAVE_TIMEOUT_MS = 60_000;
+
 /** A request gave up after `timeoutMs` without a response (treated like a network error). */
 export class RequestTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -286,7 +294,7 @@ export function fetchTree(refresh = false, includeExitedChildren = false): Promi
   if (includeExitedChildren) params.set('include_exited_children', '1');
   const qs = params.toString();
   const url = qs ? `./api/tree?${qs}` : './api/tree';
-  return request<TreeResponse>(url, { method: 'GET' });
+  return request<TreeResponse>(url, { method: 'GET' }, { timeoutMs: TREE_REQUEST_TIMEOUT_MS });
 }
 
 export function deriveSession(payload: DeriveRequest): Promise<DeriveResponse> {
@@ -688,11 +696,11 @@ export async function updateNote(
   options: { keepalive?: boolean } = {},
 ): Promise<Note> {
   try {
-    return await request<Note>(`./api/notes/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-      keepalive: options.keepalive,
-    });
+    return await request<Note>(
+      `./api/notes/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload), keepalive: options.keepalive },
+      { timeoutMs: NOTE_SAVE_TIMEOUT_MS },
+    );
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
       try {

@@ -18,6 +18,39 @@ function storage(): Storage | null {
   }
 }
 
+/**
+ * R4-webstore-03: what one window shows (its session, its workspace). Each window keeps its own
+ * value in sessionStorage, which survives a reload; localStorage holds the last one of any
+ * window, for windows that have none yet. `''` is a value too ("nothing", "all sessions").
+ */
+export function readWindowValue(key: string): string {
+  try {
+    const own = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null;
+    if (typeof own === 'string') return own;
+  } catch {
+    // fall through to the shared value
+  }
+  try {
+    return storage()?.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeWindowValue(key: string, value: string): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(key, value);
+  } catch {
+    // storage full or unavailable
+  }
+  try {
+    if (value) storage()?.setItem(key, value);
+    else storage()?.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
 export function readStoredFoldedKeys(): Set<string> {
   try {
     const raw = storage()?.getItem(TREE_FOLDED_STORAGE_KEY);
@@ -76,7 +109,7 @@ export interface StoredSelection {
 
 export function readStoredSelection(): StoredSelection | null {
   try {
-    const raw = storage()?.getItem(LAST_SELECTION_STORAGE_KEY);
+    const raw = readWindowValue(LAST_SELECTION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredSelection> | null;
     if (!parsed || typeof parsed !== 'object') return null;
@@ -95,15 +128,8 @@ export function readStoredSelection(): StoredSelection | null {
 }
 
 export function writeStoredSelection(sel: StoredSelection | null): void {
-  try {
-    if (!sel || (!sel.tmuxSessionId && !sel.nodeKey)) {
-      storage()?.removeItem(LAST_SELECTION_STORAGE_KEY);
-      return;
-    }
-    storage()?.setItem(LAST_SELECTION_STORAGE_KEY, JSON.stringify(sel));
-  } catch {
-    // ignore
-  }
+  const empty = !sel || (!sel.tmuxSessionId && !sel.nodeKey);
+  writeWindowValue(LAST_SELECTION_STORAGE_KEY, empty ? '' : JSON.stringify(sel));
 }
 
 function firstLive(roots: readonly TreeNode[], pred: (n: TreeNode) => boolean): TreeNode | null {
