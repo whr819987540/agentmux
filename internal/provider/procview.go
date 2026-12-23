@@ -53,6 +53,7 @@ type procView struct {
 	cmdline  map[int][]string
 	exe      map[int]string
 	desc     map[int][]int
+	depth    map[int]map[int]int
 }
 
 func newProcView(root string) *procView {
@@ -63,6 +64,7 @@ func newProcView(root string) *procView {
 		cmdline:  make(map[int][]string),
 		exe:      make(map[int]string),
 		desc:     make(map[int][]int),
+		depth:    make(map[int]map[int]int),
 	}
 }
 
@@ -114,6 +116,24 @@ func (v *procView) Descendants(rootPID int) []int {
 	return d
 }
 
+// Depth returns how many levels below rootPID its descendant pid is (0 = rootPID itself
+// or unknown), from the children already read by Descendants.
+func (v *procView) Depth(rootPID, pid int) int {
+	d, ok := v.depth[rootPID]
+	if !ok {
+		d = map[int]int{rootPID: 0}
+		for _, p := range v.Descendants(rootPID) {
+			for _, c := range v.children[p] {
+				if _, seen := d[c]; !seen {
+					d[c] = d[p] + 1
+				}
+			}
+		}
+		v.depth[rootPID] = d
+	}
+	return d[pid]
+}
+
 // procViewSet hands out one procView per proc root (providers may be configured
 // with different roots, e.g. in tests).
 type procViewSet map[string]*procView
@@ -132,5 +152,8 @@ func (s procViewSet) get(root string) *procView {
 type procViewInspector interface {
 	procRootDir() string
 	matchCommandIn(v *procView, paneCmd string, panePID int) bool
+	// classifyProcIn reports whether pid is one of this provider's agent processes, and
+	// if so whether it is only an auxiliary (helper) one.
+	classifyProcIn(v *procView, pid int) (agent, helper bool)
 	inspectPaneIn(v *procView, paneCmd string, panePID int, paneTitle string) (*DetectedSession, error)
 }

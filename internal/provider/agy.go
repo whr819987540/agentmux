@@ -245,18 +245,20 @@ func (p *AGYProvider) matchCommandIn(v *procView, paneCmd string, panePID int) b
 	if panePID <= 0 {
 		return false
 	}
-	pids := v.Descendants(panePID)
-	for _, pid := range pids {
-		comm := v.Comm(pid)
-		if agyCmdRe.MatchString(comm) {
-			return true
-		}
-		args := v.Cmdline(pid)
-		if len(args) > 0 && agyCmdRe.MatchString(filepath.Base(args[0])) {
+	for _, pid := range v.Descendants(panePID) {
+		if agent, _ := p.classifyProcIn(v, pid); agent {
 			return true
 		}
 	}
 	return false
+}
+
+func (p *AGYProvider) classifyProcIn(v *procView, pid int) (agent, helper bool) {
+	if agyCmdRe.MatchString(v.Comm(pid)) {
+		return true, false
+	}
+	args := v.Cmdline(pid)
+	return len(args) > 0 && agyCmdRe.MatchString(filepath.Base(args[0])), false
 }
 
 func (p *AGYProvider) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {

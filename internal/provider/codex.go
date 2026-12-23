@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,6 +130,7 @@ type CodexProvider struct {
 	cacheMu    sync.Mutex
 	indexCache map[string]codexIndexCacheEntry
 	titleCache map[string]codexTitleCacheEntry
+	metaCache  map[string]codexRolloutMeta // by rollout path
 }
 
 func NewCodexProvider(procRoot string) *CodexProvider {
@@ -206,6 +208,17 @@ func (p *CodexProvider) matchCommandIn(v *procView, paneCmd string, panePID int)
 	return false
 }
 
+func (p *CodexProvider) classifyProcIn(v *procView, pid int) (agent, helper bool) {
+	if !isCodexProcess(v, pid) {
+		return false, false
+	}
+	switch codexSubcommand(v, pid) {
+	case "exec", "e", "review":
+		return true, false // non-interactive, but an agent at work
+	}
+	return true, isCodexHelperProcess(v, pid)
+}
+
 func (p *CodexProvider) InspectPane(paneCmd string, panePID int, paneTitle string) (*DetectedSession, error) {
 	return p.inspectPaneIn(newProcView(p.procRoot), paneCmd, panePID, paneTitle)
 }
@@ -223,7 +236,7 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 		matchedCodexHome   string
 		matchedCWD         string
 		matchedRolloutPath string
-		matchedFDLink      *linkStamp
+		matchedFDLinks     []linkStamp
 	)
 
 	if panePID > 0 {
@@ -262,13 +275,13 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 		// P1a: /proc/<pid>/fd symlinks pointing to an open rollout JSONL file.
 		// Live Codex keeps its active rollout transcript open while running.
 		for _, cand := range candidates {
-			if cid, rolloutPath, ls := inspectProcCodexFD(p.procRoot, cand.pid); cid != "" {
+			if cid, rolloutPath, links := p.inspectProcCodexFD(cand.pid); cid != "" {
 				matchedCID = cid
 				matchedPID = cand.pid
 				matchedCodexHome = cand.codexHome
 				matchedCWD = cand.procCWD
 				matchedRolloutPath = rolloutPath
-				matchedFDLink = &ls
+				matchedFDLinks = links
 				break
 			}
 		}
@@ -299,11 +312,18 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 			}
 		}
 
+		// A TUI attached to the shared daemon has no rollout descriptor of its own
+		// (R4-state-01): the tiers below look its thread up by working directory.
+		peers := &codexPeers{p: p, own: make(map[int]bool, len(candidates))}
+		for _, cand := range candidates {
+			peers.own[cand.pid] = true
+		}
+
 		// P3: <codexHome>/state_*.sqlite threads table matched by CWD + recency
 		// (only when unambiguous, excluding CIDs claimed by other live Codex PIDs).
 		if matchedCID == "" {
 			for _, cand := range candidates {
-				if cid, rolloutPath := p.resolveCodexCIDFromStateDB(cand.pid, cand.codexHome, cand.procCWD, paneTitle); cid != "" {
+				if cid, rolloutPath := p.resolveCodexCIDFromStateDB(cand.pid, cand.codexHome, cand.procCWD, paneTitle, peers); cid != "" {
 					matchedCID = cid
 					matchedPID = cand.pid
 					matchedCodexHome = cand.codexHome
@@ -319,7 +339,7 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 		// before state_*.sqlite is flushed).
 		if matchedCID == "" {
 			for _, cand := range candidates {
-				if cid, rolloutPath := p.resolveCodexCIDFromSessionsDir(cand.pid, cand.codexHome, cand.procCWD, paneTitle); cid != "" {
+				if cid, rolloutPath := p.resolveCodexCIDFromSessionsDir(cand.pid, cand.codexHome, cand.procCWD, paneTitle, peers); cid != "" {
 					matchedCID = cid
 					matchedPID = cand.pid
 					matchedCodexHome = cand.codexHome
@@ -353,15 +373,12 @@ func (p *CodexProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, 
 		det.AVSessionID = "codex:" + matchedCID
 		if matchedPID > 0 {
 			if st, ok := readProcStatStartTime(p.procRoot, matchedPID); ok {
-				fp := &detectionFingerprint{
+				det.fp = &detectionFingerprint{
 					procRoot:  p.procRoot,
 					pid:       matchedPID,
 					startTime: st,
+					links:     matchedFDLinks,
 				}
-				if matchedFDLink != nil {
-					fp.links = []linkStamp{*matchedFDLink}
-				}
-				det.fp = fp
 			}
 		}
 
@@ -428,12 +445,10 @@ func (p *CodexProvider) BuildLaunchPlan(req LaunchRequest) (LaunchPlan, error) {
 	return plan, nil
 }
 
+// formatCodexPromptCmd passes prompt after "--": clap then takes it as the prompt even if
+// it starts with "-" or is the name of a subcommand (`codex -- review`).
 func formatCodexPromptCmd(binCmd, prompt string) string {
-	// Guard against prompts beginning with "-" being parsed as CLI flags by clap.
-	if strings.HasPrefix(strings.TrimLeft(prompt, " \t"), "-") {
-		return binCmd + " -- " + tmux.ShellQuote(prompt)
-	}
-	return binCmd + " " + tmux.ShellQuote(prompt)
+	return binCmd + " -- " + tmux.ShellQuote(prompt)
 }
 
 func (p *CodexProvider) ParseHook(payload []byte) (*HookSignal, error) {
@@ -449,6 +464,7 @@ func (p *CodexProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		TranscriptPath       string         `json:"transcript_path"`
 		TranscriptPathCamel  string         `json:"transcriptPath"`
 		CWD                  string         `json:"cwd"`
+		Source               string         `json:"source"`
 		AgentID              string         `json:"agent_id"`
 		AgentIDCamel         string         `json:"agentId"`
 		AgentType            string         `json:"agent_type"`
@@ -508,9 +524,12 @@ func (p *CodexProvider) ParseHook(payload []byte) (*HookSignal, error) {
 
 	switch ev {
 	case "SessionStart", "session_start":
-		if isSubagent {
+		switch {
+		case isSubagent:
 			sig.EventName = "post_tool"
-		} else {
+		case raw.Source == "compact":
+			// A compaction in the middle of a turn: no state change (R4-state-06).
+		default:
 			sig.EventName = "session_start"
 		}
 	case "UserPromptSubmit", "user_prompt_submit":
@@ -851,14 +870,21 @@ func isCodexProcess(v *procView, pid int) bool {
 }
 
 func isCodexHelperProcess(v *procView, pid int) bool {
-	args := v.Cmdline(pid)
-	start := codexArgStartIndex(args)
-	sub, _ := findCodexSubcommand(args, start)
-	if sub == "" {
-		return false
-	}
-	_, ok := codexHelperSubcmds[strings.ToLower(sub)]
+	_, ok := codexHelperSubcmds[codexSubcommand(v, pid)]
 	return ok
+}
+
+// codexSubcommand returns the lower-cased subcommand pid was started with, "" for none.
+func codexSubcommand(v *procView, pid int) string {
+	args := v.Cmdline(pid)
+	sub, _ := findCodexSubcommand(args, codexArgStartIndex(args))
+	return strings.ToLower(sub)
+}
+
+// isCodexSharedDaemon reports whether pid is the background app-server that every Codex
+// TUI of the user attaches to: it holds the rollouts of all their threads.
+func isCodexSharedDaemon(v *procView, pid int) bool {
+	return codexSubcommand(v, pid) == "app-server" && slices.Contains(v.Cmdline(pid), "--managed-daemon")
 }
 
 // findCodexSubcommand returns the first non-option token after start and its
@@ -910,12 +936,20 @@ func (p *CodexProvider) resolveCodexHome(pid int) string {
 
 // --- Session CID Detection Helpers ---
 
-func inspectProcCodexFD(procRoot string, pid int) (cid string, rolloutPath string, lock linkStamp) {
+type codexRolloutFD struct {
+	cid  string
+	path string
+	link linkStamp
+}
+
+// listProcCodexRollouts returns every rollout file pid holds open.
+func listProcCodexRollouts(procRoot string, pid int) []codexRolloutFD {
 	fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return "", "", linkStamp{}
+		return nil
 	}
+	var out []codexRolloutFD
 	for _, entry := range entries {
 		linkPath := filepath.Join(fdDir, entry.Name())
 		target, err := os.Readlink(linkPath)
@@ -925,10 +959,37 @@ func inspectProcCodexFD(procRoot string, pid int) (cid string, rolloutPath strin
 		cleanTarget := strings.TrimSuffix(target, " (deleted)")
 		base := filepath.Base(filepath.ToSlash(cleanTarget))
 		if m := codexRolloutFileIDRe.FindStringSubmatch(base); len(m) == 2 {
-			return m[1], cleanTarget, linkStamp{path: linkPath, target: target}
+			out = append(out, codexRolloutFD{cid: m[1], path: cleanTarget, link: linkStamp{path: linkPath, target: target}})
 		}
 	}
-	return "", "", linkStamp{}
+	return out
+}
+
+// inspectProcCodexFD returns the main thread pid is currently writing. R4-state-02: one
+// process holds several rollouts open: its subagents' ones, and those left behind by
+// /new and /fork for a while. Subagents are skipped and the most recently written of the
+// others wins. links covers all of them, so a cached detection is checked again as soon
+// as any is closed or replaced.
+func (p *CodexProvider) inspectProcCodexFD(pid int) (cid string, rolloutPath string, links []linkStamp) {
+	var bestTime time.Time
+	for _, fd := range listProcCodexRollouts(p.procRoot, pid) {
+		links = append(links, fd.link)
+		if fd.path == rolloutPath || p.codexRolloutMetaCached(fd.path).subagent {
+			continue
+		}
+		var written time.Time
+		if st, err := os.Stat(fd.path); err == nil {
+			written = st.ModTime()
+		}
+		// Thread IDs are UUIDv7: on equal times the greater one is the newer thread.
+		if cid == "" || written.After(bestTime) || (written.Equal(bestTime) && fd.cid > cid) {
+			cid, rolloutPath, bestTime = fd.cid, fd.path, written
+		}
+	}
+	if cid == "" {
+		return "", "", nil
+	}
+	return cid, rolloutPath, links
 }
 
 // extractCodexCmdlineCID parses `codex [flags] resume [flags] <uuid>`.
@@ -971,41 +1032,147 @@ func extractCodexCmdlineCID(args []string) string {
 	return ""
 }
 
-func (p *CodexProvider) claimedCodexSessionIDs(codexHome string, excludePID int) map[string]struct{} {
-	claimed := make(map[string]struct{})
-	entries, err := os.ReadDir(p.procRoot)
-	if err != nil {
-		return claimed
+// codexPeers is what the other live Codex processes say about a thread looked up by
+// working directory. The /proc scan runs once per inspected pane, and only when there is
+// a candidate to check.
+type codexPeers struct {
+	p   *CodexProvider
+	own map[int]bool // the inspected pane's own Codex processes
+
+	codexHome string
+	scanned   bool
+	claimed   map[string]struct{} // threads that belong to another process
+	unnamed   map[string]bool     // cwds of other interactive processes whose thread is unknown
+}
+
+func (c *codexPeers) scan(codexHome string) {
+	if c.scanned && c.codexHome == codexHome {
+		return
 	}
-	v := newProcView(p.procRoot)
+	c.codexHome, c.scanned = codexHome, true
+	c.claimed = make(map[string]struct{})
+	c.unnamed = make(map[string]bool)
+	entries, err := os.ReadDir(c.p.procRoot)
+	if err != nil {
+		return
+	}
+	v := newProcView(c.p.procRoot)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		otherPID, err := strconv.Atoi(entry.Name())
-		if err != nil || otherPID <= 0 || otherPID == excludePID {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || c.own[pid] {
 			continue
 		}
-		if !isCodexProcess(v, otherPID) {
+		// The shared daemon holds the threads of every TUI, this pane's included: an open
+		// rollout there does not mean the thread is taken (R4-state-01).
+		if !isCodexProcess(v, pid) || isCodexSharedDaemon(v, pid) {
 			continue
 		}
-		if p.resolveCodexHome(otherPID) != codexHome {
+		if c.p.resolveCodexHome(pid) != codexHome {
 			continue
 		}
-		if cid, _, _ := inspectProcCodexFD(p.procRoot, otherPID); cid != "" {
-			claimed[cid] = struct{}{}
-			claimed[NormalizeCodexResumeCID(cid)] = struct{}{}
+		if fds := listProcCodexRollouts(c.p.procRoot, pid); len(fds) > 0 {
+			for _, fd := range fds {
+				c.claimed[fd.cid] = struct{}{}
+				c.claimed[NormalizeCodexResumeCID(fd.cid)] = struct{}{}
+			}
 			continue
 		}
-		if envID := NormalizeCodexCID(readProcEnvVar(p.procRoot, otherPID, "CODEX_THREAD_ID")); codexCIDRe.MatchString(envID) {
-			claimed[envID] = struct{}{}
+		if envID := NormalizeCodexCID(readProcEnvVar(c.p.procRoot, pid, "CODEX_THREAD_ID")); codexCIDRe.MatchString(envID) {
+			c.claimed[envID] = struct{}{}
 			continue
 		}
-		if cid := extractCodexCmdlineCID(v.Cmdline(otherPID)); cid != "" {
-			claimed[cid] = struct{}{}
+		if cid := extractCodexCmdlineCID(v.Cmdline(pid)); cid != "" {
+			c.claimed[cid] = struct{}{}
+			continue
+		}
+		// A launcher (`node codex.js`) says nothing: its child is the TUI.
+		if !isCodexHelperProcess(v, pid) && !slices.ContainsFunc(v.Children(pid), func(kid int) bool { return isCodexProcess(v, kid) }) {
+			c.unnamed[readProcCWD(c.p.procRoot, pid)] = true
 		}
 	}
-	return claimed
+}
+
+// codexThreadCandidate is a recent thread of a pane's working directory.
+type codexThreadCandidate struct {
+	cid         string
+	rolloutPath string
+	titles      func() []string
+}
+
+// pickCodexThread returns the candidate the pane is showing: the only one whose title is
+// the pane's, else the only one there is. The latter is no proof while another TUI in the
+// same directory has an unknown thread too, since it may just as well be that one's.
+func pickCodexThread(cands []codexThreadCandidate, codexHome, procCWD, paneTitle string, peers *codexPeers) (cid, rolloutPath string) {
+	if len(cands) == 0 {
+		return "", ""
+	}
+	peers.scan(codexHome)
+	cands = slices.DeleteFunc(cands, func(c codexThreadCandidate) bool {
+		_, taken := peers.claimed[c.cid]
+		return taken
+	})
+	contested := peers.unnamed[procCWD]
+	if len(cands) == 1 && !contested {
+		return cands[0].cid, cands[0].rolloutPath
+	}
+	// Codex may put other items before the thread title ("[ ! ] Action Required | ..."), and
+	// the title itself may contain the separator: try the longest text first.
+	for want := codexThreadTitleOfPane(paneTitle, procCWD); want != ""; {
+		var matched []codexThreadCandidate
+		for _, c := range cands {
+			if slices.ContainsFunc(c.titles(), func(t string) bool { return codexTitleMatches(want, t) }) {
+				matched = append(matched, c)
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0].cid, matched[0].rolloutPath
+		}
+		if len(matched) > 1 {
+			break
+		}
+		_, want, _ = strings.Cut(want, codexTitleSep)
+	}
+	return "", ""
+}
+
+// codexTitleSep separates the items of a Codex pane title.
+const codexTitleSep = " | "
+
+// codexThreadTitleOfPane extracts the thread title from a Codex pane title,
+// "<spinner> <thread title> | <directory name>"; "" while the thread has none (the pane
+// title is then just the directory name).
+func codexThreadTitleOfPane(paneTitle, procCWD string) string {
+	title := cleanCodexPaneTitle(paneTitle)
+	if procCWD == "" {
+		return title
+	}
+	dir := filepath.Base(procCWD)
+	if title == dir {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimSuffix(title, codexTitleSep+dir))
+}
+
+// codexTitleMatches compares a pane's thread title with a stored one. Codex cuts long
+// titles in the pane title and ends them with "...".
+func codexTitleMatches(paneTitle, stored string) bool {
+	paneTitle, stored = strings.ToLower(collapseWhitespace(paneTitle)), strings.ToLower(collapseWhitespace(stored))
+	if paneTitle == "" || stored == "" {
+		return false
+	}
+	if paneTitle == stored {
+		return true
+	}
+	for _, ellipsis := range []string{"...", "…"} {
+		if head, ok := strings.CutSuffix(paneTitle, ellipsis); ok {
+			head = strings.TrimSpace(head)
+			return head != "" && strings.HasPrefix(stored, head)
+		}
+	}
+	return false
 }
 
 func latestCodexStateDB(codexHome string) string {
@@ -1059,7 +1226,7 @@ func codexUnixTime(ts int64) time.Time {
 	return time.Unix(ts, 0)
 }
 
-func (p *CodexProvider) resolveCodexCIDFromStateDB(pid int, codexHome, procCWD, paneTitle string) (string, string) {
+func (p *CodexProvider) resolveCodexCIDFromStateDB(pid int, codexHome, procCWD, paneTitle string, peers *codexPeers) (string, string) {
 	if codexHome == "" || procCWD == "" {
 		return "", ""
 	}
@@ -1097,66 +1264,40 @@ func (p *CodexProvider) resolveCodexCIDFromStateDB(pid int, codexHome, procCWD, 
 	if cols["title"] {
 		titleExpr = "COALESCE(title, '')"
 	}
-	archivedFilter := ""
+	filters := ""
 	if cols["archived"] {
-		archivedFilter = " AND COALESCE(archived, 0) = 0"
+		filters += " AND COALESCE(archived, 0) = 0"
+	}
+	// Subagent threads share the parent's cwd but are never what a pane shows.
+	for _, col := range []string{"source", "thread_source"} {
+		if cols[col] {
+			filters += " AND COALESCE(" + col + ", '') NOT LIKE '%subagent%'"
+		}
 	}
 
-	query := fmt.Sprintf(
-		`SELECT id, %s, updated_at, %s, %s FROM threads WHERE cwd = ?%s ORDER BY updated_at DESC LIMIT 32`,
-		rolloutExpr, nameExpr, titleExpr, archivedFilter,
-	)
+	query := `SELECT id, ` + rolloutExpr + `, updated_at, ` + nameExpr + `, ` + titleExpr +
+		` FROM threads WHERE cwd = ?` + filters + ` ORDER BY updated_at DESC LIMIT 32`
 	rows, err := db.QueryContext(ctx, query, filepath.Clean(procCWD))
 	if err != nil {
 		return "", ""
 	}
 	defer rows.Close()
 
-	claimed := p.claimedCodexSessionIDs(codexHome, pid)
 	cutoff := procStart.Add(-5 * time.Second)
-	type candRow struct {
-		id          string
-		rolloutPath string
-		name        string
-		title       string
-	}
-	var cands []candRow
+	var cands []codexThreadCandidate
 	for rows.Next() {
-		var r candRow
+		var id, rolloutPath, name, title string
 		var updatedRaw int64
-		if err := rows.Scan(&r.id, &r.rolloutPath, &updatedRaw, &r.name, &r.title); err != nil {
+		if err := rows.Scan(&id, &rolloutPath, &updatedRaw, &name, &title); err != nil {
 			continue
 		}
-		r.id = NormalizeCodexCID(r.id)
-		if !codexCIDRe.MatchString(r.id) {
+		id = NormalizeCodexCID(id)
+		if !codexCIDRe.MatchString(id) || codexUnixTime(updatedRaw).Before(cutoff) {
 			continue
 		}
-		if _, taken := claimed[r.id]; taken {
-			continue
-		}
-		if codexUnixTime(updatedRaw).Before(cutoff) {
-			continue
-		}
-		cands = append(cands, r)
+		cands = append(cands, codexThreadCandidate{cid: id, rolloutPath: rolloutPath, titles: func() []string { return []string{name, title} }})
 	}
-	if len(cands) == 1 {
-		return cands[0].id, cands[0].rolloutPath
-	}
-	if len(cands) > 1 {
-		if cleanedTitle := cleanCodexPaneTitle(paneTitle); cleanedTitle != "" {
-			var matched []candRow
-			for _, c := range cands {
-				if strings.EqualFold(strings.TrimSpace(c.name), cleanedTitle) ||
-					strings.EqualFold(strings.TrimSpace(c.title), cleanedTitle) {
-					matched = append(matched, c)
-				}
-			}
-			if len(matched) == 1 {
-				return matched[0].id, matched[0].rolloutPath
-			}
-		}
-	}
-	return "", ""
+	return pickCodexThread(cands, codexHome, procCWD, paneTitle, peers)
 }
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
@@ -1179,7 +1320,7 @@ func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) map[strin
 	return cols
 }
 
-func (p *CodexProvider) resolveCodexCIDFromSessionsDir(pid int, codexHome, procCWD, paneTitle string) (string, string) {
+func (p *CodexProvider) resolveCodexCIDFromSessionsDir(pid int, codexHome, procCWD, paneTitle string, peers *codexPeers) (string, string) {
 	if codexHome == "" || procCWD == "" {
 		return "", ""
 	}
@@ -1193,49 +1334,24 @@ func (p *CodexProvider) resolveCodexCIDFromSessionsDir(pid int, codexHome, procC
 	}
 	cutoff := procStart.Add(-5 * time.Second)
 	cleanCWD := filepath.Clean(procCWD)
-	claimed := p.claimedCodexSessionIDs(codexHome, pid)
-
-	type rolloutCandidate struct {
-		cid  string
-		path string
-	}
-	var cands []rolloutCandidate
+	var cands []codexThreadCandidate
 
 	// Walk at most the recent dated directories (sessions/YYYY/MM/DD) and flat files.
 	_ = walkRecentCodexRollouts(sessionsDir, cutoff, func(path string) {
-		base := filepath.Base(path)
-		m := codexRolloutFileIDRe.FindStringSubmatch(base)
+		m := codexRolloutFileIDRe.FindStringSubmatch(filepath.Base(path))
 		if len(m) != 2 {
 			return
 		}
 		cid := m[1]
-		if _, taken := claimed[cid]; taken {
+		meta := p.codexRolloutMetaCached(path)
+		if meta.subagent || meta.cwd == "" || filepath.Clean(meta.cwd) != cleanCWD {
 			return
 		}
-		metaCWD := readCodexRolloutCWD(path)
-		if metaCWD == "" || filepath.Clean(metaCWD) != cleanCWD {
-			return
-		}
-		cands = append(cands, rolloutCandidate{cid: cid, path: path})
+		cands = append(cands, codexThreadCandidate{cid: cid, rolloutPath: path, titles: func() []string {
+			return []string{p.resolveCodexTitleCached(codexHome, cid, path)}
+		}})
 	})
-
-	if len(cands) == 1 {
-		return cands[0].cid, cands[0].path
-	}
-	if len(cands) > 1 {
-		if cleanedTitle := cleanCodexPaneTitle(paneTitle); cleanedTitle != "" {
-			var matched []rolloutCandidate
-			for _, c := range cands {
-				if t := p.resolveCodexTitleCached(codexHome, c.cid, c.path); t != "" && strings.EqualFold(t, cleanedTitle) {
-					matched = append(matched, c)
-				}
-			}
-			if len(matched) == 1 {
-				return matched[0].cid, matched[0].path
-			}
-		}
-	}
-	return "", ""
+	return pickCodexThread(cands, codexHome, procCWD, paneTitle, peers)
 }
 
 // walkRecentCodexRollouts inspects JSONL rollout files whose mtime >= cutoff
@@ -1276,31 +1392,67 @@ func walkRecentCodexRollouts(sessionsDir string, cutoff time.Time, visit func(pa
 	return nil
 }
 
-func readCodexRolloutCWD(path string) string {
+// codexRolloutMeta is what a rollout's session_meta record says about its thread.
+type codexRolloutMeta struct {
+	cwd      string
+	subagent bool
+}
+
+// codexRolloutMetaCached reads path's session_meta. The record is written once, at the
+// top of the file, so it is read once per file; a file without it yet is read again.
+func (p *CodexProvider) codexRolloutMetaCached(path string) codexRolloutMeta {
+	p.cacheMu.Lock()
+	meta, ok := p.metaCache[path]
+	p.cacheMu.Unlock()
+	if ok {
+		return meta
+	}
+	meta, ok = readCodexRolloutMeta(path)
+	if ok {
+		p.cacheMu.Lock()
+		if p.metaCache == nil || len(p.metaCache) >= codexTitleCacheLimit {
+			p.metaCache = make(map[string]codexRolloutMeta)
+		}
+		p.metaCache[path] = meta
+		p.cacheMu.Unlock()
+	}
+	return meta
+}
+
+func readCodexRolloutMeta(path string) (codexRolloutMeta, bool) {
+	if strings.HasSuffix(path, ".zst") {
+		return codexRolloutMeta{}, false
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return codexRolloutMeta{}, false
 	}
 	defer f.Close()
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 16<<10), codexRolloutHeadMaxLine)
 	for i := 0; i < 16 && sc.Scan(); i++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
 			continue
 		}
 		var env struct {
 			Type    string `json:"type"`
 			Payload struct {
 				CWD string `json:"cwd"`
+				// "cli" for a TUI thread, {"subagent": ...} for a spawned or review one.
+				Source       json.RawMessage `json:"source"`
+				ThreadSource json.RawMessage `json:"thread_source"`
 			} `json:"payload"`
 		}
-		if json.Unmarshal([]byte(line), &env) == nil && env.Type == "session_meta" {
-			return strings.TrimSpace(env.Payload.CWD)
+		if json.Unmarshal(line, &env) == nil && env.Type == "session_meta" {
+			return codexRolloutMeta{
+				cwd:      strings.TrimSpace(env.Payload.CWD),
+				subagent: bytes.Contains(env.Payload.Source, []byte("subagent")) || bytes.Contains(env.Payload.ThreadSource, []byte("subagent")),
+			}, true
 		}
 	}
-	return ""
+	return codexRolloutMeta{}, false
 }
 
 // --- Title Resolution Helpers ---

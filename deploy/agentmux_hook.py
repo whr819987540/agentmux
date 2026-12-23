@@ -25,8 +25,10 @@ Options / environment (the first one set wins):
                        (~/.local/state/agentmux/hook-forward.log).
 
 The tmux pane ($TMUX_PANE) is sent as X-Tmux-Pane so AgentMux can bind the
-event to its session. A failed post appends one line (time, agent, event,
-error; never the payload) to the log, which is capped at 256 KiB.
+event to its session, except when Codex's shared daemon runs the hook: its
+environment names the pane that happened to start the daemon. A failed post
+appends one line (time, agent, event, error; never the payload) to the log,
+which is capped at 256 KiB.
 """
 from __future__ import annotations
 
@@ -43,7 +45,9 @@ DEFAULT_TIMEOUT = 0.15
 LOG_MAX_BYTES = 256 * 1024
 AGENTS = ("claude", "agy", "codex")
 PANE_RE = re.compile(r"^%[0-9]+$")
-LISTEN_RE = re.compile(r'^\s*listen_addr\s*=\s*"([^"]*)"\s*(?:#.*)?$', re.MULTILINE)
+# A TOML basic ("...") or literal ('...') string.
+LISTEN_RE = re.compile(r"""^\s*listen_addr\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$""", re.MULTILINE)
+PROC = "/proc"
 
 
 def parse_args(argv: list[str]) -> dict:
@@ -95,7 +99,7 @@ def listen_addr() -> str:
                 # Only listen_addr is read; the file also holds the auth token.
                 m = LISTEN_RE.search(f.read(64 * 1024))
             if m:
-                addr = m.group(1).strip()
+                addr = (m.group(1) or m.group(2) or "").strip()
         except OSError:
             pass
     addr = addr or DEFAULT_LISTEN
@@ -164,10 +168,40 @@ def event_name(raw: bytes) -> str:
     return str(data.get("hookEventName") or data.get("hook_event_name") or "")
 
 
-def post(url: str, body: bytes, timeout: float) -> None:
+def run_by_codex_daemon() -> bool:
+    """Whether an ancestor is the app-server shared by all Codex TUIs.
+
+    An app-server that a TUI runs for itself is fine: it inherits that TUI's pane.
+    Unreadable process information counts as "no".
+    """
+    pid = os.getppid()
+    app_server = False
+    try:
+        for _ in range(64):
+            if pid <= 1:
+                return app_server
+            with open(f"{PROC}/{pid}/cmdline", "rb") as f:
+                args = f.read(64 * 1024).split(b"\0")
+            with open(f"{PROC}/{pid}/stat", "rb") as f:
+                ppid = int(f.read(4096).rpartition(b")")[2].split()[1])
+            if b"--" in args:
+                args = args[: args.index(b"--")]
+            if b"app-server" in args[1:]:
+                if b"--managed-daemon" in args:
+                    return True
+                app_server = app_server or any(b"codex" in os.path.basename(a) for a in args[:2])
+            elif app_server and os.path.basename(args[0]) == b"codex":
+                return False
+            pid = ppid
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def post(url: str, agent: str, body: bytes, timeout: float) -> None:
     headers = {"Content-Type": "application/json"}
     pane = os.environ.get("TMUX_PANE", "").strip()
-    if PANE_RE.match(pane):
+    if PANE_RE.match(pane) and not (agent == "codex" and run_by_codex_daemon()):
         headers["X-Tmux-Pane"] = pane
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     # Never through a proxy: AgentMux accepts hooks from loopback only.
@@ -187,7 +221,7 @@ def main(argv: list[str]) -> int:
     url = resolve_url(opts, agent)
     body = raw if raw.strip() else b"{}"
     try:
-        post(url, body, resolve_timeout(opts))
+        post(url, agent, body, resolve_timeout(opts))
     except Exception as err:  # noqa: BLE001 - the agent must never see a failure
         log_failure(log_path(opts), agent, event, url, err)
 
