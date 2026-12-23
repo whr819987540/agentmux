@@ -166,7 +166,7 @@ var EnvVars = []EnvVar{
 	{"AGENTMUX_PROJECTS_TOML_PATH", "projects_toml_path", "projects.toml with project names, paths and colors", func(c *Config, v string) { c.ProjectsTOMLPath = v }},
 	{"AGENTMUX_AGY_MAIN_DIR", "agy_main_dir", "Antigravity CLI main directory", func(c *Config, v string) { c.AGYMainDir = v }},
 	{"AGENTMUX_AGY_PROFILES_DIR", "agy_profiles_dir", "Antigravity profiles directory", func(c *Config, v string) { c.AGYProfilesDir = v }},
-	{"AGENTMUX_TMUX_SOCKET", "tmux_socket", "tmux socket path (tmux -S); empty = default server", func(c *Config, v string) { c.TmuxSocket = v }},
+	{"AGENTMUX_TMUX_SOCKET", "tmux_socket", "tmux socket name (tmux -L) or, with a \"/\", socket path (tmux -S); empty = default server", func(c *Config, v string) { c.TmuxSocket = v }},
 	{"AGENTMUX_UPDATE_REPO", "update_repo", "GitHub owner/repo checked for server updates", func(c *Config, v string) { c.UpdateRepo = v }},
 	{"AGENTMUX_WS_ALLOWED_ORIGINS", "ws_allowed_origins", "extra browser origins for the terminal WebSocket (comma separated)", func(c *Config, v string) { c.WSAllowedOrigins = splitList(v) }},
 }
@@ -281,6 +281,7 @@ func expandConfigPaths(cfg *Config) {
 	cfg.ProjectsTOMLPath = ExpandPath(cfg.ProjectsTOMLPath)
 	cfg.AGYMainDir = ExpandPath(cfg.AGYMainDir)
 	cfg.AGYProfilesDir = ExpandPath(cfg.AGYProfilesDir)
+	cfg.TmuxSocket = ExpandPath(cfg.TmuxSocket)
 	cfg.AgentsViewURL = strings.TrimRight(cfg.AgentsViewURL, "/")
 	cfg.AgentsViewPublicURL = strings.TrimRight(cfg.AgentsViewPublicURL, "/")
 }
@@ -427,7 +428,50 @@ func Save(path string, cfg *Config) error {
 	return writeConfigFileAtomic(path, buf.Bytes())
 }
 
+// ResolveWritePath returns the file an atomic write (temp file + rename) to path must
+// replace: path itself, or the file it points to when it is a symlink. Renaming over
+// the link would turn it into a regular file and leave its target, typically in a
+// dotfiles repository, with the old content (R4-server-05).
+//
+// A link whose target does not exist yet resolves to that target, so the write creates
+// it. It is an error when the target's directory is missing too: the volume or
+// repository is probably just not there right now.
+func ResolveWritePath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("resolve %s: %w", path, err)
+	}
+	target := path
+	for hops := 0; hops < 40; hops++ {
+		next, err := os.Readlink(target)
+		if err != nil { // not a link: this is the file to create
+			if target != path {
+				if _, err := os.Stat(filepath.Dir(target)); err != nil {
+					return "", fmt.Errorf("%s is a symlink to %s, whose directory is not available: %w", path, target, err)
+				}
+			}
+			return target, nil
+		}
+		if !filepath.IsAbs(next) {
+			dir, err := filepath.EvalSymlinks(filepath.Dir(target))
+			if err != nil {
+				return "", fmt.Errorf("resolve %s: %w", path, err)
+			}
+			next = filepath.Join(dir, next)
+		}
+		target = next
+	}
+	return "", fmt.Errorf("resolve %s: too many symlinks", path)
+}
+
 func writeConfigFileAtomic(path string, data []byte) error {
+	path, err := ResolveWritePath(path)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config dir %s: %w", dir, err)
