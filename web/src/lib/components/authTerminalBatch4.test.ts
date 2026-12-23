@@ -1128,4 +1128,71 @@ describe('TerminalPane.svelte (M-10 auth pause/resume, M-11 onclose race, Batch 
       'report.pdf 上传失败: file exceeds the upload limit of 100 MB',
     );
   });
+
+  function dropFiles(...names: string[]): void {
+    host.querySelector('.terminal-container')!.dispatchEvent(
+      dragEvent('drop', { types: ['Files'], items: names.map((name) => fileItem(new File(['x'], name))) }),
+    );
+  }
+
+  it('R4-webui-05: switching sessions during an upload says what was uploaded and what was not, and types nothing', async () => {
+    const Xhr = installFakeXhr(() => {}); // replies are sent by hand
+    const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+    flushSync();
+    const ws = FakeWebSocket.instances[0];
+    ws.emitOpen();
+    dropFiles('one.bin', 'two.bin', 'three.bin');
+    dropFiles('later.bin');
+    await flushAsync();
+    Xhr.instances[0].reply(200, { path: '/srv/uploads/clip-one.bin' });
+    await flushAsync();
+
+    appStore.toastMessage = '';
+    unmount(pane);
+    // The user is in another session now.
+    const other = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$2' } });
+    mounted.push(other);
+    flushSync();
+    const otherWs = FakeWebSocket.instances[1];
+    otherWs.emitOpen();
+    expect(appStore.toastMessage).toBe('');
+
+    Xhr.instances[1].reply(200, { path: '/srv/uploads/clip-two.bin' });
+    await flushAsync(5);
+    expect(Xhr.instances).toHaveLength(2); // nothing more is uploaded for a pane that is gone
+    // Both batches are in one toast: a second one would replace the first.
+    expect(appStore.toastMessage).toBe(
+      '上传期间已离开该终端。已上传，路径未插入终端: /srv/uploads/clip-one.bin /srv/uploads/clip-two.bin；未上传: three.bin、later.bin',
+    );
+    expect(typedText(ws)).toBe('');
+    expect(typedText(otherWs)).toBe('');
+  });
+
+  it('R4-webui-05: an upload that fails after the switch is reported, a finished one is not reported again', async () => {
+    const Xhr = installFakeXhr(() => {});
+    const pane = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+    flushSync();
+    const ws = FakeWebSocket.instances[0];
+    ws.emitOpen();
+    dropFiles('done.bin');
+    await flushAsync();
+    Xhr.instances[0].reply(200, { path: '/srv/uploads/clip-done.bin' });
+    await flushAsync(5);
+    expect(typedText(ws)).toBe('/srv/uploads/clip-done.bin ');
+
+    dropFiles('broken.bin');
+    await flushAsync();
+    appStore.toastMessage = '';
+    unmount(pane);
+    Xhr.instances[1].reply(500, { error: 'disk full' });
+    await flushAsync(5);
+    expect(appStore.toastMessage).toBe('上传期间已离开该终端。broken.bin 上传失败: disk full');
+
+    appStore.toastMessage = '';
+    const idle = mount(TerminalPane, { target: host, props: { tmuxSessionId: '$1' } });
+    flushSync();
+    unmount(idle);
+    await flushAsync();
+    expect(appStore.toastMessage).toBe('');
+  });
 });

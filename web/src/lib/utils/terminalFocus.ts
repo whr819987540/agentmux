@@ -42,6 +42,12 @@ export function isEditableElement(el: Element | null | undefined): boolean {
   return ce === '' || ce === 'true' || ce === 'plaintext-only';
 }
 
+/** xterm's input element, when a terminal is on screen. */
+export function terminalInput(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  return document.querySelector<HTMLElement>('.xterm-helper-textarea');
+}
+
 function isDocumentLevel(el: Element | null): boolean {
   if (!el) return true;
   const doc = el.ownerDocument;

@@ -12,6 +12,7 @@
   import { resolveDeriveProfileSelection } from '../utils/modalsTreeHelpers';
   import { modalShell } from '../utils/modalShell';
   import {
+    fillCwdFromProject,
     findConfiguredProject,
     findConfiguredProjectByPath,
     isSameDir,
@@ -39,6 +40,7 @@
   // Track auto-filled values so switching projects or picking dirs updates cleanly
   // without clobbering manual user edits.
   let lastAutoCwd = '';
+  let replacedCwd: string | null = null;
   let lastAutoProject = '';
   let userEditedCwd = false;
   let userEditedProject = false;
@@ -182,21 +184,23 @@
     userEditedProject = true;
     project = nextProj;
     if (!parent) {
-      const canAutoUpdateCwd = !cwd.trim() || cwd === lastAutoCwd;
-      if (canAutoUpdateCwd) {
-        const found = findConfiguredProject(nextProj, appStore.configuredProjects);
-        const targetPath = found?.path || found?.expanded_path || '';
-        if (targetPath) {
-          cwd = targetPath;
-          lastAutoCwd = targetPath;
-        }
-      }
+      const next = fillCwdFromProject(
+        { cwd, autoCwd: lastAutoCwd, replacedCwd },
+        nextProj,
+        appStore.configuredProjects,
+      );
+      cwd = next.cwd;
+      lastAutoCwd = next.autoCwd;
+      replacedCwd = next.replacedCwd;
     }
   }
 
   function handleCwdInput(nextCwd: string): void {
     userEditedCwd = true;
     cwd = nextCwd;
+    // Typed by hand, even when it equals what was filled in before: never replaced from here on.
+    lastAutoCwd = '';
+    replacedCwd = null;
     if (!parent && (!project.trim() || project === lastAutoProject)) {
       const matched = findConfiguredProjectByPath(nextCwd, appStore.configuredProjects);
       if (matched) {
@@ -215,6 +219,7 @@
       const target = proj.path || proj.expanded_path || '';
       cwd = target;
       lastAutoCwd = target;
+      replacedCwd = null;
       if (browserOpen) {
         void browserRef?.loadDirectory(target);
       }
@@ -230,6 +235,7 @@
     const nextCwd = displayPath || fullPath;
     cwd = nextCwd;
     lastAutoCwd = nextCwd;
+    replacedCwd = null;
 
     if (!parent && (!project.trim() || project === lastAutoProject)) {
       const inferred = projectName || extractBaseName(fullPath);

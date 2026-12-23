@@ -353,4 +353,64 @@ describe('workspace default directory and bound project configuration', () => {
     badge.click();
     expect(editSpy).toHaveBeenCalledWith('ws_fedlora');
   });
+
+  for (const [name, openForm, projectId, cwdId] of [
+    ['DeriveModal', () => mountComponent(DeriveModal, { parent: null }), '#derive-project', '#derive-cwd'],
+    [
+      'WorkspaceModal',
+      () => {
+        appStore.workspaceModalOpen = true;
+        mountComponent(WorkspaceModal);
+      },
+      '#ws-default-project',
+      '#ws-default-cwd',
+    ],
+  ] as const) {
+    it(`R4-webui-12: ${name} takes back the directory of a project whose name was only typed through`, () => {
+      openForm();
+      const projInput = target.querySelector<HTMLInputElement>(projectId)!;
+      const cwdInput = target.querySelector<HTMLInputElement>(cwdId)!;
+      const enter = (input: HTMLInputElement, value: string) => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        flushSync();
+      };
+      const typeProject = (text: string) => {
+        for (let i = 1; i <= text.length; i += 1) enter(projInput, text.slice(0, i));
+      };
+
+      typeProject('agentmux');
+      expect(cwdInput.value).toBe('~/projects/agentmux');
+      enter(projInput, 'agentmux-docs');
+      expect(cwdInput.value).toBe('');
+      enter(projInput, 'fedlora_sec');
+      expect(cwdInput.value).toBe('~/projects/fedlora_sec');
+
+      // A directory typed by hand stays, even one that equals what was filled in before.
+      enter(cwdInput, '~/projects/fedlora_sec/sub');
+      enter(cwdInput, '~/projects/fedlora_sec');
+      typeProject('agentmux-docs');
+      expect(cwdInput.value).toBe('~/projects/fedlora_sec');
+      enter(cwdInput, '/srv/docs');
+      typeProject('agentmux-docs');
+      expect(cwdInput.value).toBe('/srv/docs');
+    });
+
+    it(`R4-webui-12: ${name} goes back to a directory chosen before the project name was typed`, () => {
+      openForm();
+      const projInput = target.querySelector<HTMLInputElement>(projectId)!;
+      const cwdInput = target.querySelector<HTMLInputElement>(cwdId)!;
+      const chip = Array.from(target.querySelectorAll<HTMLButtonElement>('.proj-chip')).find((btn) =>
+        btn.textContent?.includes('fedlora_sec'),
+      )!;
+      chip.click();
+      flushSync();
+      for (const value of ['agentmux', 'agentmux-', 'agentmux', 'agentmux-docs']) {
+        projInput.value = value;
+        projInput.dispatchEvent(new Event('input', { bubbles: true }));
+        flushSync();
+      }
+      expect(cwdInput.value).toBe('~/projects/fedlora_sec');
+    });
+  }
 });

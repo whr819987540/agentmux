@@ -5,6 +5,7 @@
   import {
     WORKSPACE_COLORS,
     appStore,
+    buildWorkspaceMemberForTree,
     buildWorkspaceMembersForTree,
     collectTreeProjects,
     findContainingRoot,
@@ -17,10 +18,12 @@
   import { areExitedChildrenShown } from '../utils/exitedChildrenScope';
   import { modalShell } from '../utils/modalShell';
   import {
+    fillCwdFromProject,
     findConfiguredProject,
     findConfiguredProjectByPath,
     isSameDir,
   } from '../utils/workspaceDefaults';
+  import { chooseTree, isTreeChecked, type TreeChoice } from '../utils/workspaceTreeSelection';
 
   const editingWorkspace = $derived(
     appStore.editingWorkspaceId
@@ -36,9 +39,22 @@
   let defaultCwd = $state('');
   let lastAutoProject = '';
   let lastAutoCwd = '';
+  let replacedCwd: string | null = null;
   let browserOpen = $state(false);
   let browserRef: { loadDirectory: (targetPath?: string) => Promise<void> } | undefined = $state();
-  let selectedRootKeys = $state<Set<string>>(new Set());
+  /** R4-webui-04: the trees the user ticked or unticked (newest first), and only those. */
+  let treeChoices = $state.raw<TreeChoice[]>([]);
+  /** The workspace's members at opening, kept for a workspace deleted elsewhere meanwhile. */
+  let openedMembers = $state.raw<WorkspaceMember[]>([]);
+  /** R4-webui-08: the form as it was opened. */
+  let opened = {
+    name: '',
+    color: '',
+    description: '',
+    defaultProject: '',
+    defaultCwd: '',
+    treeChoices: [] as TreeChoice[],
+  };
   /** The exited tree a new workspace is created from: `tree.roots` does not contain it. */
   let preselectedInactiveRoot = $state.raw<TreeNode | null>(null);
   let searchQuery = $state('');
@@ -97,13 +113,8 @@
         defaultCwd = ws.default_cwd || '';
         lastAutoProject = defaultProject;
         lastAutoCwd = defaultCwd;
-        const next = new Set<string>();
-        for (const root of appStore.tree.roots) {
-          if (treeContainsMember(root, ws.members)) {
-            next.add(root.node_key);
-          }
-        }
-        selectedRootKeys = next;
+        openedMembers = ws.members;
+        treeChoices = [];
       } else {
         name = '';
         color = WORKSPACE_COLORS[appStore.workspaces.length % WORKSPACE_COLORS.length];
@@ -112,16 +123,18 @@
         defaultCwd = '';
         lastAutoProject = '';
         lastAutoCwd = '';
-        const next = new Set<string>();
+        openedMembers = [];
+        treeChoices = [];
         if (preselect) {
           const root = findContainingRoot(appStore.allSelectableRoots, preselect) ?? preselect;
-          next.add(root.node_key);
+          treeChoices = [chooseTree(root, true)];
           if (!appStore.tree.roots.some((r) => r.node_key === root.node_key)) {
             preselectedInactiveRoot = root;
           }
         }
-        selectedRootKeys = next;
       }
+      replacedCwd = null;
+      opened = { name, color, description, defaultProject, defaultCwd, treeChoices };
       browserOpen = false;
       searchQuery = '';
       pickerProject = '';
@@ -132,19 +145,21 @@
 
   function handleDefaultProjectInput(nextProj: string): void {
     defaultProject = nextProj;
-    const canAutoUpdateCwd = !defaultCwd.trim() || defaultCwd === lastAutoCwd;
-    if (canAutoUpdateCwd) {
-      const found = findConfiguredProject(nextProj, appStore.configuredProjects);
-      const targetPath = found?.path || found?.expanded_path || '';
-      if (targetPath) {
-        defaultCwd = targetPath;
-        lastAutoCwd = targetPath;
-      }
-    }
+    const next = fillCwdFromProject(
+      { cwd: defaultCwd, autoCwd: lastAutoCwd, replacedCwd },
+      nextProj,
+      appStore.configuredProjects,
+    );
+    defaultCwd = next.cwd;
+    lastAutoCwd = next.autoCwd;
+    replacedCwd = next.replacedCwd;
   }
 
   function handleDefaultCwdInput(nextCwd: string): void {
     defaultCwd = nextCwd;
+    // Typed by hand, even when it equals what was filled in before: never replaced from here on.
+    lastAutoCwd = '';
+    replacedCwd = null;
     if (!defaultProject.trim() || defaultProject === lastAutoProject) {
       const matched = findConfiguredProjectByPath(nextCwd, appStore.configuredProjects);
       if (matched) {
@@ -161,6 +176,7 @@
     if (target) {
       defaultCwd = target;
       lastAutoCwd = target;
+      replacedCwd = null;
       if (browserOpen) {
         void browserRef?.loadDirectory(target);
       }
@@ -171,6 +187,7 @@
     const nextCwd = displayPath || fullPath;
     defaultCwd = nextCwd;
     lastAutoCwd = nextCwd;
+    replacedCwd = null;
 
     if (!defaultProject.trim() || defaultProject === lastAutoProject) {
       const matched =
@@ -198,6 +215,7 @@
     defaultCwd = '';
     lastAutoProject = '';
     lastAutoCwd = '';
+    replacedCwd = null;
     browserOpen = false;
   }
 
@@ -210,7 +228,37 @@
 
   function withPreselectedRoot(roots: TreeNode[]): TreeNode[] {
     const extra = preselectedInactiveRoot;
-    return extra && !roots.some((r) => r.node_key === extra.node_key) ? [extra, ...roots] : roots;
+    if (!extra) return roots;
+    // Revived meanwhile, it is in the tree again, maybe under another node_key.
+    const anchor = [buildWorkspaceMemberForTree([extra], extra)];
+    return roots.some((r) => treeContainsMember(r, anchor)) ? roots : [extra, ...roots];
+  }
+
+  const workspaceMembers = $derived(editingWorkspace?.members ?? openedMembers);
+
+  // Judged on whole trees: the picker may show them without their exited children.
+  const selectedRootKeys = $derived(
+    new Set(
+      withPreselectedRoot(appStore.tree.roots)
+        .filter((root) => isTreeChecked(root, treeChoices, workspaceMembers))
+        .map((root) => root.node_key),
+    ),
+  );
+
+  /** R4-webui-08: compared with the opened form; picks and clicks fire no input event. */
+  function hasUnsavedChanges(): boolean {
+    return (
+      name !== opened.name ||
+      color !== opened.color ||
+      description !== opened.description ||
+      defaultProject !== opened.defaultProject ||
+      defaultCwd !== opened.defaultCwd ||
+      withPreselectedRoot(appStore.tree.roots).some(
+        (root) =>
+          isTreeChecked(root, opened.treeChoices, workspaceMembers) !==
+          selectedRootKeys.has(root.node_key),
+      )
+    );
   }
 
   const allEntries = $derived.by<TreeEntry[]>(() => {
@@ -255,13 +303,9 @@
   });
 
   function toggleTree(rootKey: string): void {
-    const next = new Set(selectedRootKeys);
-    if (next.has(rootKey)) {
-      next.delete(rootKey);
-    } else {
-      next.add(rootKey);
-    }
-    selectedRootKeys = next;
+    const root = withPreselectedRoot(appStore.tree.roots).find((r) => r.node_key === rootKey);
+    if (!root) return;
+    treeChoices = [chooseTree(root, !selectedRootKeys.has(rootKey)), ...treeChoices];
   }
 
   function buildMembersFromSelection(): WorkspaceMember[] {
@@ -372,6 +416,7 @@
   use:modalShell={{
     onClose: close,
     canClose: () => !saving,
+    dirty: hasUnsavedChanges,
     onBackdropRefused: () => appStore.hintUnsavedModalInput(),
   }}
 >
@@ -550,6 +595,10 @@
               class="search-input"
               placeholder="搜索会话标题、目录路径、tmux 名称或项目..."
               bind:value={searchQuery}
+              onkeydown={(e) => {
+                // R4-webui-07: Enter in the search box must not submit the form.
+                if (e.key === 'Enter') e.preventDefault();
+              }}
             />
           </div>
 
