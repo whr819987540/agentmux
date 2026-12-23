@@ -1,5 +1,10 @@
+//! Platform layer of the desktop client. Windows is implemented here, Linux in `linux.rs`
+//! behind the same functions, and other platforms get stubs.
+
 pub const AUMID: &str = "com.whrpc.agentmux";
+#[cfg(windows)]
 pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\com.whrpc.agentmux.single-instance.mutex";
+#[cfg(windows)]
 pub const SINGLE_INSTANCE_ACTIVATE_EVENT: &str =
     "Local\\com.whrpc.agentmux.single-instance.activate";
 
@@ -33,7 +38,7 @@ mod imp {
     use std::sync::{mpsc, Once, OnceLock};
     use std::time::Duration;
     use tauri::AppHandle;
-    use agentmux_core::shell::{MainLoadOutcome, AUTOSTART_VALUE_NAME};
+    use agentmux_core::shell::{MainLoadOutcome, WebEngine, AUTOSTART_VALUE_NAME};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Controller4, ICoreWebView2NavigationCompletedEventArgs2,
         ICoreWebView2Settings3, ICoreWebView2_3, COREWEBVIEW2_WEB_ERROR_STATUS,
@@ -526,6 +531,7 @@ mod imp {
                         on_load(
                             url,
                             MainLoadOutcome {
+                                engine: WebEngine::WebView2,
                                 is_success: ok.as_bool(),
                                 web_error_status: status.0,
                                 http_status,
@@ -862,7 +868,11 @@ mod imp {
 
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::{ToastDispatchReport, ToastSpec, AUMID};
     use tauri::AppHandle;
@@ -923,8 +933,10 @@ pub use imp::{
     open_external_url, query_notification_setting, remove_toast, set_webview_visible, show_toast,
     try_suspend_webview, SingleInstanceGuard,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use imp::{read_autostart, write_autostart};
+#[cfg(target_os = "linux")]
+pub use imp::{clear_attention, installed_program, relaunch_after_exit, system_command};
 
 #[cfg(all(test, windows))]
 mod tests {

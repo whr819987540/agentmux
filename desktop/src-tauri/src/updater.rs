@@ -1,9 +1,9 @@
 use agentmux_core::{
-    build_canonical_windows_fallback_release, build_fallback_release_from_checksums,
-    detect_install_kind, evaluate_release,
+    build_canonical_fallback_release, build_fallback_release_from_checksums,
+    evaluate_release,
     is_allowed_download_url, is_allowed_release_page_url, is_newer_version, normalize_tag,
     parse_release_tag_from_redirect_location, parse_sha256_sums, sha256_file_hex,
-    should_prompt_user, GitHubRelease, InstallKind, SelectedWindowsAssets, UpdatePhase,
+    should_prompt_user, GitHubRelease, InstallKind, SelectedAssets, UpdatePhase,
     UpdateStatusSnapshot, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_UPDATE_REPO,
 };
 use futures_util::{Stream, StreamExt};
@@ -61,7 +61,7 @@ struct PreparedPackage {
 }
 
 impl PreparedPackage {
-    fn matches(&self, selected: &SelectedWindowsAssets, latest_version: Option<&str>) -> bool {
+    fn matches(&self, selected: &SelectedAssets, latest_version: Option<&str>) -> bool {
         let target_ver = latest_version.map(normalize_tag).unwrap_or_default();
         !target_ver.is_empty()
             && self.version == target_ver
@@ -76,7 +76,7 @@ enum BeginPrepareOutcome {
     AlreadyInProgress(UpdateStatusSnapshot),
     StartDownload {
         guard: OpGuard,
-        selected: SelectedWindowsAssets,
+        selected: SelectedAssets,
         snap: UpdateStatusSnapshot,
         cancel: Arc<AtomicBool>,
     },
@@ -87,13 +87,13 @@ enum BeginInstallOutcome {
     PromotedInFlight(UpdateStatusSnapshot),
     ApplyPrepared {
         guard: OpGuard,
-        selected: SelectedWindowsAssets,
+        selected: SelectedAssets,
         prepared: PreparedPackage,
         snap: UpdateStatusSnapshot,
     },
     StartDownload {
         guard: OpGuard,
-        selected: SelectedWindowsAssets,
+        selected: SelectedAssets,
         snap: UpdateStatusSnapshot,
     },
 }
@@ -167,7 +167,7 @@ impl Drop for OpGuard {
 
 pub struct DesktopUpdater {
     status: Arc<RwLock<UpdateStatusSnapshot>>,
-    selected: RwLock<Option<SelectedWindowsAssets>>,
+    selected: RwLock<Option<SelectedAssets>>,
     prepared: RwLock<Option<PreparedPackage>>,
     session_dismissed: RwLock<Option<String>>,
     op: Arc<Mutex<UpdaterOp>>,
@@ -279,7 +279,7 @@ impl DesktopUpdater {
     fn finish_check_success(
         &self,
         mut op_guard: OpGuard,
-        selected: Option<SelectedWindowsAssets>,
+        selected: Option<SelectedAssets>,
         mut snapshot: UpdateStatusSnapshot,
     ) -> UpdateStatusSnapshot {
         let keep_ready = {
@@ -699,6 +699,12 @@ pub fn current_app_version(app: &AppHandle) -> String {
     normalize_tag(&app.package_info().version.to_string())
 }
 
+#[cfg(target_os = "linux")]
+pub fn detect_current_install_kind() -> InstallKind {
+    crate::win32::installed_program().map_or(InstallKind::Unmanaged, |(kind, _)| kind)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn detect_current_install_kind() -> InstallKind {
     match std::env::current_exe() {
         Ok(exe) => {
@@ -706,7 +712,7 @@ pub fn detect_current_install_kind() -> InstallKind {
                 .parent()
                 .map(|dir| dir.join("uninstall.exe").exists())
                 .unwrap_or(false);
-            detect_install_kind(&exe, has_uninstaller)
+            agentmux_core::detect_install_kind(&exe, has_uninstaller)
         }
         Err(_) => InstallKind::Portable,
     }
@@ -965,7 +971,7 @@ async fn fetch_latest_release_from_web(current_version: &str) -> Result<GitHubRe
                 None,
             )),
             ChecksumsFetchOutcome::TransientError => {
-                Ok(build_canonical_windows_fallback_release(
+                Ok(build_canonical_fallback_release(
                     DEFAULT_GITHUB_WEB_BASE,
                     DEFAULT_UPDATE_REPO,
                     &tag,
@@ -1329,7 +1335,7 @@ where
 async fn download_and_verify_package(
     app: &AppHandle,
     updater: &DesktopUpdater,
-    selected: &SelectedWindowsAssets,
+    selected: &SelectedAssets,
     cancel: Option<&AtomicBool>,
 ) -> Result<(PreparedPackage, u64, u64), DownloadStageError> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
@@ -1527,7 +1533,7 @@ async fn download_and_verify_package(
 async fn run_install_task(
     app: &AppHandle,
     updater: &DesktopUpdater,
-    selected: SelectedWindowsAssets,
+    selected: SelectedAssets,
 ) -> Result<(), String> {
     let (prepared, _, _) = download_and_verify_package(app, updater, &selected, None)
         .await
@@ -1557,7 +1563,7 @@ async fn run_install_task(
 async fn run_apply_prepared_or_fallback(
     app: &AppHandle,
     updater: &DesktopUpdater,
-    selected: SelectedWindowsAssets,
+    selected: SelectedAssets,
     prepared: PreparedPackage,
 ) -> Result<(), String> {
     let hash_path = prepared.downloaded_path.clone();
@@ -1596,9 +1602,16 @@ async fn run_apply_prepared_or_fallback(
 }
 
 fn prepare_download_path(
-    selected: &SelectedWindowsAssets,
+    selected: &SelectedAssets,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
-    if selected.effective_kind == InstallKind::Portable {
+    // Both are replaced in place, so the download is staged next to the running file.
+    if matches!(
+        selected.effective_kind,
+        InstallKind::Portable | InstallKind::AppImage
+    ) {
+        #[cfg(target_os = "linux")]
+        let (_, current_exe) = crate::win32::installed_program()?;
+        #[cfg(not(target_os = "linux"))]
         let current_exe =
             std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let parent = current_exe
@@ -1620,6 +1633,11 @@ fn prepare_download_path(
         return Ok((staged_path, Some(current_exe)));
     }
 
+    // /tmp is shared between users on Linux: a package that is installed as root must not be
+    // staged where someone else could swap it after the checksum check.
+    #[cfg(target_os = "linux")]
+    let update_dir = gtk::glib::user_cache_dir().join("agentmux").join("update");
+    #[cfg(not(target_os = "linux"))]
     let update_dir = std::env::temp_dir().join("agentmux-update");
     fs::create_dir_all(&update_dir)
         .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
@@ -1674,6 +1692,9 @@ fn apply_verified_package(
             format!("agentmux-apply-update-{pid}.ps1"),
             "便携版替换",
         ),
+        InstallKind::AppImage | InstallKind::Deb | InstallKind::Unmanaged => {
+            return Err("更新包不适用于 Windows".to_string())
+        }
     };
 
     let script_path = std::env::temp_dir().join(script_name);
@@ -1724,14 +1745,91 @@ pub(crate) fn take_update_result_marker() -> Option<agentmux_core::UpdateResultM
     agentmux_core::parse_update_result_marker(&raw)
 }
 
-#[cfg(not(windows))]
+/// Installs the package in this process (replacing a running program is fine on Linux) and
+/// starts the new version once this one has exited.
+#[cfg(target_os = "linux")]
+fn apply_verified_package(
+    app: &AppHandle,
+    kind: InstallKind,
+    downloaded_path: &Path,
+    _current_exe: Option<&Path>,
+) -> Result<(), String> {
+    // Before installing: afterwards /proc/self/exe points to a deleted file.
+    let (_, program) = crate::win32::installed_program()?;
+    match kind {
+        InstallKind::AppImage => replace_appimage(downloaded_path, &program)?,
+        // Waits for the password dialog, so tell the runtime this thread is blocked.
+        InstallKind::Deb => {
+            tokio::task::block_in_place(|| install_deb(downloaded_path))?;
+            let _ = fs::remove_file(downloaded_path);
+        }
+        _ => return Err("当前安装方式不支持自动更新，请前往 GitHub 手动下载".to_string()),
+    }
+
+    if let Some(marker_path) = update_result_marker_path() {
+        let marker = agentmux_core::UpdateResultMarker {
+            status: "ok".to_string(),
+            code: Some(0),
+            kind: String::new(),
+            message: String::new(),
+        };
+        let _ = fs::write(marker_path, marker.to_file_text());
+    }
+    crate::win32::relaunch_after_exit(&program)
+        .map_err(|e| format!("新版本已安装，请手动重新启动 AgentMux（{e}）"))?;
+    crate::release_single_instance(app);
+    app.exit(0);
+    Ok(())
+}
+
+/// Swaps the AppImage at `target` for the verified download staged in the same directory.
+/// The running instance keeps using the old file until it exits.
+#[cfg(target_os = "linux")]
+fn replace_appimage(staged: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::metadata(target).map_or(0o755, |m| m.permissions().mode() | 0o100);
+    fs::set_permissions(staged, fs::Permissions::from_mode(mode))
+        .and_then(|()| fs::rename(staged, target))
+        .map_err(|e| format!("替换 AppImage 失败 ({}): {e}", target.display()))
+}
+
+/// Installs the `.deb` with administrator rights (the desktop shows its password dialog).
+#[cfg(target_os = "linux")]
+fn install_deb(package: &Path) -> Result<(), String> {
+    let output = crate::win32::system_command("pkexec")
+        .args(["/usr/bin/apt-get", "install", "-y", "--only-upgrade"])
+        .arg(package)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("无法请求管理员权限（pkexec）: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(126) => Err("更新已取消（未授予管理员权限）".to_string()),
+        Some(127) => Err(
+            "无法获得管理员权限（没有可用的 polkit 认证窗口），请前往 GitHub 下载 .deb 后用 sudo apt install 安装"
+                .to_string(),
+        ),
+        code => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+            Err(format!(
+                "安装 deb 失败（退出码 {}）: {}",
+                code.map_or("未知".to_string(), |c| c.to_string()),
+                detail.trim()
+            ))
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn apply_verified_package(
     _app: &AppHandle,
     _kind: InstallKind,
     _downloaded_path: &Path,
     _current_exe: Option<&Path>,
 ) -> Result<(), String> {
-    Err("桌面端自动安装仅支持 Windows 客户端".to_string())
+    Err("当前平台不支持自动安装".to_string())
 }
 
 pub fn open_release_page_url(raw_url: &str) -> Result<(), String> {
@@ -1761,7 +1859,7 @@ mod tests {
         ))
     }
 
-    fn sample_selected_and_available() -> (SelectedWindowsAssets, UpdateStatusSnapshot) {
+    fn sample_selected_and_available() -> (SelectedAssets, UpdateStatusSnapshot) {
         let asset = GitHubAsset {
             name: "AgentMux_0.2.9_x64_portable.exe".to_string(),
             size: 1024,
@@ -1784,7 +1882,7 @@ mod tests {
         snap.asset_name = Some(asset.name.clone());
         snap.asset_size = Some(asset.size);
         (
-            SelectedWindowsAssets {
+            SelectedAssets {
                 asset,
                 checksums,
                 effective_kind: InstallKind::Portable,
@@ -2253,5 +2351,29 @@ mod tests {
         .expect_err("cancelled stream must return Cancelled");
         assert!(matches!(err, DownloadStageError::Cancelled));
         assert!(!dest.exists(), "partial file must be removed on cancel");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replace_appimage_swaps_the_file_and_keeps_it_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target = unique_temp_file("appimage");
+        let staged = unique_temp_file("appimage-new");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(&staged, b"new").unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o644)).unwrap();
+
+        replace_appimage(&staged, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert!(!staged.exists());
+        assert!(replace_appimage(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new", "a failed swap keeps the program");
+        let _ = fs::remove_file(&target);
     }
 }

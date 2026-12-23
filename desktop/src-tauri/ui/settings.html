@@ -112,6 +112,10 @@
       display: flex;
       gap: 6px;
     }
+    .input-row button {
+      flex: none;
+      white-space: nowrap;
+    }
     input[type="text"],
     input[type="password"],
     input[type="url"] {
@@ -353,7 +357,7 @@
         <div class="section-box highlight">
           <div class="version-row">
             <div class="version-meta">
-              <strong>Windows 客户端</strong>
+              <strong data-linux="Linux 客户端">Windows 客户端</strong>
               <span class="ver-chip" id="appVersionText">v1.0.9</span>
               <span class="ver-pill hidden" id="updateAvailPill"></span>
             </div>
@@ -395,7 +399,7 @@
           <div class="field">
             <label class="field-label" for="ca_cert_path">自定义根证书 PEM 路径（可选）</label>
             <input id="ca_cert_path" type="text" placeholder="如 C:\Users\you\openwrt-lan-root-ca.crt" />
-            <div class="hint">仅用于后台通知 (SSE) 和“测试连接”。工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」，否则工作台会显示证书错误。</div>
+            <div class="hint" data-linux="仅用于后台通知 (SSE) 和“测试连接”。工作台由 WebKitGTK 加载，只信任系统证书：请把根证书（.crt）放入 /usr/local/share/ca-certificates/ 并运行 sudo update-ca-certificates，否则工作台会显示证书错误。">仅用于后台通知 (SSE) 和“测试连接”。工作台由 WebView2 加载，只信任 Windows 证书存储：请把根证书导入「受信任的根证书颁发机构」，否则工作台会显示证书错误。</div>
           </div>
 
           <div class="probe-actions">
@@ -411,15 +415,15 @@
         <div class="section-box">
           <label class="check">
             <input id="notify_on_waiting" type="checkbox" />
-            <span>等待确认/审批 (waiting_input) 时发送 Windows Toast 提醒</span>
+            <span data-linux="等待确认/审批 (waiting_input) 时发送系统通知">等待确认/审批 (waiting_input) 时发送 Windows Toast 提醒</span>
           </label>
           <label class="check">
             <input id="notify_on_done" type="checkbox" />
-            <span>会话本轮完成 (done) 时发送 Windows Toast 提醒</span>
+            <span data-linux="会话本轮完成 (done) 时发送系统通知">会话本轮完成 (done) 时发送 Windows Toast 提醒</span>
           </label>
           <label class="check">
             <input id="flash_taskbar" type="checkbox" />
-            <span>窗口不在前台时闪烁任务栏图标 (FlashWindowEx)</span>
+            <span data-linux="窗口不在前台时让任务栏 / Dock 图标提示注意">窗口不在前台时闪烁任务栏图标 (FlashWindowEx)</span>
           </label>
           <label class="check">
             <input id="close_to_tray" type="checkbox" />
@@ -466,6 +470,18 @@
         return window.__TAURI_INTERNALS__.invoke(cmd, args);
       }
       return Promise.reject(new Error('Tauri IPC bridge unavailable'));
+    }
+
+    // Texts are written for Windows; `data-linux` holds the Linux wording of an element.
+    const IS_LINUX = /Linux/.test(navigator.userAgent);
+    if (IS_LINUX) {
+      document.querySelectorAll('[data-linux]').forEach((el) => {
+        el.textContent = el.dataset.linux;
+      });
+    }
+
+    if (IS_LINUX) {
+      document.getElementById('ca_cert_path').placeholder = '如 /home/you/openwrt-lan-root-ca.crt';
     }
 
     const els = {
@@ -918,7 +934,12 @@
       try {
         const snap = await tauriInvoke('send_test_notification');
         applyNotifStatus(snap);
-        setStatus('已发送测试通知，请查看 Windows 右下角或通知中心（若开启勿扰/专注助手可能会收纳在通知中心）', false);
+        setStatus(
+          IS_LINUX
+            ? '已发送测试通知，请查看桌面通知（若开启勿扰模式，只会出现在通知列表中）'
+            : '已发送测试通知，请查看 Windows 右下角或通知中心（若开启勿扰/专注助手可能会收纳在通知中心）',
+          false
+        );
       } catch (err) {
         setStatus('发送测试通知失败: ' + err, true);
         await refreshNotifStatus();

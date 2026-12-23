@@ -1,6 +1,6 @@
 # AgentMux (`agentmux`)
 
-Active-session tree terminal cockpit integrating `tmux`, `AgentsView`, multi-profile AGY/Claude/Codex providers, real-time 3-layer agent state notifications (Hooks + `tmux` BEL/OSC + PTY activity), and a Windows Tauri v2 thin client.
+Active-session tree terminal cockpit integrating `tmux`, `AgentsView`, multi-profile AGY/Claude/Codex providers, real-time 3-layer agent state notifications (Hooks + `tmux` BEL/OSC + PTY activity), and a Tauri v2 thin client for Windows and Linux.
 
 ## Architecture
 
@@ -14,7 +14,7 @@ Active-session tree terminal cockpit integrating `tmux`, `AgentsView`, multi-pro
   - `internal/state`: 3-layer state machine (`waiting_input` > `done` > `working` > `idle`/`shell`/`other`) with SSE push stream (`GET /api/events`) and 2s background `tmux` poller.
   - `internal/pty`, `internal/server`, `internal/webui`: `creack/pty` `tmux attach-session` WebSocket bridge (`/ws/pty/{tmuxID}`; an optional `created_at=<tmux_created_at>` pins the session generation: if `$N` now belongs to another session the socket closes with `{"type":"closed","reason":"session_ended"}` and close code 1000 / `session_ended`), loopback-guarded `/api/hooks/{agent}`, REST/SSE/WebSocket APIs authenticated by `Authorization: Bearer` (scripts, desktop client) or an HttpOnly browser session cookie (web UI, see [Authentication](#authentication)), and embedded Svelte frontend.
 - **Web Frontend (`web/`)**: Svelte 5 + TypeScript + `@xterm/xterm` (`WebGL` + `Fit` + `Unicode11` + `Clipboard`), built with `base: './'` into `internal/webui/dist/`. Notes open in a lazily loaded editor with edit / split (live preview) / preview modes, rendered by the same AST-only Markdown renderer as ghost transcripts (no `{@html}`, raw HTML stays literal); it autosaves, saves on Ctrl+S, continues lists on Enter (never during IME composition), writes task checkboxes clicked in the preview back to the source, and can copy or export the note as `.md`.
-- **Windows Thin Client (`desktop/`)**: Cargo workspace (`agentmux-core` pure-Rust logic + `src-tauri` Tauri v2 tray/WebView2/Win32 `FlashWindowEx`/WinRT Toast client) targeting the AgentMux origin (e.g. `https://agentmux.whrpc/`).
+- **Desktop Thin Client (`desktop/`)**: Cargo workspace (`agentmux-core` pure-Rust logic + `src-tauri` Tauri v2 tray client) targeting the AgentMux origin (e.g. `https://agentmux.whrpc/`). The platform layer is `src-tauri/src/win32.rs` on Windows (WebView2, `FlashWindowEx`, WinRT Toasts) and `src-tauri/src/linux.rs` on Linux (WebKitGTK, `org.freedesktop.Notifications`, XDG autostart), see [Linux desktop client](#linux-desktop-client).
 - **Deployment (`deploy/`)**: `systemd --user` unit (`KillMode=process`, so tmux outlives agentmux restarts), Caddy snippet serving AgentMux on its own origin (`https://agentmux.whrpc`; legacy `https://av.whrpc/term/*` redirects there), the `<150ms` hook forwarder for Claude Code, AGY and Codex (`agentmux_hook.py`, also shipped as `agy_hook_agentmux.py`) with ready-to-merge hook configs in `deploy/hooks/`, and `verify-e2e.sh`.
 
 ## Development & Release Workflow
@@ -34,7 +34,7 @@ See [AGENTS.md](AGENTS.md) for the full repository rules. Summary:
    ```bash
    ./scripts/wt.sh merge
    ```
-4. Cut a release build by pushing a `v*` tag on a green `origin/main` commit (builds Linux `amd64`/`arm64` server binaries with embedded Web UI + Windows Tauri `.exe`/NSIS/MSI installers and publishes a GitHub Release):
+4. Cut a release build by pushing a `v*` tag on a green `origin/main` commit (builds Linux `amd64`/`arm64` server binaries with embedded Web UI + Windows Tauri `.exe`/NSIS/MSI installers + Linux desktop `.deb`/`.AppImage` and publishes a GitHub Release):
    ```bash
    ./scripts/wt.sh tag v0.1.0
    ```
@@ -51,7 +51,25 @@ go build -o ~/.local/bin/agentmux ./cmd/agentmux
 
 # Rust core (Linux & Windows)
 cd desktop && cargo test -p agentmux-core
+
+# Desktop client on Linux (needs the WebKitGTK packages listed in .github/workflows/linux-tauri.yml)
+cd desktop && cargo test --workspace
+cd desktop/src-tauri && cargo tauri build   # deb + AppImage in desktop/target/release/bundle/
 ```
+
+## Linux desktop client
+
+x86_64 packages are attached to every [release](https://github.com/whr819987540/agentmux/releases/latest):
+
+- `AgentMux_<version>_amd64.deb` (Ubuntu 22.04+, Debian 12+): `sudo apt install ./AgentMux_<version>_amd64.deb`
+- `AgentMux_<version>_amd64.AppImage` (other distributions): `chmod +x`, then run it. It brings its own GTK, so input methods of the system (ibus, fcitx) may not work in it; prefer the `.deb` where possible.
+
+On first start enter the server URL and the `auth_token` in the settings window; they are stored in `~/.config/agentmux/desktop.toml`. It does the same as the Windows client, with these differences:
+
+- **Certificates**: the workbench only trusts the system store. For a private CA, copy the root certificate (`.crt`) to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`. The custom CA path in the settings only covers background notifications and the connection test.
+- **Tray**: the icon only opens a menu (choose 打开). GNOME needs the AppIndicator extension, which Ubuntu ships by default. Without a tray, start AgentMux again to get the hidden window back.
+- **Updates**: the AppImage replaces itself; the `.deb` asks for the administrator password (`pkexec`). Both are checked against `SHA256SUMS.txt` first.
+- **NVIDIA**: with the proprietary driver loaded, the client sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` to avoid a blank window. Set the variable yourself (e.g. to `0`) to override it.
 
 ## Host Deployment (`whr-pc-ubuntu`)
 

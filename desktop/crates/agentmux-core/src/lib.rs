@@ -30,14 +30,14 @@ pub use sse::{
     StateChangedEvent, SummaryEntry,
 };
 pub use update::{
-    build_canonical_windows_fallback_release, build_fallback_release_from_checksums,
+    build_canonical_fallback_release, build_fallback_release_from_checksums,
     build_installer_update_ps1, build_portable_replace_ps1,
-    detect_install_kind, evaluate_release, installer_launch, is_allowed_download_url,
-    is_allowed_release_page_url, is_newer_version, normalize_tag,
+    detect_install_kind, detect_linux_install_kind, evaluate_release, installer_launch, is_allowed_download_url,
+    is_allowed_release_page_url, is_newer_version, normalize_tag, own_appimage,
     parse_release_tag_from_redirect_location, parse_semver, parse_sha256_sums,
-    parse_update_result_marker, select_windows_assets, sha256_file_hex, sha256_hex,
+    parse_update_result_marker, select_release_assets, sha256_file_hex, sha256_hex,
     should_prompt_user, EvaluatedRelease, GitHubAsset, GitHubRelease, InstallKind,
-    InstallerLaunch, SelectedWindowsAssets, SemVer, UpdatePhase, UpdateResultMarker,
+    InstallerLaunch, SelectedAssets, SemVer, UpdatePhase, UpdateResultMarker,
     UpdateStatusSnapshot, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_WEB_BASE, DEFAULT_UPDATE_REPO,
     UPDATE_RESULT_MARKER_FILE,
 };

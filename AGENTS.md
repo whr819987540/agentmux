@@ -67,8 +67,9 @@ CI workflows that must pass before merging:
   - `Go Test & Vet`
   - `Web Check, Test & Build`
   - `Rust Core (agentmux-core)`
-- **Triggered when `desktop/**` changes** (`.github/workflows/windows-tauri.yml`):
+- **Triggered when `desktop/**` changes** (`.github/workflows/windows-tauri.yml`, `.github/workflows/linux-tauri.yml`):
   - `Windows Desktop Test`
+  - `Linux Desktop Test`
 
 If any check fails, fix it in the same worktree/branch, push again, and wait for all checks to turn green.
 
@@ -98,6 +99,7 @@ Only fast-forward local `main` (`git merge --ff-only origin/main`) when the prim
 - Tagging builds and publishes a GitHub Release containing:
   - Linux server archives (`agentmux_<version>_linux_amd64.tar.gz`, `agentmux_<version>_linux_arm64.tar.gz`, with freshly built embedded Web UI + `deploy/` configs)
   - Windows Tauri desktop portable executable (`AgentMux_<version>_x64_portable.exe`) + NSIS & MSI installers
+  - Linux Tauri desktop packages (`AgentMux_<version>_amd64.deb`, `AgentMux_<version>_amd64.AppImage`)
   - `SHA256SUMS.txt`
 - **Mandatory Auto-Release Rule When User Specifies a Version**:
   - **Whenever the user provides a version number in their request (e.g. `v0.1.4` or `0.1.4`)**, you MUST:

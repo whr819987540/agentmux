@@ -5,6 +5,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LINUX_DESKTOP_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "linux-tauri.yml"
 
 try:
     import yaml  # type: ignore
@@ -203,7 +204,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         post_prepare_jobs = [name for name in self.jobs if name != "prepare"]
         self.assertEqual(
             set(post_prepare_jobs),
-            {"build-linux", "build-windows", "release"},
+            {"build-linux", "build-windows", "build-linux-desktop", "release"},
         )
 
         for job_name in post_prepare_jobs:
@@ -286,6 +287,26 @@ class ReleaseWorkflowTest(unittest.TestCase):
             eval_save_if_expression(save_if, ref="refs/pull/42/merge", event_name="pull_request"),
             f"PR ref should not satisfy release save-if: {save_if}",
         )
+
+    def test_linux_desktop_packages_are_built_and_published(self):
+        # The updater matches these names exactly (`select_release_assets` in agentmux-core)
+        # and only installs files listed in SHA256SUMS.txt.
+        self.assertIn("build-linux-desktop", self.jobs["release"]["needs"])
+        for name in ("AgentMux_${TAURI_VERSION}_amd64.deb", "AgentMux_${TAURI_VERSION}_amd64.AppImage"):
+            self.assertIn(name, self.raw_text)
+        sums = self.raw_text.split("LC_ALL=C sha256sum", 1)[1].split("> SHA256SUMS.txt", 1)[0]
+        for var in ("${DEB_FILE}", "${APPIMAGE_FILE}"):
+            self.assertIn(var, sums)
+
+        # Release builds restore the cache that main warms up.
+        warm = parse_workflow_jobs_stdlib(LINUX_DESKTOP_WORKFLOW.read_text(encoding="utf-8"))
+        keys = {
+            step["with"].get("shared-key")
+            for job in (self.jobs["build-linux-desktop"], warm["warm-release-cache"])
+            for step in job["steps"]
+            if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+        }
+        self.assertEqual(keys, {"linux-desktop-release"})
 
     def test_linux_release_uses_shared_warmed_go_cache_and_skips_duplicate_ci_tests(self):
         linux_job = self.jobs["build-linux"]

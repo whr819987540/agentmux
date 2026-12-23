@@ -58,7 +58,7 @@ pub struct DesktopConfig {
     pub skipped_update_version: Option<String>,
     /// The one-time "still running in the tray" toast was shown (R3-M-14). Backend-managed.
     pub tray_hint_shown: bool,
-    /// Start at Windows login, hidden in the tray (R3-M-17).
+    /// Start at login, hidden in the tray (R3-M-17).
     pub launch_at_login: bool,
 }
 

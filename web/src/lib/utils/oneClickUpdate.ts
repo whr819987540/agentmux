@@ -1,5 +1,5 @@
 /**
- * One-click update: the Linux server and the Windows desktop client in one go.
+ * One-click update: the Linux server and the desktop client (Windows / Linux) in one go.
  *
  * The two updaters stay separate (the server swaps its own binary through `/api/update/*`, the
  * desktop client downloads its installer through Tauri commands), so the Web UI running inside

@@ -302,6 +302,9 @@
             <li>
               <strong>Windows 客户端</strong>：下载 <code>AgentMux_&lt;版本&gt;_x64-setup.exe</code> / <code>.msi</code> 直接覆盖安装，或退出便携版后替换 <code>AgentMux_&lt;版本&gt;_x64_portable.exe</code>。
             </li>
+            <li>
+              <strong>Linux 客户端</strong>：下载 <code>AgentMux_&lt;版本&gt;_amd64.deb</code> 后运行 <code>sudo apt install ./AgentMux_&lt;版本&gt;_amd64.deb</code>，或退出后替换 <code>AgentMux_&lt;版本&gt;_amd64.AppImage</code>（需 <code>chmod +x</code>）。
+            </li>
           </ol>
         </div>
       {/if}
@@ -446,6 +449,9 @@
             </li>
             <li>
               <strong>Windows 客户端</strong>：运行 <code>-setup.exe</code> / <code>.msi</code> 覆盖安装，或退出便携版后替换 <code>_portable.exe</code>。
+            </li>
+            <li>
+              <strong>Linux 客户端</strong>：<code>sudo apt install ./AgentMux_&lt;版本&gt;_amd64.deb</code>，或退出后替换 <code>.AppImage</code>。
             </li>
           </ol>
         </div>

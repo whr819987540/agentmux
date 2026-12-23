@@ -173,8 +173,13 @@ pub(crate) fn tray_hint_action() -> NotificationAction {
     NotificationAction {
         node_key: String::new(),
         title: "AgentMux 仍在后台运行".to_string(),
-        body: "点击托盘图标可重新打开工作台，待处理会话会显示在托盘图标上。若希望关闭窗口即退出，可在设置中取消「最小化到系统托盘」。"
-            .to_string(),
+        // Linux trays only open a menu, and a desktop may have no tray at all.
+        body: if cfg!(target_os = "linux") {
+            "在托盘图标菜单中选择「打开」，或再次启动 AgentMux，即可重新打开工作台。若希望关闭窗口即退出，可在设置中取消「最小化到系统托盘」。"
+        } else {
+            "点击托盘图标可重新打开工作台，待处理会话会显示在托盘图标上。若希望关闭窗口即退出，可在设置中取消「最小化到系统托盘」。"
+        }
+        .to_string(),
         state: "hint".to_string(),
         flash_taskbar: false,
         show_toast: true,
