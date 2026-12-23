@@ -6,12 +6,13 @@ use super::{ToastDispatchReport, ToastSpec, AUMID};
 use agentmux_core::shell::{
     autostart_desktop_entry, desktop_entry_exec, MainLoadOutcome, WebEngine,
     WEB_ERROR_CANNOT_CONNECT, WEB_ERROR_CERTIFICATE, WEB_ERROR_CONNECTION_ABORTED,
-    WEB_ERROR_HOST_NAME_NOT_RESOLVED, WEB_ERROR_OPERATION_CANCELED, WEB_ERROR_TIMEOUT,
-    WEB_ERROR_UNKNOWN, WEB_ERROR_UNREACHABLE,
+    WEB_ERROR_HOST_NAME_NOT_RESOLVED, WEB_ERROR_OPERATION_CANCELED, WEB_ERROR_PAGE_PROCESS_GONE,
+    WEB_ERROR_TIMEOUT, WEB_ERROR_UNKNOWN, WEB_ERROR_UNREACHABLE,
 };
 use agentmux_core::ToastClick;
 use gtk::gio;
 use gtk::glib::{self, prelude::*};
+use gtk::prelude::{GtkWindowExt, WidgetExt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -25,7 +26,8 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use webkit2gtk::{
-    LoadEvent, NetworkError, PolicyError, URIResponseExt, WebResourceExt, WebViewExt,
+    LoadEvent, NetworkError, PolicyError, URIResponseExt, WebProcessTerminationReason,
+    WebResourceExt, WebViewExt,
 };
 
 const PROGRAM_NAME: &str = "agentmux-desktop";
@@ -41,6 +43,7 @@ const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
 /// Runs first in `run()`, before any thread or GTK exists.
 pub fn init_process_aumid() {
+    let _ = started_program();
     // WebKitGTK's DMA-BUF renderer is known to show a blank window with NVIDIA's driver on
     // some setups (tauri-apps/tauri#9394). A value set by the user (also `0`) wins.
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
@@ -58,10 +61,20 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Path the running program was started from, read once at startup: when a package upgrade
+/// replaces the file, `/proc/self/exe` becomes `<path> (deleted)`, which is no use for the
+/// autostart entry or for starting the new version (R4-desktop-04).
+fn started_program() -> Result<PathBuf, String> {
+    static PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| std::env::current_exe().map_err(|e| format!("无法确定程序路径: {e}")))
+        .clone()
+}
+
 /// `(kind, file)` of the running program: the AppImage file itself when started from one
 /// (`current_exe` is then inside a mount that disappears on exit).
 pub fn installed_program() -> Result<(agentmux_core::InstallKind, PathBuf), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法确定程序路径: {e}"))?;
+    let exe = started_program()?;
     let (appimage, appdir) = (env_path("APPIMAGE"), env_path("APPDIR"));
     let mut kind =
         agentmux_core::detect_linux_install_kind(&exe, appimage.as_deref(), appdir.as_deref());
@@ -363,7 +376,8 @@ fn web_error_status(error: &glib::Error) -> i32 {
 }
 
 /// Reports the result of every top-level navigation of `"main"` to `on_load` and replaces
-/// WebKitGTK's own error page (the caller shows the offline page instead).
+/// WebKitGTK's own error page (the caller shows the offline page instead). The death of the
+/// page process is reported as [`WEB_ERROR_PAGE_PROCESS_GONE`] (R4-desktop-06).
 pub fn configure_webview2(
     window: &tauri::WebviewWindow,
     on_load: impl FnMut(String, MainLoadOutcome) + Send + 'static,
@@ -391,6 +405,7 @@ pub fn configure_webview2(
             }
         };
         let report_tls = report.clone();
+        let report_gone = report.clone();
         view.connect_load_failed(move |_, _, url, error| {
             report(url, web_error_status(error));
             true
@@ -398,6 +413,15 @@ pub fn configure_webview2(
         view.connect_load_failed_with_tls_errors(move |_, url, _, _| {
             report_tls(url, WEB_ERROR_CERTIFICATE);
             true
+        });
+        // Not emitted for a view that is being closed; ending it on purpose is no crash.
+        view.connect_web_process_terminated(move |view, reason| {
+            if reason != WebProcessTerminationReason::TerminatedByApi && !view.in_destruction() {
+                report_gone(
+                    &view.uri().unwrap_or_default(),
+                    WEB_ERROR_PAGE_PROCESS_GONE,
+                );
+            }
         });
         view.connect_load_changed(move |view, event| match event {
             LoadEvent::Started => failed.set(false),
@@ -419,6 +443,19 @@ pub fn configure_webview2(
             _ => {}
         });
     });
+}
+
+/// Size of the window in physical pixels, the way `set_size` takes it. Main thread only.
+///
+/// `inner_size` is the whole surface. With client-side decorations (Wayland) that includes the
+/// title bar and the shadow GTK draws, which `set_size` adds on top, so saving it made the
+/// window grow on every start (R4-desktop-02). Without them (X11) both are the same.
+pub fn restorable_size(window: &tauri::Window) -> Option<(u32, u32)> {
+    let window = window.gtk_window().ok()?;
+    let (width, height) = window.size();
+    let scale = window.scale_factor();
+    let physical = |logical: i32| u32::try_from(logical.checked_mul(scale)?).ok();
+    Some((physical(width)?, physical(height)?))
 }
 
 /// Nothing to do: hiding the GTK window unmaps the webview, and WebKitGTK then reports the
@@ -743,6 +780,41 @@ mod tests {
         assert!(again.lock.is_some() && again.socket.is_some());
         drop(again);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const REPLACED_PROGRAM_ENV: &str = "AMX_TEST_REPLACED_PROGRAM";
+
+    /// Does nothing by itself: it is the program started by the next test.
+    #[test]
+    fn replaced_program_child() {
+        if std::env::var_os(REPLACED_PROGRAM_ENV).is_none() {
+            return;
+        }
+        let path = std::env::current_exe().unwrap();
+        init_process_aumid();
+        std::fs::remove_file(&path).unwrap();
+        assert_ne!(std::env::current_exe().unwrap(), path, "the premise of this test");
+        assert_eq!(installed_program().unwrap().1, path);
+    }
+
+    #[test]
+    fn program_path_survives_replacing_the_file() {
+        // R4-desktop-04. A hard link of the test program (hence in the same directory), which
+        // the child deletes while it runs, as a package upgrade does.
+        let exe = std::env::current_exe().unwrap();
+        let link = exe.with_file_name(format!("amx-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&exe, &link).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = Command::new(&link)
+            .args(["--exact", &format!("{module}::replaced_program_child")])
+            .env(REPLACED_PROGRAM_ENV, "1")
+            .output()
+            .unwrap();
+        let replaced = !link.exists();
+        let _ = std::fs::remove_file(&link);
+        assert!(output.status.success(), "{output:?}");
+        assert!(replaced, "the child did not run: {output:?}");
     }
 
     #[test]

@@ -611,10 +611,29 @@ pub fn remote_url_from_redirect(request_url: &Url, location: &str) -> Option<Str
     normalize_remote_url(target.as_str()).ok()
 }
 
+/// Escapes the characters that have a meaning in a URLPattern (the specification's "escape a
+/// pattern string").
+fn escape_url_pattern(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(ch, '+' | '*' | '?' | ':' | '{' | '}' | '(' | ')' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// URLPattern (`scheme://host[:port]/*`) matching exactly the configured origin, for the
+/// capability that lets the workbench call the desktop bridge.
+///
+/// R4-desktop-03: the host is taken literally. Unescaped, the colons of an IPv6 address
+/// (`[::1]`) are a syntax error, on which Tauri panics, and a `*` would match other hosts.
 pub fn allowed_remote_origin(remote_url: &str) -> Result<String, ConfigError> {
     let url = webview_url(remote_url)?;
     let host = url
         .host_str()
+        .map(escape_url_pattern)
         .ok_or_else(|| ConfigError::InvalidUrl("missing host".to_string()))?;
     match url.port() {
         Some(port) => Ok(format!("{}://{}:{port}/*", url.scheme(), host)),
@@ -938,6 +957,42 @@ mod tests {
         assert!(normalize_remote_url("ftp://av.whrpc/term").is_err());
         assert!(normalize_remote_url("not-a-url").is_err());
         assert!(normalize_remote_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn allowed_origin_pattern_takes_the_host_literally() {
+        // R4-desktop-03: `dynamic_acl_*` in src-tauri checks these against Tauri's real ACL.
+        for (remote_url, pattern) in [
+            ("http://[::1]:22180/", r"http://[\:\:1]:22180/*"),
+            ("https://[FD7A:115C:A1E0::1]/term/", r"https://[fd7a\:115c\:a1e0\:\:1]/*"),
+            ("http://*.example.com/", r"http://\*.example.com/*"),
+            ("https://agentmux.whrpc/", "https://agentmux.whrpc/*"),
+            ("http://127.0.0.1:22180/", "http://127.0.0.1:22180/*"),
+        ] {
+            assert_eq!(allowed_remote_origin(remote_url).unwrap(), pattern);
+        }
+    }
+
+    #[test]
+    fn an_ipv6_remote_url_in_the_config_file_is_used_as_is() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("desktop.toml");
+        fs::write(
+            &path,
+            "remote_url = \"http://[::1]:22180\"\nauth_token = \"tok\"\nclose_to_tray = false\n",
+        )
+        .unwrap();
+        let report = load_from_path_with_recovery(&path);
+        assert_eq!((report.error, report.backup_path), (None, None));
+        assert_eq!(report.config.remote_url, "http://[::1]:22180/");
+        assert_eq!(report.config.auth_token, "tok");
+        assert!(!report.config.close_to_tray);
+        // Same form as JS `location.origin`, which guards the token hand-over.
+        assert_eq!(report.config.remote_origin().unwrap(), "http://[::1]:22180");
+        assert_eq!(
+            report.config.sse_events_url().unwrap().as_str(),
+            "http://[::1]:22180/api/events"
+        );
     }
 
     #[test]
