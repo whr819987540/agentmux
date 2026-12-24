@@ -308,16 +308,23 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Build initial snapshot if Builder is available; degrade cleanly to a
 	// states-only snapshot if it is missing, fails, or exceeds the time budget.
+	// A client that does not use the tree (desktop notifications) asks for tree=0 and
+	// gets the states at once. Right after a start they are not known yet: a snapshot
+	// without them would make that client forget which sessions were waiting, so the
+	// scan that comes with Build is still needed then.
+	withTree := r.URL.Query().Get("tree") != "0"
 	snapshot := map[string]any{
 		"states":       s.deps.StateMachine.SnapshotStates(),
 		"unread_count": s.deps.StateMachine.UnreadCount(),
 	}
-	if s.deps.Builder != nil {
+	if s.deps.Builder != nil && (withTree || !s.deps.StateMachine.LiveSynced()) {
 		buildCtx, buildCancel := context.WithTimeout(r.Context(), sseSnapshotBuildTimeout)
 		res, err := s.deps.Builder.Build(buildCtx, false)
 		buildCancel()
 		if err == nil && res != nil && res.Tree != nil {
-			snapshot["tree"] = res.Tree // shared with other callers: read-only (R3-M-28)
+			if withTree {
+				snapshot["tree"] = res.Tree // shared with other callers: read-only (R3-M-28)
+			}
 			snapshot["states"] = s.deps.StateMachine.SnapshotStates()
 			snapshot["unread_count"] = res.Tree.UnreadCount
 		} else if err != nil && r.Context().Err() == nil {

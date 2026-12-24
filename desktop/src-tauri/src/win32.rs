@@ -37,7 +37,7 @@ mod imp {
     use std::path::PathBuf;
     use std::sync::{mpsc, Once, OnceLock};
     use std::time::Duration;
-    use tauri::AppHandle;
+    use tauri::{AppHandle, Manager};
     use agentmux_core::shell::{MainLoadOutcome, WebEngine, AUTOSTART_VALUE_NAME};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Controller4, ICoreWebView2NavigationCompletedEventArgs2,
@@ -576,17 +576,29 @@ mod imp {
         });
     }
 
-    /// Suspends the (already invisible) webview to save CPU and memory (R3-M-27).
+    /// Suspends the (already invisible) webview to save CPU and memory (R3-M-27). The
+    /// result is recorded for the settings page: WebView2 may refuse.
     pub fn try_suspend_webview(window: &tauri::WebviewWindow) {
-        let _ = window.with_webview(|webview| unsafe {
+        let app = window.app_handle().clone();
+        let _ = window.with_webview(move |webview| unsafe {
             let controller = webview.controller();
             let _ = controller.SetIsVisible(false);
-            if let Ok(core3) = controller
+            let on_done = app.clone();
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, suspended| {
+                let result = match hr {
+                    Ok(()) if suspended => Ok(()),
+                    Ok(()) => Err("WebView2 拒绝休眠".to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                crate::record_webview_suspend(&on_done, result);
+                Ok(())
+            }));
+            let started = controller
                 .CoreWebView2()
                 .and_then(|core| core.cast::<ICoreWebView2_3>())
-            {
-                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
-                let _ = core3.TrySuspend(&handler);
+                .and_then(|core3| core3.TrySuspend(&handler));
+            if let Err(e) = started {
+                crate::record_webview_suspend(&app, Err(e.to_string()));
             }
         });
     }

@@ -22,7 +22,8 @@ pub use notify::{
     build_toast_xml, build_toast_xml_with, coalesce_burst, is_valid_xml_1_0_char,
     sanitize_notification_text, should_retract_toast, toast_tag_for_node, xml_escape,
     ActiveSession, NotificationAction, NotificationRouter, NotificationStatusSnapshot, ToastClick,
-    ToastXmlOptions, TOAST_BURST_WINDOW, TOAST_GROUP, TOAST_TAG_CHANNEL, TOAST_TAG_SUMMARY,
+    ToastXmlOptions, WebviewSuspendStatus, TOAST_BURST_WINDOW, TOAST_GROUP, TOAST_TAG_CHANNEL,
+    TOAST_TAG_SUMMARY,
 };
 pub use sse::{
     parse_snapshot, parse_state_changed, OfflineSummary, ReconnectBackoff, SessionTracker,

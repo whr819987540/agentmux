@@ -2,7 +2,7 @@ use crate::config::DesktopConfig;
 use crate::sse::{attention_of, SnapshotEvent, StateChangedEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DEDUP_ENTRIES: usize = 512;
 
@@ -210,6 +210,31 @@ pub struct NotificationStatusSnapshot {
     pub unread_count: Option<u64>,
     /// Toasts are paused from the tray for this many more seconds (R3-M-15).
     pub muted_for_secs: Option<u64>,
+    /// Last attempt to suspend the hidden workbench (Windows only, R3-M-27); `None` before
+    /// the first one.
+    pub webview_suspend: Option<WebviewSuspendStatus>,
+}
+
+/// How suspending the hidden webview went. WebView2 may refuse, and the workbench then keeps
+/// its memory in the tray without any other sign.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebviewSuspendStatus {
+    pub ok: bool,
+    /// Why it failed.
+    pub detail: Option<String>,
+    pub at_unix_ms: u64,
+}
+
+impl WebviewSuspendStatus {
+    pub fn new(result: Result<(), String>, at: SystemTime) -> Self {
+        Self {
+            ok: result.is_ok(),
+            detail: result.err(),
+            at_unix_ms: at
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        }
+    }
 }
 
 impl Default for NotificationStatusSnapshot {
@@ -232,6 +257,7 @@ impl Default for NotificationStatusSnapshot {
             channel_alert: false,
             unread_count: None,
             muted_for_secs: None,
+            webview_suspend: None,
         }
     }
 }
@@ -1046,5 +1072,21 @@ mod tests {
         }
         .matches_event(&ev_no_tmux));
         assert!(!ActiveSession::default().matches_event(&ev_no_tmux));
+    }
+
+    #[test]
+    fn webview_suspend_status_keeps_the_reason_and_time() {
+        let at = UNIX_EPOCH + Duration::from_millis(1_798_000_000_123);
+        let ok = WebviewSuspendStatus::new(Ok(()), at);
+        assert_eq!((ok.ok, ok.detail, ok.at_unix_ms), (true, None, 1_798_000_000_123));
+        let refused = WebviewSuspendStatus::new(Err("refused".to_string()), at);
+        assert_eq!((refused.ok, refused.detail.as_deref()), (false, Some("refused")));
+
+        let mut status = NotificationStatusSnapshot::default();
+        assert_eq!(status.webview_suspend, None);
+        status.webview_suspend = Some(refused);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["webview_suspend"]["ok"], false);
+        assert_eq!(json["webview_suspend"]["at_unix_ms"], 1_798_000_000_123u64);
     }
 }

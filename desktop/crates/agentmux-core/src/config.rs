@@ -573,9 +573,11 @@ pub fn webview_url_with_focus(
     Ok(url)
 }
 
+/// `tree=0`: the notification channel only reads the session states, so the server need not
+/// build and send the session tree on every connect. Servers without the option ignore it.
 pub fn sse_events_url(remote_url: &str) -> Result<Url, ConfigError> {
     webview_url(remote_url)?
-        .join("api/events")
+        .join("api/events?tree=0")
         .map_err(|e| ConfigError::InvalidUrl(e.to_string()))
 }
 
@@ -991,17 +993,17 @@ mod tests {
         assert_eq!(report.config.remote_origin().unwrap(), "http://[::1]:22180");
         assert_eq!(
             report.config.sse_events_url().unwrap().as_str(),
-            "http://[::1]:22180/api/events"
+            "http://[::1]:22180/api/events?tree=0"
         );
     }
 
     #[test]
     fn sse_events_url_builds_clean_path_without_token() {
         let url = sse_events_url("https://av.whrpc/term").unwrap();
-        assert_eq!(url.as_str(), "https://av.whrpc/term/api/events");
+        assert_eq!(url.as_str(), "https://av.whrpc/term/api/events?tree=0");
 
         let root_url = sse_events_url("http://127.0.0.1:22180/?token=abc").unwrap();
-        assert_eq!(root_url.as_str(), "http://127.0.0.1:22180/api/events");
+        assert_eq!(root_url.as_str(), "http://127.0.0.1:22180/api/events?tree=0");
 
         let cfg = DesktopConfig {
             remote_url: "https://agentmux.whrpc/".to_string(),
@@ -1009,7 +1011,7 @@ mod tests {
             ..DesktopConfig::default()
         };
         let from_cfg = cfg.sse_events_url().unwrap();
-        assert_eq!(from_cfg.as_str(), "https://agentmux.whrpc/api/events");
+        assert_eq!(from_cfg.as_str(), "https://agentmux.whrpc/api/events?tree=0");
         assert!(!from_cfg.as_str().contains("tok-123"));
     }
 

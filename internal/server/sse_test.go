@@ -3,11 +3,14 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whr-pc/agentmux/internal/state"
 )
 
 type sseTestStream struct {
@@ -20,7 +23,12 @@ type sseTestStream struct {
 // arrive within headerTimeout.
 func openSSE(t *testing.T, ctx context.Context, srv *httptest.Server, token string, headerTimeout time.Duration) *sseTestStream {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	return openSSEPath(t, ctx, srv, "/api/events", token, headerTimeout)
+}
+
+func openSSEPath(t *testing.T, ctx context.Context, srv *httptest.Server, path, token string, headerTimeout time.Duration) *sseTestStream {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
 	if err != nil {
 		t.Fatalf("new sse request: %v", err)
 	}
@@ -115,6 +123,56 @@ func TestEventsSSE_FlushesHeadersBeforeSlowBuild(t *testing.T) {
 	ev, data := stream.readEvent()
 	if ev != "snapshot" || !strings.Contains(data, `"tree"`) || !strings.Contains(data, `"states"`) {
 		t.Fatalf("event after Build = (%q, %s), want snapshot with tree and states", ev, data)
+	}
+}
+
+// The desktop client's stream (tree=0) leaves out the tree and, once the live sessions
+// are known, does not build one either.
+func TestEventsSSE_WithoutTree(t *testing.T) {
+	env := setupTestEnv(t)
+	httpSrv := httptest.NewServer(env.handler)
+	defer httpSrv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	snapshot := func() map[string]json.RawMessage {
+		t.Helper()
+		ev, data := openSSEPath(t, ctx, httpSrv, "/api/events?tree=0", env.token, 3*time.Second).readEvent()
+		var snap map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(data), &snap); ev != "snapshot" || err != nil {
+			t.Fatalf("first event = (%q, %s), %v", ev, data, err)
+		}
+		if _, ok := snap["tree"]; ok || snap["unread_count"] == nil {
+			t.Fatalf("snapshot = %s, want no tree and an unread count", data)
+		}
+		return snap
+	}
+
+	// Just started: the live sessions are scanned first, or the client would take the
+	// missing ones for gone.
+	if env.sm.LiveSynced() {
+		t.Fatal("the test needs a state machine that has not seen a scan")
+	}
+	first := snapshot()
+	var states map[string]state.SessionState
+	if err := json.Unmarshal(first["states"], &states); err != nil || len(states) == 0 {
+		t.Fatalf("states before the first scan = %s, %v", first["states"], err)
+	}
+	if !env.sm.LiveSynced() {
+		t.Fatal("the first snapshot did not scan the live sessions")
+	}
+
+	// AgentsView hangs from now on: a Build would hold the snapshot back.
+	release := make(chan struct{})
+	env.av.mu.Lock()
+	env.av.contBlock = release
+	env.av.mu.Unlock()
+	t.Cleanup(func() { close(release) })
+	start := time.Now()
+	if second := snapshot(); string(second["states"]) != string(first["states"]) {
+		t.Errorf("states = %s, want %s", second["states"], first["states"])
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("snapshot took %v: it waited for a tree nobody asked for", elapsed)
 	}
 }
 
