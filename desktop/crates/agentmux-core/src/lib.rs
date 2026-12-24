@@ -26,8 +26,8 @@ pub use notify::{
     TOAST_TAG_SUMMARY,
 };
 pub use sse::{
-    parse_snapshot, parse_state_changed, OfflineSummary, ReconnectBackoff, SessionTracker,
-    SnapshotEvent, SnapshotReconcile, SnapshotSessionState, SseFrame, SseParser,
+    parse_snapshot, parse_state_changed, OfflineSummary, ReconnectBackoff, ReplayFilter,
+    SessionTracker, SnapshotEvent, SnapshotReconcile, SnapshotSessionState, SseFrame, SseParser,
     StateChangedEvent, SummaryEntry,
 };
 pub use update::{

@@ -701,6 +701,7 @@ mod tests {
             state: state.to_string(),
             detail: String::new(),
             unread_done,
+            updated_at: String::new(),
         };
         SnapshotEvent {
             states: [(session.node_key.clone(), session)].into(),

@@ -4,12 +4,13 @@
 
 use super::{ToastDispatchReport, ToastSpec, AUMID};
 use agentmux_core::shell::{
-    autostart_desktop_entry, desktop_entry_exec, MainLoadOutcome, WebEngine,
+    autostart_desktop_entry, desktop_entry_exec, LogicalWindowSize, MainLoadOutcome, WebEngine,
     WEB_ERROR_CANNOT_CONNECT, WEB_ERROR_CERTIFICATE, WEB_ERROR_CONNECTION_ABORTED,
     WEB_ERROR_HOST_NAME_NOT_RESOLVED, WEB_ERROR_OPERATION_CANCELED, WEB_ERROR_PAGE_PROCESS_GONE,
     WEB_ERROR_TIMEOUT, WEB_ERROR_UNKNOWN, WEB_ERROR_UNREACHABLE,
 };
 use agentmux_core::ToastClick;
+use gtk::gdk::prelude::DisplayExtManual;
 use gtk::gio;
 use gtk::glib::{self, prelude::*};
 use gtk::prelude::{GtkWindowExt, WidgetExt};
@@ -445,17 +446,27 @@ pub fn configure_webview2(
     });
 }
 
-/// Size of the window in physical pixels, the way `set_size` takes it. Main thread only.
+/// Size of the window in physical pixels, the way `set_size` takes it, and on Wayland also in
+/// logical ones (R4F-23, see `WindowGeometry::logical`). Main thread only.
 ///
 /// `inner_size` is the whole surface. With client-side decorations (Wayland) that includes the
 /// title bar and the shadow GTK draws, which `set_size` adds on top, so saving it made the
 /// window grow on every start (R4-desktop-02). Without them (X11) both are the same.
-pub fn restorable_size(window: &tauri::Window) -> Option<(u32, u32)> {
+pub fn restorable_size(
+    window: &tauri::Window,
+) -> Option<(u32, u32, Option<LogicalWindowSize>)> {
     let window = window.gtk_window().ok()?;
     let (width, height) = window.size();
-    let scale = window.scale_factor();
-    let physical = |logical: i32| u32::try_from(logical.checked_mul(scale)?).ok();
-    Some((physical(width)?, physical(height)?))
+    let logical = LogicalWindowSize {
+        width: width.try_into().ok()?,
+        height: height.try_into().ok()?,
+    };
+    let scale = u32::try_from(window.scale_factor()).ok()?;
+    Some((
+        logical.width.checked_mul(scale)?,
+        logical.height.checked_mul(scale)?,
+        window.display().backend().is_wayland().then_some(logical),
+    ))
 }
 
 /// Nothing to do: hiding the GTK window unmaps the webview, and WebKitGTK then reports the

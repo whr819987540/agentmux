@@ -1,7 +1,7 @@
 use agentmux_core::{
     parse_snapshot, parse_state_changed, remote_url_from_redirect, should_retract_toast,
     toast_tag_for_node, ChannelFailure, ChannelHealth, DesktopConfig, NotificationRouter,
-    NotificationStatusSnapshot, ReconnectBackoff, SessionTracker, SnapshotEvent,
+    NotificationStatusSnapshot, ReconnectBackoff, ReplayFilter, SessionTracker, SnapshotEvent,
     SnapshotReconcile, SseParser, TOAST_TAG_SUMMARY,
 };
 use futures_util::{Stream, StreamExt};
@@ -23,6 +23,8 @@ struct SseState {
     router: NotificationRouter,
     /// Last known session states, for offline catch-up (R3-M-05).
     tracker: SessionTracker,
+    /// Tells events from before the last snapshot (R4F-22).
+    replay: ReplayFilter,
     /// Channel health and alerting (R3-H-04).
     health: ChannelHealth,
     backoff: ReconnectBackoff,
@@ -33,6 +35,7 @@ impl SseState {
     fn reconfigured(&mut self, app: &AppHandle) {
         self.backoff.reset();
         self.tracker.reset();
+        self.replay = ReplayFilter::default();
         if self.health.alert_active() {
             clear_channel_alert(app);
         }
@@ -43,6 +46,7 @@ impl SseState {
     fn reconcile_snapshot(&mut self, snap: &SnapshotEvent) -> SnapshotReconcile {
         // R4-desktop-01: before the caller records what the offline summary announces.
         self.router.sync_snapshot(snap);
+        self.replay.snapshot_received(snap, Instant::now());
         self.tracker.reconcile_snapshot(snap)
     }
 }
@@ -478,6 +482,11 @@ async fn run_single_connection(app: &AppHandle, cfg: &DesktopConfig, sse: &mut S
                     }
                     match parse_state_changed(&frame) {
                         Ok(Some(ev)) => {
+                            let now = Instant::now();
+                            // R4F-22: the snapshot already has what came after this.
+                            if sse.replay.is_outdated(&ev, now) {
+                                continue;
+                            }
                             // R3-M-05: remember the state for offline catch-up.
                             sse.tracker.observe_state_changed(&ev);
                             // R3-M-15: the session moved on; its toast is stale.
@@ -493,15 +502,16 @@ async fn run_single_connection(app: &AppHandle, cfg: &DesktopConfig, sse: &mut S
                                 "{} · {} (should_notify={})",
                                 ev.state, ev_label, ev.should_notify
                             );
-                            let unread = ev.unread_count as u64;
-                            if unread == 0 {
+                            let unread = (!sse.replay.has_outdated_count(&ev, now))
+                                .then_some(ev.unread_count as u64);
+                            if unread == Some(0) {
                                 // Nothing pending any more: a merged summary is stale too.
                                 retract_toast(app, TOAST_TAG_SUMMARY.to_string());
                             }
                             update_notification_status(app, |st| {
                                 st.events_received = st.events_received.saturating_add(1);
                                 st.last_event_summary = Some(summary);
-                                st.unread_count = Some(unread);
+                                st.unread_count = unread.or(st.unread_count);
                             });
 
                             let focused = main_window_focused(app);
