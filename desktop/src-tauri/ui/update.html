@@ -330,7 +330,7 @@
       <div class="ver-pair">
         <div class="ver-item">
           <span class="ver-label">当前版本</span>
-          <span class="ver-num" id="currentVer">v1.1.1</span>
+          <span class="ver-num" id="currentVer">v1.1.2</span>
         </div>
         <span class="ver-arrow hidden" id="verArrow">→</span>
         <div class="ver-item hidden" id="latestWrap">
@@ -460,7 +460,7 @@
       const phase = snap.phase || 'idle';
       const busy = phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing';
 
-      els.currentVer.textContent = snap.current_version || 'v1.1.1';
+      els.currentVer.textContent = snap.current_version || 'v1.1.2';
       els.kindBadge.textContent = kindLabel(snap.install_kind);
 
       if (snap.latest_version) {
