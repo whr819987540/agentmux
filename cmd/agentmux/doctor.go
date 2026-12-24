@@ -96,6 +96,11 @@ func runDoctor(args []string, stdout, stderr io.Writer, deps doctorDeps) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		rejectSubcommandArg(stderr, "doctor", fs.Arg(0), "")
+		fs.Usage()
+		return 2
+	}
 	r := &doctorReport{w: stdout}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

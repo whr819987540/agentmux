@@ -135,6 +135,14 @@ Restart running agent sessions to pick the hooks up.
 	if err := fs.Parse(args[2:]); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		hint := ""
+		if a := fs.Arg(0); a == hooks.AgentClaude || a == hooks.AgentAGY || a == hooks.AgentCodex {
+			hint = "one agent per command; "
+		}
+		rejectSubcommandArg(stderr, "hooks "+action+" "+agent, fs.Arg(0), hint)
+		return usage()
+	}
 	// Agents run the hook command from their own working directory, where a relative
 	// script does not exist: python3 then exits with 2, which blocks Claude Code's
 	// prompts and tools (R4-server-01).
@@ -229,6 +237,13 @@ func rejectExtraArg(stderr io.Writer, arg string, fs *flag.FlagSet) int {
 	}
 	fmt.Fprintln(stderr, "Run agentmux --help for usage.")
 	return 2
+}
+
+// rejectSubcommandArg reports an argument that is not a flag of the subcommand
+// (R4F-11). Flag parsing stops there, so the flags after it would be ignored too: a
+// mistyped `hooks install` wrote to the default settings file instead of --settings.
+func rejectSubcommandArg(stderr io.Writer, command, arg, hint string) {
+	fmt.Fprintf(stderr, "agentmux %s: unexpected argument %q (%snothing was done)\n", command, arg, hint)
 }
 
 // homeDir is os.UserHomeDir with a readable error.
