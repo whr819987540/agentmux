@@ -479,6 +479,22 @@ pub(crate) fn update_notification_status(
     snapshot
 }
 
+/// Keeps the outcome of the last suspend for the settings page. Not broadcast like other
+/// status changes: that would run a script in the webview that was just suspended.
+#[cfg(windows)]
+pub(crate) fn record_webview_suspend(app: &AppHandle, result: Result<(), String>) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state
+            .notif_status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .webview_suspend = Some(agentmux_core::WebviewSuspendStatus::new(
+            result,
+            std::time::SystemTime::now(),
+        ));
+    }
+}
+
 pub fn record_toast_async_failure(app: &AppHandle, err: String) {
     let _ = update_notification_status(app, |st| {
         st.last_toast_error = Some(err);

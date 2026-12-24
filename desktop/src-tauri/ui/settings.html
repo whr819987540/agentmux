@@ -699,6 +699,11 @@
       if (snap.last_toast_summary) {
         parts.push('最近通知: ' + snap.last_toast_summary);
       }
+      const suspend = snap.webview_suspend;
+      if (suspend) {
+        const at = new Date(suspend.at_unix_ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+        parts.push('后台休眠: ' + (suspend.ok ? '成功' : '失败，' + (suspend.detail || '原因未知')) + ' (' + at + ')');
+      }
       els.notifDiagMeta.textContent = parts.join(' · ');
 
       suggestedRemoteUrl = snap.suggested_remote_url || null;
