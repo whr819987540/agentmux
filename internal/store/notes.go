@@ -128,7 +128,9 @@ SELECT EXISTS(SELECT 1 FROM notes WHERE anchor_av_session_id = '' AND anchor_tmu
 	).Scan(&awaiting); err != nil {
 		return fmt.Errorf("check notes awaiting av id: %w", err)
 	}
-	s.notesAwaitingAV.Store(awaiting != 0)
+	if awaiting != 0 {
+		s.noteAnchorGen.Add(1)
+	}
 	return nil
 }
 
@@ -210,7 +212,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 		return nil, fmt.Errorf("create note: %w", err)
 	}
 	if anchor.AVSessionID == "" {
-		s.notesAwaitingAV.Store(true)
+		s.noteAnchorGen.Add(1)
 	}
 	return s.GetNote(ctx, id)
 }
@@ -279,7 +281,7 @@ func (s *Store) UpdateNote(ctx context.Context, id string, baseRevision int64, p
 		return cur, ErrNoteConflict
 	}
 	if anchorWithoutAV {
-		s.notesAwaitingAV.Store(true)
+		s.noteAnchorGen.Add(1)
 	}
 	return cur, nil
 }
@@ -296,14 +298,29 @@ func (s *Store) DeleteNote(ctx context.Context, id string) error {
 	return nil
 }
 
+// NoteAnchorGen returns the current generation of tmux-only note anchors. A scan reads
+// it before it lists the tmux sessions and hands it to SettleNotesAVBackfill. Writers
+// count a generation only once their note is stored, so a scan never settles a note it
+// could not see (R4F-10).
+func (s *Store) NoteAnchorGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.noteAnchorGen.Load()
+}
+
+func (s *Store) notesAwaitAVID() bool {
+	return s.noteAnchorGen.Load() != s.noteSettledGen.Load()
+}
+
 // NotesAwaitingAVID returns the tmux identities of notes anchored without an
 // AgentsView session ID. It runs no query while no such note can exist (see
-// notesAwaitingAV), so a steady-state poll costs nothing (R3-L-23).
+// noteAnchorGen), so a steady-state poll costs nothing (R3-L-23).
 func (s *Store) NotesAwaitingAVID(ctx context.Context) ([]TmuxIdentity, error) {
-	if s == nil || !s.notesAwaitingAV.Load() {
+	if s == nil || !s.notesAwaitAVID() {
 		return nil, nil
 	}
-	s.notesRebound.Store(false) // before the query: a later rebind must survive Settle
+	gen := s.NoteAnchorGen()
 	rows, err := s.db.QueryContext(ctx, `
 SELECT DISTINCT anchor_tmux_session_id, anchor_tmux_created_at FROM notes
 WHERE anchor_av_session_id = '' AND anchor_tmux_session_id <> ''`)
@@ -323,22 +340,24 @@ WHERE anchor_av_session_id = '' AND anchor_tmux_session_id <> ''`)
 		return nil, err
 	}
 	if len(out) == 0 {
-		s.SettleNotesAVBackfill()
+		s.SettleNotesAVBackfill(gen)
 	}
 	return out, nil
 }
 
-// SettleNotesAVBackfill tells the store that none of the identities returned by
-// NotesAwaitingAVID can still gain an AgentsView ID (they were backfilled or their
-// tmux session is gone), so later polls skip the query until a note is anchored by
-// tmux identity again. Notes rebound since that listing keep the next poll looking.
-func (s *Store) SettleNotesAVBackfill() {
+// SettleNotesAVBackfill tells the store that none of the notes anchored up to gen (from
+// NoteAnchorGen) can still gain an AgentsView ID: they were backfilled or their tmux
+// session is gone. Later polls skip the query until a note is anchored by tmux identity
+// again; one anchored after gen keeps the next poll looking.
+func (s *Store) SettleNotesAVBackfill(gen uint64) {
 	if s == nil {
 		return
 	}
-	s.notesAwaitingAV.Store(false)
-	if s.notesRebound.Load() {
-		s.notesAwaitingAV.Store(true)
+	for { // never backwards: scans overlap and may finish in any order
+		cur := s.noteSettledGen.Load()
+		if gen <= cur || s.noteSettledGen.CompareAndSwap(cur, gen) {
+			return
+		}
 	}
 }
 
@@ -362,8 +381,7 @@ WHERE anchor_tmux_session_id = ? AND anchor_tmux_created_at = ?`,
 	if n > 0 {
 		// The old session's disappearance settled the backfill, but the new one can still
 		// gain an AgentsView ID. If every moved note has one, the next poll settles it again.
-		s.notesRebound.Store(true)
-		s.notesAwaitingAV.Store(true)
+		s.noteAnchorGen.Add(1)
 	}
 	return n, nil
 }

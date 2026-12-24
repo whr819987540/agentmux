@@ -22,13 +22,12 @@ type Store struct {
 	db   *sql.DB
 	path string
 
-	// notesAwaitingAV is true while some note may be anchored only by a tmux
-	// identity, so NotesAwaitingAVID can skip its query in the steady state and
-	// the poller keeps its statement budget (R3-L-23).
-	notesAwaitingAV atomic.Bool
-	// notesRebound is set by RebindNotes and cleared by the next NotesAwaitingAVID, so
-	// a poll that listed the notes before the rebind cannot settle the flag above.
-	notesRebound atomic.Bool
+	// noteAnchorGen counts the writes that may have left a note anchored only by a tmux
+	// identity; up to noteSettledGen none of them can still gain an AgentsView ID.
+	// While the two are equal, NotesAwaitingAVID skips its query, so the poller keeps
+	// its statement budget (R3-L-23). A scan settles only what was written before it
+	// started (R4F-10).
+	noteAnchorGen, noteSettledGen atomic.Uint64
 
 	// hasLegacyWorkspaceMembers is true while workspace_members may still hold
 	// pre-migration 'legacy' rows, so live-session promotion skips SQL once all

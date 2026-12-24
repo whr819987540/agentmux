@@ -86,20 +86,20 @@ func TestNotesAwaitingAVFlagAndBackfill(t *testing.T) {
 	st := openNotesTestStore(t)
 	ctx := context.Background()
 
-	if st.notesAwaitingAV.Load() {
+	if st.notesAwaitAVID() {
 		t.Fatal("empty store should not await AV IDs")
 	}
 	if _, err := st.CreateNote(ctx, NoteAnchor{AVSessionID: "claude:a"}, "a", ""); err != nil {
 		t.Fatal(err)
 	}
-	if st.notesAwaitingAV.Load() {
+	if st.notesAwaitAVID() {
 		t.Fatal("a note with an AV ID should not set the flag")
 	}
 	tmuxOnly, err := st.CreateNote(ctx, NoteAnchor{TmuxSessionID: "$5", TmuxCreatedAt: 100}, "b", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !st.notesAwaitingAV.Load() {
+	if !st.notesAwaitAVID() {
 		t.Fatal("a tmux-only note should set the flag")
 	}
 	ids, err := st.NotesAwaitingAVID(ctx)
@@ -121,7 +121,7 @@ func TestNotesAwaitingAVFlagAndBackfill(t *testing.T) {
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("awaiting after backfill = %+v, %v", ids, err)
 	}
-	if st.notesAwaitingAV.Load() {
+	if st.notesAwaitAVID() {
 		t.Fatal("flag should clear once nothing awaits")
 	}
 
@@ -130,10 +130,10 @@ func TestNotesAwaitingAVFlagAndBackfill(t *testing.T) {
 	if _, err := st.UpdateNote(ctx, tmuxOnly.ID, 1, NotePatch{Anchor: &anchor}); err != nil {
 		t.Fatal(err)
 	}
-	if !st.notesAwaitingAV.Load() {
+	if !st.notesAwaitAVID() {
 		t.Fatal("re-anchoring by tmux identity should set the flag")
 	}
-	st.SettleNotesAVBackfill()
+	st.SettleNotesAVBackfill(st.NoteAnchorGen())
 	if ids, _ := st.NotesAwaitingAVID(ctx); ids != nil {
 		t.Fatalf("settled store should skip the lookup, got %+v", ids)
 	}
@@ -154,7 +154,7 @@ func TestNotesAwaitingFlagRestoredOnOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if !st2.notesAwaitingAV.Load() {
+	if !st2.notesAwaitAVID() {
 		t.Fatal("reopened store should know a note awaits an AV ID")
 	}
 }

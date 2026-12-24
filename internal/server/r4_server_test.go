@@ -54,7 +54,7 @@ func TestR4_RestoreMovesNotesToTheNewSession(t *testing.T) {
 	onClaude := addNote(store.NoteAnchor{TmuxSessionID: "$71", TmuxCreatedAt: 1600000071})
 	otherGeneration := addNote(store.NoteAnchor{TmuxSessionID: "$70", TmuxCreatedAt: 1500000070})
 	// The poller stopped looking for conversation IDs when $70 and $71 disappeared.
-	env.st.SettleNotesAVBackfill()
+	env.st.SettleNotesAVBackfill(env.st.NoteAnchorGen())
 
 	_, events, cancel := env.sm.Subscribe()
 	defer cancel()
