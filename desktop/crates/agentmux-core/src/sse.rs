@@ -346,8 +346,13 @@ const REPLAY_WINDOW: Duration = Duration::from_secs(10);
 /// they lead a session through states it has already left, and one that the offline summary
 /// has just announced as waiting is announced again.
 ///
-/// Only timestamps of the server are compared with each other. It takes them under the lock
-/// that also orders the changes.
+/// Relies on the server (`internal/state/machine.go`): `updated_at` in the snapshot and the
+/// `timestamp` of a `state_changed` come from the same clock, read while holding the state
+/// machine's lock. An event older than `updated_at` was therefore sent before the snapshot was
+/// taken, whatever the client's clock says. The reverse does not hold: the event for a session
+/// just bound to a conversation carries the time of the binding, not of its last change, and
+/// can be newer than `updated_at` although the snapshot includes it. So "not older" means
+/// "unknown", and such an event is handled like any other.
 #[derive(Debug, Default)]
 pub struct ReplayFilter {
     received: Option<Instant>,
@@ -864,6 +869,86 @@ mod tests {
         // What happens after the snapshot is news.
         assert!(!announce(&event_at(1, "working", "04")));
         assert!(announce(&event_at(1, "waiting_input", "04.000000001")));
+    }
+
+    #[test]
+    fn a_change_during_the_first_connect_is_announced_once_if_it_still_applies() {
+        // R4F-22: the workbench is on screen, so the first snapshot is only the baseline.
+        let announced = |snap: SnapshotEvent, queued: &[StateChangedEvent]| {
+            let now = Instant::now();
+            let mut tracker = SessionTracker::new();
+            let mut router = crate::notify::NotificationRouter::new();
+            let mut replay = ReplayFilter::default();
+            router.sync_snapshot(&snap);
+            replay.snapshot_received(&snap, now);
+            assert!(tracker.reconcile_snapshot(&snap).summary.startup);
+
+            let cfg = DesktopConfig::default();
+            let mut states = Vec::new();
+            for ev in queued {
+                if replay.is_outdated(ev, now) {
+                    continue;
+                }
+                tracker.observe_state_changed(ev);
+                states.extend(router.evaluate_at(ev, &cfg, false, None, now).map(|a| a.state));
+            }
+            // The replay must not have moved the known states back: the same snapshot again
+            // (a reconnect) has nothing to report.
+            let again = tracker.reconcile_snapshot(&snap);
+            assert!(again.summary.is_empty() && again.resolved_tags.is_empty(), "{again:?}");
+            states
+        };
+
+        for state in ["waiting_input", "done"] {
+            // Still waiting / finished at the snapshot: exactly one notification.
+            assert_eq!(
+                announced(snapshot_at(&[(1, state, "02")]), &[event_at(1, state, "02")]),
+                [state]
+            );
+            // Also when it went back and forth meanwhile.
+            assert_eq!(
+                announced(
+                    snapshot_at(&[(1, state, "03")]),
+                    &[event_at(1, state, "01"), event_at(1, "working", "02"), event_at(1, state, "03")],
+                ),
+                [state]
+            );
+            // Handled before the snapshot: the old event is no news.
+            assert!(announced(
+                snapshot_at(&[(1, "working", "03")]),
+                &[event_at(1, state, "02"), event_at(1, "working", "03")],
+            )
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_session_bound_before_the_snapshot_is_announced_once() {
+        // Its event has the time of the binding (05), later than `updated_at` (02): the filter
+        // cannot tell that it is from before the snapshot, and must not guess.
+        let snap = snapshot_at(&[(1, "waiting_input", "02"), (2, "working", "04")]);
+        let bound = event_at(1, "waiting_input", "05");
+        let now = Instant::now();
+        let mut replay = ReplayFilter::default();
+        replay.snapshot_received(&snap, now);
+        assert!(!replay.is_outdated(&bound, now));
+        assert!(!replay.has_outdated_count(&bound, now));
+
+        let cfg = DesktopConfig::default();
+        // First connect, nothing summarised: the event is the only announcement.
+        let mut router = crate::notify::NotificationRouter::new();
+        router.sync_snapshot(&snap);
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_some());
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_none());
+        // Reconnect: the summary was the announcement.
+        let mut router = crate::notify::NotificationRouter::new();
+        router.sync_snapshot(&snap);
+        router.mark_notified("tmux:$1:1", "waiting_input", now);
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_none());
+
+        // Approved between the binding and the snapshot: that change is newer than both.
+        replay.snapshot_received(&snapshot_at(&[(1, "working", "06")]), now);
+        assert!(replay.is_outdated(&bound, now));
     }
 
     #[test]
