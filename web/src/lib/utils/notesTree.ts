@@ -105,6 +105,9 @@ export function canAnchorToNode(node: TreeNode | null | undefined): node is Tree
   return Boolean(node.av_session_id || (node.kind === 'live' && node.tmux_session_id));
 }
 
+/** R4F-18: what the draft mark of a note says. */
+export const NOTE_DRAFT_HINT = '这篇笔记有未保存的修改，暂存在本浏览器，打开笔记即可恢复';
+
 /** A note's title for display: its title, else its first line, else a placeholder. */
 export function noteDisplayTitle(note: Pick<NoteMeta, 'title'>, content = ''): string {
   const t = (note.title ?? '').trim();

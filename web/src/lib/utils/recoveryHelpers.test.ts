@@ -4,6 +4,7 @@ import {
   RECOVERY_SCOPE_NOTE,
   buildRestoreRequest,
   describeRestore,
+  describeRestoreWarning,
   needsProfileChoice,
   profilesForSession,
   recoverableSetKey,
@@ -138,6 +139,25 @@ describe('buildRestoreRequest', () => {
   });
 });
 
+describe('R4F-17: describeRestoreWarning', () => {
+  it('says what each of the server’s warnings means, and points to the details for others', () => {
+    // The texts of restoreArchivedSession (internal/server/handlers_archive.go).
+    for (const [raw, text] of [
+      ['move workspace membership to $7: database is locked', '工作区'],
+      ['move notes to $7: database is locked', '孤立笔记'],
+      ['move manual order to $7: x', '排序'],
+      ['move pending continuation to $7: x', '父会话'],
+      ['re-create pending continuation for $7: x', '父会话'],
+      ['re-collapse restored session $7: x', '收起'],
+      ['record restored session $7: x', '启动信息'],
+      ['mark archived session restored: ok=false err=<nil>', '待恢复列表'],
+      ['something new', '详情'],
+    ]) {
+      expect(describeRestoreWarning(raw), raw).toContain(text);
+    }
+  });
+});
+
 describe('summarizeRestoreResult', () => {
   const list = [session({ id: 1, session_name: 'a' }), session({ id: 2, session_name: 'b' })];
 
@@ -154,6 +174,24 @@ describe('summarizeRestoreResult', () => {
     expect(summary.failedIds).toEqual([]);
     expect(summary.focusNodeKey).toBe('av:antigravity-cli:cid-1');
     expect(summary.focusTmuxSessionId).toBe('$9');
+  });
+
+  it('R4F-17: counts sessions that came back incomplete apart from failures', () => {
+    const summary = summarizeRestoreResult(
+      {
+        results: [
+          { id: 1, ok: true, tmux_session_id: '$9', warnings: ['move notes to $9: locked'] },
+          { id: 2, ok: true, tmux_session_id: '$10' },
+        ],
+        restored: 2,
+        failed: 0,
+      },
+      list,
+    );
+    expect(summary.message).toBe('已恢复 2 个会话；其中 1 个会话有部分信息没有恢复');
+    expect(summary.failedIds).toEqual([]);
+    expect(summary.warnings).toHaveLength(1);
+    expect(summary.warnings[0]).toMatchObject({ id: 1, name: 'a', items: [{ raw: 'move notes to $9: locked' }] });
   });
 
   it('names failures and still focuses the one session that came back', () => {

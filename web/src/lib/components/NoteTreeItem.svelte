@@ -5,7 +5,7 @@
   import { floatingMenu, pointAnchor, type AnchorRect } from '../utils/floatingMenu';
   import { longPress } from '../utils/longPress';
   import { revealTreeRow } from '../utils/listNavigation';
-  import { noteDisplayTitle } from '../utils/notesTree';
+  import { NOTE_DRAFT_HINT, noteDisplayTitle } from '../utils/notesTree';
   import {
     elbowLeftPx as computeElbowLeftPx,
     elbowWidthPx as computeElbowWidthPx,
@@ -45,6 +45,7 @@
   const rowKey = $derived(`note:${note.id}`);
   const isSelected = $derived(appStore.selectedNoteId === note.id);
   const title = $derived(noteDisplayTitle(note));
+  const hasDraft = $derived(appStore.noteIdsWithDraft.has(note.id));
   const menuOpen = $derived(openMenuKey === rowKey);
   const parentGuideX = $derived(guideXPx(depth - 1));
   const elbowLeftPx = $derived(computeElbowLeftPx(depth));
@@ -139,7 +140,7 @@
     aria-level={depth + 1}
     aria-posinset={posInSet}
     aria-setsize={setSize}
-    aria-label="笔记：{title}"
+    aria-label="笔记：{title}{hasDraft ? '，有未保存的草稿' : ''}"
     tabindex="-1"
     title={updatedLabel ? `${title} · 更新于 ${updatedLabel}` : title}
     onclick={open}
@@ -155,6 +156,9 @@
   >
     <span class="note-icon" aria-hidden="true"><Icon name="note" size={13} /></span>
     <span class="note-title">{title}</span>
+    {#if hasDraft}
+      <span class="draft-tag" data-testid="note-draft-tag" title={NOTE_DRAFT_HINT}>草稿</span>
+    {/if}
     {#if touchInput || hovered || menuOpen}
       <button
         type="button"
@@ -322,6 +326,10 @@
     color: var(--selected-solid-ink);
   }
 
+  :global(:root:not([data-selected-row-style='card'])) .note-row.selected .draft-tag {
+    color: var(--selected-solid-ink);
+  }
+
   :global(:root[data-selected-row-style='card']) .note-row.selected,
   :global(:root[data-selected-row-style='card']) .note-row.selected:hover {
     background: var(--selected-card-bg);
@@ -348,6 +356,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .draft-tag {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--signal-waiting);
   }
 
   .quick-btn {

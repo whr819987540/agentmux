@@ -95,6 +95,7 @@ import {
   recoverableSetKey,
   shouldShowRecoveryBanner,
   summarizeRestoreResult,
+  type RestoreWarning,
 } from '../utils/recoveryHelpers';
 import {
   getScopedTypeFilter,
@@ -163,6 +164,17 @@ import {
 } from '../utils/sidebarMemory';
 import { readLayoutMedia } from '../utils/responsiveLayout';
 import { describeLoadError } from '../utils/loadError';
+import { ListLoads } from '../utils/listLoads';
+import {
+  dropNoteDraft,
+  dropPageNoteDrafts,
+  expireNoteDrafts,
+  normalizeNoteTitle,
+  readAllNoteDrafts,
+  sameNoteText,
+  watchNoteDrafts,
+  type StoredNoteDraft,
+} from '../utils/noteDrafts';
 import { collectSyncFailures, syncFailureToast, takeNewSyncFailures } from '../utils/syncFailures';
 import { parseDesktopUpdateSnapshot, type DesktopChannelStatus } from '../utils/desktopBridge';
 import type { DesktopUpdateSnapshot } from '../utils/modalsTreeHelpers';
@@ -1671,6 +1683,11 @@ const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
 /** R3-M-13: the folds in effect while the name filter shows every match. */
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 const EMPTY_NOTES: NoteMeta[] = [];
+/**
+ * R4F-18: a draft untouched for this long is marked in the sidebar. Every editor stores one for
+ * a moment while it saves (its tab was hidden, the note was left), also in other tabs.
+ */
+export const NOTE_DRAFT_SETTLE_MS = 5000;
 
 function sameAnchor(a: NoteMeta['anchor'], b: NoteMeta['anchor']): boolean {
   return (
@@ -1811,6 +1828,12 @@ export class AppStore {
   noteEditRequest = $state<string>('');
   /** Latest change another client made to a note (`seq` makes repeats observable). */
   remoteNoteChange = $state.raw<{ id: string; revision: number; seq: number } | null>(null);
+  /** R4F-18: notes with unsaved edits kept in this browser; opening one brings them back. */
+  noteIdsWithDraft = $state.raw<ReadonlySet<string>>(EMPTY_KEY_SET);
+  private stopWatchingDrafts: (() => void) | null = null;
+  private draftCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Drafts that look saved, compared with the note itself (key, write time, revision). */
+  private draftComparisons = new Map<string, 'running' | 'differs'>();
   private notesReloadTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteNoteSeq = 0;
   selectedNodeKey = $state<string>('');
@@ -1921,6 +1944,8 @@ export class AppStore {
   recoveryBannerDismissedKey = $state<string>('');
   /** A restore or dismiss request is in flight. */
   recoveryBusy = $state<boolean>(false);
+  /** R4F-17: what the last restore could not bring back; shown until it is read. */
+  recoveryWarnings = $state.raw<RestoreWarning[]>([]);
   shortcutRecordingActive = $state<boolean>(false);
   creatingQuickTerminal = $state<boolean>(false);
 
@@ -2018,6 +2043,10 @@ export class AppStore {
   private pendingTreeRequests = new Set<number>();
   /** The event stream (`sseConnectionSeq`) that was current when /api/tree was last requested. */
   private treeRequestConnSeq = 0;
+  /** R4F-15: the event stream that was current at the last changeInactiveTrees. */
+  private treeChangeConnSeq = 0;
+  private workspaceLoads = new ListLoads();
+  private noteLoads = new ListLoads();
   private dropCheckCache = new Map<string, boolean>();
   /** The former global switch hid project names: hide them in every workspace once known. */
   private legacyProjectTagsHidden =
@@ -2761,6 +2790,7 @@ export class AppStore {
     // the snapshot's initial selection sees the active workspace. Without EventSource, or when
     // no snapshot tree arrives in time, /api/tree remains the fallback.
     await Promise.all([this.loadPreferences(), this.loadWorkspaces()]);
+    this.stopWatchingDrafts ??= watchNoteDrafts(() => this.scheduleDraftCheck());
     void this.loadNotes();
     if (typeof EventSource === 'undefined') {
       await this.refreshTree(false);
@@ -3379,8 +3409,12 @@ export class AppStore {
   }
 
   async loadWorkspaces(): Promise<void> {
+    const load = this.workspaceLoads.start();
     try {
       const res = await fetchWorkspaces();
+      const verdict = this.workspaceLoads.judge(load);
+      if (verdict === 'retry') return await this.loadWorkspaces();
+      if (verdict === 'drop') return;
       const next = res.workspaces ?? [];
       // R3-M-28: unchanged content keeps the current array, so nothing that reads it re-runs.
       if (!sameWorkspaceList(this.workspaces, next)) {
@@ -3396,6 +3430,34 @@ export class AppStore {
       this.ensureExitedChildrenLoaded();
     } catch {
       // keep existing workspaces if endpoint transiently fails
+    }
+  }
+
+  /**
+   * R4F-16: applies a change made in this window. A list requested before it may miss it (a new
+   * workspace would vanish and the scope fall back to all sessions), so it is asked for again.
+   */
+  private changeWorkspaces(next: Workspace[]): void {
+    this.workspaces = next;
+    this.workspaceLoads.changed();
+  }
+
+  /**
+   * R4F-15: the same for the exited trees listed with the session tree. An older tree would
+   * bring back a prompt just answered.
+   */
+  private changeInactiveTrees(
+    change: (entries: InactiveWorkspaceTree[]) => InactiveWorkspaceTree[],
+  ): void {
+    const entries = this.tree.inactive_workspace_trees ?? [];
+    const next = change(entries);
+    if (next.length !== entries.length || next.some((entry, i) => entry !== entries[i])) {
+      this.tree = { ...this.tree, inactive_workspace_trees: next };
+    }
+    this.treeChangeConnSeq = this.sseConnectionSeq;
+    if (this.pendingTreeRequests.size > 0) {
+      this.treeRefreshSeq += 1;
+      this.treeStale = true;
     }
   }
 
@@ -3436,7 +3498,8 @@ export class AppStore {
   async saveNewWorkspace(payload: CreateWorkspaceRequest): Promise<Workspace> {
     const created = await createWorkspace(payload);
     this.actionError = '';
-    this.workspaces = [...this.workspaces, created];
+    // (Another window's reload may have listed it before this answer arrived.)
+    this.changeWorkspaces([...this.workspaces.filter((w) => w.id !== created.id), created]);
     this.selectWorkspace(created.id);
     this.closeWorkspaceModal();
     // An exited tree is listed per workspace in the tree response.
@@ -3460,17 +3523,14 @@ export class AppStore {
       updated = await removeWorkspaceMembers(id, collectTreeRemovalPayload([root], root));
     }
     this.actionError = '';
-    this.workspaces = this.workspaces.map((w) => (w.id === id ? updated : w));
-    if (this.tree.inactive_workspace_trees?.length) {
-      const nextInactive = this.tree.inactive_workspace_trees.filter(
+    this.changeWorkspaces(this.workspaces.map((w) => (w.id === id ? updated : w)));
+    this.changeInactiveTrees((entries) =>
+      entries.filter(
         (entry) =>
           entry.workspace_id !== id ||
           (Boolean(entry.root) && treeContainsMember(entry.root, updated.members)),
-      );
-      if (nextInactive.length !== this.tree.inactive_workspace_trees.length) {
-        this.tree = { ...this.tree, inactive_workspace_trees: nextInactive };
-      }
-    }
+      ),
+    );
     this.closeWorkspaceModal();
     this.showToast(`工作区「${updated.name}」已更新`);
     return updated;
@@ -3481,7 +3541,7 @@ export class AppStore {
     try {
       await deleteWorkspace(id);
       this.actionError = '';
-      this.workspaces = this.workspaces.filter((w) => w.id !== id);
+      this.changeWorkspaces(this.workspaces.filter((w) => w.id !== id));
       if (this.activeWorkspaceId === id) {
         this.selectAllScope('');
       }
@@ -3508,7 +3568,7 @@ export class AppStore {
     try {
       const updated = await addWorkspaceMembers(workspaceId, members);
       this.actionError = '';
-      this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
+      this.changeWorkspaces(this.workspaces.map((w) => (w.id === workspaceId ? updated : w)));
       if (isInactiveGhostTree) {
         void this.refreshTree(false);
       }
@@ -3535,15 +3595,12 @@ export class AppStore {
     try {
       const updated = await removeWorkspaceMembers(workspaceId, payload);
       this.actionError = '';
-      this.workspaces = this.workspaces.map((w) => (w.id === workspaceId ? updated : w));
-      if (this.tree.inactive_workspace_trees?.length) {
-        const nextInactive = this.tree.inactive_workspace_trees.filter(
+      this.changeWorkspaces(this.workspaces.map((w) => (w.id === workspaceId ? updated : w)));
+      this.changeInactiveTrees((entries) =>
+        entries.filter(
           (entry) => !(entry.workspace_id === workspaceId && entry.tree_key === targetRoot.node_key),
-        );
-        if (nextInactive.length !== this.tree.inactive_workspace_trees.length) {
-          this.tree = { ...this.tree, inactive_workspace_trees: nextInactive };
-        }
-      }
+        ),
+      );
       this.showToast(`已从「${ws?.name ?? updated.name}」移出该会话树`);
       return true;
     } catch (err) {
@@ -3561,17 +3618,16 @@ export class AppStore {
         av_session_ids: payload.av_session_ids,
       });
       this.actionError = '';
-      this.workspaces = this.workspaces.map((w) => (w.id === entry.workspace_id ? updated : w));
-      if (this.tree.inactive_workspace_trees?.length) {
-        this.tree = {
-          ...this.tree,
-          inactive_workspace_trees: this.tree.inactive_workspace_trees.map((item) =>
-            item.workspace_id === entry.workspace_id && item.tree_key === entry.tree_key
-              ? { ...item, status: 'retained' }
-              : item,
-          ),
-        };
-      }
+      this.changeWorkspaces(
+        this.workspaces.map((w) => (w.id === entry.workspace_id ? updated : w)),
+      );
+      this.changeInactiveTrees((entries) =>
+        entries.map((item) =>
+          item.workspace_id === entry.workspace_id && item.tree_key === entry.tree_key
+            ? { ...item, status: 'retained' }
+            : item,
+        ),
+      );
       this.showToast(`已将该不活跃会话树保留在「${ws?.name ?? updated.name}」中`);
       return true;
     } catch (err) {
@@ -4394,8 +4450,11 @@ export class AppStore {
             );
             if (merged !== this.tree) this.tree = merged;
             this.scheduleTreeResync(true);
-          } else if (this.snapshotMissesSelection(payload.tree, connSeq)) {
-            // R4-webstore-08: keep the tree and the session shown, and ask again.
+          } else if (
+            this.treeChangeConnSeq === connSeq ||
+            this.snapshotMissesSelection(payload.tree, connSeq)
+          ) {
+            // R4-webstore-08 / R4F-15: it may be older than what is shown: keep that, ask again.
             this.scheduleTreeResync(true);
           } else {
             // Built after this stream subscribed: newer than any tree_updated of an older stream.
@@ -4545,6 +4604,10 @@ export class AppStore {
 
   disconnectSSE(): void {
     this.focusLifecycleActive = false;
+    this.stopWatchingDrafts?.();
+    this.stopWatchingDrafts = null;
+    if (this.draftCheckTimer) clearTimeout(this.draftCheckTimer);
+    this.draftCheckTimer = null;
     this.clearInitialTreeFallback();
     this.sseLost = false;
     this.sseHadSnapshot = false;
@@ -4865,6 +4928,8 @@ export class AppStore {
   closeRecoveryModal(): void {
     if (this.recoveryBusy) return;
     this.recoveryModalOpen = false;
+    // (Only a real change: the dialog closes itself from an effect that reads them.)
+    if (this.recoveryWarnings.length > 0) this.recoveryWarnings = [];
   }
 
   /** Hides the banner until the set of recoverable sessions changes. */
@@ -4882,15 +4947,25 @@ export class AppStore {
     if (this.recoveryBusy) return null;
     const known = [...this.recoverableSessions];
     this.recoveryBusy = true;
+    this.recoveryWarnings = [];
     try {
       const res = await restoreArchivedSessions(req);
       const summary = summarizeRestoreResult(res, known);
       this.actionError = summary.failedIds.length > 0 ? summary.message : '';
+      this.recoveryWarnings = summary.warnings;
       this.showToast(summary.message, summary.failedIds.length > 0 ? 6000 : 3500);
       if (summary.focusNodeKey || summary.focusTmuxSessionId) {
         await this.focusNodeByKey(summary.focusNodeKey, summary.focusTmuxSessionId);
       } else {
         await this.refreshTree(true);
+      }
+      if (summary.warnings.length > 0 && !this.recoveryModalOpen) {
+        // Restored from the banner: the dialog that lists them is one click away. Last, so that
+        // a scope change announced on the way does not replace it.
+        this.showToast(summary.message, 15000, {
+          label: '查看',
+          run: () => this.openRecoveryModal(),
+        });
       }
       return res;
     } catch (err) {
@@ -5160,12 +5235,19 @@ export class AppStore {
 
   /** Loads the note list (metadata). Unchanged content keeps the current array. */
   async loadNotes(): Promise<void> {
+    const load = this.noteLoads.start();
     try {
       const res = await listNotes();
+      // R4F-20: a list older than a note saved, created or deleted here would take that back.
+      const verdict = this.noteLoads.judge(load);
+      if (verdict === 'retry') return await this.loadNotes();
+      if (verdict === 'drop') return;
       const next = res?.notes ?? [];
       const isOpen = (n: NoteMeta) => n.id === this.selectedNoteId;
       const knownRevision = this.notes.find(isOpen)?.revision ?? 0;
       if (!sameNoteList(this.notes, next)) this.notes = next;
+      if (Array.isArray(res?.notes)) expireNoteDrafts(new Set(next.map((n) => n.id)));
+      this.scheduleDraftCheck();
       if (!this.selectedNoteId) return;
       const open = next.find(isOpen);
       if (!open) {
@@ -5177,6 +5259,60 @@ export class AppStore {
     } catch {
       // keep the current notes when the endpoint transiently fails
     }
+  }
+
+  private scheduleDraftCheck(delayMs = 200): void {
+    if (!this.stopWatchingDrafts) return;
+    if (this.draftCheckTimer) clearTimeout(this.draftCheckTimer);
+    this.draftCheckTimer = setTimeout(() => {
+      this.draftCheckTimer = null;
+      this.checkNoteDrafts();
+    }, delayMs);
+  }
+
+  /** R4F-18: finds the notes to mark in the sidebar. */
+  private checkNoteDrafts(): void {
+    const now = Date.now();
+    const marked = new Set<string>();
+    let nextCheck = Infinity;
+    for (const draft of readAllNoteDrafts()) {
+      const note = this.notes.find((n) => n.id === draft.noteId);
+      if (!note || marked.has(note.id)) continue;
+      const age = now - draft.savedAt;
+      if (age >= 0 && age < NOTE_DRAFT_SETTLE_MS) {
+        nextCheck = Math.min(nextCheck, NOTE_DRAFT_SETTLE_MS - age);
+      } else if (this.differsFromNote(draft, note)) {
+        marked.add(note.id);
+      }
+    }
+    const shown = this.noteIdsWithDraft;
+    if (marked.size !== shown.size || [...marked].some((id) => !shown.has(id))) {
+      this.noteIdsWithDraft = marked;
+    }
+    if (nextCheck < Infinity) this.scheduleDraftCheck(nextCheck);
+  }
+
+  /**
+   * Whether the draft holds edits the server does not have. One that looks like the stored note
+   * may be a leftover (the save arrived after its page was gone), which only the note's text
+   * can tell: it is fetched once, and a leftover is removed as opening the note would.
+   */
+  private differsFromNote(draft: StoredNoteDraft, note: NoteMeta): boolean {
+    const sameTitle = normalizeNoteTitle(draft.title) === normalizeNoteTitle(note.title);
+    if (!sameTitle || new Blob([draft.content]).size !== note.size) return true;
+    const key = `${draft.key}@${draft.savedAt}@${note.revision}`;
+    const known = this.draftComparisons.get(key);
+    if (known) return known === 'differs';
+    this.draftComparisons.set(key, 'running');
+    void getNote(note.id)
+      .then((current) => sameNoteText(draft, current))
+      .catch(() => false) // cannot tell: rather point to the note than say nothing
+      .then((leftover) => {
+        if (leftover) dropNoteDraft(draft);
+        else this.draftComparisons.set(key, 'differs');
+        this.scheduleDraftCheck(0);
+      });
+    return false;
   }
 
   private scheduleNotesReload(delayMs = 250): void {
@@ -5234,7 +5370,7 @@ export class AppStore {
     };
     const idx = this.notes.findIndex((n) => n.id === meta.id);
     if (idx < 0) {
-      this.notes = [...this.notes, meta];
+      this.changeNotes([...this.notes, meta]);
       return;
     }
     const cur = this.notes[idx];
@@ -5248,7 +5384,12 @@ export class AppStore {
     }
     const next = [...this.notes];
     next[idx] = meta;
+    this.changeNotes(next);
+  }
+
+  private changeNotes(next: NoteMeta[]): void {
     this.notes = next;
+    this.noteLoads.changed();
   }
 
   /** Creates an empty note under `node`, opens it and starts editing. */
@@ -5312,7 +5453,8 @@ export class AppStore {
     }
     this.actionError = '';
     this.noteDeleteTarget = null;
-    this.notes = this.notes.filter((n) => n.id !== target.id);
+    this.changeNotes(this.notes.filter((n) => n.id !== target.id));
+    dropPageNoteDrafts(target.id, this.clientId);
     if (this.selectedNoteId === target.id) this.selectedNoteId = '';
     this.showToast('已删除笔记', 1800);
     return true;

@@ -7,6 +7,7 @@ import { MemoryStorage } from '../testing/memoryStorage';
 import { readNoteDraft } from '../utils/noteDrafts';
 import NotePane from './NotePane.svelte';
 import TreeNodeItem from './TreeNodeItem.svelte';
+import TreeSidebar from './TreeSidebar.svelte';
 
 function makeNode(overrides: Partial<TreeNode> = {}): TreeNode {
   return {
@@ -225,6 +226,32 @@ describe('Markdown notes UI', () => {
     });
     expect(target.querySelector('[data-testid="note-row"]')).toBeNull();
     expect(target.querySelector('[data-testid="fold-notes"]')?.textContent).toContain('1');
+  });
+
+  it('R4F-18: marks notes with a draft in the tree and in the orphan list', () => {
+    const parent = makeNode();
+    const orphan = makeNote({ id: 'nt_2', title: '孤立的', anchor: { av_session_id: 'claude:gone', title: 'Gone' } });
+    appStore.tree = { roots: [parent], collapsed: [], unread_count: 0, projects: [], synced_at: '' };
+    appStore.notes = [meta(makeNote()), meta(orphan)];
+    mountComponent(TreeSidebar, {});
+    const row = () => target.querySelector<HTMLElement>('[data-testid="note-row"]')!;
+    const drawer = target.querySelector<HTMLElement>('[data-testid="orphan-notes"]')!;
+    expect(target.querySelector('.draft-tag')).toBeNull();
+
+    appStore.noteIdsWithDraft = new Set(['nt_1', 'nt_2']);
+    flushSync();
+    expect(row().querySelector('[data-testid="note-draft-tag"]')?.textContent).toBe('草稿');
+    expect(row().getAttribute('aria-label')).toBe('笔记：设计笔记，有未保存的草稿');
+    // The closed drawer says so too.
+    expect(drawer.querySelector('.drawer-toggle')?.textContent).toContain('草稿');
+    drawer.querySelector<HTMLButtonElement>('.drawer-toggle')!.click();
+    flushSync();
+    expect(drawer.querySelector('.orphan-open')?.textContent).toContain('有未保存的草稿');
+
+    appStore.noteIdsWithDraft = new Set();
+    flushSync();
+    expect(target.querySelector('.draft-tag')).toBeNull();
+    expect(appStore.selectedNoteId).toBe('');
   });
 
   it('adds a note from the session menu and opens it for editing', async () => {
