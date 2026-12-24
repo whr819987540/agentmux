@@ -577,6 +577,101 @@ VALUES
 	}
 }
 
+// R4F-05: a database from v1.1.1 gains turn_in_background, and v1.1.1 can go on using it
+// afterwards (a rollback): the statements below are the ones it runs.
+func TestRuntimeStatesTurnInBackgroundColumnUpgradeAndRollback(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v1.1.1.db")
+	oldVersion := func(run func(db *sql.DB)) {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		run(db)
+	}
+	exec := func(db *sql.DB, q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const oldTable = `
+CREATE TABLE IF NOT EXISTS runtime_states (
+    session_key     TEXT PRIMARY KEY,
+    av_session_id   TEXT NOT NULL DEFAULT '',
+    tmux_session_id TEXT NOT NULL DEFAULT '',
+    tmux_created_at INTEGER NOT NULL DEFAULT 0,
+    agent_type      TEXT NOT NULL,
+    profile_id      TEXT NOT NULL DEFAULT '',
+    state           TEXT NOT NULL CHECK (state IN ('working','waiting_input','done','idle','shell','other')),
+    detail          TEXT NOT NULL DEFAULT '',
+    unread_done     INTEGER NOT NULL DEFAULT 0,
+    has_hooks       INTEGER NOT NULL DEFAULT 0,
+    highlighted     INTEGER NOT NULL DEFAULT 0,
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+)`
+	const oldUpsert = `
+INSERT INTO runtime_states (
+    session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id,
+    state, detail, unread_done, has_hooks, highlighted, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ON CONFLICT(session_key) DO UPDATE SET state = excluded.state, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`
+	oldVersion(func(db *sql.DB) {
+		exec(db, oldTable)
+		exec(db, oldUpsert, "av:a", "a", "$1", 1, "claude", "claude", "working", "", 0, 1, 0)
+	})
+	list := func(st *Store) map[string]RuntimeState {
+		t.Helper()
+		rows, err := st.ListRuntimeStates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]RuntimeState, len(rows))
+		for _, r := range rows {
+			out[r.SessionKey] = r
+		}
+		return out
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := list(st)["av:a"]
+	if row.TurnInBackground || row.State != "working" || !row.HasHooks {
+		t.Fatalf("upgraded row = %+v", row)
+	}
+	row.TurnInBackground = true
+	if err := st.UpsertRuntimeState(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(st)["av:a"]; !got.TurnInBackground {
+		t.Fatalf("turn_in_background not round-tripped: %+v", got)
+	}
+	_ = st.Close()
+
+	oldVersion(func(db *sql.DB) {
+		exec(db, oldTable)
+		exec(db, oldUpsert, "av:a", "a", "$1", 1, "claude", "claude", "done", "", 1, 1, 0)
+		exec(db, oldUpsert, "av:b", "b", "$2", 1, "claude", "claude", "working", "", 0, 1, 0)
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, highlighted, updated_at FROM runtime_states)`).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("rows read by the old version = %d (%v), want 2", n, err)
+		}
+	})
+
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if got := list(st); got["av:a"].State != "done" || got["av:b"].TurnInBackground {
+		t.Fatalf("after the rollback: %+v", got)
+	}
+}
+
 // R2-M-04 / R2-L-10: runtime_states tables created before tmux_created_at and
 // has_hooks existed are upgraded in place, idempotently, keeping their rows.
 func TestRuntimeStatesLegacyMigrationAddsCreatedAtAndHasHooks(t *testing.T) {

@@ -344,6 +344,11 @@ type sessionRecord struct {
 	turnOverBody      string
 	turnOverSince     time.Time
 	turnOverOutputAt  int64
+	// R4F-06: permissionHook: this session reports its permission dialogs itself.
+	// dialogReminder*: a notification about one that has yet to be checked on screen.
+	permissionHook       bool
+	dialogReminderAt     time.Time
+	dialogReminderDetail string
 
 	// l3TurnFromSum / l3TurnFromState: the capture and state a Layer 3 turn started from,
 	// recorded when pane activity took the session to working. Agent TUIs flash transient
@@ -381,6 +386,8 @@ func (r *sessionRecord) runtimeRow(key string) store.RuntimeState {
 		UnreadDone:    r.unreadDone,
 		HasHooks:      r.hasHooks,
 		Highlighted:   r.highlighted,
+
+		TurnInBackground: r.turnInBackground,
 	}
 }
 
@@ -563,6 +570,8 @@ func (m *Machine) loadInitialStates(ctx context.Context) {
 			unreadDone:    row.UnreadDone,
 			highlighted:   row.Highlighted,
 			hasHooks:      row.HasHooks,
+
+			turnInBackground: row.TurnInBackground,
 			updatedAt:     ts,
 			// Output timers restart with the process: the persisted updatedAt can be
 			// arbitrarily old and would make Layer 3 / silence checks fire on the
@@ -1206,6 +1215,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				recTmux.updatedAt = recAV.updatedAt
 				recTmux.hasHooks = recAV.hasHooks
 				recTmux.turnInBackground = recAV.turnInBackground
+				recTmux.permissionHook = recAV.permissionHook
 				recTmux.lastStopAt = recAV.lastStopAt
 				recTmux.lastBellAt = recAV.lastBellAt
 				recTmux.bellFlagActive = recAV.bellFlagActive
@@ -1230,6 +1240,7 @@ func (m *Machine) upsertLiveRecordLocked(info LiveSessionInfo, liveInfoByTmux ma
 				}
 				recTmux.hasHooks = recTmux.hasHooks || recAV.hasHooks
 				recTmux.turnInBackground = recTmux.turnInBackground || recAV.turnInBackground
+				recTmux.permissionHook = recTmux.permissionHook || recAV.permissionHook
 				recTmux.highlighted = recTmux.highlighted || recAV.highlighted
 				if recAV.lastStopAt.After(recTmux.lastStopAt) {
 					recTmux.lastStopAt = recAV.lastStopAt
@@ -1802,6 +1813,12 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			rec.profileID = "codex"
 		}
 	}
+	if sig.DialogReminder && m.deferDialogReminderLocked(rec, sig) {
+		m.mu.Unlock()
+		return nil
+	}
+	rec.dialogReminderAt = time.Time{}
+	rec.permissionHook = rec.permissionHook || sig.PermissionRequest
 	hooksNewlySeen := !rec.hasHooks
 	rec.hasHooks = true
 	// Any hook is live evidence about the session, superseding the restart heuristics.
@@ -1813,6 +1830,7 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 	rec.l3RevertSum, rec.l3RevertState = "", ""
 	rec.turnOverBody = ""
 	rec.dialogAnswered = false
+	wasInBackground := rec.turnInBackground
 	switch sig.EventName {
 	case "stop":
 		rec.turnInBackground = sig.NotFullyIdle && !sig.Canceled && sig.ErrorText == "" && !sig.WaitingHint
@@ -1888,9 +1906,10 @@ func (m *Machine) HandleHook(_ context.Context, sig *provider.HookSignal) error 
 			rec.waitingSince, rec.waitingPromptSeen = m.now(), false
 		}
 	}
-	if evt == nil && hooksNewlySeen && rec.tmuxSessionID != "" && m.store != nil {
-		// Persist has_hooks even when this hook did not change the visible state, so a
-		// restart keeps treating the session as hooked (R2-L-10).
+	if evt == nil && (hooksNewlySeen || rec.turnInBackground != wasInBackground) && rec.tmuxSessionID != "" && m.store != nil {
+		// Persist has_hooks and turn_in_background even when this hook did not change the
+		// visible state, so a restart keeps treating the session as hooked (R2-L-10) and
+		// as busy in the background (R4F-05).
 		key := rec.nodeKey
 		if key == "" {
 			key = "tmux:" + rec.tmuxSessionID
@@ -2330,11 +2349,13 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		// without activity, to record the screen it waits on (R3-M-02).
 		waitingBaseline := rec.state == StateWaitingInput && rec.waitingSum == "" && rec.layer3Eligible()
 		working := info.AgentPaneID != "" && rec.state == StateWorking
-		// A hooked Claude session waiting on a dialog is followed too, to see it go away
-		// (R4-state-03); the dialog itself prints nothing while it waits.
-		hookedWaiting := rec.state == StateWaitingInput && rec.hookedClaude()
+		// A hooked Claude or Codex session waiting on a dialog is followed too, to see it go
+		// away (R4-state-03, R4F-03). Claude's dialogs print nothing while they wait; Codex
+		// blinks its pane title, which costs one capture per tick.
+		hookedWaiting := rec.state == StateWaitingInput && (rec.hookedClaude() || rec.hookedCodex())
 		needCapture := info.AgentPaneID != "" &&
-			(((working || hookedWaiting) && rec.captureMayBeStale(info.ActivityAt)) || waitingBaseline || (activityChanged && rec.layer3Eligible()))
+			(((working || hookedWaiting) && rec.captureMayBeStale(info.ActivityAt)) || waitingBaseline ||
+				(activityChanged && rec.layer3Eligible()) || !rec.dialogReminderAt.IsZero())
 		if !needCapture && !bellRising && activityChanged {
 			rec.tmuxActivityAt = info.ActivityAt
 			rec.dropCaptureBaseline()
@@ -2550,14 +2571,22 @@ func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint
 		if rec.hookedClaude() {
 			if evt := m.pollHookedClaudeLocked(rec, res.captureText, !res.req.reuse, tickStart, res.req.activityAt, res.req.inputAt); evt != nil {
 				events = append(events, *evt)
-				continue
 			}
+			continue
+		}
+		if rec.hookedCodex() && rec.state == StateWaitingInput && !res.req.reuse {
+			if evt := m.pollCodexDialogLocked(rec, res.captureText, tickStart); evt != nil {
+				events = append(events, *evt)
+			}
+			continue
 		}
 
 		// Restored "working" without Layer 3 coverage and without any hook since the
 		// restart: a static pane means the turn ended while AgentMux was down and its
 		// Stop hook was lost (R2-L-10). Surface it passively like Layer 3 does.
-		if rec.restoredWorking && rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= restoredWorkingQuietAfter {
+		// R4F-05: not for Claude, whose screen says whether the turn is over (see
+		// pollHookedClaudeLocked), nor while its last turn left background tasks (#16).
+		if rec.restoredWorking && !rec.turnInBackground && rec.state == StateWorking && now.Sub(rec.lastOutputAt) >= restoredWorkingQuietAfter {
 			rec.restoredWorking = false
 			var evt *SSEEvent
 			if m.isFocusedLocked(rec) {

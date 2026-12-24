@@ -49,10 +49,6 @@ var (
 		"auth":        {},
 		"update":      {},
 		"upgrade":     {},
-		// reclaude's own auxiliary processes. The generic `rec` wrapper runs `reclaude
-		// _helper` next to whichever agent it wraps.
-		"_helper": {},
-		"_daemon": {},
 	}
 )
 
@@ -458,6 +454,7 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 	case "PermissionRequest", "permission_request":
 		sig.EventName = "pre_tool"
 		sig.WaitingHint = true
+		sig.PermissionRequest = true
 		sig.Detail = firstNonEmpty(raw.Message, extractClaudePermissionDetail(toolName, toolInput), toolName)
 	case "PostToolUse", "post_tool", "PostToolUseFailure", "post_tool_failure":
 		sig.EventName = "post_tool"
@@ -481,6 +478,7 @@ func (p *ClaudeProvider) ParseHook(payload []byte) (*HookSignal, error) {
 		if waiting {
 			sig.EventName = "pre_tool"
 			sig.WaitingHint = true
+			sig.DialogReminder = ntype != "elicitation_dialog"
 			sig.Detail = msg
 		} else {
 			sig.EventName = ""
@@ -621,7 +619,34 @@ func claudeArgStartIndex(args []string) int {
 	return 1
 }
 
+// isOtherReclaudeProcess reports whether pid is the reclaude wrapper in a role that says
+// nothing about Claude. R4F-04: reclaude is one binary behind several names: as recodex /
+// recx it starts Codex, and next to either agent it runs auxiliary processes of its own
+// (`reclaude _helper ...`). The executable is reclaude in all of them.
+func isOtherReclaudeProcess(v *procView, pid int) bool {
+	args := v.Cmdline(pid)
+	names := []string{v.Comm(pid)}
+	if len(args) > 0 {
+		names = append(names, filepath.Base(filepath.ToSlash(args[0])))
+	}
+	for _, name := range names {
+		switch name {
+		case "recodex", "recx":
+			return true
+		case "reclaude", "rec":
+			if len(args) > 1 && strings.HasPrefix(args[1], "_") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isClaudeProcess(v *procView, pid int) bool {
+	return looksLikeClaudeProcess(v, pid) && !isOtherReclaudeProcess(v, pid)
+}
+
+func looksLikeClaudeProcess(v *procView, pid int) bool {
 	comm := v.Comm(pid)
 	if !IsShellCommand(comm) && claudeCmdRe.MatchString(comm) {
 		return true
