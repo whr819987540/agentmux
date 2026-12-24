@@ -804,7 +804,8 @@ export interface ShortcutEventLike extends KeyLikeEvent {
   stopPropagation?(): void;
 }
 
-export type ShortcutDispatchHandlers = Partial<Record<ShortcutActionId, () => void>>;
+/** `repeat`: the key is held down and this is an automatic repetition. */
+export type ShortcutDispatchHandlers = Partial<Record<ShortcutActionId, (repeat?: boolean) => void>>;
 
 export const handledShortcutEvents = new WeakSet<object>();
 
@@ -831,7 +832,7 @@ export function handleTerminalShortcut(
     if (!handledShortcutEvents.has(ev)) {
       handledShortcutEvents.add(ev);
       if (!(ev.repeat && NON_REPEATABLE_ACTIONS.has(action))) {
-        handlers[action]?.();
+        handlers[action]?.(ev.repeat === true);
       }
     }
     ev.preventDefault();
@@ -869,6 +870,6 @@ export function handleGlobalShortcut(
   if (ev.repeat && NON_REPEATABLE_ACTIONS.has(action)) {
     return null;
   }
-  handlers[action]?.();
+  handlers[action]?.(ev.repeat === true);
   return action;
 }
