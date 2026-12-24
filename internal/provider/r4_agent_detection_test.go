@@ -323,3 +323,48 @@ func TestR4State07_NearestAgentOwnsThePane(t *testing.T) {
 		t.Fatalf("command only: %+v", det)
 	}
 }
+
+// R4F-04: reclaude is one executable behind several names. As recodex / recx it starts
+// Codex, and beside the agent it runs helpers of its own; only the name it was started
+// with tells, the executable is always reclaude.
+func TestR4F04_ReclaudeNamesThatAreNotClaude(t *testing.T) {
+	const exe = "/home/u/.local/bin/reclaude"
+	type proc struct {
+		comm, exe, args string
+		kids            []int
+	}
+	helper := proc{"reclaude", exe, exe + " _helper sigwitness 1", nil}
+	const codexExe = "/usr/lib/node_modules/@openai/codex/vendor/x86_64/bin/codex"
+	shell := proc{"zsh", "/usr/bin/zsh", "-zsh", []int{2}}
+	for name, tc := range map[string]struct {
+		cmd   string
+		procs map[int]proc
+		want  string
+	}{
+		"recodex runs codex": {"recodex", map[int]proc{1: shell, 2: {"recodex", exe, "recodex", []int{3, 4}},
+			3: {"codex", codexExe, codexExe + " --no-daemon", nil}, 4: helper}, "codex"},
+		"recx runs codex through node": {"recx", map[int]proc{1: shell, 2: {"recx", exe, exe[:len(exe)-8] + "recx resume", []int{3}},
+			3: {"node", "/usr/bin/node", "node /usr/lib/node_modules/@openai/codex/bin/codex.js", nil}}, "codex"},
+		"recodex, whose codex runs claude -p": {"recodex", map[int]proc{1: shell, 2: {"recodex", exe, "recodex", []int{3}},
+			3: {"codex", codexExe, "codex", []int{4}}, 4: {"claude", "/opt/claude/versions/2.1/claude", "claude -p x", nil}}, "codex"},
+		"recodex has not started codex yet": {"recodex", map[int]proc{1: shell, 2: {"recodex", exe, "recodex", []int{3}}, 3: helper}, "other"},
+		"rec runs claude": {"rec", map[int]proc{1: shell, 2: {"rec", exe, "rec", []int{3, 4}},
+			3: {"claude", "/home/u/.local/bin/claude", "claude", nil}, 4: helper}, "claude"},
+		"rec has not started claude yet": {"rec", map[int]proc{1: shell, 2: {"rec", exe, "rec --resume x", []int{3}}, 3: helper}, "claude"},
+		"reclaude --resume":              {"reclaude", map[int]proc{1: shell, 2: {"reclaude", exe, "reclaude --resume x", nil}}, "claude"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			procRoot := filepath.Join(tmp, "proc")
+			for pid, p := range tc.procs {
+				setupFakeClaudeProc(t, procRoot, pid, fakeClaudeProcOpts{comm: p.comm, exe: p.exe, cmdline: strings.Fields(p.args), children: p.kids})
+			}
+			r := NewRegistry(NewClaudeProviderWithOptions(ClaudeOptions{ProcRoot: procRoot, ConfigDir: filepath.Join(tmp, "claude")}),
+				NewCodexProviderWithOptions(CodexOptions{ProcRoot: procRoot, CodexHome: filepath.Join(tmp, "codex")}))
+			det, err := r.InspectPane(tc.cmd, 1, "")
+			if err != nil || det.AgentType != tc.want {
+				t.Fatalf("detected %+v (%v), want %s", det, err, tc.want)
+			}
+		})
+	}
+}

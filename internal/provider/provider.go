@@ -69,6 +69,12 @@ type HookSignal struct {
 	NotFullyIdle  bool // true when Stop fires while background tasks/subagents are still running (e.g. fullyIdle: false)
 	TmuxPaneID    string
 	TmuxSessionID string
+
+	// PermissionRequest: the hook that reports a permission dialog the moment it opens.
+	// DialogReminder: a notification about a dialog that has been open for a while, which
+	// can arrive after it was answered (R4F-06).
+	PermissionRequest bool
+	DialogReminder    bool
 }
 
 type AgentProvider interface {
@@ -236,8 +242,8 @@ func AgentPriority(agentType string) int {
 }
 
 // paneMatchRank orders the providers matching one pane: matches on an interactive agent
-// process before those on auxiliary processes only (`codex app-server`, a wrapper's
-// `reclaude _helper`), then by the process's depth below the pane's root process.
+// process before those on auxiliary processes only (`codex app-server`), then by the
+// process's depth below the pane's root process.
 type paneMatchRank struct {
 	helper bool
 	depth  int

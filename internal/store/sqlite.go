@@ -95,8 +95,11 @@ type RuntimeState struct {
 	HasHooks bool `json:"has_hooks"`
 	// Highlighted marks a session manually highlighted by the user (e.g. long-running
 	// background work monitored from a quiet shell).
-	Highlighted bool   `json:"highlighted"`
-	UpdatedAt   string `json:"updated_at"`
+	Highlighted bool `json:"highlighted"`
+	// TurnInBackground records that the last turn ended with background tasks or crons
+	// pending (#16), so a restart does not take the quiet session for a finished one.
+	TurnInBackground bool   `json:"turn_in_background"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type Preferences struct {
@@ -390,6 +393,7 @@ CREATE TABLE IF NOT EXISTS runtime_states (
     unread_done     INTEGER NOT NULL DEFAULT 0,
     has_hooks       INTEGER NOT NULL DEFAULT 0,
     highlighted     INTEGER NOT NULL DEFAULT 0,
+    turn_in_background INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
@@ -664,6 +668,13 @@ func (s *Store) migrateRuntimeStatesColumns(ctx context.Context) error {
 	if !cols["highlighted"] {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN highlighted INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add runtime_states.highlighted: %w", err)
+		}
+	}
+	// R4F-05. Versions before this column list the columns they read and write, so they
+	// keep working on the upgraded table; rows they insert get the default.
+	if !cols["turn_in_background"] {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE runtime_states ADD COLUMN turn_in_background INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add runtime_states.turn_in_background: %w", err)
 		}
 	}
 	return nil
@@ -1233,6 +1244,10 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	if st.Highlighted {
 		highlightedInt = 1
 	}
+	backgroundInt := 0
+	if st.TurnInBackground {
+		backgroundInt = 1
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin runtime_state tx: %w", err)
@@ -1251,10 +1266,10 @@ func (s *Store) UpsertRuntimeState(ctx context.Context, st RuntimeState) error {
 	const q = `
 INSERT INTO runtime_states (
     session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id,
-    state, detail, unread_done, has_hooks, highlighted, updated_at
+    state, detail, unread_done, has_hooks, highlighted, turn_in_background, updated_at
 ) VALUES (
     ?, ?, ?, ?, ?, ?,
-    ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')
 )
 ON CONFLICT(session_key) DO UPDATE SET
     av_session_id = excluded.av_session_id,
@@ -1267,10 +1282,11 @@ ON CONFLICT(session_key) DO UPDATE SET
     unread_done = excluded.unread_done,
     has_hooks = excluded.has_hooks,
     highlighted = excluded.highlighted,
+    turn_in_background = excluded.turn_in_background,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');`
 	if _, err := tx.ExecContext(ctx, q,
 		st.SessionKey, st.AVSessionID, st.TmuxSessionID, st.TmuxCreatedAt, st.AgentType, st.ProfileID,
-		st.State, st.Detail, unreadInt, hooksInt, highlightedInt,
+		st.State, st.Detail, unreadInt, hooksInt, highlightedInt, backgroundInt,
 	); err != nil {
 		return fmt.Errorf("upsert runtime_state: %w", err)
 	}
@@ -1281,7 +1297,7 @@ ON CONFLICT(session_key) DO UPDATE SET
 }
 
 func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, highlighted, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT session_key, av_session_id, tmux_session_id, tmux_created_at, agent_type, profile_id, state, detail, unread_done, has_hooks, highlighted, turn_in_background, updated_at FROM runtime_states ORDER BY updated_at ASC, session_key ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list runtime_states: %w", err)
 	}
@@ -1290,17 +1306,18 @@ func (s *Store) ListRuntimeStates(ctx context.Context) ([]RuntimeState, error) {
 	var out []RuntimeState
 	for rows.Next() {
 		var item RuntimeState
-		var unreadInt, hooksInt, highlightedInt int
+		var unreadInt, hooksInt, highlightedInt, backgroundInt int
 		if err := rows.Scan(
 			&item.SessionKey, &item.AVSessionID, &item.TmuxSessionID, &item.TmuxCreatedAt,
 			&item.AgentType, &item.ProfileID, &item.State, &item.Detail,
-			&unreadInt, &hooksInt, &highlightedInt, &item.UpdatedAt,
+			&unreadInt, &hooksInt, &highlightedInt, &backgroundInt, &item.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan runtime_state: %w", err)
 		}
 		item.UnreadDone = unreadInt != 0
 		item.HasHooks = hooksInt != 0
 		item.Highlighted = highlightedInt != 0
+		item.TurnInBackground = backgroundInt != 0
 		out = append(out, item)
 	}
 	return out, rows.Err()
