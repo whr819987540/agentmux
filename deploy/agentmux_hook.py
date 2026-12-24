@@ -32,21 +32,18 @@ which is capped at 256 KiB.
 """
 from __future__ import annotations
 
-import json
+# Agents run this script for every event, often more than once per second, and most of
+# its cost is importing modules: urllib.request alone takes twice as long as starting
+# Python. Import nothing else here; json and urllib are imported where they are needed.
 import os
-import re
+import socket
 import sys
 import time
-import urllib.parse
-import urllib.request
 
 DEFAULT_LISTEN = "127.0.0.1:22180"
 DEFAULT_TIMEOUT = 0.15
 LOG_MAX_BYTES = 256 * 1024
 AGENTS = ("claude", "agy", "codex")
-PANE_RE = re.compile(r"^%[0-9]+$")
-# A TOML basic ("...") or literal ('...') string.
-LISTEN_RE = re.compile(r"""^\s*listen_addr\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$""", re.MULTILINE)
 PROC = "/proc"
 
 
@@ -91,15 +88,30 @@ def config_path() -> str:
     return os.path.expanduser(path)
 
 
+def parse_listen_addr(config: str) -> str:
+    """The value of listen_addr, a TOML basic ("...") or literal ('...') string."""
+    for line in config.split("\n"):
+        key, eq, value = line.partition("=")
+        if not eq or key.strip() != "listen_addr":
+            continue
+        value = value.strip()
+        quote = value[:1]
+        if quote not in ('"', "'"):
+            continue
+        addr, closed, rest = value[1:].partition(quote)
+        rest = rest.strip()
+        if closed and (not rest or rest.startswith("#")):
+            return addr.strip()
+    return ""
+
+
 def listen_addr() -> str:
     addr = os.environ.get("AGENTMUX_LISTEN_ADDR", "").strip()
     if not addr:
         try:
             with open(config_path(), "r", encoding="utf-8", errors="replace") as f:
                 # Only listen_addr is read; the file also holds the auth token.
-                m = LISTEN_RE.search(f.read(64 * 1024))
-            if m:
-                addr = (m.group(1) or m.group(2) or "").strip()
+                addr = parse_listen_addr(f.read(64 * 1024))
         except OSError:
             pass
     addr = addr or DEFAULT_LISTEN
@@ -159,6 +171,8 @@ def log_failure(path: str, agent: str, event: str, url: str, err: BaseException)
 def event_name(raw: bytes) -> str:
     if not raw:
         return ""
+    import json
+
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:
@@ -198,11 +212,62 @@ def run_by_codex_daemon() -> bool:
     return False
 
 
+def is_pane_id(pane: str) -> bool:
+    return pane.startswith("%") and pane.isascii() and pane[1:].isdigit()
+
+
+def split_http_url(url: str) -> tuple[str, int, str, str] | None:
+    """(host, port, Host header, path) of a plain http:// URL, or None for any other."""
+    if not url.startswith("http://") or not (url.isascii() and url.isprintable()) or " " in url:
+        return None
+    netloc, _, path = url[len("http://"):].partition("/")
+    if any(c in netloc for c in "@%?#") or "#" in path:
+        return None
+    host, port = netloc, ""
+    if netloc.startswith("["):
+        host, _, rest = netloc[1:].partition("]")
+        if rest and not rest.startswith(":"):
+            return None
+        port = rest[1:]
+    elif ":" in netloc:
+        host, _, port = netloc.partition(":")
+    if not host or (port and not port.isdigit()):
+        return None
+    return host, int(port or 80), netloc, "/" + path
+
+
 def post(url: str, agent: str, body: bytes, timeout: float) -> None:
     headers = {"Content-Type": "application/json"}
     pane = os.environ.get("TMUX_PANE", "").strip()
-    if PANE_RE.match(pane) and not (agent == "codex" and run_by_codex_daemon()):
+    if is_pane_id(pane) and not (agent == "codex" and run_by_codex_daemon()):
         headers["X-Tmux-Pane"] = pane
+    target = split_http_url(url)
+    if target is None:
+        post_with_urllib(url, headers, body, timeout)
+        return
+    host, port, netloc, path = target
+    head = f"POST {path} HTTP/1.1\r\nHost: {netloc}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n"
+    head += "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+    reply = b""
+    with socket.create_connection((host, port), timeout) as sock:
+        # One write: a separate small body would wait for the ACK of the headers.
+        sock.sendall(head.encode("ascii") + body)
+        while b"\r\n" not in reply and len(reply) < 4096:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+    status = reply.partition(b"\r\n")[0].decode("latin-1").split(" ", 2)
+    if len(status) < 2 or not status[0].startswith("HTTP/"):
+        raise OSError("no HTTP response")
+    if not status[1].startswith("2"):
+        raise OSError("HTTP " + " ".join(status[1:]))
+
+
+def post_with_urllib(url: str, headers: dict, body: bytes, timeout: float) -> None:
+    """https:// and other URLs post() does not handle itself."""
+    import urllib.request
+
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     # Never through a proxy: AgentMux accepts hooks from loopback only.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -217,17 +282,17 @@ def main(argv: list[str]) -> int:
         raw = sys.stdin.buffer.read()
     except Exception:
         raw = b""
-    event = event_name(raw)
     url = resolve_url(opts, agent)
     body = raw if raw.strip() else b"{}"
     try:
         post(url, agent, body, resolve_timeout(opts))
     except Exception as err:  # noqa: BLE001 - the agent must never see a failure
-        log_failure(log_path(opts), agent, event, url, err)
+        log_failure(log_path(opts), agent, event_name(raw), url, err)
 
     if agent == "agy":
         # Antigravity expects JSON on stdout; PreToolUse needs a decision.
-        sys.stdout.write('{"decision": "allow"}\n' if event == "PreToolUse" else "{}\n")
+        pre_tool_use = b"PreToolUse" in raw and event_name(raw) == "PreToolUse"
+        sys.stdout.write('{"decision": "allow"}\n' if pre_tool_use else "{}\n")
         sys.stdout.flush()
     # Claude Code and Codex: print nothing. SessionStart / UserPromptSubmit stdout
     # would be injected as prompt context, PreToolUse / PermissionRequest stdout
