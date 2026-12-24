@@ -129,6 +129,8 @@ export interface RestoreArchiveResult {
   tmux_session_id?: string;
   tmux_session_name?: string;
   node_key?: string;
+  /** What could not be moved over to the restored session (it runs; English, for the log). */
+  warnings?: string[];
 }
 
 export interface RestoreArchiveResponse {

@@ -227,6 +227,82 @@ describe('RecoveryModal', () => {
     expect(target.textContent).toContain('已选 1 / 1');
   });
 
+  describe('R4F-17: a session restored without everything it had', () => {
+    const raw = 'move workspace membership to $7: database is locked';
+
+    function stubRestore(results: unknown[], remaining: RecoverableSession[]): void {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/api/session-archive/restore')) {
+            return new Response(JSON.stringify({ results, restored: 1, failed: 0 }), { status: 200 });
+          }
+          if (url.includes('/api/tree')) {
+            return new Response(JSON.stringify(treeWith(remaining)), { status: 200 });
+          }
+          return new Response(null, { status: 204 });
+        }),
+      );
+    }
+    const warnings = () => target.querySelector('[data-testid="recovery-warnings"]');
+    const button = (label: string) =>
+      Array.from(target.querySelectorAll<HTMLButtonElement>('.btn')).find((b) => b.textContent?.includes(label))!;
+
+    it('says so in the dialog, which stays open until it is read', async () => {
+      stubRestore([{ id: 1, ok: true, tmux_session_id: '$7', warnings: [raw] }], []);
+      mountModal();
+      button('全部恢复').click();
+      await flushPromises();
+
+      expect(appStore.recoveryModalOpen).toBe(true);
+      expect(warnings()?.textContent).toContain('已经恢复');
+      expect(warnings()?.querySelector('li')?.textContent).toBe('proj-1：没有回到原来的工作区，可在会话菜单里重新加入');
+      expect(warnings()?.querySelector('details')?.textContent).toContain(raw);
+      // Not a failure: no error box, no error strip.
+      expect(target.querySelector('.error-box')).toBeNull();
+      expect(appStore.actionError).toBe('');
+      expect(target.querySelector('[data-testid="recovery-scope-note"]')).toBeNull();
+
+      button('知道了').click();
+      flushSync();
+      expect(appStore.recoveryModalOpen).toBe(false);
+    });
+
+    it('shows them next to failures', async () => {
+      stubRestore(
+        [
+          { id: 1, ok: true, tmux_session_id: '$7', warnings: [raw] },
+          { id: 2, ok: false, error: 'tmux new-session failed' },
+        ],
+        [SESSIONS[1]],
+      );
+      mountModal();
+      button('全部恢复').click();
+      await flushPromises();
+      expect(target.querySelector('.error-box')?.textContent).toBe('proj-2: tmux new-session failed');
+      expect(warnings()?.textContent).not.toContain('tmux new-session failed');
+      button('知道了').click();
+      flushSync();
+      expect(warnings()).toBeNull();
+      expect(appStore.recoveryModalOpen).toBe(true);
+    });
+
+    it('offers them from the toast when restored from the banner', async () => {
+      stubRestore([{ id: 1, ok: true, tmux_session_id: '$7', warnings: [raw] }], []);
+      appStore.recoveryModalOpen = false;
+      await appStore.restoreRecoverableSessions({ all: true });
+      expect(appStore.toastMessage).toContain('1 个会话有部分信息没有恢复');
+      expect(appStore.toastAction?.label).toBe('查看');
+      appStore.runToastAction();
+      mountModal();
+      expect(appStore.recoveryModalOpen).toBe(true);
+      expect(warnings()?.textContent).toContain('proj-1');
+      appStore.closeRecoveryModal();
+      expect(appStore.recoveryWarnings).toEqual([]);
+    });
+  });
+
   it('dismisses the checked sessions only after a second confirmation that shows the count (R3-M-11)', async () => {
     const posts: Record<string, unknown>[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

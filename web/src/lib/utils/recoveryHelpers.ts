@@ -99,9 +99,34 @@ export function buildRestoreRequest(
   return req;
 }
 
+/** R4F-17: a session that runs again, but without everything it had. */
+export interface RestoreWarning {
+  id: number;
+  name: string;
+  items: { text: string; raw: string }[];
+}
+
+/** What a restore warning means to the user, by how the server's text starts. */
+const RESTORE_WARNING_TEXTS: [prefix: string, text: string][] = [
+  ['move workspace membership', '没有回到原来的工作区，可在会话菜单里重新加入'],
+  ['move notes', '笔记没有跟过来，可在「孤立笔记」里重新挂到这个会话'],
+  ['move manual order', '手动排序没有保留'],
+  ['move pending continuation', '与父会话的关系没有恢复，可在会话菜单里重新设置'],
+  ['re-create pending continuation', '与父会话的关系没有恢复，可在会话菜单里重新设置'],
+  ['re-collapse', '恢复前是收起的，这次没有重新收起'],
+  ['record restored session', '启动信息没有存下来，下次丢失时可能无法恢复它'],
+  ['mark archived session restored', '没有标记为已恢复，它可能仍出现在待恢复列表里，请不要重复恢复'],
+];
+
+export function describeRestoreWarning(raw: string): string {
+  const known = RESTORE_WARNING_TEXTS.find(([prefix]) => raw.startsWith(prefix));
+  return known ? known[1] : '有一项信息没有恢复，见详情';
+}
+
 export interface RestoreSummary {
   message: string;
   failedIds: number[];
+  warnings: RestoreWarning[];
   /** The restored session to focus when exactly one was restored. */
   focusNodeKey: string;
   focusTmuxSessionId: string;
@@ -132,10 +157,19 @@ export function summarizeRestoreResult(
         ? `已恢复 ${ok.length} 个会话，${failed.length} 个失败（${details}${more}）`
         : `恢复失败（${details}${more}）`;
   }
+  const warnings = ok
+    .filter((r) => r.warnings?.length)
+    .map((r) => ({
+      id: r.id,
+      name: nameOf(r.id),
+      items: r.warnings!.map((raw) => ({ text: describeRestoreWarning(raw), raw })),
+    }));
+  if (warnings.length > 0) message += `；其中 ${warnings.length} 个会话有部分信息没有恢复`;
   const single = ok.length === 1 ? ok[0] : undefined;
   return {
     message,
     failedIds: failed.map((r) => r.id),
+    warnings,
     focusNodeKey: single?.node_key ?? '',
     focusTmuxSessionId: single?.tmux_session_id ?? '',
   };

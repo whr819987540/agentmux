@@ -5,6 +5,8 @@
  *
  * R4-webui-03: every editor writes its own entry, so two tabs with the same note never overwrite
  * each other's edits, and an entry is only removed by an editor that knows its exact content.
+ *
+ * R4F-19: drafts of a deleted note are kept for a while (see expireNoteDrafts).
  */
 export interface NoteText {
   content: string;
@@ -23,6 +25,7 @@ export interface NoteDraft extends NoteText {
 
 /** A draft as found in (or written to) the browser's storage. */
 export interface StoredNoteDraft extends NoteDraft {
+  noteId: string;
   key: string;
   /** The stored value: the entry is only removed while it still is this one. */
   raw: string;
@@ -30,6 +33,10 @@ export interface StoredNoteDraft extends NoteDraft {
 }
 
 const KEY_PREFIX = 'agentmux:note-draft:';
+/** R4F-19: when each note with drafts was first found missing (`{ noteId: ms }`). */
+const MISSING_KEY = 'agentmux:note-drafts-missing';
+/** R4F-19: how long a note must have been missing before its drafts are removed. */
+export const NOTE_DRAFT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 /** The server cuts titles to this many characters (store.MaxNoteTitleRunes). */
 const MAX_TITLE_CHARS = 200;
 
@@ -63,6 +70,7 @@ function readEntry(key: string): StoredNoteDraft | null {
       baseRevision: Number(parsed?.baseRevision) || 0,
       sent: parseText(parsed?.sent) ?? undefined,
       savedAt: Number(parsed?.savedAt) || 0,
+      noteId: noteIdOf(key),
       key,
       raw,
     };
@@ -71,14 +79,17 @@ function readEntry(key: string): StoredNoteDraft | null {
   }
 }
 
-/** Every draft of the note, newest first. Builds before R4 wrote a single one, without an owner. */
-export function readNoteDrafts(noteId: string): StoredNoteDraft[] {
-  const own = KEY_PREFIX + noteId;
+/** `<prefix><note id>:<owner>`. Builds before R4 wrote a single draft, without an owner. */
+function noteIdOf(key: string): string {
+  return key.slice(KEY_PREFIX.length).split(':', 1)[0];
+}
+
+function readEntries(matches: (key: string) => boolean): StoredNoteDraft[] {
   const keys: string[] = [];
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key === own || key?.startsWith(`${own}:`)) keys.push(key);
+      if (key?.startsWith(KEY_PREFIX) && matches(key)) keys.push(key);
     }
   } catch {
     return [];
@@ -87,6 +98,16 @@ export function readNoteDrafts(noteId: string): StoredNoteDraft[] {
     .map(readEntry)
     .filter((d): d is StoredNoteDraft => d !== null)
     .sort((a, b) => b.savedAt - a.savedAt);
+}
+
+/** Every draft of the note, newest first. */
+export function readNoteDrafts(noteId: string): StoredNoteDraft[] {
+  return readEntries((key) => noteIdOf(key) === noteId);
+}
+
+/** The drafts of all notes, newest first. */
+export function readAllNoteDrafts(): StoredNoteDraft[] {
+  return readEntries(() => true);
 }
 
 export function readNoteDraft(noteId: string): StoredNoteDraft | null {
@@ -107,17 +128,80 @@ export function storeNoteDraft(
   const raw = JSON.stringify({ ...draft, savedAt });
   try {
     localStorage.setItem(key, raw);
-    return { ...draft, savedAt, key, raw };
   } catch {
     return null;
   }
+  announceChange();
+  return { ...draft, savedAt, noteId, key, raw };
 }
 
 /** Removes a draft, unless its editor wrote something else there meanwhile. */
 export function dropNoteDraft(draft: StoredNoteDraft): void {
   try {
-    if (localStorage.getItem(draft.key) === draft.raw) localStorage.removeItem(draft.key);
+    if (localStorage.getItem(draft.key) !== draft.raw) return;
+    localStorage.removeItem(draft.key);
   } catch {
-    // ignore
+    return;
+  }
+  announceChange();
+}
+
+const watchers = new Set<() => void>();
+
+function announceChange(): void {
+  for (const onChange of watchers) onChange();
+}
+
+/** Calls `onChange` when a draft is written or removed, by this page or another tab. */
+export function watchNoteDrafts(onChange: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === null || e.key.startsWith(KEY_PREFIX)) onChange();
+  };
+  watchers.add(onChange);
+  window.addEventListener?.('storage', onStorage);
+  return () => {
+    watchers.delete(onChange);
+    window.removeEventListener?.('storage', onStorage);
+  };
+}
+
+/** R4F-19: the note was deleted from this page: its editors' drafts (`<page>.<n>`) go with it. */
+export function dropPageNoteDrafts(noteId: string, page: string): void {
+  for (const draft of readNoteDrafts(noteId)) {
+    if (draft.key.startsWith(`${KEY_PREFIX}${noteId}:${page}.`)) dropNoteDraft(draft);
+  }
+}
+
+function readMissing(): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(MISSING_KEY) ?? '{}');
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * R4F-19: removes drafts nothing can bring back: their note has been missing for the whole
+ * retention period. The time counts from when it was first found missing, not from the last
+ * edit: this address may serve another data directory for a while, and then the first one
+ * again. `noteIds` must be the server's complete list.
+ */
+export function expireNoteDrafts(noteIds: ReadonlySet<string>, now = Date.now()): void {
+  const orphaned = readAllNoteDrafts().filter((d) => !noteIds.has(d.noteId));
+  const before = readMissing();
+  const missing: Record<string, number> = {};
+  for (const draft of orphaned) {
+    const since = Math.min(Number(before[draft.noteId]) || now, now);
+    if (now - Math.max(since, draft.savedAt) >= NOTE_DRAFT_RETENTION_MS) dropNoteDraft(draft);
+    else missing[draft.noteId] = since;
+  }
+  try {
+    const next = JSON.stringify(missing);
+    if (next === JSON.stringify(before)) return;
+    if (next === '{}') localStorage.removeItem(MISSING_KEY);
+    else localStorage.setItem(MISSING_KEY, next);
+  } catch {
+    // storage full: the period starts later
   }
 }

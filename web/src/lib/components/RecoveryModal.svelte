@@ -28,6 +28,8 @@
   let errorText = $state('');
 
   const busy = $derived(appStore.recoveryBusy);
+  /** R4F-17: restored, but something of the session did not come along. */
+  const warnings = $derived(appStore.recoveryWarnings);
   const selectedCount = $derived(sessions.filter((s) => selectedIds.includes(s.id)).length);
   const allSelected = $derived(sessions.length > 0 && selectedCount === sessions.length);
 
@@ -51,7 +53,7 @@
   });
 
   $effect(() => {
-    if (sessions.length === 0 && !busy) {
+    if (sessions.length === 0 && !busy && warnings.length === 0) {
       appStore.closeRecoveryModal();
     }
   });
@@ -89,7 +91,9 @@
     }
     const failed = res.results.filter((r) => !r.ok);
     if (failed.length === 0) {
-      appStore.closeRecoveryModal();
+      // The button pressed may be gone; the warnings are read before the dialog is closed.
+      if (warnings.length > 0) modalCardEl?.focus({ preventScroll: true });
+      else appStore.closeRecoveryModal();
       return;
     }
     errorText = failed
@@ -172,9 +176,11 @@
         </span>
         <div>
           <h3 id="recovery-modal-title">恢复丢失的会话</h3>
-          <p class="header-subtitle">
-            tmux 服务器停止时这些会话随之丢失（{sessions.length} 个）。手动销毁或自行退出的会话不会出现在这里。
-          </p>
+          {#if sessions.length > 0}
+            <p class="header-subtitle">
+              tmux 服务器停止时这些会话随之丢失（{sessions.length} 个）。手动销毁或自行退出的会话不会出现在这里。
+            </p>
+          {/if}
         </div>
       </div>
       <button type="button" class="close-btn" aria-label="关闭" disabled={busy} onclick={close}>
@@ -182,21 +188,44 @@
       </button>
     </div>
 
-    <div class="scope-note" data-testid="recovery-scope-note">
-      <Icon name="alert-triangle" size={13} />
-      <span>{RECOVERY_SCOPE_NOTE}</span>
-    </div>
+    {#if warnings.length > 0}
+      <div class="scope-note restore-warnings" role="status" data-testid="recovery-warnings">
+        <Icon name="alert-triangle" size={13} />
+        <div>
+          <strong>这些会话已经恢复，正在运行，只是有部分信息没有跟过来：</strong>
+          <ul>
+            {#each warnings as w (w.id)}
+              {#each w.items as item, i (i)}
+                <li><span class="warning-name">{w.name}</span>：{item.text}</li>
+              {/each}
+            {/each}
+          </ul>
+          <details>
+            <summary>详情</summary>
+            <code>{warnings.flatMap((w) => w.items.map((item) => `${w.name}: ${item.raw}`)).join('\n')}</code>
+          </details>
+          <button type="button" class="btn" onclick={() => (appStore.recoveryWarnings = [])}>知道了</button>
+        </div>
+      </div>
+    {/if}
 
-    <label class="select-all">
-      <input
-        type="checkbox"
-        checked={allSelected}
-        indeterminate={selectedCount > 0 && !allSelected}
-        disabled={busy}
-        onchange={(e) => toggleAll((e.target as HTMLInputElement).checked)}
-      />
-      <span>全选（已选 {selectedCount} / {sessions.length}）</span>
-    </label>
+    {#if sessions.length > 0}
+      <div class="scope-note" data-testid="recovery-scope-note">
+        <Icon name="alert-triangle" size={13} />
+        <span>{RECOVERY_SCOPE_NOTE}</span>
+      </div>
+
+      <label class="select-all">
+        <input
+          type="checkbox"
+          checked={allSelected}
+          indeterminate={selectedCount > 0 && !allSelected}
+          disabled={busy}
+          onchange={(e) => toggleAll((e.target as HTMLInputElement).checked)}
+        />
+        <span>全选（已选 {selectedCount} / {sessions.length}）</span>
+      </label>
+    {/if}
 
     <ul class="session-list">
       {#each sessions as s (s.id)}
@@ -303,7 +332,7 @@
       </div>
     {/if}
 
-    <div class="modal-footer">
+    <div class="modal-footer" class:empty={sessions.length === 0}>
       <button
         type="button"
         class="btn"
@@ -442,6 +471,37 @@
     flex-shrink: 0;
     margin-top: 2px;
     color: #d97706;
+  }
+
+  .restore-warnings ul {
+    margin: 4px 0 6px;
+    padding-left: 18px;
+  }
+
+  .restore-warnings strong {
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+
+  .warning-name {
+    color: var(--ink-primary);
+  }
+
+  .restore-warnings summary {
+    cursor: pointer;
+    color: var(--ink-muted);
+  }
+
+  .restore-warnings code {
+    display: block;
+    margin-top: 4px;
+    font-size: 11px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .restore-warnings .btn {
+    margin-top: 8px;
   }
 
   .select-all {
@@ -626,6 +686,10 @@
     gap: 10px;
     padding-top: 10px;
     border-top: 1px solid var(--border-hairline);
+  }
+
+  .modal-footer.empty {
+    display: none;
   }
 
   .footer-actions {

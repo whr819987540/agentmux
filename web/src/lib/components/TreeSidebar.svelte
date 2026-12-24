@@ -14,7 +14,7 @@
   import { listVisibleTerminals } from '../utils/listNavigation';
   import { isImeComposingKey } from '../utils/modalKeys';
   import { nodeMatchesQuery } from '../utils/treeSearch';
-  import { canAnchorToNode, noteDisplayTitle } from '../utils/notesTree';
+  import { NOTE_DRAFT_HINT, canAnchorToNode, noteDisplayTitle } from '../utils/notesTree';
 
   let {
     width = 304,
@@ -49,6 +49,9 @@
   let collapsedDrawerOpen = $state(false);
   let orphanDrawerOpen = $state(false);
   const orphanNotes = $derived(appStore.noteAnchors.orphans);
+  const orphanDrafts = $derived(
+    orphanNotes.filter((o) => appStore.noteIdsWithDraft.has(o.note.id)).length,
+  );
   const reanchorTarget = $derived(
     appStore.selectedNode && canAnchorToNode(appStore.selectedNode) ? appStore.selectedNode : null,
   );
@@ -747,6 +750,9 @@
           <Icon name={orphanDrawerOpen ? 'chevron-down' : 'chevron-right'} size={13} />
           <span>孤立笔记</span>
           <span class="drawer-count">{orphanNotes.length}</span>
+          {#if orphanDrafts > 0 && !orphanDrawerOpen}
+            <span class="draft-tag" title="其中 {orphanDrafts} 篇有未保存的草稿">草稿</span>
+          {/if}
         </button>
 
         {#if orphanDrawerOpen}
@@ -763,6 +769,9 @@
                   onclick={() => void appStore.selectNote(o.note.id)}
                 >
                   <span class="collapsed-title">{noteDisplayTitle(o.note)}</span>
+                  {#if appStore.noteIdsWithDraft.has(o.note.id)}
+                    <span class="draft-tag" title={NOTE_DRAFT_HINT}>有未保存的草稿</span>
+                  {/if}
                   <span class="collapsed-proj">
                     {o.reason === 'collapsed' ? '已收起' : '已退出'}{o.note.anchor.title
                       ? ` · 原挂在：${o.note.anchor.title}`
@@ -1522,6 +1531,11 @@
 
   .orphan-item {
     gap: 6px;
+  }
+
+  .draft-tag {
+    font-size: 10.5px;
+    color: var(--signal-waiting);
   }
 
   .orphan-item.selected {
