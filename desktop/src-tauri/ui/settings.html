@@ -358,7 +358,7 @@
           <div class="version-row">
             <div class="version-meta">
               <strong data-linux="Linux 客户端">Windows 客户端</strong>
-              <span class="ver-chip" id="appVersionText">v1.1.1</span>
+              <span class="ver-chip" id="appVersionText">v1.1.2</span>
               <span class="ver-pill hidden" id="updateAvailPill"></span>
             </div>
             <div class="version-actions">
@@ -891,7 +891,7 @@
         } else if (snap && snap.update_available && snap.latest_version) {
           setStatus('发现新版本 ' + snap.latest_version + '，可点击「自动更新」安装', false);
         } else if (snap && snap.phase === 'up_to_date') {
-          setStatus('当前客户端已是最新版本 (' + (snap.current_version || 'v1.1.1') + ')', false);
+          setStatus('当前客户端已是最新版本 (' + (snap.current_version || 'v1.1.2') + ')', false);
         } else {
           setStatus('暂未获取到版本检测结果，请稍后重试', true);
         }
