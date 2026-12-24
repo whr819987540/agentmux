@@ -191,6 +191,8 @@ export const MAX_FONT_SIZE = 24;
 export const DEFAULT_FONT_SIZE = 14;
 const FONT_SIZE_SAVE_DEBOUNCE_MS = 250;
 const FOCUS_HEARTBEAT_INTERVAL_MS = 30_000;
+/** Longer than the usual key repeat interval (30-50 ms), short enough to feel immediate. */
+const HELD_SWITCH_SETTLE_MS = 120;
 export const UNMATCHED_STATE_REFRESH_DEBOUNCE_MS = 150;
 /**
  * R3-M-28: `tree_updated` events within this window share one /api/tree (and /api/workspaces)
@@ -1973,6 +1975,9 @@ export class AppStore {
   private unmatchedStateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** R3-M-28: coalescing window for tree_updated events. */
   private treeResyncTimer: ReturnType<typeof setTimeout> | null = null;
+  /** `terminalSessionKey` of the session passed over last while nav_list_* is held. */
+  private heldSwitchKey = $state('');
+  private heldSwitchTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * R3-M-28: a tree_updated arrived that no /api/tree request issued since covers yet. Cleared
    * when a request starts (it reflects every change broadcast before it), so the refresh an
@@ -2536,7 +2541,7 @@ export class AppStore {
     this.touchInput = media.touch;
   }
 
-  executeShortcutAction(action: ShortcutActionId): void {
+  executeShortcutAction(action: ShortcutActionId, repeat = false): void {
     switch (action) {
       case 'font_zoom_in':
         this.adjustFontSize(1, true);
@@ -2557,10 +2562,10 @@ export class AppStore {
         void this.navigateForward();
         break;
       case 'nav_list_prev':
-        void this.selectAdjacentListTerminal(-1);
+        void this.selectAdjacentListTerminal(-1, repeat);
         break;
       case 'nav_list_next':
-        void this.selectAdjacentListTerminal(1);
+        void this.selectAdjacentListTerminal(1, repeat);
         break;
       case 'new_project_terminal':
         void this.quickCreateTerminalInCurrentProject();
@@ -2582,8 +2587,8 @@ export class AppStore {
       toggle_project_tags: () => this.executeShortcutAction('toggle_project_tags'),
       nav_back: () => this.executeShortcutAction('nav_back'),
       nav_forward: () => this.executeShortcutAction('nav_forward'),
-      nav_list_prev: () => this.executeShortcutAction('nav_list_prev'),
-      nav_list_next: () => this.executeShortcutAction('nav_list_next'),
+      nav_list_prev: (repeat) => this.executeShortcutAction('nav_list_prev', repeat),
+      nav_list_next: (repeat) => this.executeShortcutAction('nav_list_next', repeat),
       new_project_terminal: () => this.executeShortcutAction('new_project_terminal'),
       jump_urgent: () => this.executeShortcutAction('jump_urgent'),
       quick_switch: () => this.executeShortcutAction('quick_switch'),
@@ -2659,9 +2664,10 @@ export class AppStore {
    * Moves the selection one terminal up (-1) or down (1) the sidebar list of the current
    * scope, skipping ghost rows and rows inside folded subtrees, wrapping at either end.
    * Unlike navigateBack/Forward this follows list order, not the visit history, and it
-   * records the visit like a click does.
+   * records the visit like a click does. While the key is held (`repeat`) the selection
+   * only passes over the sessions; the one it stops at is opened.
    */
-  async selectAdjacentListTerminal(delta: 1 | -1): Promise<boolean> {
+  async selectAdjacentListTerminal(delta: 1 | -1, repeat = false): Promise<boolean> {
     const target = findAdjacentListTerminal(
       this.filteredRoots,
       this.visibleFoldedKeys,
@@ -2673,8 +2679,42 @@ export class AppStore {
       this.showToast('当前列表没有其他终端', 1200);
       return false;
     }
+    if (repeat) {
+      this.passOverTerminal(target);
+      return true;
+    }
     await this.selectNode(target);
     return true;
+  }
+
+  /** The selected terminal is only being passed over: App.svelte does not mount it yet. */
+  get terminalMountDeferred(): boolean {
+    return this.heldSwitchKey !== '' && this.heldSwitchKey === this.terminalSessionKey;
+  }
+
+  /**
+   * Moves the selection without opening the session: mounting each terminal on the way would
+   * connect a WebSocket and a tmux client per key repeat, and selectNode() would mark each
+   * session as read and as visited.
+   */
+  private passOverTerminal(node: TreeNode): void {
+    this.cancelHeldSwitch();
+    this.clearManualUnreadSelectionGuard();
+    this.setSelectedSession(node.tmux_session_id ?? '', node.node_key, node.tmux_created_at ?? 0);
+    this.revealNodeInTree(node);
+    this.heldSwitchKey = this.terminalSessionKey;
+    this.heldSwitchTimer = setTimeout(() => {
+      // Something else may have changed the selection meanwhile, e.g. the session ended.
+      const settled = this.terminalMountDeferred ? this.selectedNode : null;
+      this.cancelHeldSwitch();
+      if (settled?.kind === 'live') void this.selectNode(settled);
+    }, HELD_SWITCH_SETTLE_MS);
+  }
+
+  private cancelHeldSwitch(): void {
+    if (this.heldSwitchTimer) clearTimeout(this.heldSwitchTimer);
+    this.heldSwitchTimer = null;
+    this.heldSwitchKey = '';
   }
 
   showToast(
@@ -3990,6 +4030,7 @@ export class AppStore {
     node: TreeNode,
     options?: { recordHistory?: boolean; passive?: boolean },
   ): Promise<void> {
+    this.cancelHeldSwitch();
     this.clearManualUnreadSelectionGuard();
     this.setSelectedSession(
       node.kind === 'live' ? (node.tmux_session_id ?? '') : '',

@@ -407,17 +407,20 @@
           {/await}
         {/key}
       {:else if appStore.selectedNode?.kind === 'live' && appStore.selectedTmuxSessionID}
-        <!-- R3-M-04: keyed on the session identity, not just `$N` (reused after a tmux restart). -->
-        {#key appStore.terminalSessionKey}
-          {#await loadTerminalPane() then TerminalPane}
-            <TerminalPane
-              tmuxSessionId={appStore.selectedTmuxSessionID}
-              tmuxCreatedAt={appStore.selectedTmuxCreatedAt}
-            />
-          {:catch}
-            <LazyLoadError what="终端组件" inline />
-          {/await}
-        {/key}
+        <!-- Not mounted while a held shortcut only passes over the session. -->
+        {#if !appStore.terminalMountDeferred}
+          <!-- R3-M-04: keyed on the session identity, not just `$N` (reused after a tmux restart). -->
+          {#key appStore.terminalSessionKey}
+            {#await loadTerminalPane() then TerminalPane}
+              <TerminalPane
+                tmuxSessionId={appStore.selectedTmuxSessionID}
+                tmuxCreatedAt={appStore.selectedTmuxCreatedAt}
+              />
+            {:catch}
+              <LazyLoadError what="终端组件" inline />
+            {/await}
+          {/key}
+        {/if}
       {:else if appStore.selectedNode?.kind === 'ghost'}
         {#await loadGhostCard() then GhostCard}
           <GhostCard node={appStore.selectedNode} />
