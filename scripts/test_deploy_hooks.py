@@ -6,6 +6,7 @@ HOME and fake tools; nothing touches a live AgentMux, tmux or systemd.
 from __future__ import annotations
 
 import http.server
+import importlib.util
 import json
 import os
 import shutil
@@ -26,12 +27,13 @@ BASH = shutil.which("bash") or "/bin/bash"
 
 class _Recorder(http.server.BaseHTTPRequestHandler):
     received: list = []
+    status = 200
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         type(self).received.append((self.path, dict(self.headers), body))
-        self.send_response(200)
+        self.send_response(type(self).status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
@@ -55,6 +57,7 @@ class ForwarderTest(unittest.TestCase):
 
     def setUp(self):
         _Recorder.received = []
+        _Recorder.status = 200
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
 
@@ -172,6 +175,75 @@ class ForwarderTest(unittest.TestCase):
         path, headers, _ = _Recorder.received[0]
         self.assertEqual(path, "/api/hooks/claude")
         self.assertNotIn("X-Tmux-Pane", headers)
+
+    def load_hook(self):
+        spec = importlib.util.spec_from_file_location("agentmux_hook_under_test", FORWARDER)
+        hook = importlib.util.module_from_spec(spec)
+        write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec.loader.exec_module(hook)
+        finally:
+            sys.dont_write_bytecode = write_bytecode
+        return hook
+
+    def test_a_delivered_event_imports_no_heavy_modules(self):
+        """The script runs for every event of every agent: importing urllib.request alone
+        costs twice as much CPU as starting Python."""
+        for agent in ("claude", "agy", "codex"):
+            _Recorder.received = []
+            res = subprocess.run(
+                [sys.executable, "-I", "-X", "importtime", str(FORWARDER), "--agent", agent, "--url", f"http://127.0.0.1:{self.port}"],
+                input=b'{"hook_event_name":"PostToolUse"}', capture_output=True, env=self.env(), timeout=10)
+            self.assertEqual(len(_Recorder.received), 1, res.stderr)
+            imported = {line.rpartition("|")[2].strip() for line in res.stderr.decode().splitlines() if line.startswith("import time:")}
+            self.assertIn("socket", imported)
+            self.assertEqual(imported & {"json", "http.client", "urllib.request", "ssl", "email"}, set(), agent)
+
+    def test_large_payload_arrives_whole(self):
+        payload = {"hook_event_name": "PostToolUse", "tool_response": "\u4e2d" * (2 << 20)}
+        res, _ = self.run_hook(FORWARDER, ["--agent", "claude", "--url", f"http://127.0.0.1:{self.port}", "--timeout", "8"], payload)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(_Recorder.received[0][2]), payload)
+
+    def test_rejected_event_is_logged(self):
+        _Recorder.status = 415
+        log = self.home / "hook.log"
+        res, _ = self.run_hook(FORWARDER, ["--agent", "agy", "--url", f"http://127.0.0.1:{self.port}"],
+                               {"hookEventName": "PreToolUse"}, AGENTMUX_HOOK_LOG=str(log))
+        self.assertEqual(json.loads(res.stdout), {"decision": "allow"})
+        self.assertRegex(log.read_text(encoding="utf-8"), r"agent=agy event=PreToolUse .*error=OSError: HTTP 415 ")
+
+    def test_other_urls_still_go_through_urllib(self):
+        res, _ = self.run_hook(FORWARDER, ["--agent", "claude", "--url", f"HTTP://127.0.0.1:{self.port}/api/hooks/claude"], {"hook_event_name": "Stop"},
+                               HTTP_PROXY="http://127.0.0.1:9", http_proxy="http://127.0.0.1:9")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual([r[0] for r in _Recorder.received], ["/api/hooks/claude"])
+        self.assertEqual(_Recorder.received[0][1].get("X-Tmux-Pane"), "%42")
+
+    def test_split_http_url(self):
+        split = self.load_hook().split_http_url
+        self.assertEqual(split("http://127.0.0.1:22180/api/hooks/agy"), ("127.0.0.1", 22180, "127.0.0.1:22180", "/api/hooks/agy"))
+        self.assertEqual(split("http://localhost/term/api/hooks/agy?x=1"), ("localhost", 80, "localhost", "/term/api/hooks/agy?x=1"))
+        self.assertEqual(split("http://[::1]:22180/a"), ("::1", 22180, "[::1]:22180", "/a"))
+        self.assertEqual(split("http://[::1]"), ("::1", 80, "[::1]", "/"))
+        for other in ("https://127.0.0.1/a", "127.0.0.1:22180/a", "http:///a", "http://u@h/a", "http://h:x/a", "http://[::1]x/a", "http://::1/a",
+                      "http://h/a b", "http://h/a\r\nX: y", "http://h/\u4e2d", "http://h/a#b", "http://h?x/a"):
+            self.assertIsNone(split(other), other)
+
+    def test_parse_listen_addr(self):
+        parse = self.load_hook().parse_listen_addr
+        for config, want in (
+            ('listen_addr = "127.0.0.1:1"', "127.0.0.1:1"),
+            ("  listen_addr='127.0.0.1:2'\t# \"x\"\r\n", "127.0.0.1:2"),
+            ('listen_addr = "a:1#b" # c', "a:1#b"),
+            ('# listen_addr = "x"\nlisten_addr2 = "y"\nx = "listen_addr = 1"\nlisten_addr = "z:3"\nlisten_addr = "late"', "z:3"),
+            ('listen_addr = "open', ""),
+            ('listen_addr = "a" b', ""),
+            ("listen_addr = 5", ""),
+            ("listen_addr =", ""),
+            ("", ""),
+        ):
+            self.assertEqual(parse(config), want, config)
 
     def test_failure_is_logged_without_payload_and_never_blocks(self):
         log = self.home / "state" / "hook.log"
