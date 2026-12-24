@@ -167,6 +167,10 @@ func TestCodexProviderInspectPaneTiersAndTitles(t *testing.T) {
 	if det.fp == nil || len(det.fp.links) != 1 {
 		t.Fatalf("expected FD fingerprint on P1a detection, got %+v", det.fp)
 	}
+	// Codex may open another rollout while the old one stays open: keep the short TTL.
+	if det.fp.followsConversation {
+		t.Fatal("a Codex detection must be re-inspected after the short TTL")
+	}
 
 	// Writing session_index.jsonl should override the rollout title on retitle.
 	idxPath := filepath.Join(codexHome, "session_index.jsonl")

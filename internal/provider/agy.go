@@ -312,7 +312,7 @@ func (p *AGYProvider) inspectPaneIn(v *procView, paneCmd string, panePID int, pa
 					rawCID = cid
 					// R3-M-23: the descriptor still pointing at this lock validates a
 					// cached detection (one readlink instead of the whole fd table).
-					det.fp = &detectionFingerprint{procRoot: p.procRoot, pid: pid, links: []linkStamp{lock}}
+					det.fp = &detectionFingerprint{procRoot: p.procRoot, pid: pid, links: []linkStamp{lock}, followsConversation: true}
 				}
 				if lockProfileDir != "" {
 					if prof := p.profileByDataDir(lockProfileDir); prof != nil {

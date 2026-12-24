@@ -697,7 +697,8 @@ func (c *HTTPClient) DeleteContinuation(ctx context.Context, sessionID string) e
 
 // maxMessagesResponseBytes caps one messages page. Rows carry every tool
 // call's full result (a subagent hand-back can be tens of MB), so the page is
-// decoded as a stream instead of being read through doRequest's 16 MB buffer.
+// decoded one message at a time instead of being read through doRequest's 16 MB
+// buffer: only the largest message is ever held in memory, not the page.
 const maxMessagesResponseBytes = 96 << 20
 
 // ErrResponseTooLarge reports a messages page above maxMessagesResponseBytes;
@@ -743,19 +744,62 @@ func (c *HTTPClient) GetMessages(ctx context.Context, sessionID string, mq Messa
 		return nil, parseAPIError(resp.StatusCode, body)
 	}
 	lr := &io.LimitedReader{R: resp.Body, N: maxMessagesResponseBytes + 1}
-	var payload struct {
-		Messages []Message `json:"messages"`
-	}
-	if err := json.NewDecoder(lr).Decode(&payload); err != nil {
+	msgs, err := decodeMessagesPage(lr)
+	if err != nil {
 		if lr.N <= 0 {
 			return nil, fmt.Errorf("%w: messages of %s exceed %d MB per page", ErrResponseTooLarge, sessionID, maxMessagesResponseBytes>>20)
 		}
 		return nil, fmt.Errorf("decode messages of %s: %w", sessionID, err)
 	}
-	if payload.Messages == nil {
-		payload.Messages = []Message{}
+	return msgs, nil
+}
+
+// decodeMessagesPage reads {"messages": [...], ...}. Decoding the object as a whole
+// would buffer the entire page first, including the tool results Message leaves out.
+func decodeMessagesPage(r io.Reader) ([]Message, error) {
+	msgs := []Message{}
+	dec := json.NewDecoder(r)
+	if tok, err := dec.Token(); err != nil {
+		return nil, err
+	} else if tok == nil { // null
+		return msgs, nil
+	} else if tok != json.Delim('{') {
+		return nil, fmt.Errorf("unexpected %v, want an object", tok)
 	}
-	return payload.Messages, nil
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if key != "messages" {
+			var skipped json.RawMessage
+			if err := dec.Decode(&skipped); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if tok, err := dec.Token(); err != nil {
+			return nil, err
+		} else if tok == nil { // null
+			continue
+		} else if tok != json.Delim('[') {
+			return nil, fmt.Errorf("unexpected %v, want an array of messages", tok)
+		}
+		for dec.More() {
+			var m Message
+			if err := dec.Decode(&m); err != nil {
+				return nil, err
+			}
+			msgs = append(msgs, m)
+		}
+		if _, err := dec.Token(); err != nil { // the closing ]
+			return nil, err
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing }
+		return nil, err
+	}
+	return msgs, nil
 }
 
 // RenameSession calls PATCH /api/v1/sessions/{id}/rename. AgentsView stores the
