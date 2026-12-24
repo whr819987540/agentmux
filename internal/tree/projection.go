@@ -309,6 +309,8 @@ type inspectedLive struct {
 	nodeKey      string
 	// otherAVs are the conversations running in the session's other panes (R4-tree-02).
 	otherAVs []string
+	// panes are all panes of the session, selectedPane first (R4F-09).
+	panes []paneCandidate
 }
 
 const pollAVFetchTimeout = 2 * time.Second
@@ -706,13 +708,12 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 				if !ok {
 					continue
 				}
-				if det := liveMatch.detected; det != nil &&
-					det.AVSessionID != "" &&
-					det.AVSessionID != row.ChildAVSessionID &&
-					det.AVSessionID != row.ParentAVSessionID {
+				if next := nextChild(*row, liveMatch.panes); next != nil {
+					det := next.detected
 					switch {
 					case row.Status == "pending":
 						if err := b.store.UpdatePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID); err == nil {
+							recordChildPane(ctx, b.store, row, next.pane.PaneID)
 							row.ChildCID = det.RawCID
 							row.ChildAVSessionID = det.AVSessionID
 							if b.onPendingCID != nil {
@@ -723,6 +724,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 						// Failed waiting for its child, which has now started (an AGY
 						// conversation begins with the first prompt): pending again.
 						if ok, err := b.store.RevivePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID, time.Now()); err == nil && ok {
+							recordChildPane(ctx, b.store, row, next.pane.PaneID)
 							row.Status = "pending"
 							row.ErrorMessage = ""
 							row.ChildCID = det.RawCID
@@ -733,14 +735,9 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 						}
 					}
 				}
-				// A pending row follows its terminal's conversation (above). A failed one
-				// is about the child it failed for: after /clear the terminal runs
-				// another conversation, which has no such relation (R4-tree-05).
-				if row.Status == "failed" && row.ChildAVSessionID != "" &&
-					(liveMatch.detected == nil || liveMatch.detected.AVSessionID != row.ChildAVSessionID) {
-					continue
+				if RelationShown(*row, paneConversations(liveMatch.panes)) {
+					pendingByTmux[row.TmuxSessionID] = *row
 				}
-				pendingByTmux[row.TmuxSessionID] = *row
 			}
 		}
 	}
@@ -1877,7 +1874,7 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 	out := make([]inspectedLive, 0, len(sessions))
 	for _, s := range sessions {
 		sessPanes := panesBySess[s.ID]
-		selectedPane, detected, otherAVs := b.selectBestPane(store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}, sessPanes, now)
+		selectedPane, detected, otherAVs, cands := b.selectBestPane(store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}, sessPanes, now)
 		bellFlag := selectedWindowBellFlag(sessPanes, selectedPane)
 		projName, projColor := b.projects.InferProject(s.CCProject, selectedPane.CWD, s.Name)
 
@@ -1891,6 +1888,7 @@ func (b *Builder) inspectAllSessions(sessions []tmux.Session, panes []tmux.Pane,
 			hidden:       hiddenSet[store.TmuxIdentity{TmuxSessionID: s.ID, TmuxCreatedAt: s.CreatedAt}],
 			nodeKey:      fmt.Sprintf("tmux:%s:%d", s.ID, s.CreatedAt),
 			otherAVs:     otherAVs,
+			panes:        cands,
 		})
 	}
 	return out
@@ -1959,12 +1957,12 @@ func rankSessionPanes(reg *provider.Registry, sessPanes []tmux.Pane) []paneCandi
 	return cands
 }
 
-// selectBestPane returns the pane that stands for a tmux session, what runs in it, and the
-// conversations running in the session's other panes.
-func (b *Builder) selectBestPane(id store.TmuxIdentity, sessPanes []tmux.Pane, now time.Time) (tmux.Pane, *provider.DetectedSession, []string) {
+// selectBestPane returns the pane that stands for a tmux session, what runs in it, the
+// conversations running in the session's other panes, and all panes, that one first.
+func (b *Builder) selectBestPane(id store.TmuxIdentity, sessPanes []tmux.Pane, now time.Time) (tmux.Pane, *provider.DetectedSession, []string, []paneCandidate) {
 	cands := rankSessionPanes(b.registry, sessPanes)
 	if len(cands) == 0 {
-		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}, nil
+		return tmux.Pane{}, &provider.DetectedSession{AgentType: "other"}, nil, nil
 	}
 	var otherAVs []string
 	for i := range cands {
@@ -1974,7 +1972,7 @@ func (b *Builder) selectBestPane(id store.TmuxIdentity, sessPanes []tmux.Pane, n
 			otherAVs = append(otherAVs, det.AVSessionID)
 		}
 	}
-	return cands[0].pane, cands[0].detected, otherAVs
+	return cands[0].pane, cands[0].detected, otherAVs, cands
 }
 
 func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agentsview.Session, logicalParent map[string]string) []state.LiveSessionInfo {

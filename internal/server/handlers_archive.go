@@ -474,7 +474,7 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 		warn("move notes to %s: %v", sess.ID, err)
 	}
 
-	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name)
+	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name, row.AVSessionID)
 	if err != nil {
 		warn("move pending continuation to %s: %v", sess.ID, err)
 	}
@@ -487,6 +487,7 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 			TmuxCreatedAt:     sess.CreatedAt,
 			AgentType:         plan.AgentType,
 			ProfileID:         plan.ProfileID,
+			ChildPaneID:       s.findSessionPaneID(bctx, sess.ID),
 			ParentAVSessionID: row.ParentAVSessionID,
 			Status:            "pending",
 		}); err == nil {

@@ -729,7 +729,11 @@ WHERE (tmux_session_id = ? AND tmux_created_at = ?) OR member_key = ?`,
 // lost session of the old server waiting for its own restore) are left alone; only
 // a row already recorded for exactly the new generation is replaced. It reports
 // whether a row moved.
-func (s *Store) MovePendingContinuation(ctx context.Context, from, to TmuxIdentity, newName string) (bool, error) {
+//
+// avSessionID is the conversation the lost session ran last ("" if none), the one the
+// restored session resumes. A relation of another child stays behind, to be synced by
+// itself: in the restored session it would pass to that conversation (R4F-08).
+func (s *Store) MovePendingContinuation(ctx context.Context, from, to TmuxIdentity, newName, avSessionID string) (bool, error) {
 	if from.TmuxSessionID == "" || to.TmuxSessionID == "" {
 		return false, nil
 	}
@@ -742,8 +746,9 @@ func (s *Store) MovePendingContinuation(ctx context.Context, from, to TmuxIdenti
 	var id int64
 	err = tx.QueryRowContext(ctx, `
 SELECT id FROM pending_continuations
-WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('pending','failed')`,
-		from.TmuxSessionID, from.TmuxCreatedAt).Scan(&id)
+WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('pending','failed')
+  AND (child_av_session_id IN ('', ?) OR (? = '' AND status = 'pending'))`,
+		from.TmuxSessionID, from.TmuxCreatedAt, avSessionID, avSessionID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -756,7 +761,7 @@ WHERE tmux_session_id = ? AND tmux_created_at = ? AND status IN ('pending','fail
 	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE pending_continuations
-SET tmux_session_id = ?, tmux_created_at = ?, tmux_session_name = ?, status = 'pending', error_message = '',
+SET tmux_session_id = ?, tmux_created_at = ?, tmux_session_name = ?, status = 'pending', error_message = '', child_pane_id = '',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE id = ?`, to.TmuxSessionID, to.TmuxCreatedAt, newName, id); err != nil {
 		return false, fmt.Errorf("move pending continuation %d: %w", id, err)

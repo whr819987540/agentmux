@@ -41,6 +41,10 @@ type Store struct {
 	titles  map[string]SessionTitle
 }
 
+// PendingContinuation is a child -> parent relation on its way to AgentsView. A tmux
+// session generation has one, which follows the conversation of the pane ChildPaneID. When
+// the session takes on another relation, an unsynced one of a child it no longer shows is
+// detached: it is then stored under its child instead (see detachedTmuxID, R4F-08).
 type PendingContinuation struct {
 	ID                int64  `json:"id"`
 	TmuxSessionID     string `json:"tmux_session_id"`
@@ -51,6 +55,7 @@ type PendingContinuation struct {
 	ChildCID          string `json:"child_cid"`
 	ChildAVSessionID  string `json:"child_av_session_id"`
 	ChildDetectedAt   string `json:"child_detected_at,omitempty"`
+	ChildPaneID       string `json:"child_pane_id,omitempty"` // tmux pane of the child, "" if unknown
 	ParentAVSessionID string `json:"parent_av_session_id"`
 	Status            string `json:"status"` // "pending" | "synced" | "failed"
 	ErrorMessage      string `json:"error_message"`
@@ -360,6 +365,7 @@ CREATE TABLE IF NOT EXISTS pending_continuations (
     created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     synced_at             TEXT,
+    child_pane_id         TEXT NOT NULL DEFAULT '',
     UNIQUE (tmux_session_id, tmux_created_at)
 );
 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_continuations(status);
@@ -426,6 +432,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migratePendingContinuationsGenerationKey(ctx); err != nil {
+		return err
+	}
+	if err := s.migratePendingContinuationsChildPane(ctx); err != nil {
 		return err
 	}
 	if err := s.migrateRuntimeStatesColumns(ctx); err != nil {
@@ -557,7 +566,23 @@ func (s *Store) migratePendingContinuationsChildDetectedAt(ctx context.Context) 
 	return nil
 }
 
-// pendingContinuationColumns lists every pending_continuations column, in table order.
+// migratePendingContinuationsChildPane adds child_pane_id (R4F-09), "" (unknown) for the
+// existing rows. Versions before it ignore the column. The table's key stays as it is on
+// purpose: v1.1.1 and older rebuild a table without that UNIQUE clause when they open it,
+// and would not start again after a rollback.
+func (s *Store) migratePendingContinuationsChildPane(ctx context.Context) error {
+	cols, err := s.tableColumns(ctx, "pending_continuations")
+	if err != nil || cols["child_pane_id"] {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE pending_continuations ADD COLUMN child_pane_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add pending_continuations.child_pane_id: %w", err)
+	}
+	return nil
+}
+
+// pendingContinuationColumns lists the pending_continuations columns the generation key
+// migration copies, in table order.
 const pendingContinuationColumns = `id, tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
     child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
     created_at, updated_at, synced_at`
@@ -685,7 +710,14 @@ func (s *Store) migrateWorkspaceMembersColumns(ctx context.Context) error {
 
 // --- pending_continuations CRUD ---
 
+// UpsertPendingContinuation stores p as the relation of its tmux session generation,
+// replacing the one it had. See EnqueueContinuation for a session that may still hold the
+// relation of another child.
 func (s *Store) UpsertPendingContinuation(ctx context.Context, p PendingContinuation) (int64, error) {
+	return upsertPendingContinuation(ctx, s.db, p)
+}
+
+func upsertPendingContinuation(ctx context.Context, q wsQuerier, p PendingContinuation) (int64, error) {
 	if p.Status == "" {
 		p.Status = "pending"
 	}
@@ -693,11 +725,11 @@ func (s *Store) UpsertPendingContinuation(ctx context.Context, p PendingContinua
 	if p.ChildAVSessionID == "" {
 		childDetectedAt = ""
 	}
-	const q = `
+	const query = `
 INSERT INTO pending_continuations (
     tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
     child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
-    created_at, updated_at, synced_at
+    created_at, updated_at, synced_at, child_pane_id
 ) VALUES (
     ?, ?, ?, ?, ?,
     ?, ?,
@@ -707,7 +739,7 @@ INSERT INTO pending_continuations (
         ELSE ''
     END,
     ?, ?, ?,
-    strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL
+    strftime('%Y-%m-%dT%H:%M:%fZ','now'), strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL, ?
 )
 ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
     tmux_session_name = excluded.tmux_session_name,
@@ -721,26 +753,105 @@ ON CONFLICT(tmux_session_id, tmux_created_at) DO UPDATE SET
     error_message = excluded.error_message,
     created_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-    synced_at = NULL
+    synced_at = NULL,
+    child_pane_id = excluded.child_pane_id
 RETURNING id;`
 	var id int64
-	if err := s.db.QueryRowContext(ctx, q,
+	if err := q.QueryRowContext(ctx, query,
 		p.TmuxSessionID, p.TmuxSessionName, p.TmuxCreatedAt, p.AgentType, p.ProfileID,
 		p.ChildCID, p.ChildAVSessionID,
 		childDetectedAt, childDetectedAt, p.ChildAVSessionID,
-		p.ParentAVSessionID, p.Status, p.ErrorMessage,
+		p.ParentAVSessionID, p.Status, p.ErrorMessage, p.ChildPaneID,
 	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("upsert pending_continuation: %w", err)
 	}
 	return id, nil
 }
 
+// detachedTmuxID stands in the tmux_session_id column of a relation stored under its child
+// instead of a tmux session (with tmux_created_at 0), which the table's key then keeps
+// unique per child. It is no tmux ID, so the row reads as one whose session has ended:
+// pushed until AgentsView has it, and no longer moving on to another conversation. Older
+// versions treat it the same way.
+func detachedTmuxID(childAVSessionID string) string { return "child:" + childAVSessionID }
+
+// EnqueueContinuation stores p, the relation the user gave the conversation its tmux
+// session shows now. If the session holds the unsynced relation of another child
+// (replaces reports false for it), that one is detached, not overwritten (R4F-08); one
+// still waiting for its child stays, and p itself is stored detached. Unsynced relations p
+// supersedes, those of the same child elsewhere, are deleted: a later retry would push
+// the old parent over the new one. replaces must not use the store.
+func (s *Store) EnqueueContinuation(ctx context.Context, p PendingContinuation, replaces func(PendingContinuation) bool) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin enqueue continuation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := listPendingContinuations(ctx, tx, "pending", "failed")
+	if err != nil {
+		return 0, err
+	}
+	drop := func(id int64) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_continuations WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("drop superseded pending_continuation: %w", err)
+		}
+		return nil
+	}
+	target := p
+	for _, row := range rows {
+		sameChild := p.ChildAVSessionID != "" && row.ChildAVSessionID == p.ChildAVSessionID
+		if row.TmuxSessionID != p.TmuxSessionID || row.TmuxCreatedAt != p.TmuxCreatedAt {
+			if sameChild {
+				if err := drop(row.ID); err != nil {
+					return 0, err
+				}
+			}
+			continue
+		}
+		switch {
+		case sameChild || replaces(row):
+			// Overwritten below.
+		case row.ChildAVSessionID != "":
+			if err := detachContinuation(ctx, tx, row); err != nil {
+				return 0, err
+			}
+		case p.ChildAVSessionID != "":
+			target.TmuxSessionID, target.TmuxCreatedAt = detachedTmuxID(p.ChildAVSessionID), 0
+		}
+	}
+	id, err := upsertPendingContinuation(ctx, tx, target)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit enqueue continuation: %w", err)
+	}
+	return id, nil
+}
+
+// detachContinuation stores row under its child, replacing an older relation kept there.
+func detachContinuation(ctx context.Context, tx *sql.Tx, row PendingContinuation) error {
+	id := detachedTmuxID(row.ChildAVSessionID)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_continuations WHERE tmux_session_id = ? AND id <> ?`, id, row.ID); err != nil {
+		return fmt.Errorf("replace detached pending_continuation: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE pending_continuations SET tmux_session_id = ?, tmux_created_at = 0 WHERE id = ?`, id, row.ID); err != nil {
+		return fmt.Errorf("detach pending_continuation: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) ListPendingContinuations(ctx context.Context, statuses ...string) ([]PendingContinuation, error) {
+	return listPendingContinuations(ctx, s.db, statuses...)
+}
+
+func listPendingContinuations(ctx context.Context, q wsQuerier, statuses ...string) ([]PendingContinuation, error) {
 	var args []any
 	var sb strings.Builder
 	sb.WriteString(`SELECT id, tmux_session_id, tmux_session_name, tmux_created_at, agent_type, profile_id,
        child_cid, child_av_session_id, child_detected_at, parent_av_session_id, status, error_message,
-       created_at, updated_at, COALESCE(synced_at, '')
+       created_at, updated_at, COALESCE(synced_at, ''), child_pane_id
 FROM pending_continuations`)
 	if len(statuses) > 0 {
 		sb.WriteString(" WHERE status IN (")
@@ -755,7 +866,7 @@ FROM pending_continuations`)
 	}
 	sb.WriteString(" ORDER BY id ASC")
 
-	rows, err := s.db.QueryContext(ctx, sb.String(), args...)
+	rows, err := q.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list pending_continuations: %w", err)
 	}
@@ -768,7 +879,7 @@ FROM pending_continuations`)
 			&item.ID, &item.TmuxSessionID, &item.TmuxSessionName, &item.TmuxCreatedAt,
 			&item.AgentType, &item.ProfileID, &item.ChildCID, &item.ChildAVSessionID,
 			&item.ChildDetectedAt, &item.ParentAVSessionID, &item.Status, &item.ErrorMessage,
-			&item.CreatedAt, &item.UpdatedAt, &item.SyncedAt,
+			&item.CreatedAt, &item.UpdatedAt, &item.SyncedAt, &item.ChildPaneID,
 		); err != nil {
 			return nil, fmt.Errorf("scan pending_continuation: %w", err)
 		}
@@ -800,10 +911,19 @@ SET child_detected_at = CASE
     child_cid = ?,
     child_av_session_id = ?,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id = ?;`
+WHERE id = ? AND tmux_session_id NOT LIKE 'child:%';` // a detached relation keeps its child
 	_, err := s.db.ExecContext(ctx, q, childAVSessionID, childAVSessionID, ts, childCID, childAVSessionID, id)
 	if err != nil {
 		return fmt.Errorf("update pending_continuation child: %w", err)
+	}
+	return nil
+}
+
+// SetPendingContinuationPane records the pane a relation follows. It is bookkeeping, not
+// progress of the relation: updated_at stays.
+func (s *Store) SetPendingContinuationPane(ctx context.Context, id int64, paneID string) error {
+	if _, err := s.db.ExecContext(ctx, `UPDATE pending_continuations SET child_pane_id = ? WHERE id = ?`, paneID, id); err != nil {
+		return fmt.Errorf("set pending_continuation pane: %w", err)
 	}
 	return nil
 }
