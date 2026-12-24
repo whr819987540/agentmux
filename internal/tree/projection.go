@@ -331,6 +331,7 @@ func (b *Builder) PollLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 
 func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV bool) ([]state.LiveSessionInfo, error) {
 	listedAt := time.Now() // wall clock: the syncer compares it with row timestamps
+	noteGen := b.store.NoteAnchorGen()
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -344,7 +345,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 
 	b.syncWorkspaceMembers(ctx, inspected)
 	b.promoteLiveLegacyWorkspaceMembers(ctx, inspected)
-	b.backfillNoteAVIDs(ctx, inspected)
+	b.backfillNoteAVIDs(ctx, inspected, noteGen)
 	b.syncSessionOrder(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
@@ -650,6 +651,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	if b.stateMachine != nil {
 		snapshotSeq = b.stateMachine.BeginLiveSnapshot()
 	}
+	noteGen := b.store.NoteAnchorGen()
 	sessions, panes, err := b.fetchTmuxState(ctx)
 	if err != nil {
 		return nil, err
@@ -663,7 +665,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	primaryByAV, hiddenByAV := assignLiveNodeKeys(inspected)
 
 	b.syncWorkspaceMembers(ctx, inspected)
-	b.backfillNoteAVIDs(ctx, inspected)
+	b.backfillNoteAVIDs(ctx, inspected, noteGen)
 	b.syncSessionOrder(ctx, inspected)
 
 	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
@@ -1686,7 +1688,9 @@ func (b *Builder) promoteLiveLegacyWorkspaceMembers(ctx context.Context, inspect
 // tmux identity, so a note stays attached after its session's node key upgrades from
 // tmux:<sid>:<created> to av:<id> and after the session exits. Steady state costs no
 // statement: the store skips the lookup while no note awaits an AV ID (R3-L-23).
-func (b *Builder) backfillNoteAVIDs(ctx context.Context, inspected []inspectedLive) {
+// noteGen is store.NoteAnchorGen from before inspected was listed: a note anchored since
+// may belong to a session inspected does not have yet, not to one that is gone (R4F-10).
+func (b *Builder) backfillNoteAVIDs(ctx context.Context, inspected []inspectedLive, noteGen uint64) {
 	if b.store == nil {
 		return
 	}
@@ -1724,7 +1728,7 @@ func (b *Builder) backfillNoteAVIDs(ctx context.Context, inspected []inspectedLi
 		changed += n
 	}
 	if !stillPending {
-		b.store.SettleNotesAVBackfill()
+		b.store.SettleNotesAVBackfill(noteGen)
 	}
 	if changed > 0 && b.stateMachine != nil {
 		b.stateMachine.BroadcastNotesUpdated(state.NotesUpdatedPayload{Reason: "anchor_backfilled"})
