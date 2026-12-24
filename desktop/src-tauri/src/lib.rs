@@ -7,9 +7,9 @@ mod win32;
 use agentmux_core::shell::{
     autostart_command, autostart_needs_write, fit_logical_size, is_offline_page_url,
     launched_minimized, load_window_geometry, main_load_failure, offline_page_url,
-    restore_main_geometry, save_window_geometry, HiddenSuspendTimer, MainLoadOutcome,
-    MainLoadState, MainPlacement, MainWindowView, PageCrashRecovery, WindowGeometry, WorkArea,
-    MAIN_MIN_SIZE, SUSPEND_HIDDEN_AFTER, WEB_ERROR_PAGE_PROCESS_GONE,
+    restore_main_geometry, save_window_geometry, HiddenSuspendTimer, LogicalWindowSize,
+    MainLoadOutcome, MainLoadState, MainPlacement, MainWindowView, PageCrashRecovery,
+    WindowGeometry, WorkArea, MAIN_MIN_SIZE, SUSPEND_HIDDEN_AFTER, WEB_ERROR_PAGE_PROCESS_GONE,
 };
 use agentmux_core::{
     build_init_script, normalize_external_http_url, normalize_tag,
@@ -833,12 +833,15 @@ fn main_window_view(win: &tauri::Window) -> MainWindowView {
     }
 }
 
-/// Size of the window in physical pixels, the way `set_size` takes it.
-fn restorable_size(win: &tauri::Window) -> Option<(u32, u32)> {
+/// Size of the window in physical pixels, the way `set_size` takes it, and on Wayland also in
+/// logical ones.
+fn restorable_size(win: &tauri::Window) -> Option<(u32, u32, Option<LogicalWindowSize>)> {
     #[cfg(target_os = "linux")]
     return win32::restorable_size(win);
     #[cfg(not(target_os = "linux"))]
-    win.inner_size().ok().map(|size| (size.width, size.height))
+    win.inner_size()
+        .ok()
+        .map(|size| (size.width, size.height, None))
 }
 
 /// Remembers the current placement of `"main"` (R3-L-15). Main thread only.
@@ -848,7 +851,14 @@ fn remember_main_geometry(app: &AppHandle, win: &tauri::Window) {
         .outer_position()
         .ok()
         .zip(restorable_size(win))
-        .map(|(pos, (width, height))| (pos.x, pos.y, width, height));
+        .map(|(pos, (width, height, logical))| WindowGeometry {
+            x: pos.x,
+            y: pos.y,
+            width,
+            height,
+            maximized: false,
+            logical,
+        });
     if let Some(state) = app.try_state::<AppState>() {
         state
             .main_placement
@@ -1157,9 +1167,10 @@ fn build_main_window_blocking(
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("AgentMux")
         .min_inner_size(MAIN_MIN_SIZE.0, MAIN_MIN_SIZE.1);
-    builder = match placement {
-        Some((g, scale)) => builder
-            .inner_size(f64::from(g.width) / scale, f64::from(g.height) / scale)
+    let logical_size = placement.map(|(g, scale)| g.logical_size(scale));
+    builder = match placement.zip(logical_size) {
+        Some(((g, scale), (width, height))) => builder
+            .inner_size(width, height)
             .position(f64::from(g.x) / scale, f64::from(g.y) / scale),
         None => builder.inner_size(1360.0, 860.0).center(),
     };
@@ -1219,9 +1230,16 @@ fn build_main_window_blocking(
     win32::configure_webview2(&win, move |url, outcome| {
         handle_main_load_result(&load_app, url, outcome)
     });
-    if let Some((g, _)) = placement {
+    if let Some(((g, _), (width, height))) = placement.zip(logical_size) {
         // The builder took logical units; pin the exact physical placement (mixed DPI).
-        let _ = win.set_size(tauri::PhysicalSize::new(g.width, g.height));
+        // GTK sizes are logical: a physical one would be converted with the scale of whichever
+        // monitor the Wayland compositor has put the window on (R4F-23). X11 has one scale.
+        let size = if cfg!(target_os = "linux") {
+            tauri::Size::Logical(tauri::LogicalSize::new(width, height))
+        } else {
+            tauri::Size::Physical(tauri::PhysicalSize::new(g.width, g.height))
+        };
+        let _ = win.set_size(size);
         let _ = win.set_position(tauri::PhysicalPosition::new(g.x, g.y));
         let maximize = app.try_state::<AppState>().is_some_and(|state| {
             state

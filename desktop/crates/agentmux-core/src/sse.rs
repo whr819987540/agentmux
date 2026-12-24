@@ -4,7 +4,7 @@ use crate::notify::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseFrame {
@@ -62,6 +62,9 @@ pub struct SnapshotSessionState {
     pub detail: String,
     #[serde(default)]
     pub unread_done: bool,
+    /// When the server last changed the session (see [`ReplayFilter`]).
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 /// The `snapshot` frame the server sends first on every SSE connection. The (large) `tree`
@@ -306,6 +309,104 @@ impl SessionTracker {
             summary,
             resolved_tags,
         }
+    }
+}
+
+/// A server timestamp, comparable: UTC in Go's `RFC3339Nano`, which cuts trailing zeros off the
+/// fraction, so the strings themselves are not.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ServerTime {
+    seconds: String,
+    nanos: u32,
+}
+
+impl ServerTime {
+    fn parse(raw: &str) -> Option<Self> {
+        let utc = raw.trim().strip_suffix('Z')?;
+        let (seconds, fraction) = utc.split_once('.').unwrap_or((utc, "0"));
+        // "2026-12-24T10:00:00"
+        if seconds.len() != 19 || fraction.len() > 9 {
+            return None;
+        }
+        Some(Self {
+            seconds: seconds.to_string(),
+            nanos: format!("{fraction:0<9}").parse().ok()?,
+        })
+    }
+}
+
+/// How long after a `snapshot` events from before it are expected: the server sends them right
+/// behind it. The limit keeps a server clock that was set back from hiding new events for long.
+const REPLAY_WINDOW: Duration = Duration::from_secs(10);
+
+/// Recognises events that are older than the `snapshot` they arrive behind (R4F-22).
+///
+/// The server subscribes a client first and then builds the snapshot, which can take seconds.
+/// What changes meanwhile is part of the snapshot and still queued as events. Taken for news,
+/// they lead a session through states it has already left, and one that the offline summary
+/// has just announced as waiting is announced again.
+///
+/// Relies on the server (`internal/state/machine.go`): `updated_at` in the snapshot and the
+/// `timestamp` of a `state_changed` come from the same clock, read while holding the state
+/// machine's lock. An event older than `updated_at` was therefore sent before the snapshot was
+/// taken, whatever the client's clock says. The reverse does not hold: the event for a session
+/// just bound to a conversation carries the time of the binding, not of its last change, and
+/// can be newer than `updated_at` although the snapshot includes it. So "not older" means
+/// "unknown", and such an event is handled like any other.
+#[derive(Debug, Default)]
+pub struct ReplayFilter {
+    received: Option<Instant>,
+    states: HashMap<String, (KnownSession, ServerTime)>,
+    /// Time of the last change in the snapshot.
+    newest: Option<ServerTime>,
+}
+
+impl ReplayFilter {
+    pub fn snapshot_received(&mut self, snap: &SnapshotEvent, now: Instant) {
+        self.received = Some(now);
+        self.states = snap
+            .states
+            .iter()
+            .filter_map(|(key, st)| {
+                let known = KnownSession {
+                    tmux_session_id: st.tmux_session_id.trim().to_string(),
+                    attention: attention_of(&st.state, st.unread_done),
+                };
+                Some((key.clone(), (known, ServerTime::parse(&st.updated_at)?)))
+            })
+            .collect();
+        self.newest = self.states.values().map(|(_, at)| at.clone()).max();
+    }
+
+    /// Time of `ev` while the events queued behind the snapshot may still arrive.
+    fn replayed_at(&self, ev: &StateChangedEvent, now: Instant) -> Option<ServerTime> {
+        self.received
+            .filter(|at| now.saturating_duration_since(*at) < REPLAY_WINDOW)
+            .and_then(|_| ServerTime::parse(&ev.timestamp))
+    }
+
+    /// Whether the session has already left the state `ev` reports, according to the snapshot:
+    /// ignore the event. One that still applies is not outdated, however old it is, because
+    /// the user may not have been told yet.
+    pub fn is_outdated(&self, ev: &StateChangedEvent, now: Instant) -> bool {
+        let Some(at) = self.replayed_at(ev, now) else {
+            return false;
+        };
+        self.states
+            .get(ev.node_key.trim())
+            .is_some_and(|(known, changed_at)| {
+                at < *changed_at
+                    && known.tmux_session_id == ev.tmux_session_id.trim()
+                    && known.attention != attention_of(&ev.state, ev.unread_done)
+            })
+    }
+
+    /// Whether the `unread_count` of `ev` is older than the snapshot. The last change before
+    /// the snapshot does not count as older, so the final value is always taken.
+    pub fn has_outdated_count(&self, ev: &StateChangedEvent, now: Instant) -> bool {
+        self.replayed_at(ev, now)
+            .zip(self.newest.as_ref())
+            .is_some_and(|(at, newest)| at < *newest)
     }
 }
 
@@ -711,6 +812,195 @@ mod tests {
         assert!(rec.summary.startup);
         assert_eq!(rec.summary.waiting.len(), 1);
         assert_eq!(rec.summary.to_action(&DesktopConfig::default()).unwrap().title, "1 个会话正在等待确认");
+    }
+
+    /// `state_changed` of session `$n` at second `at` of the server clock.
+    fn event_at(n: u32, state: &str, at: &str) -> StateChangedEvent {
+        StateChangedEvent {
+            timestamp: format!("2026-12-24T10:00:{at}Z"),
+            should_notify: matches!(state, "waiting_input" | "done"),
+            ..state_event(&format!("tmux:${n}:1"), &format!("${n}"), state, "")
+        }
+    }
+
+    fn snapshot_at(sessions: &[(u32, &str, &str)]) -> SnapshotEvent {
+        let states: serde_json::Map<_, _> = sessions
+            .iter()
+            .map(|(n, state, at)| {
+                (
+                    format!("tmux:${n}:1"),
+                    serde_json::json!({
+                        "tmux_session_id": format!("${n}"),
+                        "state": state,
+                        "updated_at": format!("2026-12-24T10:00:{at}Z"),
+                    }),
+                )
+            })
+            .collect();
+        let json = serde_json::json!({ "states": states }).to_string();
+        parse_snapshot(&snapshot_frame(&json)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_summarised_session_is_not_announced_again_by_events_from_before_the_snapshot() {
+        // R4F-22: while the server built the snapshot, the session asked, was approved and
+        // asked again. All of that is queued behind the snapshot.
+        let snap = snapshot_at(&[(1, "waiting_input", "03.25")]);
+        let queued = [
+            event_at(1, "waiting_input", "01"),
+            event_at(1, "working", "02.5"),
+            event_at(1, "waiting_input", "03.25"),
+        ];
+        let cfg = DesktopConfig::default();
+        let now = Instant::now();
+        let mut router = crate::notify::NotificationRouter::new();
+        let mut replay = ReplayFilter::default();
+        replay.snapshot_received(&snap, now);
+        router.sync_snapshot(&snap);
+        router.mark_notified("tmux:$1:1", "waiting_input", now);
+
+        let mut announce = |ev: &StateChangedEvent| {
+            !replay.is_outdated(ev, now)
+                && router.evaluate_at(ev, &cfg, false, None, now).is_some()
+        };
+        for ev in &queued {
+            assert!(!announce(ev), "{} at {}", ev.state, ev.timestamp);
+        }
+        // What happens after the snapshot is news.
+        assert!(!announce(&event_at(1, "working", "04")));
+        assert!(announce(&event_at(1, "waiting_input", "04.000000001")));
+    }
+
+    #[test]
+    fn a_change_during_the_first_connect_is_announced_once_if_it_still_applies() {
+        // R4F-22: the workbench is on screen, so the first snapshot is only the baseline.
+        let announced = |snap: SnapshotEvent, queued: &[StateChangedEvent]| {
+            let now = Instant::now();
+            let mut tracker = SessionTracker::new();
+            let mut router = crate::notify::NotificationRouter::new();
+            let mut replay = ReplayFilter::default();
+            router.sync_snapshot(&snap);
+            replay.snapshot_received(&snap, now);
+            assert!(tracker.reconcile_snapshot(&snap).summary.startup);
+
+            let cfg = DesktopConfig::default();
+            let mut states = Vec::new();
+            for ev in queued {
+                if replay.is_outdated(ev, now) {
+                    continue;
+                }
+                tracker.observe_state_changed(ev);
+                states.extend(router.evaluate_at(ev, &cfg, false, None, now).map(|a| a.state));
+            }
+            // The replay must not have moved the known states back: the same snapshot again
+            // (a reconnect) has nothing to report.
+            let again = tracker.reconcile_snapshot(&snap);
+            assert!(again.summary.is_empty() && again.resolved_tags.is_empty(), "{again:?}");
+            states
+        };
+
+        for state in ["waiting_input", "done"] {
+            // Still waiting / finished at the snapshot: exactly one notification.
+            assert_eq!(
+                announced(snapshot_at(&[(1, state, "02")]), &[event_at(1, state, "02")]),
+                [state]
+            );
+            // Also when it went back and forth meanwhile.
+            assert_eq!(
+                announced(
+                    snapshot_at(&[(1, state, "03")]),
+                    &[event_at(1, state, "01"), event_at(1, "working", "02"), event_at(1, state, "03")],
+                ),
+                [state]
+            );
+            // Handled before the snapshot: the old event is no news.
+            assert!(announced(
+                snapshot_at(&[(1, "working", "03")]),
+                &[event_at(1, state, "02"), event_at(1, "working", "03")],
+            )
+            .is_empty());
+        }
+    }
+
+    #[test]
+    fn a_session_bound_before_the_snapshot_is_announced_once() {
+        // Its event has the time of the binding (05), later than `updated_at` (02): the filter
+        // cannot tell that it is from before the snapshot, and must not guess.
+        let snap = snapshot_at(&[(1, "waiting_input", "02"), (2, "working", "04")]);
+        let bound = event_at(1, "waiting_input", "05");
+        let now = Instant::now();
+        let mut replay = ReplayFilter::default();
+        replay.snapshot_received(&snap, now);
+        assert!(!replay.is_outdated(&bound, now));
+        assert!(!replay.has_outdated_count(&bound, now));
+
+        let cfg = DesktopConfig::default();
+        // First connect, nothing summarised: the event is the only announcement.
+        let mut router = crate::notify::NotificationRouter::new();
+        router.sync_snapshot(&snap);
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_some());
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_none());
+        // Reconnect: the summary was the announcement.
+        let mut router = crate::notify::NotificationRouter::new();
+        router.sync_snapshot(&snap);
+        router.mark_notified("tmux:$1:1", "waiting_input", now);
+        assert!(router.evaluate_at(&bound, &cfg, false, None, now).is_none());
+
+        // Approved between the binding and the snapshot: that change is newer than both.
+        replay.snapshot_received(&snapshot_at(&[(1, "working", "06")]), now);
+        assert!(replay.is_outdated(&bound, now));
+    }
+
+    #[test]
+    fn only_states_the_session_has_left_are_outdated() {
+        let now = Instant::now();
+        let mut replay = ReplayFilter::default();
+        assert!(!replay.is_outdated(&event_at(1, "working", "00"), now), "no snapshot yet");
+        replay.snapshot_received(
+            &snapshot_at(&[(1, "waiting_input", "05"), (2, "working", "09.1")]),
+            now,
+        );
+        // Not summarised (the window was in front): the event is the only announcement.
+        assert!(!replay.is_outdated(&event_at(1, "waiting_input", "01"), now));
+        assert!(replay.is_outdated(&event_at(1, "working", "04.999999999"), now));
+        assert!(replay.is_outdated(&event_at(2, "done", "09.09"), now), "as numbers, 09.09 < 09.1");
+        // Same time or newer, another session, unknown time: never dropped.
+        assert!(!replay.is_outdated(&event_at(1, "working", "05"), now));
+        assert!(!replay.is_outdated(&event_at(2, "done", "09.11"), now));
+        assert!(!replay.is_outdated(&event_at(3, "waiting_input", "01"), now));
+        let mut reused_key = event_at(1, "working", "01");
+        reused_key.tmux_session_id = "$7".to_string();
+        assert!(!replay.is_outdated(&reused_key, now));
+        for timestamp in ["", "t", "2026-12-24T10:00:01+08:00", "2026-12-24T10:00:01.xZ"] {
+            let mut ev = event_at(1, "working", "01");
+            ev.timestamp = timestamp.to_string();
+            assert!(!replay.is_outdated(&ev, now), "{timestamp:?}");
+        }
+        // The server clock was set back later on: only the first seconds are affected.
+        let later = now + REPLAY_WINDOW;
+        assert!(!replay.is_outdated(&event_at(1, "working", "01"), later));
+        assert!(!replay.has_outdated_count(&event_at(1, "working", "01"), later));
+
+        // An older server without `updated_at`.
+        let mut old_server = snapshot_at(&[(1, "waiting_input", "05")]);
+        old_server.states.values_mut().for_each(|st| st.updated_at.clear());
+        replay.snapshot_received(&old_server, now);
+        assert!(!replay.is_outdated(&event_at(1, "working", "01"), now));
+        assert!(!replay.has_outdated_count(&event_at(1, "working", "01"), now));
+    }
+
+    #[test]
+    fn a_pending_count_from_before_the_snapshot_is_recognised() {
+        // `$2` became idle (nothing pending) before `$1` started waiting. The old zero must
+        // not retract the summary about `$1`.
+        let now = Instant::now();
+        let mut replay = ReplayFilter::default();
+        replay.snapshot_received(&snapshot_at(&[(1, "waiting_input", "03"), (2, "idle", "02")]), now);
+        let idle = event_at(2, "idle", "02");
+        assert!(!replay.is_outdated(&idle, now), "still its state");
+        assert!(replay.has_outdated_count(&idle, now));
+        assert!(!replay.has_outdated_count(&event_at(1, "waiting_input", "03"), now));
+        assert!(!replay.has_outdated_count(&event_at(2, "working", "03.5"), now));
     }
 
     #[test]

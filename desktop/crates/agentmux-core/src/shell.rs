@@ -343,6 +343,13 @@ const MAX_WORK_AREA_SHARE: f64 = 0.92;
 /// How much of a saved window must still be on some monitor to reuse its position.
 const MIN_VISIBLE_PX: i64 = 96;
 
+/// A window size in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalWindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Saved placement of `"main"` in physical pixels (outer position, inner size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowGeometry {
@@ -352,6 +359,21 @@ pub struct WindowGeometry {
     pub height: u32,
     #[serde(default)]
     pub maximized: bool,
+    /// Only written on Wayland, where it counts instead of `width` and `height` (R4F-23). A
+    /// Wayland window is not told its position, so with monitors of different scales nobody
+    /// can tell later which scale the physical size was for. Older versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical: Option<LogicalWindowSize>,
+}
+
+impl WindowGeometry {
+    /// Size for a new window in logical pixels; `scale` is that of the monitor `x`/`y` is on.
+    pub fn logical_size(&self, scale: f64) -> (f64, f64) {
+        match self.logical {
+            Some(size) => (f64::from(size.width), f64::from(size.height)),
+            None => (f64::from(self.width) / scale, f64::from(self.height) / scale),
+        }
+    }
 }
 
 /// A monitor's work area (without the taskbar) in physical pixels.
@@ -373,6 +395,15 @@ impl WorkArea {
         let bottom =
             (i64::from(self.y) + i64::from(self.height)).min(i64::from(g.y) + i64::from(g.height));
         ((right - left).max(0), (bottom - top).max(0))
+    }
+
+    /// `size`, cut to what fits here.
+    fn cut(&self, size: LogicalWindowSize) -> LogicalWindowSize {
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        LogicalWindowSize {
+            width: size.width.min((f64::from(self.width) / scale) as u32),
+            height: size.height.min((f64::from(self.height) / scale) as u32),
+        }
     }
 }
 
@@ -405,16 +436,29 @@ pub fn default_main_geometry(area: &WorkArea) -> WindowGeometry {
         width,
         height,
         maximized: false,
+        logical: None,
     }
 }
 
 /// Where to put `"main"`: the saved placement if enough of it is still on a monitor
 /// (shrunk and moved into that monitor's work area), otherwise the default on `fallback`.
+/// A saved logical size is only cut to the monitor with the most room for it: which one the
+/// window opens on is up to the Wayland compositor.
 pub fn restore_main_geometry(
     saved: Option<&WindowGeometry>,
     areas: &[WorkArea],
     fallback: &WorkArea,
 ) -> WindowGeometry {
+    let logical = saved
+        .and_then(|g| g.logical)
+        .filter(|size| size.width > 0 && size.height > 0)
+        .map(|size| {
+            areas
+                .iter()
+                .map(|area| area.cut(size))
+                .max_by_key(|cut| u64::from(cut.width) * u64::from(cut.height))
+                .unwrap_or(size)
+        });
     if let Some(saved) = saved.filter(|g| g.width > 0 && g.height > 0) {
         let best = areas
             .iter()
@@ -435,11 +479,13 @@ pub fn restore_main_geometry(
                 width,
                 height,
                 maximized: saved.maximized,
+                logical,
             };
         }
     }
     let mut geometry = default_main_geometry(fallback);
     geometry.maximized = saved.is_some_and(|g| g.maximized);
+    geometry.logical = logical;
     geometry
 }
 
@@ -498,10 +544,10 @@ impl MainPlacement {
         wanted
     }
 
-    /// Records the window's current state. `normal` is its placement `(x, y, width, height)`,
-    /// used only while it is not maximized. A window that is not on screen keeps what was
-    /// recorded before.
-    pub fn observe(&mut self, view: MainWindowView, normal: Option<(i32, i32, u32, u32)>) {
+    /// Records the window's current state. `normal` is its placement, used only while it is not
+    /// maximized (as `view` says). A window that is not on screen keeps what was recorded
+    /// before.
+    pub fn observe(&mut self, view: MainWindowView, normal: Option<WindowGeometry>) {
         if !view.visible || view.minimized {
             return;
         }
@@ -510,14 +556,8 @@ impl MainPlacement {
         }
         let maximized = view.maximized || self.pending_maximize != PendingMaximize::None;
         match normal {
-            Some((x, y, width, height)) if !view.maximized && width > 0 && height > 0 => {
-                self.geometry = Some(WindowGeometry {
-                    x,
-                    y,
-                    width,
-                    height,
-                    maximized,
-                });
+            Some(normal) if !view.maximized && normal.width > 0 && normal.height > 0 => {
+                self.geometry = Some(WindowGeometry { maximized, ..normal });
             }
             _ => {
                 if let Some(geometry) = self.geometry.as_mut() {
@@ -806,6 +846,7 @@ mod tests {
             width: 1500,
             height: 900,
             maximized: true,
+            logical: None,
         };
         assert_eq!(restore_main_geometry(Some(&saved), &areas, &primary), saved);
 
@@ -816,6 +857,7 @@ mod tests {
             width: 800,
             height: 600,
             maximized: false,
+            logical: None,
         };
         let fixed = restore_main_geometry(Some(&spill), &[primary], &primary);
         assert_eq!(
@@ -830,6 +872,7 @@ mod tests {
             width: 1200,
             height: 800,
             maximized: true,
+            logical: None,
         };
         let fallback = restore_main_geometry(Some(&gone), &[primary], &primary);
         assert!(fallback.maximized);
@@ -848,6 +891,7 @@ mod tests {
             width: 4000,
             height: 3000,
             maximized: false,
+            logical: None,
         };
         let shrunk = restore_main_geometry(Some(&huge), &[primary], &primary);
         assert_eq!((shrunk.width, shrunk.height), (1920, 1040));
@@ -877,6 +921,17 @@ mod tests {
         ..NORMAL
     };
 
+    fn at(x: i32, y: i32, width: u32, height: u32) -> Option<WindowGeometry> {
+        Some(WindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+            logical: None,
+        })
+    }
+
     fn saved_maximized() -> WindowGeometry {
         WindowGeometry {
             x: 10,
@@ -884,6 +939,7 @@ mod tests {
             width: 1300,
             height: 800,
             maximized: true,
+            logical: None,
         }
     }
 
@@ -892,7 +948,7 @@ mod tests {
         // R4-desktop-05 (a): `--minimized` start of a window that was maximized.
         let mut placement = MainPlacement::default();
         assert!(!placement.built(saved_maximized(), false), "cannot maximize while hidden");
-        placement.observe(HIDDEN, Some((0, 0, 1300, 800)));
+        placement.observe(HIDDEN, at(0, 0, 1300, 800));
         assert_eq!(
             placement.geometry(),
             Some(saved_maximized()),
@@ -900,24 +956,24 @@ mod tests {
         );
 
         // Shown: the window reports its normal placement until it really is maximized.
-        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        placement.observe(NORMAL, at(12, 24, 1300, 800));
         assert!(placement.take_maximize_on_show());
         assert!(!placement.take_maximize_on_show(), "only for the first show");
-        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        placement.observe(NORMAL, at(12, 24, 1300, 800));
         let shown = WindowGeometry {
             x: 12,
             y: 24,
             ..saved_maximized()
         };
         assert_eq!(placement.geometry(), Some(shown));
-        placement.observe(MAXIMIZED, Some((0, 0, 1920, 1040)));
+        placement.observe(MAXIMIZED, at(0, 0, 1920, 1040));
         assert_eq!(
             placement.geometry(),
             Some(shown),
             "the size to return to is not the maximized one"
         );
 
-        placement.observe(NORMAL, Some((12, 24, 1300, 800)));
+        placement.observe(NORMAL, at(12, 24, 1300, 800));
         assert!(!placement.geometry().unwrap().maximized, "restored by the user");
     }
 
@@ -952,6 +1008,109 @@ mod tests {
         assert!(!placement.built(normal, true));
     }
 
+    /// Saved on Wayland by a window of this logical size on a monitor with `scale`.
+    fn saved_on_wayland(width: u32, height: u32, scale: u32) -> WindowGeometry {
+        WindowGeometry {
+            x: 0,
+            y: 0,
+            width: width * scale,
+            height: height * scale,
+            maximized: false,
+            logical: Some(LogicalWindowSize { width, height }),
+        }
+    }
+
+    #[test]
+    fn a_wayland_window_keeps_its_size_on_monitors_with_different_scales() {
+        // R4F-23: the position is always (0, 0), so the size used to be converted with the
+        // scale of the monitor there, whichever one the window was on.
+        let normal = area(0, 0, 1920, 1080, 1.0);
+        let hidpi = area(3840, 0, 3840, 2160, 2.0);
+        let hidpi_first = area(0, 0, 3840, 2160, 2.0);
+        let normal_second = area(1920, 0, 1920, 1080, 1.0);
+        for (areas, window_scale) in [
+            ([normal, hidpi], 2),
+            ([normal, hidpi], 1),
+            ([hidpi_first, normal_second], 1),
+            ([hidpi_first, normal_second], 2),
+        ] {
+            let saved = saved_on_wayland(1360, 860, window_scale);
+            let restored = restore_main_geometry(Some(&saved), &areas, &areas[0]);
+            assert_eq!(
+                restored.logical_size(areas[0].scale),
+                (1360.0, 860.0),
+                "saved at scale {window_scale}, first monitor {:?}",
+                areas[0]
+            );
+        }
+
+        // The monitor it was on is gone: same size at the scale of the remaining one.
+        let saved = saved_on_wayland(1360, 860, 2);
+        let restored = restore_main_geometry(Some(&saved), &[normal], &normal);
+        assert_eq!(restored.logical_size(1.0), (1360.0, 860.0));
+    }
+
+    #[test]
+    fn a_wayland_window_is_cut_only_when_no_monitor_has_room_for_it() {
+        let small = area(0, 0, 1920, 1080, 1.0);
+        let small_hidpi = area(0, 0, 3840, 2160, 2.0);
+        let big = area(1920, 0, 2560, 1440, 1.0);
+        let size = |areas: &[WorkArea]| {
+            let saved = saved_on_wayland(2400, 1300, 1);
+            restore_main_geometry(Some(&saved), areas, &areas[0]).logical_size(areas[0].scale)
+        };
+        assert_eq!(size(&[small, big]), (2400.0, 1300.0));
+        assert_eq!(size(&[small]), (1920.0, 1080.0));
+        assert_eq!(size(&[small_hidpi]), (1920.0, 1080.0));
+    }
+
+    #[test]
+    fn window_state_files_are_exchangeable_with_older_versions() {
+        /// The type up to v1.1.1.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct OldGeometry {
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            #[serde(default)]
+            maximized: bool,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-state.json");
+
+        // Windows and X11 write what they always did.
+        save_window_geometry(&path, &saved_maximized()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"x": 10, "y": 20, "width": 1300, "height": 800, "maximized": true})
+        );
+        // An old file, also one written on Wayland, is used as before.
+        let old = load_window_geometry(&path).unwrap();
+        assert_eq!(old, saved_maximized());
+        let hidpi = area(0, 0, 3840, 2160, 2.0);
+        let restored = restore_main_geometry(Some(&old), &[hidpi], &hidpi);
+        assert_eq!(restored, old);
+        assert_eq!(restored.logical_size(2.0), (650.0, 400.0));
+
+        // An old version reads a file written on Wayland: physical size, as it did.
+        save_window_geometry(&path, &saved_on_wayland(1360, 860, 2)).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OldGeometry>(&raw).unwrap(),
+            OldGeometry {
+                x: 0,
+                y: 0,
+                width: 2720,
+                height: 1720,
+                maximized: false
+            }
+        );
+        assert_eq!(load_window_geometry(&path), Some(saved_on_wayland(1360, 860, 2)));
+    }
+
     #[test]
     fn window_geometry_file_round_trips_and_tolerates_garbage() {
         let dir = tempfile::tempdir().unwrap();
@@ -963,6 +1122,7 @@ mod tests {
             width: 1400,
             height: 900,
             maximized: true,
+            logical: None,
         };
         save_window_geometry(&path, &g).unwrap();
         assert_eq!(load_window_geometry(&path), Some(g));
@@ -976,7 +1136,8 @@ mod tests {
                 y: 2,
                 width: 3,
                 height: 4,
-                maximized: false
+                maximized: false,
+                logical: None,
             })
         );
     }
