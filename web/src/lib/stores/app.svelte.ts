@@ -66,9 +66,11 @@ import type {
   ShortcutActionId,
   ShortcutMap,
   SseNotesUpdatedEvent,
+  SseSessionTitle,
   SseSnapshotEvent,
   SseSnapshotSessionState,
   SseStateChangedEvent,
+  SseTitlesChangedEvent,
   TreeNode,
   TreeResponse,
   UpdateStatus,
@@ -124,6 +126,7 @@ import { canDropRelation, type RelationDropOption } from '../utils/relationDrop'
 import { areSiblings, mergeRootsByOrder, type RowDropZone } from '../utils/siblingOrder';
 import { findAdjacentListTerminal } from '../utils/listNavigation';
 import { filterTreeByQuery, queryTokens } from '../utils/treeSearch';
+import { applyTitlesToTree } from '../utils/treeTitles';
 import { copyTextToClipboard } from '../utils/clipboard';
 import {
   anchorFromNode,
@@ -1966,11 +1969,12 @@ export class AppStore {
   /** R3-M-05: a snapshot arrived on an earlier stream, so the next one is a resync. */
   private sseHadSnapshot = false;
   /**
-   * R3-L-01: state_changed events received while /api/tree requests are in flight. A response
-   * replays the ones received after its request started, so an older REST snapshot cannot
-   * roll back a newer state (done is often a session's last event: nothing would fix it).
+   * R3-L-01: what the state_changed and titles_changed (R4F-25) events received while
+   * /api/tree requests are in flight do to a tree. A response replays the ones received after
+   * its request started, so an older REST snapshot cannot roll back a newer state or title
+   * (done is often a session's last event: nothing would fix it).
    */
-  private stateEventsDuringRefresh: SseStateChangedEvent[] = [];
+  private treePatchesDuringRefresh: ((tree: TreeResponse) => TreeResponse)[] = [];
   private sseConnectionSeq = 0;
   private unmatchedStateRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** R3-M-28: coalescing window for tree_updated events. */
@@ -3631,19 +3635,18 @@ export class AppStore {
     // R3-M-28: this request reflects every tree_updated received so far.
     this.treeStale = false;
     const seq = ++this.treeRefreshSeq;
-    const replayFrom = this.stateEventsDuringRefresh.length;
+    const replayFrom = this.treePatchesDuringRefresh.length;
     this.pendingTreeRequests.add(seq);
     this.treeRequestConnSeq = this.sseConnectionSeq;
     this.loadingTree = true;
     try {
       let nextTree = await fetchTree(forceRefresh, this.showExitedChildren);
       if (seq === this.treeRefreshSeq) {
-        // R3-L-01: re-apply, in order, the state changes that arrived while this request was
-        // in flight; the response may predate them. Replaying one it already reflects is a
+        // R3-L-01: re-apply, in order, the changes that arrived while this request was in
+        // flight; the response may predate them. Replaying one it already reflects is a
         // no-op, so the newest state always wins.
-        for (const evt of this.stateEventsDuringRefresh.slice(replayFrom)) {
-          const patched = applyStateChangedToTree(nextTree, evt);
-          if (patched.matched) nextTree = patched.tree;
+        for (const patch of this.treePatchesDuringRefresh.slice(replayFrom)) {
+          nextTree = patch(nextTree);
         }
         this.applyTreeSnapshot(nextTree);
       }
@@ -3671,7 +3674,7 @@ export class AppStore {
   private endTreeRequests(): void {
     this.pendingTreeRequests.clear();
     this.loadingTree = false;
-    this.stateEventsDuringRefresh = [];
+    this.treePatchesDuringRefresh = [];
   }
 
   /**
@@ -3698,6 +3701,13 @@ export class AppStore {
     if (this.treeStale && this.pendingTreeRequests.size === 0) {
       void this.refreshTree(false);
     }
+  }
+
+  /** R4F-25: applies new titles, and asks for the tree where only the server can place them. */
+  private retitleTree(tree: TreeResponse, titles: SseSessionTitle[]): TreeResponse {
+    const { tree: next, settled } = applyTitlesToTree(tree, titles);
+    if (!settled) this.scheduleTreeResync(true);
+    return next;
   }
 
   private applyTreeSnapshot(nextTree: TreeResponse): void {
@@ -4426,7 +4436,7 @@ export class AppStore {
         const payload = JSON.parse(ev.data) as SseStateChangedEvent;
         if (this.pendingTreeRequests.size > 0) {
           // R3-L-01: replayed onto the /api/tree response(s) still in flight.
-          this.stateEventsDuringRefresh.push(payload);
+          this.treePatchesDuringRefresh.push((t) => applyStateChangedToTree(t, payload).tree);
         }
         const { tree, matched } = applyStateChangedToTree(this.tree, payload);
         if (matched) {
@@ -4461,6 +4471,23 @@ export class AppStore {
       }
       // R3-M-28: debounced and single-flight instead of one tree build per event.
       this.scheduleTreeResync(!workspacesOnly);
+    });
+
+    es.addEventListener('titles_changed', (ev: MessageEvent) => {
+      if (!isCurrent()) return;
+      this.noteSseFrame();
+      try {
+        const { titles } = JSON.parse(ev.data) as SseTitlesChangedEvent;
+        const patch = (t: TreeResponse) => this.retitleTree(t, titles);
+        const next = patch(this.tree);
+        if (this.pendingTreeRequests.size > 0) this.treePatchesDuringRefresh.push(patch);
+        if (next !== this.tree) {
+          this.tree = next;
+          this.syncHistoryMetadata(next);
+        }
+      } catch {
+        // ignore malformed event
+      }
     });
 
     es.addEventListener('notes_updated', (ev: MessageEvent) => {

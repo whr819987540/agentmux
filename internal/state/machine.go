@@ -66,16 +66,15 @@ type LiveSessionInfo struct {
 	// agent printing on its own. 0 = unknown, which turns that check off (it is also 0 when
 	// ActivityAt fell back to #{session_activity}, since the two cannot then be compared).
 	InputAt       int64
-	AgentType      string
-	ProfileID      string
-	AVSessionID    string
-	AVDisplayName  string
-	AVFirstMessage string
-	AVParentChain  string
-	RawCID         string
-	Title          string
-	Project        string
-	Hidden         bool
+	AgentType     string
+	ProfileID     string
+	AVSessionID   string
+	AVParentChain string
+	RawCID        string
+	// Title is the title the session's tree node shows (Build copies it).
+	Title   string
+	Project string
+	Hidden  bool
 }
 
 type SessionState struct {
@@ -133,6 +132,21 @@ type StateChangedPayload struct {
 type TreeUpdatedPayload struct {
 	Reason    string `json:"reason"`
 	Timestamp string `json:"timestamp"`
+}
+
+// SessionTitle is the new title of a live session.
+type SessionTitle struct {
+	NodeKey       string `json:"node_key"`
+	TmuxSessionID string `json:"tmux_session_id"`
+	TmuxCreatedAt int64  `json:"tmux_created_at"`
+	Title         string `json:"title"`
+}
+
+// TitlesChangedPayload lists the sessions whose title changed while the tree kept its
+// shape (R4F-25). Clients retitle those nodes and order their siblings again.
+type TitlesChangedPayload struct {
+	Titles    []SessionTitle `json:"titles"`
+	Timestamp string         `json:"timestamp"`
 }
 
 type HeartbeatPayload struct {
@@ -439,18 +453,23 @@ func tmuxCreatedAtFromKey(key, tmuxSessionID string) int64 {
 	return v
 }
 
+// liveTopologyEntry holds what decides a session's place and kind in the tree. Titles are
+// compared apart from it (liveTitles): they need no new tree (R4F-25).
 type liveTopologyEntry struct {
 	tmuxCreatedAt   int64
 	tmuxSessionName string
 	agentType       string
 	profileID       string
 	avSessionID     string
-	avDisplayName   string
-	avFirstMessage  string
 	avParentChain   string
-	agyTitle        string
 	project         string
 	hidden          bool
+}
+
+// liveChange is what a poll found different from the previous one.
+type liveChange struct {
+	topology bool           // clients need a new tree, which has the new titles too
+	titles   []SessionTitle // otherwise: the sessions whose title changed
 }
 
 type Machine struct {
@@ -471,8 +490,10 @@ type Machine struct {
 	// against and replaces it, so a Build/scan-driven sync can never absorb a change
 	// the poller has to broadcast as tree_updated (R2-M-03). Before the poller's first
 	// tick, the first applied snapshot of any caller seeds it.
+	// liveTitles are the titles of that same poll.
 	hasSyncedLive bool
 	liveTopology  map[string]liveTopologyEntry
+	liveTitles    map[string]string
 
 	// liveSnapshotSeq hands out tickets ordering tmux snapshots by when they were
 	// taken (see BeginLiveSnapshot); appliedSnapshotSeq (guarded by mu) is the newest
@@ -997,12 +1018,12 @@ func (m *Machine) SetSessionHidden(tmuxSessionID string, hidden bool) {
 
 // syncLiveSessions applies a snapshot taken under ticket seq. trackTopology is set
 // only by the poller: it compares the snapshot against the poller's previous one
-// and reports whether the topology changed. applied is false for a stale snapshot.
-func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, trackTopology bool) (topologyChanged, applied bool) {
+// and reports what changed. applied is false for a stale snapshot.
+func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, trackTopology bool) (change liveChange, applied bool) {
 	m.mu.Lock()
 	if seq < m.appliedSnapshotSeq {
 		m.mu.Unlock()
-		return false, false
+		return liveChange{}, false
 	}
 	m.appliedSnapshotSeq = seq
 
@@ -1110,9 +1131,14 @@ func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, track
 	}
 
 	if trackTopology || !m.hasSyncedLive {
-		nextTopo := buildLiveTopology(sessions)
-		topologyChanged = trackTopology && m.hasSyncedLive && !topologiesEqual(m.liveTopology, nextTopo)
-		m.liveTopology = nextTopo
+		nextTopo, nextTitles := buildLiveTopology(sessions)
+		if trackTopology && m.hasSyncedLive {
+			change.topology = !topologiesEqual(m.liveTopology, nextTopo)
+			if !change.topology {
+				change.titles = changedTitles(m.liveTitles, sessions)
+			}
+		}
+		m.liveTopology, m.liveTitles = nextTopo, nextTitles
 		m.hasSyncedLive = true
 	}
 	m.mu.Unlock()
@@ -1120,34 +1146,46 @@ func (m *Machine) syncLiveSessions(seq uint64, sessions []LiveSessionInfo, track
 	for _, evt := range bindEvents {
 		m.Broadcast(evt)
 	}
-	return topologyChanged, true
+	return change, true
 }
 
-func buildLiveTopology(sessions []LiveSessionInfo) map[string]liveTopologyEntry {
+func buildLiveTopology(sessions []LiveSessionInfo) (map[string]liveTopologyEntry, map[string]string) {
 	topo := make(map[string]liveTopologyEntry, len(sessions))
+	titles := make(map[string]string, len(sessions))
 	for _, info := range sessions {
 		if info.TmuxSessionID == "" {
 			continue
 		}
-		agyTitle := ""
-		if info.AgentType == "agy" {
-			agyTitle = info.Title
-		}
+		titles[info.TmuxSessionID] = info.Title
 		topo[info.TmuxSessionID] = liveTopologyEntry{
 			tmuxCreatedAt:   info.TmuxCreatedAt,
 			tmuxSessionName: info.TmuxSessionName,
 			agentType:       info.AgentType,
 			profileID:       info.ProfileID,
 			avSessionID:     info.AVSessionID,
-			avDisplayName:   info.AVDisplayName,
-			avFirstMessage:  info.AVFirstMessage,
 			avParentChain:   info.AVParentChain,
-			agyTitle:        agyTitle,
 			project:         info.Project,
 			hidden:          info.Hidden,
 		}
 	}
-	return topo
+	return topo, titles
+}
+
+// changedTitles lists the sessions titled differently than in prev, the titles of a poll
+// that found the same sessions.
+func changedTitles(prev map[string]string, sessions []LiveSessionInfo) []SessionTitle {
+	var out []SessionTitle
+	for _, info := range sessions {
+		if old, ok := prev[info.TmuxSessionID]; ok && old != info.Title {
+			out = append(out, SessionTitle{
+				NodeKey:       info.NodeKey,
+				TmuxSessionID: info.TmuxSessionID,
+				TmuxCreatedAt: info.TmuxCreatedAt,
+				Title:         info.Title,
+			})
+		}
+	}
+	return out
 }
 
 func topologiesEqual(a, b map[string]liveTopologyEntry) bool {
@@ -2268,22 +2306,24 @@ func (m *Machine) JumpNext() *JumpTarget {
 }
 
 // PollTick runs one iteration of Layer 2 & Layer 3 detection across live sessions.
-// It broadcasts tree_updated when the live tmux topology changes, and only invokes
-// CapturePane when a session is working OR its tmux activity changed.
+// It broadcasts tree_updated when the live tmux topology changes, titles_changed when only
+// titles did, and only invokes CapturePane when a session is working OR its tmux activity changed.
 func (m *Machine) PollTick(ctx context.Context, tmuxClient tmux.Client, live []LiveSessionInfo) {
 	m.pollTick(ctx, tmuxClient, m.BeginLiveSnapshot(), live)
 }
 
 func (m *Machine) pollTick(ctx context.Context, tmuxClient tmux.Client, seq uint64, live []LiveSessionInfo) {
-	topologyChanged, applied := m.syncLiveSessions(seq, live, true)
+	change, applied := m.syncLiveSessions(seq, live, true)
 	if !applied {
 		// A newer snapshot (e.g. from a concurrent Build) was applied meanwhile; this
 		// one is stale. The next tick compares against the last poller topology, so
 		// no change is lost.
 		return
 	}
-	if topologyChanged {
+	if change.topology {
 		m.BroadcastTreeUpdated("sessions_changed")
+	} else if len(change.titles) > 0 {
+		m.broadcastTitlesChanged(change.titles)
 	}
 
 	type captureReq struct {
@@ -2783,6 +2823,18 @@ func (m *Machine) BroadcastTreeUpdated(reason string) {
 		Event: "tree_updated",
 		Data: TreeUpdatedPayload{
 			Reason:    reason,
+			Timestamp: m.now().UTC().Format(time.RFC3339Nano),
+		},
+	})
+}
+
+// broadcastTitlesChanged announces new titles without a tree refresh. Like every broadcast
+// it moves BroadcastSeq, so no tree built before it is handed out afterwards.
+func (m *Machine) broadcastTitlesChanged(titles []SessionTitle) {
+	m.Broadcast(SSEEvent{
+		Event: "titles_changed",
+		Data: TitlesChangedPayload{
+			Titles:    titles,
 			Timestamp: m.now().UTC().Format(time.RFC3339Nano),
 		},
 	})

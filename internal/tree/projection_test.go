@@ -731,14 +731,8 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 	if got := liveByTmux["$1"].Title; got != "agentmux-99" {
 		t.Errorf("LiveSession $1 Title = %q, want agentmux-99", got)
 	}
-	if got := liveByTmux["$1"].AVDisplayName; got != "" {
-		t.Errorf("LiveSession $1 AVDisplayName = %q, want empty for manual tmux name", got)
-	}
 	if got := liveByTmux["$3"].Title; got != "AV Display Wins Over AGY" {
 		t.Errorf("LiveSession $3 Title = %q, want AV Display Wins Over AGY", got)
-	}
-	if got := liveByTmux["$3"].AVDisplayName; got != "AV Display Wins Over AGY" {
-		t.Errorf("LiveSession $3 AVDisplayName = %q, want AV Display Wins Over AGY", got)
 	}
 	if got := liveByTmux["$8"].Title; got != "fix-auth-flow" {
 		t.Errorf("LiveSession $8 Title = %q, want fix-auth-flow", got)
@@ -748,7 +742,7 @@ func TestLiveTitleResolutionPriority(t *testing.T) {
 	}
 }
 
-func TestPollLiveSessionsRefreshesAVDisplayNameAndBroadcastsTreeUpdated(t *testing.T) {
+func TestPollLiveSessionsRefreshesAVDisplayNameAndBroadcastsTitle(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
@@ -780,47 +774,32 @@ func TestPollLiveSessionsRefreshesAVDisplayNameAndBroadcastsTreeUpdated(t *testi
 
 	_, subCh, cancel := sm.Subscribe()
 	defer cancel()
-	drainTreeUpdated := func() []state.TreeUpdatedPayload {
-		var out []state.TreeUpdatedPayload
-		for {
-			select {
-			case evt := <-subCh:
-				if evt.Event == "tree_updated" {
-					if p, ok := evt.Data.(state.TreeUpdatedPayload); ok {
-						out = append(out, p)
-					}
-				}
-			default:
-				return out
-			}
-		}
-	}
 
-	// 1. Initial poll: AV DisplayName empty -> falls back to AGY local title; establishes baseline without tree_updated.
+	// 1. Initial poll: AV DisplayName empty -> falls back to AGY local title; establishes baseline without events.
 	live, err := b.PollLiveSessions(ctx)
 	if err != nil || len(live) != 1 {
 		t.Fatalf("PollLiveSessions(1) = %+v, %v", live, err)
 	}
-	if live[0].Title != "AGY Local Auto Title" || live[0].AVDisplayName != "" {
-		t.Fatalf("initial live = %+v, want Title='AGY Local Auto Title' AVDisplayName=''", live[0])
+	if live[0].Title != "AGY Local Auto Title" {
+		t.Fatalf("initial live = %+v, want Title='AGY Local Auto Title'", live[0])
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdated(); len(evts) != 0 {
-		t.Fatalf("initial PollTick emitted unexpected tree_updated: %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 0 {
+		t.Fatalf("initial PollTick emitted %d tree_updated, titles %+v", tree, titles)
 	}
 
-	// 2. Rename in AgentsView -> PollLiveSessions picks up DisplayName and PollTick emits tree_updated.
+	// 2. Rename in AgentsView -> PollLiveSessions picks up DisplayName and PollTick announces the title only (R4F-25).
 	av.sessions[avID] = agentsview.Session{ID: avID, Agent: "antigravity-cli", DisplayName: "执行审阅文档建议"}
 	live, err = b.PollLiveSessions(ctx)
 	if err != nil || len(live) != 1 {
 		t.Fatalf("PollLiveSessions(2) = %+v, %v", live, err)
 	}
-	if live[0].Title != "执行审阅文档建议" || live[0].AVDisplayName != "执行审阅文档建议" {
-		t.Fatalf("renamed live = %+v, want Title & AVDisplayName='执行审阅文档建议'", live[0])
+	if live[0].Title != "执行审阅文档建议" {
+		t.Fatalf("renamed live = %+v, want Title='执行审阅文档建议'", live[0])
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdated(); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
-		t.Fatalf("expected 1 sessions_changed after AV rename, got %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 1 || titles[0].Title != "执行审阅文档建议" {
+		t.Fatalf("after AV rename: %d tree_updated, titles %+v, want the title alone", tree, titles)
 	}
 
 	// 3. ScanLiveSessions must NOT hit AgentsView over network, yet keeps cached AV DisplayName.
@@ -832,37 +811,37 @@ func TestPollLiveSessionsRefreshesAVDisplayNameAndBroadcastsTreeUpdated(t *testi
 	if av.getByIDsCalls != callsBeforeScan {
 		t.Fatalf("ScanLiveSessions unexpectedly called GetSessionsByIDs (%d -> %d)", callsBeforeScan, av.getByIDsCalls)
 	}
-	if scanned[0].Title != "执行审阅文档建议" || scanned[0].AVDisplayName != "执行审阅文档建议" {
+	if scanned[0].Title != "执行审阅文档建议" {
 		t.Fatalf("ScanLiveSessions did not reuse cached AV DisplayName: %+v", scanned[0])
 	}
 
-	// 4. Transient AgentsView outage -> falls back to cached AV DisplayName without flapping tree_updated.
+	// 4. Transient AgentsView outage -> falls back to cached AV DisplayName without flapping the title.
 	av.getByIDsErr = errors.New("agentsview unavailable")
 	live, err = b.PollLiveSessions(ctx)
 	if err != nil || len(live) != 1 {
 		t.Fatalf("PollLiveSessions(4) = %+v, %v", live, err)
 	}
-	if live[0].Title != "执行审阅文档建议" || live[0].AVDisplayName != "执行审阅文档建议" {
+	if live[0].Title != "执行审阅文档建议" {
 		t.Fatalf("transient AV failure flapped title: %+v", live[0])
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdated(); len(evts) != 0 {
-		t.Fatalf("transient AV outage unexpectedly emitted tree_updated: %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 0 {
+		t.Fatalf("transient AV outage emitted %d tree_updated, titles %+v", tree, titles)
 	}
 
-	// 5. AgentsView recovers and clears DisplayName -> reverts to AGY local title and emits tree_updated.
+	// 5. AgentsView recovers and clears DisplayName -> reverts to AGY local title and announces it.
 	av.getByIDsErr = nil
 	av.sessions[avID] = agentsview.Session{ID: avID, Agent: "antigravity-cli", DisplayName: ""}
 	live, err = b.PollLiveSessions(ctx)
 	if err != nil || len(live) != 1 {
 		t.Fatalf("PollLiveSessions(5) = %+v, %v", live, err)
 	}
-	if live[0].Title != "AGY Local Auto Title" || live[0].AVDisplayName != "" {
+	if live[0].Title != "AGY Local Auto Title" {
 		t.Fatalf("cleared AV DisplayName did not revert to AGY title: %+v", live[0])
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdated(); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
-		t.Fatalf("expected 1 sessions_changed after clearing AV DisplayName, got %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 1 || titles[0].Title != "AGY Local Auto Title" {
+		t.Fatalf("after clearing AV DisplayName: %d tree_updated, titles %+v, want the title alone", tree, titles)
 	}
 }
 
