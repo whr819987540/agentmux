@@ -325,7 +325,7 @@ func (b *Builder) ScanLiveSessions(ctx context.Context) ([]state.LiveSessionInfo
 // PollLiveSessions is ScanLiveSessions for the background poller: it also refreshes
 // AgentsView metadata for live sessions (bounded by pollAVFetchTimeout and backed by
 // the AV client's short cache) so AgentsView display_name changes propagate to live
-// titles and trigger tree_updated, and records the live sessions in the session
+// titles and trigger titles_changed, and records the live sessions in the session
 // archive. A failed tmux scan (timeout or any tmux error) records nothing.
 func (b *Builder) PollLiveSessions(ctx context.Context) ([]state.LiveSessionInfo, error) {
 	return b.scanLiveSessions(ctx, true, true)
@@ -933,9 +933,25 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	// snapshot is rejected; node states are then read from the newer one applied.
 	// Topology changes are broadcast by the poller, which this sync never pre-empts.
 	// Pass the live-scoped AV snapshot so Build and PollLiveSessions compute
-	// identical AVParentChain values.
-	liveStateInfos := toStateLiveSessions(inspected, filterLiveAVSessions(inspected, avSessions), logicalParent)
+	// identical AVParentChain values and titles.
+	liveAV := filterLiveAVSessions(inspected, avSessions)
+	if avFetchFailed {
+		// The metadata of the last successful request, like the poller: it announces no
+		// title change once AgentsView is back, so nothing would correct a stand-in (R4F-25).
+		known := b.cachedLiveAVSnapshot(inspected)
+		if known == nil {
+			known = make(map[string]agentsview.Session, len(liveAV))
+		}
+		maps.Copy(known, liveAV)
+		liveAV = known
+	}
+	liveStateInfos := toStateLiveSessions(inspected, liveAV, logicalParent)
 	b.recordLiveTitles(ctx, liveStateInfos, avSessions)
+	// Nodes show exactly the titles the poller compares and titles_changed carries (R4F-25).
+	liveTitles := make(map[string]string, len(liveStateInfos))
+	for _, info := range liveStateInfos {
+		liveTitles[info.TmuxSessionID] = info.Title
+	}
 	if b.stateMachine != nil {
 		b.stateMachine.SyncLiveSessionsAt(snapshotSeq, liveStateInfos)
 	}
@@ -951,14 +967,10 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		agentType := "other"
 		profileID := ""
 		profileColor := ""
-		pbTitle := ""
-		pbFallbackTitle := ""
 		if it.detected != nil {
 			agentType = it.detected.AgentType
 			rawCID = it.detected.RawCID
 			avID = it.detected.AVSessionID
-			pbTitle = it.detected.Title
-			pbFallbackTitle = it.detected.FallbackTitle
 			if it.detected.Profile != nil {
 				profileID = it.detected.Profile.ID
 				profileColor = it.detected.Profile.Color
@@ -988,9 +1000,6 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 			}
 		}
 
-		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
-		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, pbFallbackTitle, avSess)
-
 		nodeState := defaultFallbackState(agentType)
 		stateDetail := ""
 		unreadDone := false
@@ -1009,7 +1018,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 			AgentType:       agentType,
 			ProfileID:       profileID,
 			ProfileColor:    profileColor,
-			Title:           title,
+			Title:           liveTitles[it.tmuxSess.ID],
 			Project:         project,
 			ProjectColor:    projectColor,
 			CWD:             cwd,
@@ -1122,21 +1131,10 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 		}
 
 		title := avID
-		if isCollapsedAncestor && isManualTmuxSessionName(collapsedItem.tmuxSess, proj, cwd, agentType, profileID) {
-			title = strings.TrimSpace(collapsedItem.tmuxSess.Name)
-		} else if isCollapsedAncestor {
-			pbTitle := ""
-			pbFallbackTitle := ""
-			if collapsedItem.detected != nil {
-				pbTitle = collapsedItem.detected.Title
-				pbFallbackTitle = collapsedItem.detected.FallbackTitle
-			}
-			var avPtr *agentsview.Session
-			if hasAV {
-				avPtr = &s
-			}
-			if resolved := resolveLiveTitle(collapsedItem.tmuxSess.Name, false, pbTitle, pbFallbackTitle, avPtr); resolved != "" {
-				title = resolved
+		if isCollapsedAncestor {
+			// The same title as its entry in the collapsed list.
+			if t := liveTitles[collapsedItem.tmuxSess.ID]; t != "" {
+				title = t
 			}
 		} else if hasAV {
 			title = b.ghostTitle(s, avID)
@@ -2029,14 +2027,6 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 		}
 		manualTmuxName := isManualTmuxSessionName(it.tmuxSess, project, cwd, agentType, profileID)
 		title := resolveLiveTitle(it.tmuxSess.Name, manualTmuxName, pbTitle, pbFallbackTitle, avSess)
-		avDisplayName := ""
-		avFirstMessage := ""
-		if !manualTmuxName && avSess != nil {
-			avDisplayName = strings.TrimSpace(avSess.DisplayName)
-			if fm := usablePreviewTitle(avSess.FirstMessage); fm != "" {
-				avFirstMessage = truncateRunes(fm, 60)
-			}
-		}
 		avParentChain := computeAVParentChain(avID, avSessions, logicalParent, localParentByAV)
 		out = append(out, state.LiveSessionInfo{
 			NodeKey:         it.nodeKey,
@@ -2052,8 +2042,6 @@ func toStateLiveSessions(inspected []inspectedLive, avSessions map[string]agents
 			AgentType:       agentType,
 			ProfileID:       profileID,
 			AVSessionID:     avID,
-			AVDisplayName:   avDisplayName,
-			AVFirstMessage:  avFirstMessage,
 			AVParentChain:   avParentChain,
 			RawCID:          rawCID,
 			Title:           title,

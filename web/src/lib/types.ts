@@ -492,6 +492,20 @@ export interface SseTreeUpdatedEvent {
   timestamp: string;
 }
 
+/** The new title of a live session, as its tree node shows it. */
+export interface SseSessionTitle {
+  node_key: string;
+  tmux_session_id: string;
+  tmux_created_at: number;
+  title: string;
+}
+
+/** R4F-25: only titles changed; the tree kept its shape. */
+export interface SseTitlesChangedEvent {
+  titles: SseSessionTitle[];
+  timestamp: string;
+}
+
 /** R3-L-13: 'connecting' is the first attempt for a newly selected terminal. */
 export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 

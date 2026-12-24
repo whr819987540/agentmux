@@ -234,7 +234,7 @@ func TestPollLiveSessionsTransientOutagePreservesRelationsAndScanMakesNoNetworkC
 		t.Fatalf("baseline poll = %+v, %v", live, err)
 	}
 	wantChain := parentAV + ">" + gpAV
-	if live[0].AVParentChain != wantChain || live[0].AVDisplayName != "Stable Name" {
+	if live[0].AVParentChain != wantChain || live[0].Title != "Stable Name" {
 		t.Fatalf("baseline live = %+v, want chain=%q display='Stable Name'", live[0], wantChain)
 	}
 	if b.AgentsViewHealth().Status().State != "ok" {
@@ -254,7 +254,7 @@ func TestPollLiveSessionsTransientOutagePreservesRelationsAndScanMakesNoNetworkC
 		t.Fatalf("ScanLiveSessions hit AV network: sessions %d->%d, conts %d->%d",
 			sessCalls, av.getByIDsCalls, contCalls, av.getContsCalls)
 	}
-	if scanned[0].AVParentChain != wantChain || scanned[0].AVDisplayName != "Stable Name" {
+	if scanned[0].AVParentChain != wantChain || scanned[0].Title != "Stable Name" {
 		t.Fatalf("ScanLiveSessions lost cached metadata: %+v", scanned[0])
 	}
 
@@ -276,7 +276,7 @@ func TestPollLiveSessionsTransientOutagePreservesRelationsAndScanMakesNoNetworkC
 	av.getContsErr = nil
 	av.getByIDsErr = errors.New("sessions timeout")
 	live, err = b.PollLiveSessions(ctx)
-	if err != nil || live[0].AVParentChain != wantChain || live[0].AVDisplayName != "Stable Name" {
+	if err != nil || live[0].AVParentChain != wantChain || live[0].Title != "Stable Name" {
 		t.Fatalf("sessions outage flapped state: %+v, %v", live, err)
 	}
 	if st := b.AgentsViewHealth().Status(); st.State != "failing" || st.LastError != "sessions timeout" {
@@ -337,7 +337,7 @@ func TestPollLiveSessionsBroadcastsOnAVFirstMessageUpgrade(t *testing.T) {
 	sm.PollTick(ctx, tm, live)
 	_ = drainTreeUpdatedEvents(subCh)
 
-	// 2. AV ingests manual session's FirstMessage -> ignored for manual tmux name, no tree_updated.
+	// 2. AV ingests manual session's FirstMessage -> ignored for manual tmux name, no events.
 	av.sessions["claude:cid-5002"] = agentsview.Session{
 		ID:           "claude:cid-5002",
 		Agent:        "claude",
@@ -348,11 +348,11 @@ func TestPollLiveSessionsBroadcastsOnAVFirstMessageUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdatedEvents(subCh); len(evts) != 0 {
-		t.Fatalf("manual session FirstMessage should not trigger tree_updated, got %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 0 {
+		t.Fatalf("manual session FirstMessage emitted %d tree_updated, titles %+v", tree, titles)
 	}
 
-	// 3. AV ingests auto-named session's FirstMessage -> triggers tree_updated.
+	// 3. AV ingests auto-named session's FirstMessage -> the title alone is announced (R4F-25).
 	av.sessions["claude:cid-5001"] = agentsview.Session{
 		ID:           "claude:cid-5001",
 		Agent:        "claude",
@@ -363,8 +363,9 @@ func TestPollLiveSessionsBroadcastsOnAVFirstMessageUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	sm.PollTick(ctx, tm, live)
-	if evts := drainTreeUpdatedEvents(subCh); len(evts) != 1 || evts[0].Reason != "sessions_changed" {
-		t.Fatalf("expected tree_updated on auto session FirstMessage upgrade, got %+v", evts)
+	if tree, titles := drainTreeEvents(subCh); tree != 0 || len(titles) != 1 ||
+		titles[0].TmuxSessionID != "$1" || titles[0].Title != "Investigate scheduler latency" {
+		t.Fatalf("auto session FirstMessage upgrade: %d tree_updated, titles %+v, want the title alone", tree, titles)
 	}
 }
 
@@ -736,7 +737,7 @@ func TestResolveTitlesSkipSlashCommands(t *testing.T) {
 		t.Fatalf("ghost explicit DisplayName should win, got %q", got)
 	}
 
-	// toStateLiveSessions omits slash-command AVFirstMessage so poll fingerprints match resolved titles.
+	// toStateLiveSessions skips a slash-command FirstMessage like every other title.
 	inspected := []inspectedLive{
 		{
 			tmuxSess: tmux.Session{ID: "$1", Name: "fedlora_sec-1", CreatedAt: 1001, NameOrigin: tmux.AutoNameOrigin("fedlora_sec-1")},
@@ -747,7 +748,7 @@ func TestResolveTitlesSkipSlashCommands(t *testing.T) {
 	live := toStateLiveSessions(inspected, map[string]agentsview.Session{
 		"antigravity-cli:child": {ID: "antigravity-cli:child", FirstMessage: "/model"},
 	}, nil)
-	if len(live) != 1 || live[0].Title != "fedlora_sec-1" || live[0].AVFirstMessage != "" {
-		t.Fatalf("toStateLiveSessions with slash FirstMessage = %+v, want Title='fedlora_sec-1' AVFirstMessage=''", live)
+	if len(live) != 1 || live[0].Title != "fedlora_sec-1" {
+		t.Fatalf("toStateLiveSessions with slash FirstMessage = %+v, want Title='fedlora_sec-1'", live)
 	}
 }
