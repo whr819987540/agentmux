@@ -178,6 +178,7 @@ func (s *Server) handleDeriveSession(w http.ResponseWriter, r *http.Request) {
 			TmuxCreatedAt:     sess.CreatedAt,
 			AgentType:         agentType,
 			ProfileID:         profileID,
+			ChildPaneID:       s.findSessionPaneID(ctx, sess.ID), // the relation follows this pane (R4F-09)
 			ParentAVSessionID: parentAV,
 			Status:            "pending",
 		})
@@ -781,8 +782,11 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 		case err == nil:
 			if s.deps.Store != nil {
 				_ = s.deps.Store.DeletePendingContinuationByAVID(ctx, resolved.avID)
-				if resolved.tmuxID != "" {
-					_ = s.deps.Store.DeletePendingContinuationByTmuxIdentity(ctx, resolved.tmuxID, resolved.tmuxCreatedAt)
+				// Also what its terminal holds, unless that is another child's (R4F-08).
+				if rows, err := s.unsyncedRelationsOf(ctx, resolved); err == nil {
+					for _, row := range rows {
+						_ = s.deps.Store.DeletePendingContinuationByID(ctx, row.ID)
+					}
 				}
 			}
 			if s.deps.StateMachine != nil {
@@ -828,7 +832,7 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) enqueuePendingContinuation(ctx context.Context, w http.ResponseWriter, resolved childTargetInfo, prevAV string) {
-	id, err := s.deps.Store.UpsertPendingContinuation(ctx, store.PendingContinuation{
+	id, err := s.deps.Store.EnqueueContinuation(ctx, store.PendingContinuation{
 		TmuxSessionID:     resolved.tmuxID,
 		TmuxSessionName:   resolved.tmuxName,
 		TmuxCreatedAt:     resolved.tmuxCreatedAt,
@@ -836,9 +840,10 @@ func (s *Server) enqueuePendingContinuation(ctx context.Context, w http.Response
 		ProfileID:         resolved.profileID,
 		ChildCID:          resolved.rawCID,
 		ChildAVSessionID:  resolved.avID,
+		ChildPaneID:       resolved.paneID(),
 		ParentAVSessionID: prevAV,
 		Status:            "pending",
-	})
+	}, resolved.showsRelation)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -906,8 +911,9 @@ func (s *Server) handleDeleteContinuation(w http.ResponseWriter, r *http.Request
 }
 
 // unsyncedRelationsOf lists the stored relations AgentsView does not hold yet that make
-// target a child: those of its conversation and the one waiting on its terminal. A failed
-// relation of an earlier conversation of that terminal is not target's (R4-tree-05).
+// target a child: those of its conversation and the one its terminal shows. A relation of
+// an earlier conversation of that terminal, or of another pane, is not target's (R4-tree-05,
+// R4F-09).
 func (s *Server) unsyncedRelationsOf(ctx context.Context, target childTargetInfo) ([]store.PendingContinuation, error) {
 	if s.deps.Store == nil {
 		return nil, nil
@@ -922,7 +928,7 @@ func (s *Server) unsyncedRelationsOf(ctx context.Context, target childTargetInfo
 		// Only this generation (R3-M-04).
 		ownTerminal := target.tmuxID != "" && row.TmuxSessionID == target.tmuxID &&
 			(target.tmuxCreatedAt == 0 || row.TmuxCreatedAt == target.tmuxCreatedAt) &&
-			(target.avID == "" || row.ChildAVSessionID == "" || row.Status == "pending")
+			target.showsRelation(row)
 		if ownConversation || ownTerminal {
 			out = append(out, row)
 		}
@@ -1028,6 +1034,21 @@ type childTargetInfo struct {
 	hasLiveTmux   bool
 	// localParentAVID is the parent the agent recorded, as AgentMux reads it locally.
 	localParentAVID string
+	// panes are the panes of the live terminal, the one the target runs in first.
+	panes []tree.PaneConversation
+}
+
+func (t childTargetInfo) paneID() string {
+	if len(t.panes) == 0 {
+		return ""
+	}
+	return t.panes[0].PaneID
+}
+
+// showsRelation reports whether row, a relation of t's terminal, is about t. Without a look
+// at the panes, all of the terminal's are when it is not known to run a conversation.
+func (t childTargetInfo) showsRelation(row store.PendingContinuation) bool {
+	return len(t.panes) == 0 && t.avID == "" || tree.RelationShown(row, t.panes)
 }
 
 func isContinuationAgentType(agentType string) bool {
@@ -1098,6 +1119,7 @@ func (s *Server) resolveChildTarget(ctx context.Context, key string) childTarget
 				info.agentType = probe.agentType
 				info.profileID = probe.profileID
 				info.localParentAVID = probe.localParentAVID
+				info.panes = probe.panes
 				return info
 			}
 		}
@@ -1170,6 +1192,10 @@ func (s *Server) inspectSessionIntoTarget(tmuxID string, panes []tmux.Pane, info
 		return tree.NaturalLess(cands[i].pane.PaneID, cands[j].pane.PaneID)
 	})
 
+	info.panes = make([]tree.PaneConversation, len(cands))
+	for i, c := range cands {
+		info.panes[i] = tree.PaneConversation{PaneID: c.pane.PaneID, AVSessionID: c.detected.AVSessionID}
+	}
 	best := cands[0].detected
 	info.agentType = best.AgentType
 	if best.Profile != nil {

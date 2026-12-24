@@ -295,14 +295,16 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 			if s.registry == nil || panesBySess == nil {
 				continue
 			}
-			det := detectLiveChildSession(s.registry, panesBySess[row.TmuxSessionID])
-			if det == nil || det.AVSessionID == "" || det.AVSessionID == row.ParentAVSessionID {
+			next := nextChild(row, rankSessionPanes(s.registry, panesBySess[row.TmuxSessionID]))
+			if next == nil {
 				continue
 			}
+			det := next.detected
 			ok, err := s.store.RevivePendingContinuationChild(ctx, row.ID, det.RawCID, det.AVSessionID, now)
 			if err != nil || !ok {
 				continue
 			}
+			recordChildPane(ctx, s.store, &row, next.pane.PaneID)
 			row.Status = "pending"
 			row.ErrorMessage = ""
 			row.ChildCID = det.RawCID
@@ -329,12 +331,11 @@ func (s *ContinuationSyncer) syncCycle(ctx context.Context, snap *syncSnapshot, 
 			// Tmux exited/recycled after ChildAVSessionID was already detected:
 			// still attempt PutContinuation and retry until synced or timeout.
 		} else if s.registry != nil && panesBySess != nil {
-			if det := detectLiveChildSession(s.registry, panesBySess[row.TmuxSessionID]); det != nil &&
-				det.AVSessionID != "" &&
-				det.AVSessionID != row.ChildAVSessionID &&
-				det.AVSessionID != row.ParentAVSessionID {
+			if next := nextChild(row, rankSessionPanes(s.registry, panesBySess[row.TmuxSessionID])); next != nil {
+				det := next.detected
 				detectedAtStr := now.Format(time.RFC3339Nano)
 				if err := s.store.UpdatePendingContinuationChildAt(ctx, row.ID, det.RawCID, det.AVSessionID, now); err == nil {
+					recordChildPane(ctx, s.store, &row, next.pane.PaneID)
 					row.ChildCID = det.RawCID
 					row.ChildAVSessionID = det.AVSessionID
 					row.ChildDetectedAt = detectedAtStr
@@ -530,8 +531,8 @@ func (s *ContinuationSyncer) pushFailedRowLocked(ctx context.Context, row store.
 	return ""
 }
 
-// terminalMovedOn reports whether row's terminal runs a conversation other than the pair's
-// by now (/clear, /new).
+// terminalMovedOn reports whether row's relation, were it pending, would move on to another
+// conversation of its terminal (/clear, /new).
 func (s *ContinuationSyncer) terminalMovedOn(ctx context.Context, row store.PendingContinuation) bool {
 	if s.registry == nil {
 		return false
@@ -549,8 +550,7 @@ func (s *ContinuationSyncer) terminalMovedOn(ctx context.Context, row store.Pend
 			sessPanes = append(sessPanes, p)
 		}
 	}
-	det := detectLiveChildSession(s.registry, sessPanes)
-	return det != nil && det.AVSessionID != row.ChildAVSessionID && det.AVSessionID != row.ParentAVSessionID
+	return nextChild(row, rankSessionPanes(s.registry, sessPanes)) != nil
 }
 
 // SyncSessionNow is the manual "sync the relation now" for the live tmux session
@@ -634,15 +634,6 @@ func rowWrittenSince(row store.PendingContinuation, t time.Time) bool {
 		}
 	}
 	return false
-}
-
-func detectLiveChildSession(reg *provider.Registry, sessPanes []tmux.Pane) *provider.DetectedSession {
-	for _, cand := range rankSessionPanes(reg, sessPanes) {
-		if cand.detected != nil && cand.detected.AVSessionID != "" {
-			return cand.detected
-		}
-	}
-	return nil
 }
 
 func pendingTimeoutSince(row store.PendingContinuation) (time.Time, bool) {

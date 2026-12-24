@@ -34,10 +34,10 @@ func TestMovePendingContinuationKeepsOtherGenerationsRow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if moved, err := st.MovePendingContinuation(ctx, TmuxIdentity{"$1", 100}, TmuxIdentity{"$2", 300}, "a"); err != nil || !moved {
+	if moved, err := st.MovePendingContinuation(ctx, TmuxIdentity{"$1", 100}, TmuxIdentity{"$2", 300}, "a", "c-a"); err != nil || !moved {
 		t.Fatalf("move a: %v %v", moved, err)
 	}
-	if moved, err := st.MovePendingContinuation(ctx, TmuxIdentity{"$2", 200}, TmuxIdentity{"$3", 400}, "b"); err != nil || !moved {
+	if moved, err := st.MovePendingContinuation(ctx, TmuxIdentity{"$2", 200}, TmuxIdentity{"$3", 400}, "b", "c-b"); err != nil || !moved {
 		t.Fatalf("move b: moved=%v err=%v (continuation of lost $2 was dropped)", moved, err)
 	}
 	rows := pendingByIdentity(t, st)

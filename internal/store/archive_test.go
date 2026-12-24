@@ -320,7 +320,7 @@ func TestRebindWorkspaceMembersAndMovePendingContinuation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	moved, err := st.MovePendingContinuation(ctx, from, to, "child")
+	moved, err := st.MovePendingContinuation(ctx, from, to, "child", "antigravity-cli:child")
 	if err != nil || !moved {
 		t.Fatalf("MovePendingContinuation() = %v, %v", moved, err)
 	}
@@ -329,7 +329,7 @@ func TestRebindWorkspaceMembersAndMovePendingContinuation(t *testing.T) {
 		rows[TmuxIdentity{TmuxSessionID: "$1", TmuxCreatedAt: 5}].ParentAVSessionID != "antigravity-cli:x" {
 		t.Fatalf("pending continuations after move = %+v", rows)
 	}
-	if moved, _ := st.MovePendingContinuation(ctx, from, to, "child"); moved {
+	if moved, _ := st.MovePendingContinuation(ctx, from, to, "child", "antigravity-cli:child"); moved {
 		t.Fatal("second move found a row")
 	}
 }
