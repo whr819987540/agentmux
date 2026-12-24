@@ -235,8 +235,8 @@ func TestR3M23_AGYCacheFollowsThePresenceLock(t *testing.T) {
 		det, _ := r.InspectPaneCached("%9", "agy", 800, "agy")
 		return det
 	}
-	if det := inspect(); det.RawCID != "conv-a" {
-		t.Fatalf("first inspection = %+v", det)
+	if det := inspect(); det.RawCID != "conv-a" || !det.fp.followsConversation {
+		t.Fatalf("first inspection = %+v (%+v)", det, det.fp)
 	}
 	// Unrelated descriptors come and go: not looked at on a hit.
 	if err := os.Remove(filepath.Join(procRoot, "800", "fd", "3")); err != nil {

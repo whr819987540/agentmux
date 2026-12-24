@@ -22,9 +22,16 @@ import (
 // agent switched conversation: Claude's /proc/<pid>/stat start time and
 // sessions/<pid>.json, AGY's presence-lock fd. Titles are re-resolved on every hit
 // from the agent's own (cached) title sources, so renames show up as before.
+//
+// Re-inspecting every pane each 10-15 s was still more than half of the poller's read
+// syscalls. A detection whose fingerprint follows the conversation is therefore kept
+// for paneDetectionLongTTL; the TTL then only bounds how long a change outside the
+// fingerprint (e.g. another agent started inside the pane's agent) can go unnoticed.
 const (
-	paneDetectionTTL       = 10 * time.Second
-	paneDetectionTTLJitter = 5 * time.Second
+	paneDetectionTTL           = 10 * time.Second
+	paneDetectionTTLJitter     = 5 * time.Second
+	paneDetectionLongTTL       = 60 * time.Second
+	paneDetectionLongTTLJitter = 15 * time.Second
 	// paneDetectionIdleTTL drops entries of panes nobody asked about for this long.
 	paneDetectionIdleTTL = 2 * time.Minute
 )
@@ -38,6 +45,19 @@ type detectionFingerprint struct {
 	startTime string
 	files     []fileStamp
 	links     []linkStamp
+	// followsConversation: the conversation ID was read from what the fingerprint checks,
+	// so switching conversation invalidates it at once. Unset when the ID was inferred
+	// from anything else (command line, working directory, title, newest transcript):
+	// only a new inspection notices a switch then.
+	followsConversation bool
+}
+
+// ttl is how long a detection with this fingerprint may be reused.
+func (fp *detectionFingerprint) ttl() time.Duration {
+	if fp != nil && fp.followsConversation {
+		return paneDetectionLongTTL + rand.N(paneDetectionLongTTLJitter)
+	}
+	return paneDetectionTTL + rand.N(paneDetectionTTLJitter)
 }
 
 type fileStamp struct {
@@ -171,7 +191,7 @@ func (r *Registry) InspectPaneCached(paneID, paneCmd string, panePID int, paneTi
 			pid:     panePID,
 			title:   titleKey,
 			det:     det,
-			expires: now.Add(paneDetectionTTL + rand.N(paneDetectionTTLJitter)),
+			expires: now.Add(det.fp.ttl()),
 			usedAt:  now,
 		}
 	} else {

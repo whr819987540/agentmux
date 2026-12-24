@@ -3,9 +3,11 @@ package agentsview
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -291,6 +293,66 @@ func TestHTTPClient_GetMessagesTooLarge(t *testing.T) {
 	_, err := NewClient(srv.URL, "").GetMessages(context.Background(), "s", MessageQuery{})
 	if !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("err = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+func TestDecodeMessagesPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       []int // ordinals
+	}{
+		{"fields around the messages", `{"count":2,"page":{"messages":[{"ordinal":7}]},"messages":[{"ordinal":3},{"ordinal":2}],"next":null}`, []int{3, 2}},
+		{"null messages", `{"messages":null,"count":0}`, []int{}},
+		{"empty", `{"messages":[]}`, []int{}},
+		{"no messages field", `{"count":0}`, []int{}},
+		{"null", `null`, []int{}},
+	} {
+		msgs, err := decodeMessagesPage(strings.NewReader(tc.body))
+		if err != nil || msgs == nil || len(msgs) != len(tc.want) {
+			t.Errorf("%s: %+v, %v", tc.name, msgs, err)
+			continue
+		}
+		for i, m := range msgs {
+			if m.Ordinal != tc.want[i] {
+				t.Errorf("%s: message %d has ordinal %d, want %d", tc.name, i, m.Ordinal, tc.want[i])
+			}
+		}
+	}
+	for _, body := range []string{``, `[]`, `"x"`, `{"messages":{}}`, `{"messages":[1]}`, `{"messages":[{"ordinal":1}`, `{"messages":[{"ordinal":1}]`, `{"messages":[{"ordinal":1},`} {
+		if msgs, err := decodeMessagesPage(strings.NewReader(body)); err == nil {
+			t.Errorf("%q decoded as %+v, want an error", body, msgs)
+		}
+	}
+}
+
+// Tool results, which AgentMux does not use, can make a page tens of MB: reading one
+// must not hold the page in memory.
+func TestHTTPClient_GetMessagesDoesNotBufferThePage(t *testing.T) {
+	const rows, resultBytes = 32, 1 << 20
+	result := []byte(strings.Repeat("x", resultBytes))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"messages":[`))
+		for i := range rows {
+			if i > 0 {
+				_, _ = w.Write([]byte(`,`))
+			}
+			_, _ = fmt.Fprintf(w, `{"ordinal":%d,"tool_calls":[{"tool_name":"Bash","result_content":"`, rows-i)
+			_, _ = w.Write(result)
+			_, _ = w.Write([]byte(`"}]}`))
+		}
+		_, _ = w.Write([]byte(`],"count":32}`))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	msgs, err := c.GetMessages(context.Background(), "s", MessageQuery{})
+	runtime.ReadMemStats(&after)
+	if err != nil || len(msgs) != rows || msgs[0].Ordinal != rows || msgs[rows-1].ToolCalls[0].ToolName != "Bash" {
+		t.Fatalf("%d messages, %v", len(msgs), err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > rows*resultBytes/2 {
+		t.Errorf("reading a %d MB page allocated %d MB", rows*resultBytes>>20, got>>20)
 	}
 }
 

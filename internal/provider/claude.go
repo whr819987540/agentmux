@@ -173,6 +173,7 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		matchedConfigDir string
 		matchedCWD       string
 		matchedSessFile  *claudeSessionFile
+		matchedSessStamp fileStamp
 	)
 
 	if panePID > 0 {
@@ -211,7 +212,10 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		// (e.g. reclaude) never falls back to P3/P4 before its child's P1 session file is checked.
 		// P1: <configDir>/sessions/<pid>.json (validated with PID & procStart reuse guard)
 		for _, cand := range candidates {
+			// Stamped before it is read: a rewrite in between must invalidate the result.
+			stamp := stampFile(claudeSessionFilePath(cand.configDir, cand.pid))
 			if parsedSF, ok := readValidClaudeSessionFile(p.procRoot, cand.configDir, cand.pid); ok {
+				matchedSessStamp = stamp
 				matchedCID = parsedSF.sessionID
 				matchedPID = cand.pid
 				matchedConfigDir = cand.configDir
@@ -281,8 +285,11 @@ func (p *ClaudeProvider) inspectPaneIn(v *procView, paneCmd string, panePID int,
 		if st, ok := readProcStatStartTime(p.procRoot, matchedPID); ok {
 			fp.startTime = st
 		}
-		if matchedConfigDir != "" && matchedPID > 0 {
-			fp.files = append(fp.files, stampFile(filepath.Join(matchedConfigDir, "sessions", strconv.Itoa(matchedPID)+".json")))
+		if matchedSessFile != nil {
+			fp.files = append(fp.files, matchedSessStamp)
+			fp.followsConversation = fp.startTime != ""
+		} else if matchedConfigDir != "" && matchedPID > 0 {
+			fp.files = append(fp.files, stampFile(claudeSessionFilePath(matchedConfigDir, matchedPID)))
 		}
 		det.fp = fp
 	}
@@ -723,7 +730,7 @@ func (p *ClaudeProvider) resolveConfigDir(pid int) string {
 
 // readProcStatStartTime parses field 22 (starttime) from /proc/<pid>/stat after the LAST ')'.
 func readProcStatStartTime(procRoot string, pid int) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	data, err := readSmallProcFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil || len(data) == 0 {
 		return "", false
 	}
@@ -806,6 +813,10 @@ func parseJSONStringOrInt(raw json.RawMessage) string {
 		return strings.TrimSpace(n.String())
 	}
 	return ""
+}
+
+func claudeSessionFilePath(configDir string, pid int) string {
+	return filepath.Join(configDir, "sessions", strconv.Itoa(pid)+".json")
 }
 
 func readValidClaudeSessionFile(procRoot, configDir string, targetPID int) (*claudeSessionFile, bool) {
