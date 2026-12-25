@@ -1,5 +1,7 @@
 // R3-L-21: the dialogs, loaded together on demand (see lazyComponents.ts).
 export { default as DeriveModal } from './DeriveModal.svelte';
+export { default as FolderDropModal } from './FolderDropModal.svelte';
+export { default as FolderModal } from './FolderModal.svelte';
 export { default as InactiveTreePromptModal } from './InactiveTreePromptModal.svelte';
 export { default as ProjectModal } from './ProjectModal.svelte';
 export { default as QuickSwitchModal } from './QuickSwitchModal.svelte';

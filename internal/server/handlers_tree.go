@@ -789,6 +789,7 @@ func (s *Server) handlePutContinuation(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			s.clearSessionFolderOutsideScope(ctx, resolved, prevAV)
 			if s.deps.StateMachine != nil {
 				s.deps.StateMachine.BroadcastTreeUpdated("continuation_updated")
 			}
@@ -851,6 +852,7 @@ func (s *Server) enqueuePendingContinuation(ctx context.Context, w http.Response
 	if s.deps.Syncer != nil {
 		s.deps.Syncer.Trigger()
 	}
+	s.clearSessionFolderOutsideScope(ctx, resolved, prevAV)
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.BroadcastTreeUpdated("continuation_pending")
 	}
@@ -904,6 +906,7 @@ func (s *Server) handleDeleteContinuation(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	s.clearSessionFolderOutsideScope(ctx, resolved, "")
 	if s.deps.StateMachine != nil {
 		s.deps.StateMachine.BroadcastTreeUpdated("continuation_deleted")
 	}

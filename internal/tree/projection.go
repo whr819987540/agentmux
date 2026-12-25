@@ -349,6 +349,7 @@ func (b *Builder) scanLiveSessions(ctx context.Context, record bool, fetchAV boo
 	b.promoteLiveLegacyWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected, noteGen)
 	b.syncSessionOrder(ctx, inspected)
+	b.syncFolders(ctx, inspected)
 	if record && b.archiver != nil {
 		b.archiver.Observe(ctx, toArchiveObservations(inspected))
 	}
@@ -669,6 +670,7 @@ func (b *Builder) build(ctx context.Context, opts BuildOptions) (*BuildResult, e
 	b.syncWorkspaceMembers(ctx, inspected)
 	b.backfillNoteAVIDs(ctx, inspected, noteGen)
 	b.syncSessionOrder(ctx, inspected)
+	b.syncFolders(ctx, inspected)
 
 	// Separate active (non-collapsed) vs collapsed sessions in deterministic order
 	var activeLive []*inspectedLive

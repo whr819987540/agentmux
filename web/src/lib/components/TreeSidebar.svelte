@@ -1,15 +1,21 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
+  import FolderTreeItem from './FolderTreeItem.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
   import { appStore, collectTreeProjects, flattenTree } from '../stores/app.svelte';
   import type { AgentTypeFilter, TreeNode } from '../types';
   import { collapsedItemKey, createSidebarResizeController } from '../utils/modalsTreeHelpers';
   import {
-    collectActivePathKeys,
+    FOLDER_DRAG_MIME,
+    collectActivePathKeysWithFolders,
+    collectVisibleRowKeysWithFolders,
+    treeCanvasMinWidthWithFoldersPx,
+  } from '../utils/folderTree';
+  import { NODE_DRAG_MIME } from '../utils/relationDrop';
+  import {
     isTreeNodeSelected,
     reuseKeySet,
-    treeCanvasMinWidthPx,
   } from '../utils/treeLayout';
   import { listVisibleTerminals } from '../utils/listNavigation';
   import { isImeComposingKey } from '../utils/modalKeys';
@@ -57,14 +63,21 @@
   );
   let resizing = $state(false);
 
+  const rootLayout = $derived(appStore.folderIndex.rootLayout);
+  const rootFolders = $derived(rootLayout.folders);
+  const rootUngrouped = $derived(rootLayout.ungrouped);
+  const rootSetSize = $derived(rootFolders.length + rootUngrouped.length);
+  const hasVisibleTreeContent = $derived(rootSetSize > 0);
+  const showRootUngroupZone = $derived(appStore.canDropOnRootCanvas());
+
   // R3-H-06: an SSE event that leaves the selection path as it was keeps the previous Set, so
   // the rows (which all receive it) do not re-evaluate their guide highlighting.
   let lastActivePathKeys: ReadonlySet<string> = new Set();
   const activePathKeys = $derived.by(() => {
     lastActivePathKeys = reuseKeySet(
       lastActivePathKeys,
-      collectActivePathKeys(
-        appStore.filteredRoots,
+      collectActivePathKeysWithFolders(
+        appStore.folderIndex,
         appStore.selectedTmuxSessionID,
         // An open note lights the path down to the session it hangs under.
         appStore.selectedNoteId ? appStore.noteParentKey(appStore.selectedNoteId) : appStore.selectedNodeKey,
@@ -74,7 +87,7 @@
   });
 
   const canvasMinWidthPx = $derived(
-    treeCanvasMinWidthPx(appStore.filteredRoots, appStore.visibleFoldedKeys),
+    treeCanvasMinWidthWithFoldersPx(appStore.folderIndex, appStore.visibleFoldedKeys),
   );
 
   // R3-L-14: one Tab stop for the whole tree (roving tabindex): the row last focused, else
@@ -83,17 +96,9 @@
   let treeEl = $state<HTMLElement | null>(null);
   let searchEl = $state<HTMLInputElement | null>(null);
 
-  const visibleRowKeys = $derived.by(() => {
-    const keys: string[] = [];
-    const walk = (list: TreeNode[]) => {
-      for (const n of list) {
-        keys.push(n.node_key);
-        if (n.children?.length && !appStore.visibleFoldedKeys.has(n.node_key)) walk(n.children);
-      }
-    };
-    walk(appStore.filteredRoots);
-    return keys;
-  });
+  const visibleRowKeys = $derived.by(() =>
+    collectVisibleRowKeysWithFolders(appStore.folderIndex, appStore.visibleFoldedKeys),
+  );
 
   const tabStopKey = $derived.by(() => {
     const visible = new Set(visibleRowKeys);
@@ -188,9 +193,11 @@
       e.preventDefault();
       // The first listed terminal that matches itself (not an ancestor shown for context);
       // the terminal takes focus once it opens.
-      const first = listVisibleTerminals(appStore.filteredRoots, appStore.visibleFoldedKeys).find((n) =>
-        nodeMatchesQuery(n, appStore.treeQuery),
-      );
+      const first = listVisibleTerminals(
+        appStore.filteredRoots,
+        appStore.visibleFoldedKeys,
+        appStore.folderIndex,
+      ).find((n) => nodeMatchesQuery(n, appStore.treeQuery));
       if (first) {
         searchEl?.blur();
         void appStore.switchToNode(first);
@@ -287,6 +294,35 @@
     openMenuKey = openMenuKey === nodeKey ? '' : nodeKey;
   }
 
+  function isRootUngroupDrag(e: DragEvent): boolean {
+    if (!appStore.canDropOnRootCanvas()) return false;
+    const types = e.dataTransfer?.types;
+    if (!types) return true;
+    const list = Array.from(types);
+    return list.includes(NODE_DRAG_MIME) || list.includes(FOLDER_DRAG_MIME);
+  }
+
+  function handleRootUngroupDragOver(e: DragEvent): void {
+    if (!isRootUngroupDrag(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    appStore.rootUngroupDropActive = true;
+  }
+
+  function handleRootUngroupDragLeave(e: DragEvent): void {
+    const el = e.currentTarget as HTMLElement | null;
+    const next = e.relatedTarget as Node | null;
+    if (el && next && el.contains(next)) return;
+    appStore.rootUngroupDropActive = false;
+  }
+
+  function handleRootUngroupDrop(e: DragEvent): void {
+    if (!isRootUngroupDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    appStore.dropOnRootCanvas();
+  }
+
   const resizeController = createSidebarResizeController({
     onResizeWidth: (w) => onResizeWidth(w),
     onResizingChange: (active) => {
@@ -353,6 +389,16 @@
               onclick={() => appStore.openEditWorkspaceModal(activeWs.id)}
             >
               <Icon name="sliders" size={14} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="新建根级文件夹（分类会话树）"
+              aria-label="新建根级文件夹"
+              data-testid="new-root-folder-btn"
+              onclick={() => appStore.openCreateFolderModal()}
+            >
+              <Icon name="folder-plus" size={14} />
             </button>
             <button
               type="button"
@@ -449,6 +495,16 @@
           </div>
 
           <div class="header-actions">
+            <button
+              type="button"
+              class="icon-btn"
+              title="新建根级文件夹（分类会话树）"
+              aria-label="新建根级文件夹"
+              data-testid="new-root-folder-btn"
+              onclick={() => appStore.openCreateFolderModal()}
+            >
+              <Icon name="folder-plus" size={14} />
+            </button>
             <button
               type="button"
               class="icon-btn primary"
@@ -588,14 +644,20 @@
       </div>
     </div>
 
-    {#if appStore.dragSourceNode}
+    {#if appStore.dragSourceNode || appStore.dragSourceFolder}
       <!-- Zero-height anchor on the tree's top edge: the hint floats over the filter row
            above it, so no row moves under the cursor when a drag starts and no drop
            target is covered. -->
       <div class="drag-hint-anchor">
         <div class="drag-hint" role="status">
-          <Icon name="git-branch" size={12} />
-          <span>拖到同级行边缘排序，拖到行中间改父子关系</span>
+          <Icon name={appStore.dragSourceFolder ? 'folder' : 'git-branch'} size={12} />
+          <span>
+            {#if appStore.dragSourceFolder}
+              拖到同级文件夹边缘排序，拖到文件夹内嵌套，拖到底部/父会话移出上级
+            {:else}
+              拖到文件夹归类，拖到同级行边缘排序，拖到会话中间改父子关系
+            {/if}
+          </span>
         </div>
       </div>
     {/if}
@@ -648,7 +710,7 @@
             {/each}
           </div>
         {/if}
-      {:else if appStore.filteredRoots.length === 0}
+      {:else if !hasVisibleTreeContent}
         <div class="empty-tree">
           {#if appStore.treeQueryActive}
             <p class="empty-title">没有匹配「{appStore.treeQuery.trim()}」的会话</p>
@@ -701,25 +763,59 @@
           class="tree-canvas"
           style={canvasMinWidthPx > 0 ? `min-width: max(100%, ${canvasMinWidthPx}px)` : undefined}
         >
-          {#each appStore.filteredRoots as root, idx (root.node_key)}
-            <TreeNodeItem
-              node={root}
+          {#each rootFolders as fv, fIdx (fv.folder.id)}
+            <FolderTreeItem
+              folderView={fv}
               depth={0}
-              isLastChild={idx === appStore.filteredRoots.length - 1}
+              isLastChild={rootUngrouped.length === 0 && fIdx === rootFolders.length - 1}
               {activePathKeys}
               collapsedKeys={appStore.visibleFoldedKeys}
               onToggleExpand={handleToggleExpand}
               {openMenuKey}
               onToggleMenu={handleToggleMenu}
               {onRequestKill}
-              prevSiblingKey={appStore.filteredRoots[idx - 1]?.node_key ?? ''}
-              nextSiblingKey={appStore.filteredRoots[idx + 1]?.node_key ?? ''}
-              posInSet={idx + 1}
-              setSize={appStore.filteredRoots.length}
+              prevSiblingFolderId={rootFolders[fIdx - 1]?.folder.id ?? ''}
+              nextSiblingFolderId={rootFolders[fIdx + 1]?.folder.id ?? ''}
+              posInSet={fIdx + 1}
+              setSize={rootSetSize}
               {tabStopKey}
               onRowFocus={handleRowFocus}
             />
           {/each}
+          {#each rootUngrouped as root, idx (root.node_key)}
+            <TreeNodeItem
+              node={root}
+              depth={0}
+              isLastChild={idx === rootUngrouped.length - 1}
+              {activePathKeys}
+              collapsedKeys={appStore.visibleFoldedKeys}
+              onToggleExpand={handleToggleExpand}
+              {openMenuKey}
+              onToggleMenu={handleToggleMenu}
+              {onRequestKill}
+              prevSiblingKey={rootUngrouped[idx - 1]?.node_key ?? ''}
+              nextSiblingKey={rootUngrouped[idx + 1]?.node_key ?? ''}
+              posInSet={rootFolders.length + idx + 1}
+              setSize={rootSetSize}
+              {tabStopKey}
+              onRowFocus={handleRowFocus}
+            />
+          {/each}
+          {#if showRootUngroupZone}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="root-ungroup-drop"
+              class:active={appStore.rootUngroupDropActive}
+              data-testid="root-ungroup-drop"
+              ondragenter={handleRootUngroupDragOver}
+              ondragover={handleRootUngroupDragOver}
+              ondragleave={handleRootUngroupDragLeave}
+              ondrop={handleRootUngroupDrop}
+            >
+              <Icon name="unlink" size={12} />
+              <span>{appStore.dragSourceFolder ? '放到此处移出上级文件夹' : '放到此处移出文件夹'}</span>
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -1325,6 +1421,29 @@
 
   .tree-canvas {
     min-width: 100%;
+  }
+
+  .root-ungroup-drop {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin: 8px 6px 4px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1.5px dashed var(--border-strong);
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .root-ungroup-drop.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .av-warning {

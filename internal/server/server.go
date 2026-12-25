@@ -132,6 +132,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/notes/{id}", s.handleUpdateNote)
 	s.mux.HandleFunc("DELETE /api/notes/{id}", s.handleDeleteNote)
 
+	s.mux.HandleFunc("GET /api/folders", s.handleListFolders)
+	s.mux.HandleFunc("POST /api/folders", s.handleCreateFolder)
+	s.mux.HandleFunc("PATCH /api/folders/{id}", s.handleUpdateFolder)
+	s.mux.HandleFunc("DELETE /api/folders/{id}", s.handleDeleteFolder)
+	s.mux.HandleFunc("POST /api/folders/reorder", s.handleReorderFolder)
+	s.mux.HandleFunc("PUT /api/folders/membership", s.handleSetFolderMembership)
+
 	s.mux.HandleFunc("POST /api/focus", s.handlePostFocus)
 	s.mux.HandleFunc("DELETE /api/focus", s.handleDeleteFocus)
 	s.mux.HandleFunc("GET /api/jump-next", s.handleJumpNext)

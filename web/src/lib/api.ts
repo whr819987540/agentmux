@@ -1,5 +1,6 @@
 import type {
   ClearPendingResponse,
+  CreateFolderRequest,
   CreateNoteRequest,
   CreateWorkspaceRequest,
   DeriveRequest,
@@ -7,6 +8,7 @@ import type {
   DismissArchiveResponse,
   FocusRequest,
   FocusResponse,
+  FoldersResponse,
   FsDirsResponse,
   HealthResponse,
   JumpNextResponse,
@@ -18,16 +20,20 @@ import type {
   PreferencesResponse,
   RemoveWorkspaceMembersRequest,
   RecoverableSession,
+  ReorderFolderRequest,
   RestoreArchiveRequest,
   RestoreArchiveResponse,
   ReviveRequest,
   ReviveResponse,
+  SetFolderMembershipRequest,
   SetHighlightResponse,
   SetSessionProjectResponse,
   SessionAgentsResponse,
+  SessionFolder,
   RenameAgentSessionResponse,
   TranscriptPage,
   TreeResponse,
+  UpdateFolderRequest,
   UpdateNoteRequest,
   UpdateStatus,
   UpdateWorkspaceRequest,
@@ -717,4 +723,41 @@ export async function updateNote(
 export function deleteNote(id: string, clientId = ''): Promise<void> {
   const qs = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
   return request<void>(`./api/notes/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
+}
+
+export function listFolders(): Promise<FoldersResponse> {
+  return request<FoldersResponse>('./api/folders', { method: 'GET', cache: 'no-store' });
+}
+
+export function createFolder(payload: CreateFolderRequest): Promise<SessionFolder> {
+  return request<SessionFolder>('./api/folders', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateFolder(id: string, payload: UpdateFolderRequest): Promise<SessionFolder> {
+  return request<SessionFolder>(`./api/folders/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteFolder(id: string, clientId = ''): Promise<void> {
+  const qs = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
+  return request<void>(`./api/folders/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
+}
+
+export function reorderFolder(payload: ReorderFolderRequest): Promise<void> {
+  return request<void>('./api/folders/reorder', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function setFolderMembership(payload: SetFolderMembershipRequest): Promise<void> {
+  return request<void>('./api/folders/membership', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }

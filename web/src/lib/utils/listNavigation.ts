@@ -1,4 +1,5 @@
 import type { TreeNode } from '../types';
+import type { FolderTreeIndex, FolderViewNode, ScopeChildrenLayout } from './folderTree';
 import { isTreeNodeSelected } from './treeLayout';
 
 /**
@@ -21,8 +22,36 @@ function isTerminalRow(node: TreeNode): boolean {
   return node.kind === 'live' && Boolean(node.tmux_session_id);
 }
 
-function flattenRows(roots: TreeNode[], foldedKeys: ReadonlySet<string>): ListRow[] {
+function flattenRows(
+  roots: TreeNode[],
+  foldedKeys: ReadonlySet<string>,
+  folderIndex?: FolderTreeIndex,
+): ListRow[] {
   const rows: ListRow[] = [];
+  if (folderIndex) {
+    const walkNode = (node: TreeNode, visible: boolean) => {
+      rows.push({ node, visible });
+      const childVisible = visible && !foldedKeys.has(node.node_key);
+      const layout = folderIndex.layoutByScope.get(node.node_key);
+      if (layout) {
+        walkScopeLayout(layout, childVisible);
+      } else if (node.children?.length) {
+        for (const child of node.children) walkNode(child, childVisible);
+      }
+    };
+    const walkFolder = (fv: FolderViewNode, visible: boolean) => {
+      const childVisible = visible && !foldedKeys.has(fv.foldKey);
+      for (const sf of fv.subfolders) walkFolder(sf, childVisible);
+      for (const s of fv.sessions) walkNode(s, childVisible);
+    };
+    const walkScopeLayout = (layout: ScopeChildrenLayout, visible: boolean) => {
+      for (const f of layout.folders) walkFolder(f, visible);
+      for (const u of layout.ungrouped) walkNode(u, visible);
+    };
+    walkScopeLayout(folderIndex.rootLayout, true);
+    return rows;
+  }
+
   const walk = (list: TreeNode[], visible: boolean) => {
     for (const node of list) {
       rows.push({ node, visible });
@@ -39,8 +68,9 @@ function flattenRows(roots: TreeNode[], foldedKeys: ReadonlySet<string>): ListRo
 export function listVisibleTerminals(
   roots: TreeNode[],
   foldedKeys: ReadonlySet<string> = new Set(),
+  folderIndex?: FolderTreeIndex,
 ): TreeNode[] {
-  return flattenRows(roots, foldedKeys)
+  return flattenRows(roots, foldedKeys, folderIndex)
     .filter((row) => row.visible && isTerminalRow(row.node))
     .map((row) => row.node);
 }
@@ -60,8 +90,9 @@ export function findAdjacentListTerminal(
   selectedTmuxSessionID: string,
   selectedNodeKey: string,
   delta: 1 | -1,
+  folderIndex?: FolderTreeIndex,
 ): TreeNode | null {
-  const rows = flattenRows(roots, foldedKeys);
+  const rows = flattenRows(roots, foldedKeys, folderIndex);
   const isStop = (row: ListRow) => row.visible && isTerminalRow(row.node);
   const stopCount = rows.reduce((n, row) => n + (isStop(row) ? 1 : 0), 0);
   if (stopCount === 0) return null;
