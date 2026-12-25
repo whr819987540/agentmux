@@ -6,9 +6,11 @@ import {
   checkSession,
   clearPendingSession,
   collapseSession,
+  createFolder,
   createNote,
   createWorkspace,
   deleteContinuation,
+  deleteFolder,
   deleteNote,
   deleteWorkspace,
   deriveSession,
@@ -21,9 +23,11 @@ import {
   getJumpNext,
   getNote,
   keepInactiveWorkspaceTree,
+  listFolders,
   listNotes,
   NoteConflictError,
   killSession,
+  reorderFolder,
   reorderSession,
   resetSessionOrder,
   markUnreadSession,
@@ -35,11 +39,13 @@ import {
   restoreSession,
   reviveSession,
   setContinuation,
+  setFolderMembership,
   setSessionHighlight,
   setSessionProject,
   skipUpdateVersion,
   syncSessionContinuation,
   triggerUnauthorized,
+  updateFolder,
   updateNote,
   updatePreferences,
   updateWorkspace,
@@ -63,8 +69,11 @@ import type {
   RestoreArchiveResponse,
   ReviveRequest,
   ReviveResponse,
+  SessionFolder,
+  SessionFolderItem,
   ShortcutActionId,
   ShortcutMap,
+  SseFoldersUpdatedEvent,
   SseNotesUpdatedEvent,
   SseSessionTitle,
   SseSnapshotEvent,
@@ -136,6 +145,25 @@ import {
   notesMatchQuery,
   resolveNoteAnchors,
 } from '../utils/notesTree';
+import {
+  EMPTY_SCOPE_LAYOUT,
+  buildNodeFolderSearchMatcher,
+  canAssignToFolder,
+  canNestFolder,
+  canReorderFolders,
+  evaluateSessionDropOnFolder,
+  folderFoldKey,
+  folderScopeFromNode,
+  folderSessionRefFromNode,
+  foldedAncestorKeysWithFolders,
+  isRootFolderScope,
+  parseTmuxCreatedAtFromNodeKey,
+  resolveFolderTree,
+  type FolderChoiceOption,
+  type FolderTreeIndex,
+  type ScopeChildrenLayout,
+  type SessionDropOnFolderEvaluation,
+} from '../utils/folderTree';
 import { isBrowserOffline, reconnectDelayMs } from '../utils/reconnectBackoff';
 import {
   findConfiguredProject,
@@ -1683,6 +1711,67 @@ const NOTIFICATION_PROMPT_DISMISSED_KEY = 'agentmux_notify_prompt_dismissed';
 /** R3-M-13: the folds in effect while the name filter shows every match. */
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 const EMPTY_NOTES: NoteMeta[] = [];
+const EMPTY_FOLDER_CHOICES: FolderChoiceOption[] = [];
+
+export interface FolderModalState {
+  mode: 'create' | 'edit';
+  folder?: SessionFolder;
+  /** Host session node when creating an in-tree folder; null/undefined = root level. */
+  scopeNode?: TreeNode | null;
+  /** Parent folder ID when creating a nested subfolder. */
+  parentFolderId?: string;
+  /** Session node to immediately assign into the newly created folder. */
+  assignNode?: TreeNode | null;
+}
+
+export interface FolderDropConfirmState {
+  source: TreeNode;
+  targetFolder: SessionFolder;
+  targetParentAvId: string;
+  targetParentNode: TreeNode | null;
+  description: string;
+}
+
+export function sameFolderList(a: SessionFolder[], b: SessionFolder[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      (x.color ?? '') !== (y.color ?? '') ||
+      (x.parent_folder_id ?? '') !== (y.parent_folder_id ?? '') ||
+      x.sort_order !== y.sort_order ||
+      (x.created_workspace_id ?? '') !== (y.created_workspace_id ?? '') ||
+      (x.scope?.av_session_id ?? '') !== (y.scope?.av_session_id ?? '') ||
+      (x.scope?.tmux_session_id ?? '') !== (y.scope?.tmux_session_id ?? '') ||
+      (x.scope?.tmux_created_at ?? 0) !== (y.scope?.tmux_created_at ?? 0) ||
+      x.updated_at !== y.updated_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameFolderItemList(a: SessionFolderItem[], b: SessionFolderItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.folder_id !== y.folder_id ||
+      (x.av_session_id ?? '') !== (y.av_session_id ?? '') ||
+      (x.tmux_session_id ?? '') !== (y.tmux_session_id ?? '') ||
+      (x.tmux_created_at ?? 0) !== (y.tmux_created_at ?? 0) ||
+      x.updated_at !== y.updated_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 /**
  * R4F-18: a draft untouched for this long is marked in the sidebar. Every editor stores one for
  * a moment while it saves (its tab was hidden, the note was left), also in other tabs.
@@ -1836,6 +1925,15 @@ export class AppStore {
   private draftComparisons = new Map<string, 'running' | 'differs'>();
   private notesReloadTimer: ReturnType<typeof setTimeout> | null = null;
   private remoteNoteSeq = 0;
+  /** Session tree / subtree folders and session-to-folder memberships (merged in `folderIndex`). */
+  folders = $state.raw<SessionFolder[]>([]);
+  folderItems = $state.raw<SessionFolderItem[]>([]);
+  folderModal = $state<FolderModalState | null>(null);
+  folderDeleteTarget = $state.raw<SessionFolder | null>(null);
+  folderDropConfirm = $state<FolderDropConfirmState | null>(null);
+  /** Folder ID created during this browser session so empty root folders stay visible in a workspace. */
+  private recentlyCreatedFolderIds = $state<Set<string>>(new Set());
+  private foldersReloadTimer: ReturnType<typeof setTimeout> | null = null;
   selectedNodeKey = $state<string>('');
   selectedTmuxSessionID = $state<string>('');
   /** R3-M-04: tmux creation time of the selected `$N` (0 = not known yet). */
@@ -1906,6 +2004,8 @@ export class AppStore {
   sidebarDrawerOpen = $state<boolean>(false);
   deriveModalOpen = $state<boolean>(false);
   deriveParentNode = $state<TreeNode | null>(null);
+  /** Optional folder to place the newly derived session into once created. */
+  deriveTargetFolderId = $state<string>('');
   settingsModalOpen = $state<boolean>(false);
   /** The tab SettingsModal opens on (read once when it mounts). */
   settingsInitialTab = $state<'general' | 'shortcuts'>('general');
@@ -1930,6 +2030,11 @@ export class AppStore {
   dropTargetNodeKey = $state<string>('');
   /** What dropping on that row does: insert before / after it, or relate ('on'). */
   dropZone = $state<RowDropZone>('');
+  /** Folder currently being dragged to reorder or nest inside another folder. */
+  dragSourceFolder = $state<SessionFolder | null>(null);
+  folderDropTargetId = $state<string>('');
+  folderDropZone = $state<RowDropZone>('');
+  rootUngroupDropActive = $state<boolean>(false);
   relationDrop = $state<{ source: TreeNode; target: TreeNode } | null>(null);
   renameTargetNode = $state<TreeNode | null>(null);
   /** Live node whose owning project (@cc_project) is being edited. */
@@ -2047,6 +2152,7 @@ export class AppStore {
   private treeChangeConnSeq = 0;
   private workspaceLoads = new ListLoads();
   private noteLoads = new ListLoads();
+  private folderLoads = new ListLoads();
   private dropCheckCache = new Map<string, boolean>();
   /** The former global switch hid project names: hide them in every workspace once known. */
   private legacyProjectTagsHidden =
@@ -2241,13 +2347,32 @@ export class AppStore {
     } else {
       scoped = filterTreeNodes(this.tree.roots, this.typeFilter, this.projectFilter, wholeTree, includeExited);
     }
-    // R3-M-13: the name filter keeps every match with its ancestors (a note title counts
-    // for the session it hangs under).
+    // R3-M-13: the name filter keeps every match with its ancestors (a note title or enclosing
+    // folder name counts for the session it hangs under).
     const byParent = this.noteAnchors.byParentKey;
+    const folderMatches = buildNodeFolderSearchMatcher(
+      this.allSelectableRoots,
+      this.folders,
+      this.folderItems,
+    );
     return filterTreeByQuery(scoped, this.treeQuery, (node, tokens) =>
-      notesMatchQuery(byParent.get(node.node_key), tokens),
+      notesMatchQuery(byParent.get(node.node_key), tokens) || folderMatches(node, tokens),
     );
   });
+
+  folderIndex = $derived.by<FolderTreeIndex>(() =>
+    resolveFolderTree({
+      allRoots: this.allSelectableRoots,
+      filteredRoots: this.filteredRoots,
+      folders: this.folders,
+      items: this.folderItems,
+      activeWorkspaceId: this.activeWorkspace?.id ?? '',
+      hasScopeFilter:
+        this.typeFilter !== 'all' || (!this.activeWorkspace && Boolean(this.projectFilter)),
+      treeQuery: this.treeQuery,
+      recentlyCreatedFolderIds: this.recentlyCreatedFolderIds,
+    }),
+  );
 
   /** R3-M-13: while the name filter is on, folds are ignored so every match is shown. */
   treeQueryActive = $derived(queryTokens(this.treeQuery).length > 0);
@@ -2465,6 +2590,9 @@ export class AppStore {
       this.recoveryModalOpen ||
       this.killConfirmOpen ||
       Boolean(this.noteDeleteTarget) ||
+      Boolean(this.folderModal) ||
+      Boolean(this.folderDeleteTarget) ||
+      Boolean(this.folderDropConfirm) ||
       this.shortcutsHelpOpen ||
       this.quickSwitchOpen ||
       this.shortcutRecordingActive,
@@ -2707,6 +2835,7 @@ export class AppStore {
       this.selectedTmuxSessionID,
       this.selectedNodeKey,
       delta,
+      this.folderIndex,
     );
     if (!target) {
       this.showToast('当前列表没有其他终端', 1200);
@@ -2792,6 +2921,7 @@ export class AppStore {
     await Promise.all([this.loadPreferences(), this.loadWorkspaces()]);
     this.stopWatchingDrafts ??= watchNoteDrafts(() => this.scheduleDraftCheck());
     void this.loadNotes();
+    void this.loadFolders();
     if (typeof EventSource === 'undefined') {
       await this.refreshTree(false);
     } else {
@@ -4483,8 +4613,9 @@ export class AppStore {
       }
       if (resync) {
         void this.refreshUpdateStatus();
-        // Notes changed while the stream was down are not replayed.
+        // Notes and folders changed while the stream was down are not replayed.
         this.scheduleNotesReload();
+        this.scheduleFoldersReload();
       }
     });
 
@@ -4556,6 +4687,16 @@ export class AppStore {
         this.handleNotesUpdated(JSON.parse(ev.data) as SseNotesUpdatedEvent);
       } catch {
         this.scheduleNotesReload();
+      }
+    });
+
+    es.addEventListener('folders_updated', (ev: MessageEvent) => {
+      if (!isCurrent()) return;
+      this.noteSseFrame();
+      try {
+        this.handleFoldersUpdated(JSON.parse(ev.data) as SseFoldersUpdatedEvent);
+      } catch {
+        this.scheduleFoldersReload();
       }
     });
 
@@ -4745,8 +4886,9 @@ export class AppStore {
     }
   }
 
-  openDeriveModal(parent: TreeNode | null): void {
+  openDeriveModal(parent: TreeNode | null, targetFolderId = ''): void {
     this.deriveParentNode = parent;
+    this.deriveTargetFolderId = targetFolderId;
     this.deriveModalOpen = true;
     void this.refreshProjects();
   }
@@ -4754,14 +4896,30 @@ export class AppStore {
   closeDeriveModal(): void {
     this.deriveModalOpen = false;
     this.deriveParentNode = null;
+    this.deriveTargetFolderId = '';
   }
 
   async submitDerive(
     values: DeriveFormValues,
     options?: { toastMessage?: (res: DeriveResponse) => string },
   ): Promise<DeriveResponse> {
+    const targetFolderId = this.deriveTargetFolderId;
     const payload = buildDerivePayload(values);
     const res = await deriveSession(payload);
+    if (targetFolderId && res.tmux_session_id) {
+      try {
+        const createdAt = parseTmuxCreatedAtFromNodeKey(res.node_key);
+        await setFolderMembership({
+          folder_id: targetFolderId,
+          tmux_session_id: res.tmux_session_id,
+          tmux_created_at: createdAt || undefined,
+          client_id: this.clientId,
+        });
+        this.unfoldKeys([folderFoldKey(targetFolderId)]);
+      } catch {
+        // The terminal is already running; folder assignment can be retried by dragging.
+      }
+    }
     this.actionError = '';
     this.closeDeriveModal();
     this.clearManualUnreadSelectionGuard();
@@ -4776,6 +4934,7 @@ export class AppStore {
     await Promise.all([
       this.refreshTree(true),
       payload.workspace_id ? this.loadWorkspaces() : Promise.resolve(),
+      targetFolderId ? this.loadFolders() : Promise.resolve(),
     ]);
     if (this.selectedNode?.kind === 'live') {
       this.syncDesktopActiveSession(this.selectedNode);
@@ -5519,35 +5678,465 @@ export class AppStore {
     writeStoredFoldedKeys(next);
   }
 
-  /** R3-M-07: unfolds every folded ancestor of `node` so its row is rendered (and revealed). */
-  private revealNodeInTree(node: TreeNode): void {
-    const tmux = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
-    const hidden = foldedAncestorKeys(this.allSelectableRoots, this.treeFoldedKeys, (n) =>
-      tmux ? n.kind === 'live' && n.tmux_session_id === tmux : n.node_key === node.node_key,
-    );
-    if (hidden.length === 0) return;
+  private unfoldKeys(keys: string[]): void {
+    const missing = keys.filter((k) => k && this.treeFoldedKeys.has(k));
+    if (missing.length === 0) return;
     const next = new Set(this.treeFoldedKeys);
-    for (const key of hidden) next.delete(key);
+    for (const k of missing) next.delete(k);
     this.treeFoldedKeys = next;
     writeStoredFoldedKeys(next);
+  }
+
+  /** R3-M-07: unfolds every folded ancestor session and folder of `node` so its row is visible. */
+  private revealNodeInTree(node: TreeNode): void {
+    const tmux = node.kind === 'live' ? (node.tmux_session_id ?? '') : '';
+    const isTarget = (n: TreeNode) =>
+      tmux ? n.kind === 'live' && n.tmux_session_id === tmux : n.node_key === node.node_key;
+    const hidden =
+      this.folders.length > 0
+        ? foldedAncestorKeysWithFolders(
+            this.allSelectableRoots,
+            this.folders,
+            this.folderItems,
+            this.treeFoldedKeys,
+            isTarget,
+          )
+        : foldedAncestorKeys(this.allSelectableRoots, this.treeFoldedKeys, isTarget);
+    this.unfoldKeys(hidden);
+  }
+
+  // --- Session tree & subtree folders ---------------------------------------------------
+
+  async loadFolders(): Promise<void> {
+    const load = this.folderLoads.start();
+    try {
+      const res = await listFolders();
+      const verdict = this.folderLoads.judge(load);
+      if (verdict === 'retry') return await this.loadFolders();
+      if (verdict === 'drop') return;
+      const nextFolders = res?.folders ?? [];
+      const nextItems = res?.items ?? [];
+      if (!sameFolderList(this.folders, nextFolders)) this.folders = nextFolders;
+      if (!sameFolderItemList(this.folderItems, nextItems)) this.folderItems = nextItems;
+    } catch {
+      // keep existing folders on transient error
+    }
+  }
+
+  private scheduleFoldersReload(delayMs = 200): void {
+    if (this.foldersReloadTimer) return;
+    this.foldersReloadTimer = setTimeout(() => {
+      this.foldersReloadTimer = null;
+      void this.loadFolders();
+    }, delayMs);
+  }
+
+  private handleFoldersUpdated(evt: SseFoldersUpdatedEvent): void {
+    const own = Boolean(evt.client_id) && evt.client_id === this.clientId;
+    if (!own) this.scheduleFoldersReload();
+  }
+
+  childLayoutFor(nodeKey: string): ScopeChildrenLayout {
+    return this.folderIndex.layoutByScope.get(nodeKey) ?? EMPTY_SCOPE_LAYOUT;
+  }
+
+  folderChoicesForScope(scopeKey: string): FolderChoiceOption[] {
+    return this.folderIndex.choicesByScope.get(scopeKey) ?? EMPTY_FOLDER_CHOICES;
+  }
+
+  folderIdForNode(nodeKey: string): string {
+    return this.folderIndex.folderIdByNodeKey.get(nodeKey) ?? '';
+  }
+
+  openCreateFolderModal(opts: {
+    scopeNode?: TreeNode | null;
+    parentFolderId?: string;
+    assignNode?: TreeNode | null;
+  } = {}): void {
+    this.folderModal = {
+      mode: 'create',
+      scopeNode: opts.scopeNode ?? null,
+      parentFolderId: opts.parentFolderId ?? '',
+      assignNode: opts.assignNode ?? null,
+    };
+  }
+
+  openEditFolderModal(folder: SessionFolder): void {
+    this.folderModal = { mode: 'edit', folder };
+  }
+
+  closeFolderModal(): void {
+    this.folderModal = null;
+  }
+
+  openDeriveModalInFolder(folder: SessionFolder): void {
+    let scopeNode: TreeNode | null = null;
+    if (!isRootFolderScope(folder.scope)) {
+      const scopeKey = this.folderIndex.scopeKeyByFolderId.get(folder.id);
+      if (scopeKey) {
+        scopeNode = this.folderIndex.scopeNodeByKey.get(scopeKey) ?? null;
+      }
+    }
+    this.openDeriveModal(scopeNode, folder.id);
+  }
+
+  async submitCreateFolder(input: { name: string; color: string }): Promise<SessionFolder> {
+    const modal = this.folderModal;
+    if (!modal || modal.mode !== 'create') {
+      throw new Error('文件夹对话框未打开');
+    }
+    const scope = modal.scopeNode ? folderScopeFromNode(modal.scopeNode) : {};
+    const createdWorkspaceId = !modal.scopeNode && this.activeWorkspace ? this.activeWorkspace.id : '';
+    const created = await createFolder({
+      name: input.name,
+      color: input.color,
+      scope,
+      parent_folder_id: modal.parentFolderId || undefined,
+      created_workspace_id: createdWorkspaceId || undefined,
+      client_id: this.clientId,
+    });
+    this.folderLoads.changed();
+    if (!modal.scopeNode && this.activeWorkspace) {
+      const nextRecent = new Set(this.recentlyCreatedFolderIds);
+      nextRecent.add(created.id);
+      this.recentlyCreatedFolderIds = nextRecent;
+    }
+    const toUnfold: string[] = [];
+    if (modal.scopeNode) toUnfold.push(modal.scopeNode.node_key);
+    if (modal.parentFolderId) toUnfold.push(folderFoldKey(modal.parentFolderId));
+    this.unfoldKeys(toUnfold);
+
+    if (modal.assignNode && canAssignToFolder(modal.assignNode)) {
+      await setFolderMembership({
+        folder_id: created.id,
+        ...folderSessionRefFromNode(modal.assignNode),
+        client_id: this.clientId,
+      });
+    }
+    this.actionError = '';
+    this.folderModal = null;
+    await this.loadFolders();
+    this.showToast(
+      modal.assignNode ? `已创建文件夹「${created.name}」并移入` : `已创建文件夹「${created.name}」`,
+      1800,
+    );
+    return created;
+  }
+
+  async submitUpdateFolder(
+    id: string,
+    patch: { name?: string; color?: string; parent_folder_id?: string },
+  ): Promise<SessionFolder> {
+    const updated = await updateFolder(id, { ...patch, client_id: this.clientId });
+    this.folderLoads.changed();
+    this.actionError = '';
+    if (this.folderModal?.mode === 'edit' && this.folderModal.folder?.id === id) {
+      this.folderModal = null;
+    }
+    await this.loadFolders();
+    this.showToast(`已更新文件夹「${updated.name}」`, 1600);
+    return updated;
+  }
+
+  requestDeleteFolder(folder: SessionFolder): void {
+    this.folderDeleteTarget = folder;
+  }
+
+  cancelDeleteFolder(): void {
+    this.folderDeleteTarget = null;
+  }
+
+  async confirmDeleteFolder(): Promise<boolean> {
+    const target = this.folderDeleteTarget;
+    if (!target) return false;
+    try {
+      await deleteFolder(target.id, this.clientId);
+      this.folderLoads.changed();
+    } catch (err) {
+      if (!(err instanceof Error && 'status' in err && (err as { status: number }).status === 404)) {
+        this.reportActionError('删除文件夹失败', err);
+        return false;
+      }
+    }
+    this.actionError = '';
+    this.folderDeleteTarget = null;
+    await this.loadFolders();
+    this.showToast(`已删除文件夹「${target.name}」`, 1800);
+    return true;
+  }
+
+  async moveFolderOrder(
+    folderId: string,
+    targetId: string,
+    placement: SiblingPlacement,
+  ): Promise<boolean> {
+    try {
+      await reorderFolder({
+        folder_id: folderId,
+        target_id: targetId,
+        placement,
+        client_id: this.clientId,
+      });
+      this.folderLoads.changed();
+      this.actionError = '';
+      await this.loadFolders();
+      this.showToast('已调整文件夹顺序', 1500);
+      return true;
+    } catch (err) {
+      await this.loadFolders();
+      this.reportActionError('调整文件夹顺序失败', err);
+      return false;
+    }
+  }
+
+  async moveFolderToParent(folderId: string, newParentFolderId: string): Promise<boolean> {
+    try {
+      await updateFolder(folderId, {
+        parent_folder_id: newParentFolderId,
+        client_id: this.clientId,
+      });
+      this.folderLoads.changed();
+      if (newParentFolderId) this.unfoldKeys([folderFoldKey(newParentFolderId)]);
+      this.actionError = '';
+      await this.loadFolders();
+      this.showToast(newParentFolderId ? '已移入上级文件夹' : '已移出上级文件夹', 1600);
+      return true;
+    } catch (err) {
+      await this.loadFolders();
+      this.reportActionError('移动文件夹失败', err);
+      return false;
+    }
+  }
+
+  async assignSessionToFolder(
+    node: TreeNode,
+    folderId: string,
+    options?: { silent?: boolean },
+  ): Promise<boolean> {
+    if (!canAssignToFolder(node)) return false;
+    try {
+      await setFolderMembership({
+        folder_id: folderId,
+        ...folderSessionRefFromNode(node),
+        client_id: this.clientId,
+      });
+      this.folderLoads.changed();
+      if (folderId) this.unfoldKeys([folderFoldKey(folderId)]);
+      this.actionError = '';
+      await this.loadFolders();
+      if (!options?.silent) {
+        if (folderId) {
+          const folder = this.folderIndex.folderById.get(folderId);
+          this.showToast(folder ? `已移入文件夹「${folder.name}」` : '已移入文件夹', 1600);
+        } else {
+          this.showToast('已移出文件夹', 1600);
+        }
+      }
+      return true;
+    } catch (err) {
+      await this.loadFolders();
+      this.reportActionError(folderId ? '移入文件夹失败' : '移出文件夹失败', err);
+      return false;
+    }
+  }
+
+  /**
+   * Moves `source` before or after its sibling `target`. When the two siblings sit in different
+   * folders (or one is ungrouped), `source` also joins `target`'s folder first.
+   */
+  async moveSiblingWithFolder(
+    source: TreeNode,
+    target: TreeNode,
+    placement: SiblingPlacement,
+  ): Promise<boolean> {
+    const sourceFolderId = this.folderIdForNode(source.node_key);
+    const targetFolderId = this.folderIdForNode(target.node_key);
+    if (sourceFolderId !== targetFolderId && canAssignToFolder(source)) {
+      const ok = await this.assignSessionToFolder(source, targetFolderId, { silent: true });
+      if (!ok) return false;
+    }
+    return this.moveSibling(source.node_key, target.node_key, placement);
   }
 
   beginNodeDrag(node: TreeNode): void {
     this.dropCheckCache.clear();
     this.setDropTarget('', '');
+    this.setFolderDropTarget('', '');
+    this.rootUngroupDropActive = false;
+    this.dragSourceFolder = null;
     this.dragSourceNode = node;
   }
 
   endNodeDrag(): void {
     this.dropCheckCache.clear();
     this.setDropTarget('', '');
+    this.setFolderDropTarget('', '');
+    this.rootUngroupDropActive = false;
     this.dragSourceNode = null;
+  }
+
+  beginFolderDrag(folder: SessionFolder): void {
+    this.dropCheckCache.clear();
+    this.setDropTarget('', '');
+    this.setFolderDropTarget('', '');
+    this.rootUngroupDropActive = false;
+    this.dragSourceNode = null;
+    this.dragSourceFolder = folder;
+  }
+
+  endFolderDrag(): void {
+    this.setDropTarget('', '');
+    this.setFolderDropTarget('', '');
+    this.rootUngroupDropActive = false;
+    this.dragSourceFolder = null;
+  }
+
+  setFolderDropTarget(folderId: string, zone: RowDropZone): void {
+    this.folderDropTargetId = folderId;
+    this.folderDropZone = zone;
+  }
+
+  evaluateDropOnFolder(targetFolder: SessionFolder): SessionDropOnFolderEvaluation {
+    const source = this.dragSourceNode;
+    if (!source) return { allowed: false, kind: 'noop', reason: '' };
+    return evaluateSessionDropOnFolder(
+      this.allSelectableRoots,
+      this.folderIndex,
+      source,
+      targetFolder,
+    );
+  }
+
+  canReorderFolderOn(targetFolder: SessionFolder): boolean {
+    return Boolean(this.dragSourceFolder && canReorderFolders(this.dragSourceFolder, targetFolder));
+  }
+
+  canNestFolderOn(targetFolder: SessionFolder): boolean {
+    return Boolean(
+      this.dragSourceFolder && canNestFolder(this.folders, this.dragSourceFolder, targetFolder),
+    );
+  }
+
+  /** True when dropping the dragged child session onto its own parent session ungroups it from a folder. */
+  canUngroupNodeOntoParent(target: TreeNode): boolean {
+    const source = this.dragSourceNode;
+    if (!source || source.node_key === target.node_key) return false;
+    return (
+      (source.parent_node_key ?? '') === target.node_key &&
+      Boolean(this.folderIdForNode(source.node_key))
+    );
+  }
+
+  /** True when dropping a nested in-tree folder onto its own host session unnests it to top-level of that session. */
+  canUnnestFolderOntoScopeNode(target: TreeNode): boolean {
+    const source = this.dragSourceFolder;
+    if (!source || !source.parent_folder_id) return false;
+    return this.folderIndex.scopeKeyByFolderId.get(source.id) === target.node_key;
+  }
+
+  /** True when dropping onto the empty root tree area ungroups a root session or unnests a root folder. */
+  canDropOnRootCanvas(): boolean {
+    if (this.dragSourceNode) {
+      return (
+        !this.dragSourceNode.parent_node_key &&
+        Boolean(this.folderIdForNode(this.dragSourceNode.node_key))
+      );
+    }
+    if (this.dragSourceFolder) {
+      return (
+        isRootFolderScope(this.dragSourceFolder.scope) &&
+        Boolean(this.dragSourceFolder.parent_folder_id)
+      );
+    }
+    return false;
+  }
+
+  dropOnRootCanvas(): void {
+    const node = this.dragSourceNode;
+    const folder = this.dragSourceFolder;
+    this.endNodeDrag();
+    this.endFolderDrag();
+    if (node && !node.parent_node_key && this.folderIdForNode(node.node_key)) {
+      void this.assignSessionToFolder(node, '');
+      return;
+    }
+    if (folder && isRootFolderScope(folder.scope) && folder.parent_folder_id) {
+      void this.moveFolderToParent(folder.id, '');
+    }
+  }
+
+  handleDropOnFolder(targetFolder: SessionFolder, zone: RowDropZone): void {
+    if (this.dragSourceFolder) {
+      const sourceFolder = this.dragSourceFolder;
+      this.endFolderDrag();
+      if (zone === 'before' || zone === 'after') {
+        if (canReorderFolders(sourceFolder, targetFolder)) {
+          void this.moveFolderOrder(sourceFolder.id, targetFolder.id, zone);
+        }
+        return;
+      }
+      if (zone === 'on' && canNestFolder(this.folders, sourceFolder, targetFolder)) {
+        void this.moveFolderToParent(sourceFolder.id, targetFolder.id);
+      }
+      return;
+    }
+
+    if (this.dragSourceNode) {
+      const source = this.dragSourceNode;
+      const evalRes = this.evaluateDropOnFolder(targetFolder);
+      this.endNodeDrag();
+      if (!evalRes.allowed) return;
+      if (evalRes.kind === 'same_scope') {
+        void this.assignSessionToFolder(source, targetFolder.id);
+        return;
+      }
+      this.folderDropConfirm = {
+        source,
+        targetFolder,
+        targetParentAvId: evalRes.targetParentAvId,
+        targetParentNode: evalRes.targetParentNode,
+        description: evalRes.description,
+      };
+    }
+  }
+
+  closeFolderDropConfirm(): void {
+    this.folderDropConfirm = null;
+  }
+
+  /** Confirms a cross-scope drag onto a folder: updates continuation relation, then assigns folder. */
+  async confirmFolderDrop(): Promise<void> {
+    const pending = this.folderDropConfirm;
+    if (!pending) return;
+    const child = pending.source;
+    const childKey = child.av_session_id || child.node_key;
+    if (pending.targetParentAvId) {
+      await setContinuation(childKey, pending.targetParentAvId);
+    } else {
+      await deleteContinuation(childKey);
+    }
+    await setFolderMembership({
+      folder_id: pending.targetFolder.id,
+      ...folderSessionRefFromNode(child),
+      client_id: this.clientId,
+    });
+    this.folderLoads.changed();
+    const toUnfold = [folderFoldKey(pending.targetFolder.id)];
+    if (pending.targetParentNode) toUnfold.push(pending.targetParentNode.node_key);
+    this.unfoldKeys(toUnfold);
+
+    this.folderDropConfirm = null;
+    this.actionError = '';
+    await Promise.all([this.refreshTree(true), this.loadFolders()]);
+    this.showToast(`已调整父子关系并移入「${pending.targetFolder.name}」`);
   }
 
   /** Whether the node being dragged can be dropped on `target` (cached per drag). */
   canDropOn(target: TreeNode): boolean {
+    if (this.canUnnestFolderOntoScopeNode(target)) return true;
     const source = this.dragSourceNode;
     if (!source || source.node_key === target.node_key) return false;
+    if (this.canUngroupNodeOntoParent(target)) return true;
     const cached = this.dropCheckCache.get(target.node_key);
     if (cached !== undefined) return cached;
     const ok = canDropRelation(this.tree.roots, source, target);
@@ -5602,7 +6191,18 @@ export class AppStore {
   }
 
   openRelationDrop(target: TreeNode): void {
+    if (this.canUnnestFolderOntoScopeNode(target) && this.dragSourceFolder) {
+      const folder = this.dragSourceFolder;
+      this.endFolderDrag();
+      void this.moveFolderToParent(folder.id, '');
+      return;
+    }
     const source = this.dragSourceNode;
+    if (source && this.canUngroupNodeOntoParent(target)) {
+      this.endNodeDrag();
+      void this.assignSessionToFolder(source, '');
+      return;
+    }
     const ok = this.canDropOn(target);
     this.endNodeDrag();
     if (!source || !ok) return;

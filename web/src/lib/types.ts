@@ -606,3 +606,82 @@ export interface OrphanNote {
   note: NoteMeta;
   reason: OrphanNoteReason;
 }
+
+/** Where a folder lives: both fields empty = root level (between session trees); otherwise inside a session. */
+export interface FolderScope {
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+}
+
+/** A user-created folder for categorizing session trees or subtrees inside a session. */
+export interface SessionFolder {
+  id: string;
+  name: string;
+  color?: string;
+  scope: FolderScope;
+  parent_folder_id?: string;
+  sort_order: number;
+  created_workspace_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Identifies a session assigned to a folder. */
+export interface FolderSessionRef {
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+}
+
+export interface SessionFolderItem {
+  folder_id: string;
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+  updated_at: string;
+}
+
+export interface FoldersResponse {
+  folders: SessionFolder[];
+  items: SessionFolderItem[];
+}
+
+export interface CreateFolderRequest {
+  name: string;
+  color?: string;
+  scope?: FolderScope;
+  parent_folder_id?: string;
+  created_workspace_id?: string;
+  client_id?: string;
+}
+
+export interface UpdateFolderRequest {
+  name?: string;
+  color?: string;
+  parent_folder_id?: string;
+  client_id?: string;
+}
+
+export interface ReorderFolderRequest {
+  folder_id: string;
+  target_id: string;
+  placement: 'before' | 'after';
+  client_id?: string;
+}
+
+export interface SetFolderMembershipRequest {
+  folder_id: string;
+  av_session_id?: string;
+  tmux_session_id?: string;
+  tmux_created_at?: number;
+  client_id?: string;
+}
+
+/** SSE `folders_updated`: reload the folder list and memberships. */
+export interface SseFoldersUpdatedEvent {
+  reason: string;
+  folder_id?: string;
+  client_id?: string;
+  timestamp: string;
+}

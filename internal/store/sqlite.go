@@ -39,6 +39,11 @@ type Store struct {
 	orderMu sync.RWMutex
 	order   SessionOrder
 	titles  map[string]SessionTitle
+
+	// folders and folderItems mirror session_folders and session_folder_items (see folders.go).
+	folderMu    sync.RWMutex
+	folders     []SessionFolder
+	folderItems []SessionFolderItem
 }
 
 // PendingContinuation is a child -> parent relation on its way to AgentsView. A tmux
@@ -460,6 +465,9 @@ CREATE INDEX IF NOT EXISTS idx_ws_members_tmux ON workspace_members(tmux_session
 		return err
 	}
 	if err := s.migrateSessionOrder(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateFolders(ctx); err != nil {
 		return err
 	}
 	return nil

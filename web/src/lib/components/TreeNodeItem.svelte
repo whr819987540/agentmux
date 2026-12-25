@@ -1,12 +1,18 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import FolderTreeItem from './FolderTreeItem.svelte';
   import TreeNodeItem from './TreeNodeItem.svelte';
   import NoteTreeItem from './NoteTreeItem.svelte';
   import { appStore, isNodePending } from '../stores/app.svelte';
   import type { TreeNode } from '../types';
   import { canReparentNode } from '../utils/modalsTreeHelpers';
   import { shouldActivateRowFromKey } from '../utils/modalKeys';
-  import { NODE_DRAG_MIME, isRelationDragSource } from '../utils/relationDrop';
+  import {
+    FOLDER_DRAG_MIME,
+    canAssignToFolder,
+    canHostFolders,
+  } from '../utils/folderTree';
+  import { NODE_DRAG_MIME, findTreeNodeByKey, isRelationDragSource } from '../utils/relationDrop';
   import { rowDropZone, type RowDropZone } from '../utils/siblingOrder';
   import { revealTreeRow } from '../utils/listNavigation';
   import { countAttention, countHighlighted } from '../utils/attention';
@@ -103,9 +109,14 @@
     !isSelected && resolvedActivePathKeys.has(node.node_key),
   );
 
-  // Markdown notes hang under the row before its child sessions (leaves, merged in by the store).
+  // Markdown notes hang under the row before its folders and child sessions (merged in by the store).
   const notes = $derived(appStore.notesFor(node.node_key));
-  const childCount = $derived(node.children?.length ?? 0);
+  const childLayout = $derived(appStore.childLayoutFor(node.node_key));
+  const childFolders = $derived(childLayout.folders);
+  const ungroupedChildren = $derived(childLayout.ungrouped);
+  const folderCount = $derived(childFolders.length);
+  const ungroupedCount = $derived(ungroupedChildren.length);
+  const childCount = $derived(folderCount + ungroupedCount);
   const hasChildren = $derived(childCount > 0 || notes.length > 0);
   const selectedNoteIndex = $derived(
     appStore.selectedNoteId ? notes.findIndex((n) => n.id === appStore.selectedNoteId) : -1,
@@ -134,10 +145,31 @@
   const parentGuideX = $derived(depth > 0 ? guideXPx(depth - 1) : 0);
   const elbowLeftPx = $derived(computeElbowLeftPx(depth));
   const elbowWidthPx = $derived(computeElbowWidthPx(depth, hasChildren));
-  const lastActiveChildIndex = $derived(
-    childCount > 0 ? findLastActiveChildIndex(node.children ?? [], resolvedActivePathKeys) : -1,
-  );
+  const lastActiveChildIndex = $derived.by(() => {
+    for (let i = ungroupedChildren.length - 1; i >= 0; i -= 1) {
+      if (resolvedActivePathKeys.has(ungroupedChildren[i].node_key)) {
+        return folderCount + i;
+      }
+    }
+    for (let i = folderCount - 1; i >= 0; i -= 1) {
+      if (resolvedActivePathKeys.has(childFolders[i].foldKey)) {
+        return i;
+      }
+    }
+    return -1;
+  });
   const canAddNote = $derived(canAnchorToNode(node));
+  const canHost = $derived(canHostFolders(node));
+  const canAssign = $derived(canAssignToFolder(node));
+  const currentFolderId = $derived(appStore.folderIdForNode(node.node_key));
+  const parentScopeKey = $derived(node.parent_node_key ?? '');
+  const scopeFolderChoices = $derived(appStore.folderChoicesForScope(parentScopeKey));
+  const parentScopeNode = $derived(
+    parentScopeKey
+      ? (appStore.folderIndex.scopeNodeByKey.get(parentScopeKey) ??
+          findTreeNodeByKey(appStore.allSelectableRoots, parentScopeKey))
+      : null,
+  );
   const menuOpen = $derived(openMenuKey === node.node_key);
   const activeWs = $derived(appStore.activeWorkspace);
   const isPending = $derived(isNodePending(node));
@@ -215,6 +247,7 @@
   // row for the keyboard).
   let menuAnchor = $state<AnchorRect | null>(null);
   let wsGroupOpen = $state(false);
+  let folderGroupOpen = $state(false);
 
   $effect(() => {
     if (!menuOpen) menuAnchor = null;
@@ -223,6 +256,7 @@
   function openMenu(anchor: AnchorRect): void {
     menuAnchor = anchor;
     wsGroupOpen = false;
+    folderGroupOpen = false;
     if (!menuOpen) onToggleMenu(node.node_key);
   }
 
@@ -302,16 +336,29 @@
   // opens the menu instead (设为某节点的子会话 / 解除父子关系 / 上移 / 下移 do the same there) and
   // a native touch drag would start on the same gesture.
   const hasSiblings = $derived(Boolean(prevSiblingKey || nextSiblingKey));
-  const isDraggable = $derived((isRelationDragSource(node) || hasSiblings) && !touchInput);
+  const hasFolderDragTarget = $derived(
+    canAssign && (scopeFolderChoices.length > 0 || Boolean(currentFolderId)),
+  );
+  const isDraggable = $derived(
+    (isRelationDragSource(node) || hasSiblings || hasFolderDragTarget) && !touchInput,
+  );
   const isDragging = $derived(appStore.dragSourceNode?.node_key === node.node_key);
   const dropZone = $derived<RowDropZone>(
-    appStore.dragSourceNode && appStore.dropTargetNodeKey === node.node_key ? appStore.dropZone : '',
+    (appStore.dragSourceNode || appStore.dragSourceFolder) &&
+      appStore.dropTargetNodeKey === node.node_key
+      ? appStore.dropZone
+      : '',
   );
 
   function isNodeDrag(e: DragEvent): boolean {
-    if (!appStore.dragSourceNode) return false;
     const types = e.dataTransfer?.types;
-    return !types || Array.from(types).includes(NODE_DRAG_MIME);
+    if (appStore.dragSourceNode) {
+      return !types || Array.from(types).includes(NODE_DRAG_MIME);
+    }
+    if (appStore.dragSourceFolder && appStore.canUnnestFolderOntoScopeNode(node)) {
+      return !types || Array.from(types).includes(FOLDER_DRAG_MIME);
+    }
+    return false;
   }
 
   function handleDragStart(e: DragEvent): void {
@@ -328,13 +375,18 @@
   }
 
   function dropZoneAt(e: DragEvent): RowDropZone {
+    if (appStore.dragSourceFolder) {
+      return appStore.canUnnestFolderOntoScopeNode(node) ? 'on' : '';
+    }
     const rect = rowEl?.getBoundingClientRect();
     const ratio = rect && rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
     const zone = rowDropZone(ratio, appStore.canReorderOn(node), appStore.canDropOn(node));
-    // Next to where the dragged row already is: nothing would move.
+    // Next to where the dragged row already is (in the same folder): nothing would move.
     const sourceKey = appStore.dragSourceNode?.node_key;
-    if (zone === 'before' && sourceKey === prevSiblingKey) return '';
-    if (zone === 'after' && sourceKey === nextSiblingKey) return '';
+    const sameFolder =
+      sourceKey !== undefined && appStore.folderIdForNode(sourceKey) === currentFolderId;
+    if (sameFolder && zone === 'before' && sourceKey === prevSiblingKey) return '';
+    if (sameFolder && zone === 'after' && sourceKey === nextSiblingKey) return '';
     return zone;
   }
 
@@ -343,6 +395,7 @@
     const zone = dropZoneAt(e);
     if (zone) {
       e.preventDefault();
+      e.stopPropagation();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
       appStore.setDropTarget(node.node_key, zone);
     } else if (appStore.dropTargetNodeKey === node.node_key) {
@@ -366,7 +419,7 @@
     const zone = dropZoneAt(e);
     if (source && (zone === 'before' || zone === 'after')) {
       appStore.endNodeDrag();
-      void appStore.moveSibling(source.node_key, node.node_key, zone);
+      void appStore.moveSiblingWithFolder(source, node, zone);
       return;
     }
     appStore.openRelationDrop(node);
@@ -735,6 +788,119 @@
           </button>
         {/if}
 
+        {#if canHost}
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item"
+            data-testid="add-subfolder-item"
+            onclick={() => runAction(() => appStore.openCreateFolderModal({ scopeNode: node }))}
+          >
+            <Icon name="folder-plus" size={13} />
+            <span>新建子文件夹…</span>
+          </button>
+        {/if}
+
+        {#if canAssign}
+          {#if scopeFolderChoices.length > 0}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="menu-item ws-group-toggle"
+              aria-haspopup="true"
+              aria-expanded={folderGroupOpen}
+              data-testid="folder-group-toggle"
+              onclick={() => (folderGroupOpen = !folderGroupOpen)}
+            >
+              <Icon name="folder" size={13} />
+              <span class="ws-toggle-name">文件夹归类</span>
+              <Icon name={folderGroupOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+            </button>
+            {#if folderGroupOpen}
+              <div class="ws-group" role="group" aria-label="文件夹归类">
+                {#each scopeFolderChoices as choice (choice.folder.id)}
+                  {@const inFolder = currentFolderId === choice.folder.id}
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    tabindex="-1"
+                    aria-checked={inFolder}
+                    class="menu-item ws-toggle-item"
+                    style="padding-left: {9 + Math.min(choice.depth, 5) * 12}px"
+                    data-testid="folder-choice-item"
+                    data-folder-id={choice.folder.id}
+                    onclick={() =>
+                      runAction(() =>
+                        void appStore.assignSessionToFolder(node, inFolder ? '' : choice.folder.id),
+                      )}
+                  >
+                    <span
+                      class="folder-menu-icon"
+                      style={choice.folder.color ? `color: ${choice.folder.color}` : undefined}
+                    >
+                      <Icon name="folder" size={12} />
+                    </span>
+                    <span class="ws-toggle-name">{choice.folder.name}</span>
+                    {#if inFolder}
+                      <span class="ws-checked"><Icon name="check" size={12} strokeWidth={2.2} /></span>
+                    {/if}
+                  </button>
+                {/each}
+                {#if currentFolderId}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    tabindex="-1"
+                    class="menu-item"
+                    data-testid="folder-ungroup-item"
+                    onclick={() => runAction(() => void appStore.assignSessionToFolder(node, ''))}
+                  >
+                    <Icon name="unlink" size={12} />
+                    <span>移出文件夹</span>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  role="menuitem"
+                  tabindex="-1"
+                  class="menu-item"
+                  data-testid="create-folder-assign-item"
+                  onclick={() =>
+                    runAction(() =>
+                      appStore.openCreateFolderModal({
+                        scopeNode: parentScopeNode,
+                        assignNode: node,
+                      }),
+                    )}
+                >
+                  <Icon name="folder-plus" size={12} />
+                  <span>新建文件夹并移入…</span>
+                </button>
+              </div>
+            {/if}
+          {:else}
+            <button
+              type="button"
+              role="menuitem"
+              tabindex="-1"
+              class="menu-item"
+              data-testid="create-folder-assign-item"
+              onclick={() =>
+                runAction(() =>
+                  appStore.openCreateFolderModal({
+                    scopeNode: parentScopeNode,
+                    assignNode: node,
+                  }),
+                )}
+            >
+              <Icon name="folder-plus" size={13} />
+              <span>归入新文件夹…</span>
+            </button>
+          {/if}
+        {/if}
+
         {#if node.kind === 'ghost' && node.raw_cid}
           <button
             type="button"
@@ -1000,9 +1166,34 @@
             {onToggleMenu}
           />
         {/each}
-        {#each node.children ?? [] as child, idx (child.node_key)}
+        {#each childFolders as fv, fIdx (fv.folder.id)}
+          {@const hasActiveSibling = lastActiveChildIndex >= 0}
+          <FolderTreeItem
+            folderView={fv}
+            depth={depth + 1}
+            isLastChild={ungroupedCount === 0 && fIdx === folderCount - 1}
+            parentProject={node.project ?? ''}
+            activePathKeys={resolvedActivePathKeys}
+            upperStemActive={hasActiveSibling && fIdx <= lastActiveChildIndex}
+            elbowActive={resolvedActivePathKeys.has(fv.foldKey)}
+            lowerStemActive={hasActiveSibling && fIdx < lastActiveChildIndex}
+            {collapsedKeys}
+            {onToggleExpand}
+            {openMenuKey}
+            {onToggleMenu}
+            {onRequestKill}
+            prevSiblingFolderId={childFolders[fIdx - 1]?.folder.id ?? ''}
+            nextSiblingFolderId={childFolders[fIdx + 1]?.folder.id ?? ''}
+            posInSet={notes.length + fIdx + 1}
+            setSize={notes.length + childCount}
+            {tabStopKey}
+            {onRowFocus}
+          />
+        {/each}
+        {#each ungroupedChildren as child, idx (child.node_key)}
+          {@const combinedIdx = folderCount + idx}
           {@const childGuide = getChildGuideHighlight(
-            idx,
+            combinedIdx,
             lastActiveChildIndex,
             child.node_key,
             resolvedActivePathKeys,
@@ -1010,7 +1201,7 @@
           <TreeNodeItem
             node={child}
             depth={depth + 1}
-            isLastChild={idx === (node.children?.length ?? 0) - 1}
+            isLastChild={idx === ungroupedCount - 1}
             parentProject={node.project ?? ''}
             activePathKeys={resolvedActivePathKeys}
             upperStemActive={childGuide.upperStemActive}
@@ -1021,9 +1212,9 @@
             {openMenuKey}
             {onToggleMenu}
             {onRequestKill}
-            prevSiblingKey={node.children?.[idx - 1]?.node_key ?? ''}
-            nextSiblingKey={node.children?.[idx + 1]?.node_key ?? ''}
-            posInSet={notes.length + idx + 1}
+            prevSiblingKey={ungroupedChildren[idx - 1]?.node_key ?? ''}
+            nextSiblingKey={ungroupedChildren[idx + 1]?.node_key ?? ''}
+            posInSet={notes.length + combinedIdx + 1}
             setSize={notes.length + childCount}
             {tabStopKey}
             {onRowFocus}
@@ -1808,6 +1999,13 @@
     width: 8px;
     height: 8px;
     border-radius: 2.5px;
+    flex-shrink: 0;
+  }
+
+  .folder-menu-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--accent);
     flex-shrink: 0;
   }
 

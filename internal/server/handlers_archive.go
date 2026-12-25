@@ -473,6 +473,9 @@ func (s *Server) restoreArchivedSession(ctx context.Context, row store.SessionAr
 	if err := s.rebindNotes(bctx, row.Identity(), newID); err != nil {
 		warn("move notes to %s: %v", sess.ID, err)
 	}
+	if err := s.rebindFolders(bctx, row.Identity(), newID); err != nil {
+		warn("move folders to %s: %v", sess.ID, err)
+	}
 
 	moved, err := s.deps.Store.MovePendingContinuation(bctx, row.Identity(), newID, sess.Name, row.AVSessionID)
 	if err != nil {
@@ -538,6 +541,9 @@ func (s *Server) resolveToRunningSession(ctx context.Context, row store.SessionA
 	if err := s.rebindNotes(ctx, row.Identity(), cur.id); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("move notes to %s: %v", cur.id.TmuxSessionID, err))
 	}
+	if err := s.rebindFolders(ctx, row.Identity(), cur.id); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("move folders to %s: %v", cur.id.TmuxSessionID, err))
+	}
 	return res
 }
 
@@ -550,6 +556,17 @@ func (s *Server) rebindNotes(ctx context.Context, from, to store.TmuxIdentity) e
 	}
 	if moved > 0 {
 		s.broadcastNotesUpdated("reanchored", "", 0, "")
+	}
+	return nil
+}
+
+func (s *Server) rebindFolders(ctx context.Context, from, to store.TmuxIdentity) error {
+	moved, err := s.deps.Store.RebindFolders(ctx, from, to)
+	if err != nil {
+		return err
+	}
+	if moved > 0 {
+		s.broadcastFoldersUpdated("rebound", "", "")
 	}
 	return nil
 }

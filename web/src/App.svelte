@@ -116,6 +116,7 @@
   }
 
   let deletingNote = $state(false);
+  let deletingFolder = $state(false);
 
   async function confirmDeleteNote(): Promise<void> {
     deletingNote = true;
@@ -123,6 +124,15 @@
       await appStore.confirmDeleteNote();
     } finally {
       deletingNote = false;
+    }
+  }
+
+  async function confirmDeleteFolder(): Promise<void> {
+    deletingFolder = true;
+    try {
+      await appStore.confirmDeleteFolder();
+    } finally {
+      deletingFolder = false;
     }
   }
 
@@ -591,6 +601,22 @@
     {/await}
   {/if}
 
+  {#if appStore.folderModal}
+    {#await loadModals() then M}
+      <M.FolderModal state={appStore.folderModal} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
+  {/if}
+
+  {#if appStore.folderDropConfirm}
+    {#await loadModals() then M}
+      <M.FolderDropModal pending={appStore.folderDropConfirm} />
+    {:catch}
+      <LazyLoadError what="对话框" />
+    {/await}
+  {/if}
+
   {#if appStore.renameTargetNode}
     {#await loadModals() then M}
       <M.RenameModal node={appStore.renameTargetNode} />
@@ -648,6 +674,53 @@
     {:catch}
       <LazyLoadError what="对话框" />
     {/await}
+  {/if}
+
+  {#if appStore.folderDeleteTarget}
+    <div
+      class="modal-backdrop"
+      role="presentation"
+      use:modalShell={{
+        onClose: () => appStore.cancelDeleteFolder(),
+        canClose: () => !deletingFolder,
+      }}
+    >
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <div
+        class="confirm-card"
+        onclick={(e) => e.stopPropagation()}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="folder-delete-title"
+        tabindex="-1"
+        data-testid="folder-delete-confirm"
+      >
+        <h3 id="folder-delete-title">删除文件夹？</h3>
+        <p>
+          将删除文件夹 <strong>{appStore.folderDeleteTarget.name}</strong>。文件夹内的会话和子文件夹不会被关闭或删除，将自动移至上一级。
+        </p>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn"
+            data-autofocus
+            onclick={() => appStore.cancelDeleteFolder()}
+            disabled={deletingFolder}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn danger"
+            data-testid="folder-delete-confirm-btn"
+            onclick={confirmDeleteFolder}
+            disabled={deletingFolder}
+          >
+            {deletingFolder ? '删除中...' : '确认删除'}
+          </button>
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if appStore.noteDeleteTarget}
